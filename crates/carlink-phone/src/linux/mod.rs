@@ -1,0 +1,370 @@
+//! Linux call-control backends over D-Bus.
+//!
+//! * [`pipewire`]: `org.pipewire.Telephony` on the session bus (PipeWire native
+//!   HFP, the default). Its objects follow the BlueZ-style ObjectManager model.
+//! * [`ofono`]: `org.ofono` on the system bus, the fallback.
+//! * [`bluez`]: pairing agent, discoverable window, phone list and reconnects.
+//! * [`obex`]: phone-book download (PBAP) through obexd.
+//!
+//! The run loop here reads a whole [`HfpSnapshot`] after every bus signal (or
+//! at a slow poll), diffs it against the previous one and sends the difference
+//! to the call tracker. That keeps the event order correct however the service
+//! reports changes, and survives a service restart. Signals that arrive in a
+//! burst are drained first, so they cost one snapshot.
+
+pub mod bluez;
+pub mod obex;
+pub mod ofono;
+pub mod pipewire;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use carlink_core::config::TelephonyBackend;
+use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::hfp::{HfpEvent, HfpSnapshot, diff};
+use crate::service::{COMMAND_TIMEOUT, CallBackend};
+
+/// How often the snapshot is read even without a bus signal.
+const POLL: Duration = Duration::from_secs(2);
+/// Pause before reconnecting to a telephony service that went away.
+const RETRY: Duration = Duration::from_secs(3);
+/// Delay between a phone connecting and its phone book being downloaded.
+const PBAP_DELAY: Duration = Duration::from_secs(5);
+
+/// The Hands-Free service UUID of the Audio Gateway (remote phone side).
+pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+
+/// One connected telephony service, as the run loop and the actions see it.
+#[async_trait]
+pub(crate) trait Session: Send + Sync {
+    /// Reads the whole state.
+    async fn snapshot(&self) -> ServiceResult<HfpSnapshot>;
+    /// Resolves after the next relevant bus signal, or after `max_wait`.
+    /// Errors when the service's bus connection is gone.
+    async fn changed(&self, max_wait: Duration) -> ServiceResult<()>;
+    /// Dials a validated number.
+    async fn dial(&self, number: &str) -> ServiceResult<()>;
+    /// Answers a ringing call.
+    async fn answer(&self, call_id: &str) -> ServiceResult<()>;
+    /// Ends a call.
+    async fn hang_up(&self, call_id: &str) -> ServiceResult<()>;
+    /// Releases or holds the connected call and answers the waiting one.
+    async fn answer_waiting(&self, call_id: &str) -> ServiceResult<()>;
+    /// Sends DTMF tones.
+    async fn send_tones(&self, digits: &str) -> ServiceResult<()>;
+}
+
+/// A phone-book download. Dropping it aborts the task, so a download never
+/// outlives the phone it was started for.
+struct Download {
+    address: String,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The Linux call backend: picks a telephony service, keeps the session up
+/// and forwards the diffs of its state.
+pub(crate) struct DbusBackend {
+    cfg: Arc<Config>,
+    current: Mutex<Option<Arc<dyn Session>>>,
+    /// `true` while the hands-free link to the phone is up. Read by the
+    /// pairing actor, which reconnects the phone when it is down.
+    hfp_up: Arc<AtomicBool>,
+}
+
+/// The backend the phone service runs on Linux.
+pub(crate) fn backend(cfg: Arc<Config>, hfp_up: Arc<AtomicBool>) -> Arc<dyn CallBackend> {
+    Arc::new(DbusBackend {
+        cfg,
+        current: Mutex::new(None),
+        hfp_up,
+    })
+}
+
+impl DbusBackend {
+    fn session(&self) -> ServiceResult<Arc<dyn Session>> {
+        self.current
+            .lock()
+            .map_err(|_| ServiceError::backend("telephony session lock poisoned"))?
+            .clone()
+            .ok_or_else(|| ServiceError::unavailable("no telephony service connected"))
+    }
+
+    fn set_session(&self, session: Option<Arc<dyn Session>>) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = session;
+        }
+    }
+
+    /// The telephony service is gone or stopped: no session, no hands-free link.
+    fn go_down(&self) {
+        self.set_session(None);
+        self.hfp_up.store(false, Ordering::SeqCst);
+    }
+
+    /// Finds the telephony service the configuration asks for.
+    async fn connect(&self) -> ServiceResult<Arc<dyn Session>> {
+        let adapter = self.cfg.phone.adapter.as_str();
+        match self.cfg.phone.backend {
+            TelephonyBackend::PipewireTelephony => pipewire::connect(adapter).await,
+            TelephonyBackend::Ofono => ofono::connect().await,
+            TelephonyBackend::Auto => match pipewire::connect(adapter).await {
+                Ok(s) => Ok(s),
+                Err(pipewire_error) => {
+                    tracing::debug!(error = %pipewire_error, "PipeWire telephony not available; trying oFono");
+                    // Both reasons are kept: the one that matters in the truck
+                    // is usually the first.
+                    ofono::connect().await.map_err(|ofono_error| {
+                        ServiceError::unavailable(format!(
+                            "PipeWire telephony: {pipewire_error}; oFono: {ofono_error}"
+                        ))
+                    })
+                }
+            },
+        }
+    }
+
+    async fn run_loop(&self, events: mpsc::Sender<HfpEvent>, mut shutdown: Shutdown) {
+        let mut last = HfpSnapshot::default();
+        let mut download: Option<Download> = None;
+        // The last reason no telephony service was reached, so the same reason
+        // is reported once at warn and not every retry.
+        let mut last_failure: Option<String> = None;
+        // `true` while a call exists; the phone-book download waits for `false`.
+        let (busy_tx, busy_rx) = watch::channel(false);
+        loop {
+            if shutdown.is_triggered() {
+                self.go_down();
+                return;
+            }
+            let connected = tokio::select! {
+                r = timeout(COMMAND_TIMEOUT, self.connect()) => r,
+                _ = shutdown.wait() => {
+                    self.go_down();
+                    return;
+                }
+            };
+            let session = match connected {
+                Ok(Ok(s)) => s,
+                failed => {
+                    let reason = match failed {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "the telephony service did not answer in time".to_owned(),
+                    };
+                    report_connect_failure(&mut last_failure, reason);
+                    if !pause(RETRY, &mut shutdown).await {
+                        self.go_down();
+                        return;
+                    }
+                    continue;
+                }
+            };
+            tracing::info!("telephony service connected");
+            // A later outage is news again.
+            last_failure = None;
+            self.set_session(Some(Arc::clone(&session)));
+
+            loop {
+                let read = tokio::select! {
+                    r = timeout(COMMAND_TIMEOUT, session.snapshot()) => r,
+                    _ = shutdown.wait() => {
+                        self.go_down();
+                        return;
+                    }
+                };
+                let snap = match read {
+                    Ok(Ok(snap)) => snap,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "telephony snapshot failed");
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::warn!("telephony snapshot did not answer in time");
+                        break;
+                    }
+                };
+                busy_tx.send_replace(!snap.calls.is_empty());
+                for ev in diff(&last, &snap) {
+                    if events.send(ev).await.is_err() {
+                        self.go_down();
+                        return;
+                    }
+                }
+                self.hfp_up.store(snap.phone.is_some(), Ordering::SeqCst);
+                match snap.phone.as_ref().and_then(|p| p.address.clone()) {
+                    Some(addr) => {
+                        // Downloaded once per phone, and only while no call is up:
+                        // a poll that sees a call leaves the download for later.
+                        let new_phone =
+                            download.as_ref().map(|d| d.address.as_str()) != Some(addr.as_str());
+                        if new_phone && self.cfg.phone.pbap_enabled && snap.calls.is_empty() {
+                            let task = tokio::spawn(obex::sync_phonebook(
+                                addr.clone(),
+                                self.cfg.general.runtime_dir.clone(),
+                                events.clone(),
+                                PBAP_DELAY,
+                                busy_rx.clone(),
+                                shutdown.clone(),
+                            ));
+                            download = Some(Download {
+                                address: addr,
+                                task,
+                            });
+                        }
+                    }
+                    None => download = None,
+                }
+                last = snap;
+                tokio::select! {
+                    r = session.changed(POLL) => {
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    _ = shutdown.wait() => {
+                        self.go_down();
+                        return;
+                    }
+                }
+            }
+
+            // The service went away: its calls and the phone with them.
+            self.go_down();
+            busy_tx.send_replace(false);
+            download = None;
+            for ev in diff(&last, &HfpSnapshot::default()) {
+                if events.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            last = HfpSnapshot::default();
+            if !pause(RETRY, &mut shutdown).await {
+                return;
+            }
+        }
+    }
+}
+
+/// Logs why no telephony service was reached: at warn the first time and
+/// whenever the reason changes, at debug while it stays the same. Spec 4.2:
+/// the usual cause is a daemon started outside the user session, which then
+/// cannot reach the session bus PipeWire telephony and obexd live on.
+fn report_connect_failure(last: &mut Option<String>, reason: String) {
+    if last.as_deref() == Some(reason.as_str()) {
+        tracing::debug!(error = %reason, "telephony service not available");
+        return;
+    }
+    tracing::warn!(
+        error = %reason,
+        "telephony service not available; calls are off until it appears. Check that carlinkd \
+         runs in the user session with XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS set, that \
+         PipeWire is 1.4 or newer (org.pipewire.Telephony) or oFono is installed, and \
+         phone.backend"
+    );
+    *last = Some(reason);
+}
+
+/// Most signals taken from the queue in one go before the state is re-read.
+const SIGNAL_BURST: usize = 256;
+
+/// Waits for the next bus signal on `signals`, or for `max_wait`, then takes
+/// the signals already queued behind it without waiting, so a burst of
+/// signals leads to one snapshot instead of one each. Errors when the stream
+/// has ended (the bus connection is gone); `what` names the service.
+pub(crate) async fn wait_for_signals(
+    signals: &mut zbus::MessageStream,
+    max_wait: Duration,
+    what: &'static str,
+) -> ServiceResult<()> {
+    use futures_util::StreamExt;
+
+    let ended = || ServiceError::unavailable(format!("{what} signal stream ended"));
+    match timeout(max_wait, signals.next()).await {
+        // The poll interval: re-read.
+        Err(_) => return Ok(()),
+        Ok(None) => return Err(ended()),
+        // A signal or a malformed message: re-read after draining.
+        Ok(Some(_)) => {}
+    }
+    for _ in 0..SIGNAL_BURST {
+        // A zero timeout still polls the stream once, so queued messages are
+        // returned and an empty queue ends the loop.
+        match timeout(Duration::ZERO, signals.next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(ended()),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Sleeps for `d` unless shutdown fires first. Returns `false` on shutdown.
+async fn pause(d: Duration, shutdown: &mut Shutdown) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => true,
+        _ = shutdown.wait() => false,
+    }
+}
+
+#[async_trait]
+impl CallBackend for DbusBackend {
+    async fn run(&self, events: mpsc::Sender<HfpEvent>, shutdown: Shutdown) {
+        self.run_loop(events, shutdown).await;
+    }
+
+    async fn dial(&self, number: &str) -> ServiceResult<()> {
+        self.session()?.dial(number).await
+    }
+
+    async fn answer(&self, call_id: &str) -> ServiceResult<()> {
+        self.session()?.answer(call_id).await
+    }
+
+    async fn hang_up(&self, call_id: &str) -> ServiceResult<()> {
+        self.session()?.hang_up(call_id).await
+    }
+
+    async fn answer_waiting(&self, waiting_id: &str) -> ServiceResult<()> {
+        self.session()?.answer_waiting(waiting_id).await
+    }
+
+    async fn send_tones(&self, digits: &str) -> ServiceResult<()> {
+        self.session()?.send_tones(digits).await
+    }
+}
+
+/// Maps a D-Bus failure to a service error. The text is redacted by
+/// [`ServiceError::backend`]; no secret reaches the logs through here.
+pub(crate) fn bus_error(e: impl std::fmt::Display) -> ServiceError {
+    ServiceError::backend(e)
+}
+
+/// `true` when the bus has an owner for `name` (the service is running).
+pub(crate) async fn name_has_owner(conn: &zbus::Connection, name: &str) -> bool {
+    let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    else {
+        return false;
+    };
+    proxy
+        .call::<_, _, bool>("NameHasOwner", &(name,))
+        .await
+        .unwrap_or(false)
+}

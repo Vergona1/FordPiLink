@@ -1,0 +1,50 @@
+//! Drawing of the screens. Each module adds `draw_*` methods to [`ShellApp`];
+//! the pure decisions they make (what a tap means, which rows show) come from the
+//! crate's tested modules.
+
+pub mod dock;
+pub mod home;
+pub mod media;
+pub mod overlay;
+pub mod phone;
+pub mod search;
+pub mod settings;
+pub mod widgets;
+
+use egui::Ui;
+
+use crate::app::{ShellApp, UiAction};
+use crate::layout::Layout;
+use crate::screen::Screen;
+use crate::theme::Palette;
+
+impl ShellApp {
+    /// Units for display: the daemon's setting once received, else the config.
+    pub(crate) fn imperial(&self) -> bool {
+        match &self.state.settings {
+            Some(settings) => settings.imperial_units,
+            None => self.config.general.units == carlink_core::config::Units::Imperial,
+        }
+    }
+
+    /// Draws the screen on top of the stack.
+    pub(crate) fn draw_screen(
+        &mut self,
+        ui: &mut Ui,
+        layout: &Layout,
+        palette: &Palette,
+        actions: &mut Vec<UiAction>,
+        now_ms: u64,
+    ) {
+        match self.stack.current() {
+            Screen::Home => self.draw_home(ui, layout, palette, actions),
+            Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
+            Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
+            Screen::NowPlaying => self.draw_now_playing(ui, layout, palette, actions, now_ms),
+            Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
+            Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
+            Screen::Settings => self.draw_settings(ui, layout, palette, actions),
+            Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
+        }
+    }
+}

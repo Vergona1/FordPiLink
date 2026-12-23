@@ -1,0 +1,554 @@
+//! Root helper for the Android container (spec 09 section 3.3, spec 06 1.3.7).
+//!
+//! Installed at `/usr/libexec/carlink-intent` (root-owned, mode 0755) and
+//! reachable only through one sudoers line for the `carlink` user. It takes
+//! these subcommands and re-validates every argument, because it runs as root:
+//!
+//! - `fire <waze|gmaps> <uri>`: `am start` of a navigation intent, then a check
+//!   that the app is the resumed activity (one retry after 2 s)
+//! - `stop <package>`: `am force-stop`
+//! - `type`: reads one line from stdin and types it with `input text`
+//! - `key <enter|backspace>`: `input keyevent`
+//! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
+//!
+//! No shell is ever given caller text: the only script sent to
+//! `waydroid shell` is built from values that passed the checks below. Each
+//! `waydroid shell` call has a 10 s deadline and is killed when it expires;
+//! a whole `fire` (two `am start` and two `dumpsys` at most) finishes within
+//! 15 s, which is below the 20 s the daemon waits for this helper.
+//!
+//! The helper keeps one marker file (the mock GPS provider exists). It lives
+//! in `/run/carlink-intent`, a directory only root can write: the daemon's
+//! own `/run/carlink` is writable by the unprivileged user and must never be
+//! written to from here.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use carlink_apps::uri::check_fire;
+use carlink_apps::waydroid::{valid_package, valid_typed_text};
+use carlink_core::nav::NavApp;
+
+/// The Waydroid executable. Absolute, because this runs as root.
+const WAYDROID: &str = "/usr/bin/waydroid";
+/// Package of Waze.
+const WAZE_PACKAGE: &str = "com.waze";
+/// Package of Google Maps.
+const GMAPS_PACKAGE: &str = "com.google.android.apps.maps";
+/// `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP`.
+const LAUNCH_FLAGS: &str = "0x14000000";
+/// Every `waydroid shell` call is killed after this long.
+const SHELL_DEADLINE: Duration = Duration::from_secs(10);
+/// Pause before the one retry of a destination intent.
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+/// Largest shell output kept.
+const SHELL_CAPTURE: u64 = 64 * 1024;
+/// A whole `fire` call finishes within this long.
+const FIRE_BUDGET: Duration = Duration::from_secs(15);
+/// The retry of a destination intent is skipped when less than this remains.
+const RETRY_MIN_LEFT: Duration = Duration::from_secs(5);
+/// Root-only directory for the helper's own state. Never inside the daemon's
+/// runtime directory, which the unprivileged user can write.
+const MARKER_DIR: &str = "/run/carlink-intent";
+/// Marker (inside [`MARKER_DIR`]) that the mock GPS provider was created.
+const LOCATION_MARKER: &str = "location-provider";
+/// Longest piece of Android's reply put into an error message.
+const DETAIL_CHARS: usize = 200;
+
+/// `cmd location` syntax for the mock GPS provider. UNCONFIRMED on Android 13:
+/// check the first reply in the log on the truck (see the README).
+const LOCATION_ADD: &str = "cmd location providers add-test-provider gps";
+const LOCATION_ENABLE: &str = "cmd location providers set-test-provider-enabled gps true";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(Some(text)) => {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes());
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("carlink-intent: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<Option<String>> {
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["fire", tag, uri] => fire(tag, uri).map(|()| None),
+        ["stop", package] => stop(package).map(|()| None),
+        ["type"] => type_from_stdin().map(|()| None),
+        ["key", name] => key(name).map(|()| None),
+        ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
+        _ => bail!(
+            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | location <lat> <lon> <acc>"
+        ),
+    }
+}
+
+/// Maps the helper's app tag to the navigation app and its package.
+fn app_of(tag: &str) -> Result<(NavApp, &'static str)> {
+    match tag {
+        "waze" => Ok((NavApp::Waze, WAZE_PACKAGE)),
+        "gmaps" => Ok((NavApp::GoogleMaps, GMAPS_PACKAGE)),
+        other => bail!("unknown navigation app '{other}'"),
+    }
+}
+
+fn fire(tag: &str, uri: &str) -> Result<()> {
+    let (app, package) = app_of(tag)?;
+    check_fire(app, uri).context("the destination link was refused")?;
+    // The charset gate in `check_fire` excludes quotes, spaces and shell
+    // metacharacters, so single-quoting the URI is safe.
+    let script = format!(
+        "am start -W -a android.intent.action.VIEW -d '{uri}' -p {package} -f {LAUNCH_FLAGS}\nexit\n"
+    );
+    let deadline = Instant::now() + FIRE_BUDGET;
+    if !start_accepted(&script, deadline)? {
+        bail!("Android did not accept the destination");
+    }
+    if is_resumed(package, deadline)? {
+        return Ok(());
+    }
+    // The activity was accepted but is not on top yet: one more try, when
+    // the budget still allows a full one.
+    if !retry_allowed(deadline.saturating_duration_since(Instant::now())) {
+        bail!("{package} did not come to the front in time");
+    }
+    thread::sleep(RETRY_PAUSE);
+    if !start_accepted(&script, deadline)? || !is_resumed(package, deadline)? {
+        bail!("{package} did not come to the front");
+    }
+    Ok(())
+}
+
+/// `true` when enough of the budget is left for the pause and another try.
+fn retry_allowed(left: Duration) -> bool {
+    left >= RETRY_MIN_LEFT
+}
+
+/// `true` when `am start` reported success.
+fn start_accepted(script: &str, deadline: Instant) -> Result<bool> {
+    Ok(shell(script, deadline)?.stdout.contains("Status: ok"))
+}
+
+/// `true` when `package` is the resumed (top) activity.
+fn is_resumed(package: &str, deadline: Instant) -> Result<bool> {
+    let out = shell(
+        "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'\nexit\n",
+        deadline,
+    )?;
+    Ok(out.stdout.contains(package))
+}
+
+/// The deadline of a single-command call.
+fn one_call() -> Instant {
+    Instant::now() + SHELL_DEADLINE
+}
+
+fn stop(package: &str) -> Result<()> {
+    if !valid_package(package) {
+        bail!("not an Android package name");
+    }
+    shell(&format!("am force-stop {package}\nexit\n"), one_call())?;
+    Ok(())
+}
+
+/// Reads one line of text from stdin (at most 200 characters are kept).
+fn type_from_stdin() -> Result<()> {
+    let mut line = String::new();
+    let mut reader = BufReader::new(std::io::stdin().take(256));
+    reader
+        .read_line(&mut line)
+        .context("could not read the text to type")?;
+    let text = line.trim_end_matches(['\r', '\n']);
+    type_text(text)
+}
+
+fn type_text(text: &str) -> Result<()> {
+    if !valid_typed_text(text) {
+        bail!("text contains characters that cannot be typed");
+    }
+    // `input text` reads spaces as %s; the charset has no quote characters.
+    let escaped = text.replace(' ', "%s");
+    shell(&format!("input text '{escaped}'\nexit\n"), one_call())?;
+    Ok(())
+}
+
+fn key(name: &str) -> Result<()> {
+    let code = match name {
+        "enter" => 66,
+        "backspace" => 67,
+        other => bail!("unknown key '{other}'"),
+    };
+    shell(&format!("input keyevent {code}\nexit\n"), one_call())?;
+    Ok(())
+}
+
+/// `true` when Android's reply to the mock-location script says the command
+/// was not carried out. `cmd location` reports errors on stderr and
+/// `waydroid shell` still exits 0 (the script ends with `exit`), so both
+/// streams are read. Matching ignores letter case.
+fn location_refused(stdout: &str, stderr: &str) -> bool {
+    const SIGNS: [&str; 4] = ["error", "exception", "unknown command", "usage:"];
+    [stdout, stderr].iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        SIGNS.iter().any(|sign| lower.contains(sign))
+    })
+}
+
+/// The first [`DETAIL_CHARS`] printable characters of Android's reply
+/// (stderr first, stdout when stderr is empty), for the error text.
+fn reply_detail(stdout: &str, stderr: &str) -> String {
+    let source = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    source
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(DETAIL_CHARS)
+        .collect()
+}
+
+/// Makes sure `dir` exists as a real directory (not a symlink) owned by
+/// `owner_uid` and writable by nobody else. It is created with mode 0700
+/// when missing; its parent is never created.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path, owner_uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() || meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "marker directory is not a private root directory",
+        ));
+    }
+    Ok(())
+}
+
+/// The helper only runs on the Pi; elsewhere there is no private directory.
+#[cfg(not(unix))]
+fn ensure_private_dir(_dir: &Path, _owner_uid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the marker directory needs a Unix host",
+    ))
+}
+
+/// Path of the provider marker when the marker directory is safe to use.
+/// `None` means "do not trust or write any marker": the provider is then
+/// set up again on every call, which is slower but always correct.
+fn marker_path() -> Option<PathBuf> {
+    let dir = Path::new(MARKER_DIR);
+    match ensure_private_dir(dir, 0) {
+        Ok(()) => Some(dir.join(LOCATION_MARKER)),
+        Err(e) => {
+            eprintln!(
+                "carlink-intent: no marker directory ({e}); provider is set up on every call"
+            );
+            None
+        }
+    }
+}
+
+/// `true` when the marker is a regular file (a symlink does not count).
+fn marker_present(marker: &Path) -> bool {
+    std::fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Creates the marker. `create_new` is `O_CREAT | O_EXCL`, which never
+/// follows a symlink and never truncates an existing file.
+fn write_marker(marker: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The script for one fix; `with_setup` first creates and enables the provider.
+fn location_script(lat: f64, lon: f64, acc: f64, with_setup: bool) -> String {
+    let mut script = String::new();
+    if with_setup {
+        script.push_str(LOCATION_ADD);
+        script.push('\n');
+        script.push_str(LOCATION_ENABLE);
+        script.push('\n');
+    }
+    script.push_str(&format!(
+        "cmd location providers set-test-provider-location gps --location {lat:.6},{lon:.6} --accuracy {acc:.1}\nexit\n"
+    ));
+    script
+}
+
+/// One mock GPS fix. The provider is created once (marker file); a refused
+/// fix removes the marker, so the next call creates the provider again (it
+/// disappears when the Waydroid session restarts).
+fn location(lat: &str, lon: &str, acc: &str) -> Result<String> {
+    let lat: f64 = lat.parse().context("latitude is not a number")?;
+    let lon: f64 = lon.parse().context("longitude is not a number")?;
+    let acc: f64 = acc.parse().context("accuracy is not a number")?;
+    if !(lat.is_finite() && (-90.0..=90.0).contains(&lat)) {
+        bail!("latitude out of range");
+    }
+    if !(lon.is_finite() && (-180.0..=180.0).contains(&lon)) {
+        bail!("longitude out of range");
+    }
+    if !(acc.is_finite() && (1.0..=1000.0).contains(&acc)) {
+        bail!("accuracy out of range");
+    }
+    let marker = marker_path();
+    let provider_exists = marker.as_deref().is_some_and(marker_present);
+    let script = location_script(lat, lon, acc, !provider_exists);
+    let forget = |marker: &Option<PathBuf>| {
+        if let Some(m) = marker {
+            let _ = std::fs::remove_file(m);
+        }
+    };
+    let out = match shell(&script, one_call()) {
+        Ok(out) => out,
+        Err(e) => {
+            forget(&marker);
+            return Err(e);
+        }
+    };
+    if location_refused(&out.stdout, &out.stderr) {
+        // The provider is gone (session restart) or the syntax is wrong for
+        // this Android: create the provider again next time, and say what
+        // Android answered.
+        forget(&marker);
+        bail!(
+            "Android refused the mock location: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        );
+    }
+    if let Some(m) = marker.as_deref()
+        && let Err(e) = write_marker(m)
+    {
+        eprintln!("carlink-intent: marker not written ({e})");
+    }
+    Ok(out.stdout)
+}
+
+/// What a script printed.
+#[derive(Debug, Default)]
+struct ShellOutput {
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs a fixed script inside the container and returns both output streams.
+/// The call is killed at `deadline`, and never runs longer than
+/// [`SHELL_DEADLINE`].
+fn shell(script: &str, deadline: Instant) -> Result<ShellOutput> {
+    let deadline = deadline.min(Instant::now() + SHELL_DEADLINE);
+    if Instant::now() >= deadline {
+        bail!("no time left for waydroid shell");
+    }
+    let mut child = Command::new(WAYDROID)
+        .arg("shell")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not start waydroid")?;
+    {
+        let mut stdin = child.stdin.take().context("no stdin for waydroid")?;
+        stdin
+            .write_all(script.as_bytes())
+            .context("could not send the command to waydroid")?;
+    }
+    // Drain the pipes on their own threads so a chatty child cannot block.
+    let stdout = child.stdout.take();
+    let stdout_reader = thread::spawn(move || read_capped(stdout));
+    let stderr = child.stderr.take();
+    let stderr_reader = thread::spawn(move || read_capped(stderr));
+
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waydroid did not finish")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("waydroid shell did not answer in time");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    if !status.success() {
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("waydroid shell failed");
+        }
+        bail!(
+            "waydroid shell failed: {}",
+            detail.chars().take(DETAIL_CHARS).collect::<String>()
+        );
+    }
+    Ok(ShellOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr,
+    })
+}
+
+/// Keeps the first [`SHELL_CAPTURE`] bytes and discards the rest, so the
+/// child never blocks on a full pipe.
+fn read_capped<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(pipe) = pipe {
+        let mut head = pipe.take(SHELL_CAPTURE);
+        let _ = head.read_to_end(&mut buf);
+        let mut rest = head.into_inner();
+        let _ = std::io::copy(&mut rest, &mut std::io::sink());
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_tags_map_to_apps() {
+        assert_eq!(app_of("waze").unwrap().1, "com.waze");
+        assert_eq!(app_of("gmaps").unwrap().1, "com.google.android.apps.maps");
+        assert!(app_of("chrome").is_err());
+        assert!(app_of("waze;rm").is_err());
+    }
+
+    #[test]
+    fn usage_errors_are_reported() {
+        assert!(run(&[]).is_err());
+        assert!(run(&["fire".into(), "waze".into()]).is_err());
+        assert!(run(&["stop".into(), "not a package".into()]).is_err());
+        assert!(run(&["key".into(), "escape".into()]).is_err());
+    }
+
+    #[test]
+    fn hostile_uris_never_reach_the_shell() {
+        let hostile = "https://waze.com/ul?ll=1%2C2&navigate=yes';reboot;'";
+        assert!(fire("waze", hostile).is_err());
+        assert!(fire("waze", "https://waze.com/ul?x=$(id)").is_err());
+        assert!(fire("gmaps", "google.navigation:q=1,2`id`").is_err());
+    }
+
+    #[test]
+    fn typed_text_rules() {
+        // Rejections happen before any container is touched, so these are safe in tests.
+        assert!(valid_typed_text("hello world"));
+        assert!(type_text("a'; reboot").is_err());
+        assert!(type_text("a$(id)").is_err());
+        assert!(type_text("").is_err());
+    }
+
+    #[test]
+    fn location_arguments_are_range_checked_before_any_shell() {
+        assert!(location("91", "0", "5").is_err());
+        assert!(location("0", "181", "5").is_err());
+        assert!(location("30", "-97", "0").is_err());
+        assert!(location("nan", "-97", "5").is_err());
+        assert!(location("30", "-97", "5000").is_err());
+    }
+
+    #[test]
+    fn location_replies_are_classified_on_both_streams() {
+        // Accepted: Android prints nothing for a test-provider location.
+        assert!(!location_refused("", ""));
+        assert!(!location_refused("\n", "  "));
+        // `cmd location` writes its errors to stderr while the shell exits 0.
+        assert!(location_refused(
+            "",
+            "Error: provider gps is not a test provider"
+        ));
+        assert!(location_refused(
+            "",
+            "java.lang.IllegalArgumentException: no such provider"
+        ));
+        assert!(location_refused("", "Unknown command: providers"));
+        assert!(location_refused("usage: cmd location [subcommand]", ""));
+        assert!(location_refused("Usage: cmd location", ""));
+        assert!(location_refused("ERROR: x", ""));
+        assert!(location_refused(
+            "",
+            "cmd: Failure calling service: unknown COMMAND"
+        ));
+    }
+
+    #[test]
+    fn reply_detail_prefers_stderr_and_is_bounded() {
+        assert_eq!(reply_detail("out", "  bad syntax\n"), "bad syntax");
+        assert_eq!(reply_detail("usage: x\ty", ""), "usage: x y");
+        assert_eq!(reply_detail("", &"e".repeat(900)).chars().count(), 200);
+    }
+
+    #[test]
+    fn setup_lines_are_sent_only_without_a_provider() {
+        let first = location_script(30.5, -97.25, 5.0, true);
+        assert!(first.starts_with(LOCATION_ADD));
+        assert!(first.contains(LOCATION_ENABLE));
+        let later = location_script(30.5, -97.25, 5.0, false);
+        assert_eq!(
+            later,
+            "cmd location providers set-test-provider-location gps --location 30.500000,-97.250000 --accuracy 5.0\nexit\n"
+        );
+    }
+
+    #[test]
+    fn marker_is_created_exclusively_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("location-provider");
+        assert!(!marker_present(&marker));
+        write_marker(&marker).unwrap();
+        assert!(marker_present(&marker));
+        // A second write keeps the file and is not an error.
+        write_marker(&marker).unwrap();
+        // A directory in the marker's place is not a marker.
+        let odd = dir.path().join("odd");
+        std::fs::create_dir(&odd).unwrap();
+        assert!(!marker_present(&odd));
+    }
+
+    #[test]
+    fn marker_directory_is_outside_the_daemon_runtime_dir() {
+        assert!(!Path::new(MARKER_DIR).starts_with("/run/carlink/"));
+        assert_ne!(MARKER_DIR, "/run/carlink");
+    }
+
+    #[test]
+    fn retry_needs_five_seconds_of_budget() {
+        assert!(retry_allowed(Duration::from_secs(5)));
+        assert!(retry_allowed(FIRE_BUDGET));
+        assert!(!retry_allowed(Duration::from_millis(4_999)));
+        assert!(FIRE_BUDGET < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn keys_are_mapped_to_keycodes() {
+        assert!(key("drop table").is_err());
+    }
+}

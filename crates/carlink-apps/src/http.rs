@@ -1,0 +1,946 @@
+//! The phone-facing HTTP API and the served web page (spec 09 section 5).
+//!
+//! Bound to the Wi-Fi address only (never `0.0.0.0`), with a `Host` check
+//! against DNS rebinding, a peer check against the car's subnet, bearer tokens
+//! from pairing, rate limits per device and per IP, and a 4 KiB body cap. No
+//! CORS headers are sent.
+//!
+//! Rate limits: a request is counted against its device's bucket only when its
+//! token is valid. Everything else (including invalid tokens) shares the
+//! per-IP bucket, so rotating made-up tokens does not buy a fresh allowance.
+//! The page and its assets have their own per-IP bucket.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use carlink_core::config::Config;
+use carlink_core::nav::{
+    Destination, DestinationSource, NavAction, NavApp, NavDelivery, NavOutcome,
+};
+use carlink_core::services::Navigator;
+use carlink_core::{ServiceError, Shutdown};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::navigation::NavigationService;
+use crate::pairing::{PairError, PairingManager};
+use crate::router::{DestinationRouter, Submission};
+use crate::waydroid::AndroidHost;
+
+const INDEX_HTML: &str = include_str!("../assets/web/index.html");
+const APP_JS: &str = include_str!("../assets/web/app.js");
+const STYLE_CSS: &str = include_str!("../assets/web/style.css");
+const MANIFEST: &str = include_str!("../assets/web/manifest.webmanifest");
+const ICON_SVG: &str = include_str!("../assets/web/icon.svg");
+const ICON_180: &[u8] = include_bytes!("../assets/web/icon-180.png");
+
+/// Most buckets kept at once; past this, stale windows are evicted and new
+/// keys are refused when the table is still full.
+pub const MAX_BUCKETS: usize = 4096;
+
+/// Requests per minute per client for the page and its assets.
+pub const STATIC_PER_MINUTE: u32 = 60;
+
+/// Fixed-window request counter per key.
+#[derive(Debug, Default)]
+pub struct Limiter {
+    buckets: HashMap<String, (u64, u32)>,
+}
+
+impl Limiter {
+    /// `true` when the key has room in `minute` (a counter of whole minutes).
+    pub fn allow(&mut self, key: &str, per_minute: u32, minute: u64) -> bool {
+        if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_BUCKETS {
+            // Drop the windows of earlier minutes; they cannot count anymore.
+            self.buckets.retain(|_, (m, _)| *m == minute);
+            if self.buckets.len() >= MAX_BUCKETS {
+                return false;
+            }
+        }
+        let entry = self.buckets.entry(key.to_string()).or_insert((minute, 0));
+        if entry.0 != minute {
+            *entry = (minute, 0);
+        }
+        if entry.1 >= per_minute {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    /// Number of buckets currently held.
+    pub fn len(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// `true` when no bucket is held.
+    pub fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+}
+
+/// `true` when `peer` is inside `network/mask` (IPv4 only).
+pub fn in_subnet(network: Ipv4Addr, mask: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let m = u32::from(mask);
+    (u32::from(network) & m) == (u32::from(peer) & m)
+}
+
+/// The peers the API accepts: everything when bound to loopback (bench),
+/// otherwise only the car's own subnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerNet {
+    /// No subnet check (loopback bind).
+    Any,
+    /// IPv4 network and netmask of the bound interface.
+    Subnet(Ipv4Addr, Ipv4Addr),
+    /// No peer is accepted: a non-loopback IPv6 bind has no subnet check
+    /// implemented, so it is refused rather than left open.
+    Deny,
+}
+
+impl PeerNet {
+    /// `true` when `peer` may talk to the API.
+    pub fn allows(self, peer: IpAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Subnet(net, mask) => match peer {
+                IpAddr::V4(p) => in_subnet(net, mask, p),
+                IpAddr::V6(_) => false,
+            },
+            Self::Deny => false,
+        }
+    }
+}
+
+struct Inner {
+    cfg: Arc<Config>,
+    pairing: PairingManager,
+    router: DestinationRouter,
+    nav: Arc<NavigationService>,
+    host: Arc<dyn AndroidHost>,
+    limiter: Mutex<Limiter>,
+    hosts: Vec<String>,
+    peers: PeerNet,
+    started: Instant,
+}
+
+/// Shared state of the API handlers.
+#[derive(Clone)]
+pub struct ApiState {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for ApiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiState")
+            .field("hosts", &self.inner.hosts)
+            .field("peers", &self.inner.peers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ApiState {
+    /// Builds the state. `hosts` are the `Host` header values accepted and
+    /// `peers` the client addresses accepted.
+    pub fn new(
+        cfg: Arc<Config>,
+        pairing: PairingManager,
+        router: DestinationRouter,
+        nav: Arc<NavigationService>,
+        host: Arc<dyn AndroidHost>,
+        hosts: Vec<String>,
+        peers: PeerNet,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                cfg,
+                pairing,
+                router,
+                nav,
+                host,
+                limiter: Mutex::new(Limiter::default()),
+                hosts,
+                peers,
+                started: Instant::now(),
+            }),
+        }
+    }
+}
+
+/// The route table.
+pub fn router(state: ApiState) -> Router {
+    let limit = state.inner.cfg.http.max_body_bytes;
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.svg", get(icon))
+        .route("/icon-180.png", get(icon_180))
+        .route("/healthz", get(healthz))
+        .route("/api/v1/pair", post(pair))
+        .route("/api/v1/destination", post(destination))
+        .route("/api/v1/suggest", get(suggest))
+        .route("/api/v1/destinations", get(destinations))
+        .route("/api/v1/status", get(status))
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .with_state(state)
+}
+
+/// Serves until `shutdown` fires.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    shutdown: Shutdown,
+) -> std::io::Result<()> {
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let mut stop = shutdown;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { stop.wait().await })
+        .await
+}
+
+/// `true` when the `Host` header names this car (alias, bare name or bind address).
+pub fn host_allowed(headers: &HeaderMap, hosts: &[String]) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let name = raw
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    hosts.iter().any(|h| h.eq_ignore_ascii_case(&name))
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// Paths served as the page and its assets (their own rate bucket).
+fn is_static_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/app.js"
+            | "/style.css"
+            | "/manifest.webmanifest"
+            | "/icon.svg"
+            | "/icon-180.png"
+            | "/healthz"
+    )
+}
+
+async fn guard(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !host_allowed(request.headers(), &state.inner.hosts) {
+        return json_error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
+    }
+    if !state.inner.peers.allows(peer.ip()) {
+        return json_error(StatusCode::FORBIDDEN, "not on the car network");
+    }
+    let minute = state.inner.started.elapsed().as_secs() / 60;
+    let (key, per_minute) = if is_static_path(request.uri().path()) {
+        (format!("static:{}", peer.ip()), STATIC_PER_MINUTE)
+    } else if let Some(device) =
+        bearer(request.headers()).and_then(|token| state.inner.pairing.authenticate(token))
+    {
+        (format!("dev:{device}"), state.inner.cfg.http.rate_per_token)
+    } else {
+        (
+            format!("ip:{}", peer.ip()),
+            state.inner.cfg.http.rate_per_ip,
+        )
+    };
+    let allowed = state
+        .inner
+        .limiter
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .allow(&key, per_minute, minute);
+    if !allowed {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+    }
+    next.run(request).await
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+fn service_error(e: ServiceError) -> Response {
+    let status = match e {
+        ServiceError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+        ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
+        ServiceError::Denied(_) => StatusCode::FORBIDDEN,
+        ServiceError::Unavailable(_) | ServiceError::Timeout(_) | ServiceError::NotSupported(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        ServiceError::Backend(_) => StatusCode::BAD_GATEWAY,
+    };
+    json_error(status, e.message())
+}
+
+fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<String, Response> {
+    let token =
+        bearer(headers).ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "missing token"))?;
+    state
+        .inner
+        .pairing
+        .authenticate(token)
+        .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "unknown token"))
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn app_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+}
+
+async fn style_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+}
+
+async fn manifest() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/manifest+json")],
+        MANIFEST,
+    )
+}
+
+async fn icon() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], ICON_SVG)
+}
+
+async fn icon_180() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], ICON_180)
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({"ok": true}))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairBody {
+    code: String,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+async fn pair(State(state): State<ApiState>, Json(body): Json<PairBody>) -> Response {
+    if body.code.len() != 6 || !body.code.chars().all(|c| c.is_ascii_digit()) {
+        return json_error(StatusCode::BAD_REQUEST, "the code is six digits");
+    }
+    let name: String = body
+        .device
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    match state.inner.pairing.redeem(&body.code, &name) {
+        Ok((token, device_id)) => {
+            Json(json!({"token": token, "device_id": device_id})).into_response()
+        }
+        Err(PairError::Closed) => {
+            json_error(StatusCode::FORBIDDEN, "pairing is not open on the car")
+        }
+        Err(PairError::Locked(s)) => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("pairing locked for {s} s"),
+        ),
+        Err(PairError::Wrong(n)) => json_error(
+            StatusCode::UNAUTHORIZED,
+            &format!("wrong code; {n} tries left"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DestinationBody {
+    input: String,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    sent_at: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn outcome_json(out: &NavOutcome) -> Value {
+    json!({
+        "id": out.destination.id,
+        "status": out.status,
+        "label": out.destination.label,
+        "lat": out.destination.coords.map(|c| c.lat),
+        "lon": out.destination.coords.map(|c| c.lon),
+        "app": out.app,
+        "reason": out.reason,
+        "candidates": out.candidates,
+    })
+}
+
+/// HTTP status for a delivery outcome. A destination queued because the
+/// container is not up is answered 503 (spec 09 5.1), with the outcome in the
+/// body; it is still stored and offered on the car screen.
+fn delivery_status(status: NavDelivery) -> StatusCode {
+    match status {
+        NavDelivery::Queued => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::OK,
+    }
+}
+
+async fn destination(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<DestinationBody>,
+) -> Response {
+    let device_id = match authenticate(&state, &headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let app = match body.app.as_deref() {
+        None | Some("default") => None,
+        Some(name) => match NavApp::parse_loose(name) {
+            Some(app) => Some(app),
+            None => return json_error(StatusCode::BAD_REQUEST, "unknown app"),
+        },
+    };
+    let action = match body.action.as_deref().unwrap_or("navigate") {
+        "navigate" => NavAction::Navigate,
+        "preview" => NavAction::Preview,
+        "save" => NavAction::Save,
+        _ => return json_error(StatusCode::BAD_REQUEST, "unknown action"),
+    };
+    let source = match body.source.as_deref() {
+        Some("web") => DestinationSource::WebApp,
+        _ => DestinationSource::Shortcut,
+    };
+    // A timestamp that does not parse is refused: it could hide a stale send.
+    let sent_at_unix_ms = match body.sent_at.as_deref() {
+        None => None,
+        Some(text) => match parse_rfc3339_ms(text) {
+            Some(ms) => Some(ms),
+            None => return json_error(StatusCode::BAD_REQUEST, "sent_at is not an ISO 8601 time"),
+        },
+    };
+    let submission = Submission {
+        input: body.input,
+        lat: body.lat,
+        lon: body.lon,
+        label: body.label,
+        app,
+        action,
+        sent_at_unix_ms,
+        sender: state.inner.pairing.device_name(&device_id),
+        source,
+    };
+    match state.inner.router.submit(submission).await {
+        Ok(out) => (delivery_status(out.status), Json(outcome_json(&out))).into_response(),
+        Err(e) => service_error(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestQuery {
+    q: String,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+async fn suggest(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<SuggestQuery>,
+) -> Response {
+    if let Err(resp) = authenticate(&state, &headers) {
+        return resp;
+    }
+    if query.q.chars().count() > state.inner.cfg.http.max_input_chars {
+        return json_error(StatusCode::BAD_REQUEST, "query is too long");
+    }
+    let session = query
+        .session
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    match state.inner.nav.suggest(&query.q, &session, None).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => service_error(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RecentsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Home and work from `[nav]` as favourites, then the recents.
+fn favourites(nav: &NavigationService) -> Vec<Destination> {
+    let cfg = nav.config();
+    [
+        ("Home", cfg.nav.home.as_deref()),
+        ("Work", cfg.nav.work.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(label, text)| {
+        let text = text?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut d = Destination::from_query(text, DestinationSource::Favourite);
+        d.label = label.to_string();
+        Some(d)
+    })
+    .collect()
+}
+
+async fn destinations(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<RecentsQuery>,
+) -> Response {
+    if let Err(resp) = authenticate(&state, &headers) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    match state.inner.nav.recents(limit).await {
+        Ok(list) => {
+            let mut rows = favourites(&state.inner.nav);
+            rows.extend(list);
+            rows.truncate(limit);
+            Json(rows).into_response()
+        }
+        Err(e) => service_error(e),
+    }
+}
+
+async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authenticate(&state, &headers) {
+        return resp;
+    }
+    let nav = match state.inner.nav.status().await {
+        Ok(s) => s,
+        Err(e) => return service_error(e),
+    };
+    let position = state
+        .inner
+        .nav
+        .car_position()
+        .map(|p| json!({"lat": p.lat, "lon": p.lon}));
+    let waydroid = state.inner.host.is_ready().await;
+    Json(json!({
+        "waydroid": waydroid,
+        "nav_app": nav.app,
+        "navigating": nav.navigating,
+        "destination": nav.destination.map(|d| d.label),
+        "position": position,
+    }))
+    .into_response()
+}
+
+/// Parses an ISO 8601 / RFC 3339 date-time to Unix milliseconds.
+///
+/// Accepts `YYYY-MM-DDTHH:MM[:SS[.fff]]` followed by `Z`, or an offset
+/// `+HH:MM`, `+HHMM` or `+HH` (the Shortcuts app sends local time with an
+/// offset). Years outside 1970..=9999 and all arithmetic overflow give `None`.
+pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let (date, rest) = t.split_once('T')?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1970..=9999).contains(&y) {
+        return None;
+    }
+    let zone_at = rest.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = rest.split_at(zone_at);
+    let offset_s = parse_offset(zone)?;
+    let (hms, frac) = match clock.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (clock, "0"),
+    };
+    let mut c = hms.split(':');
+    let h: i64 = c.next()?.parse().ok()?;
+    let mi: i64 = c.next()?.parse().ok()?;
+    let s: i64 = match c.next() {
+        Some(text) => text.parse().ok()?,
+        None => 0,
+    };
+    if c.next().is_some() {
+        return None;
+    }
+    if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits: String = frac.chars().take(3).collect();
+    let mut millis: i64 = digits.parse().ok()?;
+    for _ in digits.len()..3 {
+        millis *= 10;
+    }
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let days = days_from_civil(y, m, day);
+    let local = days
+        .checked_mul(86_400)?
+        .checked_add(h * 3_600 + mi * 60 + s)?;
+    let utc = local.checked_sub(offset_s)?;
+    let ms = utc.checked_mul(1_000)?.checked_add(millis)?;
+    u64::try_from(ms).ok()
+}
+
+/// Seconds east of UTC for a zone designator: `Z`, `+HH:MM`, `+HHMM`, `+HH`.
+fn parse_offset(zone: &str) -> Option<i64> {
+    if zone.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
+    if !(digits.len() == 2 || digits.len() == 4) || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hh: i64 = digits[..2].parse().ok()?;
+    let mm: i64 = if digits.len() == 4 {
+        digits[2..].parse().ok()?
+    } else {
+        0
+    };
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3_600 + mm * 60))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's algorithm).
+/// Callers keep `y` in 1970..=9999, so the arithmetic cannot overflow.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(host: &str) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        m.insert(header::HOST, host.parse().unwrap());
+        m
+    }
+
+    #[test]
+    fn host_header_must_name_the_car() {
+        let hosts = vec![
+            "car.local".to_string(),
+            "car".to_string(),
+            "192.168.1.50".to_string(),
+        ];
+        assert!(host_allowed(&mk("car.local:8787"), &hosts));
+        assert!(host_allowed(&mk("192.168.1.50:8787"), &hosts));
+        assert!(host_allowed(&mk("CAR.local"), &hosts));
+        assert!(!host_allowed(&mk("evil.example:8787"), &hosts));
+        assert!(!host_allowed(&HeaderMap::new(), &hosts));
+    }
+
+    #[test]
+    fn bearer_parsing() {
+        let mut m = HeaderMap::new();
+        m.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+        assert_eq!(bearer(&m), Some("abc"));
+        let mut bad = HeaderMap::new();
+        bad.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
+        assert_eq!(bearer(&bad), None);
+    }
+
+    #[test]
+    fn limiter_windows() {
+        let mut l = Limiter::default();
+        assert!(l.allow("k", 2, 0));
+        assert!(l.allow("k", 2, 0));
+        assert!(!l.allow("k", 2, 0));
+        // A new minute resets the window.
+        assert!(l.allow("k", 2, 1));
+        assert!(l.allow("other", 1, 0));
+    }
+
+    #[test]
+    fn limiter_table_is_bounded_and_evicts_old_windows() {
+        let mut l = Limiter::default();
+        for i in 0..MAX_BUCKETS {
+            assert!(l.allow(&format!("old{i}"), 10, 0));
+        }
+        assert_eq!(l.len(), MAX_BUCKETS);
+        // Same minute and table full: a new key is refused.
+        assert!(!l.allow("fresh", 10, 0));
+        // A later minute evicts the old windows and the new key fits.
+        assert!(l.allow("fresh", 10, 1));
+        assert!(l.len() <= 2);
+    }
+
+    #[test]
+    fn subnet_membership() {
+        let net = Ipv4Addr::new(192, 168, 50, 0);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        assert!(in_subnet(net, mask, Ipv4Addr::new(192, 168, 50, 77)));
+        assert!(!in_subnet(net, mask, Ipv4Addr::new(192, 168, 51, 77)));
+        assert!(!PeerNet::Subnet(net, mask).allows("10.0.0.5".parse().unwrap()));
+        assert!(!PeerNet::Subnet(net, mask).allows("fe80::1".parse().unwrap()));
+        assert!(PeerNet::Any.allows("10.0.0.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn rfc3339_to_unix_ms() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01Z"), Some(1000));
+        assert_eq!(
+            parse_rfc3339_ms("2000-03-01T00:00:00Z"),
+            Some(951_868_800_000)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2000-03-01T00:00:00.250Z"),
+            Some(951_868_800_250)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2000-03-01T00:00:00+00:00"),
+            Some(951_868_800_000)
+        );
+        assert_eq!(parse_rfc3339_ms("yesterday"), None);
+        assert_eq!(parse_rfc3339_ms("2000-13-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn local_time_with_an_offset_is_converted() {
+        // The Shortcuts app sends local time with an offset.
+        let local = parse_rfc3339_ms("2026-12-23T11:02:11-06:00");
+        let utc = parse_rfc3339_ms("2026-12-23T17:02:11Z");
+        assert!(local.is_some());
+        assert_eq!(local, utc);
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-23T18:02:11+0100"),
+            parse_rfc3339_ms("2026-12-23T17:02:11Z")
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-23T17:02:11+01"),
+            parse_rfc3339_ms("2026-12-23T16:02:11Z")
+        );
+        assert!(parse_rfc3339_ms("2026-12-23T11:02:11-25:00").is_none());
+        assert!(parse_rfc3339_ms("2026-12-23T11:02:11-06:0x").is_none());
+    }
+
+    #[test]
+    fn huge_or_out_of_range_years_are_refused_without_overflow() {
+        assert_eq!(
+            parse_rfc3339_ms("9223372036854775807-01-01T00:00:00Z"),
+            None
+        );
+        assert_eq!(parse_rfc3339_ms("1969-12-31T23:59:59Z"), None);
+        assert_eq!(parse_rfc3339_ms("10000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-12-23T11:02:11.Z"), None);
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use crate::testkit::{self, RecordingHost};
+    use carlink_core::ShutdownHandle;
+    use carlink_core::event::EventBus;
+    use carlink_core::vehicle::VehicleBus;
+    use std::time::Duration;
+
+    /// A running phone API on loopback with one paired phone.
+    struct Car {
+        base: String,
+        token: String,
+        _handle: ShutdownHandle,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start(rate_per_ip: u32) -> Car {
+        crate::install_test_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = testkit::config_in(dir.path());
+        cfg.http.rate_per_ip = rate_per_ip;
+        cfg.http.tokens_path = dir.path().join("phones.json");
+        let cfg = Arc::new(cfg);
+        let host: Arc<dyn AndroidHost> = Arc::new(RecordingHost::ready());
+        let events = EventBus::new(64);
+        let geo = Arc::new(crate::geocode::GeocoderChain::new(Vec::new(), 3));
+        let nav = Arc::new(NavigationService::new(
+            cfg.clone(),
+            VehicleBus::new(5_000),
+            events.clone(),
+            host.clone(),
+            geo,
+            None,
+        ));
+        let client = crate::geocode::build_client(Duration::from_secs(2)).unwrap();
+        let router = DestinationRouter::new(cfg.clone(), nav.clone(), events, host.clone(), client);
+        let pairing = PairingManager::load(cfg.http.clone());
+        let (code, _) = pairing.start_pairing().await.unwrap();
+        let (token, _) = pairing.redeem(&code, "test phone").unwrap();
+        let state = ApiState::new(
+            cfg,
+            pairing,
+            router,
+            nav,
+            host,
+            vec!["127.0.0.1".to_string()],
+            PeerNet::Any,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (handle, stop) = ShutdownHandle::new();
+        tokio::spawn(async move {
+            let _ = serve(listener, state, stop).await;
+        });
+        Car {
+            base: format!("http://{addr}"),
+            token,
+            _handle: handle,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_host_missing_token_and_big_bodies_are_refused() {
+        let car = start(100).await;
+        let c = reqwest::Client::new();
+        let status_url = format!("{}/api/v1/status", car.base);
+
+        let anon = c.get(&status_url).send().await.unwrap();
+        assert_eq!(anon.status(), 401);
+
+        let wrong_host = c
+            .get(&status_url)
+            .header(reqwest::header::HOST, "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_host.status(), 421);
+
+        let big = c
+            .post(format!("{}/api/v1/destination", car.base))
+            .bearer_auth(&car.token)
+            .header("content-type", "application/json")
+            .body(format!("{{\"input\":\"{}\"}}", "x".repeat(5000)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big.status(), 413);
+
+        let ok = c
+            .post(format!("{}/api/v1/destination", car.base))
+            .bearer_auth(&car.token)
+            .json(&json!({
+                "input": "",
+                "lat": 30.27,
+                "lon": -97.74,
+                "label": "Test",
+                "app": "waze",
+                "action": "navigate"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let code = ok.status();
+        let text = ok.text().await.unwrap();
+        assert_eq!(code, 200, "{text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        for key in [
+            "id",
+            "status",
+            "label",
+            "lat",
+            "lon",
+            "app",
+            "reason",
+            "candidates",
+        ] {
+            assert!(body.get(key).is_some(), "missing {key}");
+        }
+
+        let suggest = c
+            .get(format!("{}/api/v1/suggest?q=cafe", car.base))
+            .bearer_auth(&car.token)
+            .send()
+            .await
+            .unwrap();
+        // No place providers are configured in this test: suggestions are
+        // unavailable, which the API reports as 503 with a message.
+        assert_eq!(suggest.status(), 503);
+        let refused: Value = suggest.json().await.unwrap();
+        assert!(refused.get("error").is_some());
+
+        let health = c.get(format!("{}/healthz", car.base)).send().await.unwrap();
+        assert_eq!(health.status(), 200);
+
+        let status_ok = c
+            .get(&status_url)
+            .bearer_auth(&car.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_ok.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_callers_share_a_small_ip_budget() {
+        let car = start(10).await;
+        let c = reqwest::Client::new();
+        let status_url = format!("{}/api/v1/status", car.base);
+        for _ in 0..10 {
+            let r = c.get(&status_url).send().await.unwrap();
+            assert_eq!(r.status(), 401);
+        }
+        let limited = c.get(&status_url).send().await.unwrap();
+        assert_eq!(limited.status(), 429);
+    }
+}

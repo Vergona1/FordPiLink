@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'">
+  <title>Car destination</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <h1>Send a destination to the car</h1>
+
+    <section id="pair" hidden>
+      <h2>Pair this phone</h2>
+      <p>Enter the six-digit code shown on the car screen.</p>
+      <form id="pair-form">
+        <label for="code">Pairing code</label>
+        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+        <label for="device">Name for this phone</label>
+        <input id="device" name="device" maxlength="64" autocomplete="off">
+        <button type="submit">Pair</button>
+      </form>
+    </section>
+
+    <section id="send" hidden>
+      <form id="send-form">
+        <label for="input">Address, place, or map link</label>
+        <input id="input" name="input" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <ul id="suggestions" aria-live="polite"></ul>
+        <label for="app">Navigation app</label>
+        <select id="app" name="app">
+          <option value="default">Default</option>
+          <option value="waze">Waze</option>
+          <option value="gmaps">Google Maps</option>
+        </select>
+        <div class="row">
+          <button type="submit" name="action" value="navigate">Navigate</button>
+          <button type="submit" name="action" value="save">Save only</button>
+        </div>
+      </form>
+      <p id="result" role="status"></p>
+      <p id="status" class="hint" hidden></p>
+      <section aria-labelledby="recent-title">
+        <h2 id="recent-title">Recent</h2>
+        <ul id="recents"></ul>
+      </section>
+    </section>
+
+    <p id="error" role="alert" hidden></p>
+    <p class="hint">Your phone stays signed in to this car until you forget it in Settings.</p>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

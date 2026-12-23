@@ -1,0 +1,31 @@
+[package]
+name = "carlink-phone"
+description = "iPhone hands-free over Bluetooth: pairing agent, call control, contacts and the call-audio bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+carlink-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing.workspace = true
+
+# D-Bus clients (BlueZ, PipeWire telephony, oFono, obexd). zbus is pure Rust;
+# the workspace entry leaves the default features off, so the proxy API is
+# enabled here.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true, features = ["proxy", "service"] }
+futures-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

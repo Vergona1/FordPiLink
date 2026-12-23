@@ -1,0 +1,470 @@
+//! The call state machine (spec 06 section 4.5), as a pure data structure.
+//!
+//! [`CallTracker`] takes the [`HfpEvent`]s of a backend and answers the
+//! questions the service needs: which call is primary, does the car ring, does
+//! call audio have to flow, and what the public [`CallState`] looks like.
+//!
+//! ```text
+//! Idle --incoming--> Ringing --answer--> Active --disconnected--> Idle
+//! Idle --dial------> Dialing --alerting--> Alerting --active--> Active
+//! Active --waiting call--> Active + Waiting --hold/release and answer--> Active (+ Held)
+//! Active <-> Held (swap)
+//! ```
+
+use std::collections::BTreeMap;
+
+use carlink_core::{CallState, CallStatus};
+
+use crate::hfp::{HfpEvent, PhoneLink, RemoteState};
+
+/// One call as the tracker keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedCall {
+    /// Phase.
+    pub state: RemoteState,
+    /// Remote number.
+    pub number: Option<String>,
+    /// Remote name (from the service or the phone book).
+    pub name: Option<String>,
+    /// Unix time (ms) the call first became active.
+    pub active_since_unix_ms: Option<u64>,
+}
+
+/// Tracks the phone and its calls from backend events.
+#[derive(Debug, Clone, Default)]
+pub struct CallTracker {
+    phone: Option<PhoneLink>,
+    calls: BTreeMap<String, TrackedCall>,
+    muted: bool,
+}
+
+impl CallTracker {
+    /// An empty tracker (no phone, no calls).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies one backend event. Phone-book events are not the tracker's job
+    /// and are ignored here.
+    pub fn apply(&mut self, event: &HfpEvent, now_unix_ms: u64) {
+        match event {
+            HfpEvent::PhoneConnected { address, name } => {
+                self.phone = Some(PhoneLink {
+                    address: address.clone(),
+                    name: name.clone(),
+                });
+            }
+            HfpEvent::PhoneDisconnected => {
+                self.phone = None;
+                self.calls.clear();
+            }
+            HfpEvent::CallAdded {
+                id,
+                state,
+                number,
+                name,
+            } => {
+                let active_since = (*state == RemoteState::Active).then_some(now_unix_ms);
+                self.calls.insert(
+                    id.clone(),
+                    TrackedCall {
+                        state: *state,
+                        number: number.clone(),
+                        name: name.clone(),
+                        active_since_unix_ms: active_since,
+                    },
+                );
+            }
+            HfpEvent::CallChanged {
+                id,
+                state,
+                number,
+                name,
+            } => {
+                let Some(call) = self.calls.get_mut(id) else {
+                    // The service reports a change for a call we never saw
+                    // added (a missed signal): adopt it as a new call.
+                    self.apply(
+                        &HfpEvent::CallAdded {
+                            id: id.clone(),
+                            state: *state,
+                            number: number.clone(),
+                            name: name.clone(),
+                        },
+                        now_unix_ms,
+                    );
+                    return;
+                };
+                // The call timer starts at the first connection and keeps running
+                // through hold and resume.
+                if *state == RemoteState::Active {
+                    call.active_since_unix_ms.get_or_insert(now_unix_ms);
+                }
+                call.state = *state;
+                call.number = number.clone();
+                // A name the service stopped reporting keeps the one we had
+                // (the phone book may still know it).
+                if name.is_some() {
+                    call.name = name.clone();
+                }
+            }
+            HfpEvent::CallRemoved { id } => {
+                self.calls.remove(id);
+            }
+            HfpEvent::PhoneBook(_) => {}
+        }
+    }
+
+    /// Records a name found in the phone book for a call.
+    pub fn set_name(&mut self, id: &str, name: String) {
+        if let Some(call) = self.calls.get_mut(id) {
+            call.name = Some(name);
+        }
+    }
+
+    /// Records the microphone mute state (the car microphone is muted by us).
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    /// Microphone mute state.
+    pub const fn muted(&self) -> bool {
+        self.muted
+    }
+
+    /// The connected phone, if any.
+    pub fn phone(&self) -> Option<&PhoneLink> {
+        self.phone.as_ref()
+    }
+
+    /// `true` when any call exists in any phase.
+    pub fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    /// The call being shown: an active call first, then held, alerting,
+    /// dialing, ringing, and finally a waiting call.
+    pub fn primary_id(&self) -> Option<&str> {
+        const ORDER: [RemoteState; 6] = [
+            RemoteState::Active,
+            RemoteState::Held,
+            RemoteState::Alerting,
+            RemoteState::Dialing,
+            RemoteState::Incoming,
+            RemoteState::Waiting,
+        ];
+        ORDER.iter().find_map(|s| self.first_in(*s))
+    }
+
+    /// The call that rings the car (the first incoming call).
+    pub fn ringing_id(&self) -> Option<&str> {
+        self.first_in(RemoteState::Incoming)
+    }
+
+    /// A second incoming call while another call is connected (call waiting).
+    pub fn waiting_id(&self) -> Option<&str> {
+        if self.has_active_or_held() {
+            self.first_in(RemoteState::Incoming)
+                .or_else(|| self.first_in(RemoteState::Waiting))
+        } else {
+            None
+        }
+    }
+
+    /// Spec 4.5: an incoming call exists and no call is active.
+    pub fn ring_wanted(&self) -> bool {
+        self.first_in(RemoteState::Incoming).is_some()
+            && self.first_in(RemoteState::Active).is_none()
+    }
+
+    /// Spec 4.5: a call is dialing, alerting, active or held, so the call audio
+    /// bridge should be running.
+    pub fn audio_wanted(&self) -> bool {
+        self.calls.values().any(|c| {
+            matches!(
+                c.state,
+                RemoteState::Dialing
+                    | RemoteState::Alerting
+                    | RemoteState::Active
+                    | RemoteState::Held
+            )
+        })
+    }
+
+    /// Calls with a number but no name yet, for phone-book lookup.
+    pub fn unnamed_numbers(&self) -> Vec<(String, String)> {
+        self.calls
+            .iter()
+            .filter(|(_, c)| c.name.is_none())
+            .filter_map(|(id, c)| c.number.as_ref().map(|n| (id.clone(), n.clone())))
+            .collect()
+    }
+
+    /// The public snapshot for the shell and the event bus.
+    pub fn snapshot(&self) -> CallState {
+        let primary = self
+            .primary_id()
+            .and_then(|id| self.calls.get(id).map(|c| (id, c)));
+        let (status, number, name, active_since) = match primary {
+            Some((_, c)) => (
+                status_of(c.state),
+                c.number.clone(),
+                c.name.clone(),
+                c.active_since_unix_ms,
+            ),
+            None => (CallStatus::Idle, None, None, None),
+        };
+        CallState {
+            phone_connected: self.phone.is_some(),
+            phone_name: self.phone.as_ref().and_then(|p| p.name.clone()),
+            status,
+            number,
+            name,
+            active_since_unix_ms: active_since,
+            muted: self.muted,
+            signal: None,
+            battery: None,
+        }
+    }
+
+    fn first_in(&self, state: RemoteState) -> Option<&str> {
+        self.calls
+            .iter()
+            .find(|(_, c)| c.state == state)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// `true` when a call is connected (active or on hold).
+    pub fn has_active_or_held(&self) -> bool {
+        self.first_in(RemoteState::Active).is_some() || self.first_in(RemoteState::Held).is_some()
+    }
+}
+
+/// Maps a service phase to the public phase.
+const fn status_of(state: RemoteState) -> CallStatus {
+    match state {
+        RemoteState::Active => CallStatus::Active,
+        RemoteState::Held => CallStatus::Held,
+        RemoteState::Dialing => CallStatus::Dialing,
+        RemoteState::Alerting => CallStatus::Alerting,
+        RemoteState::Incoming | RemoteState::Waiting => CallStatus::Incoming,
+        RemoteState::Disconnected => CallStatus::Idle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000;
+
+    fn connect(t: &mut CallTracker) {
+        t.apply(
+            &HfpEvent::PhoneConnected {
+                address: Some("AA:BB:CC:DD:EE:FF".into()),
+                name: Some("iPhone".into()),
+            },
+            NOW,
+        );
+    }
+
+    fn add(t: &mut CallTracker, id: &str, state: RemoteState, number: Option<&str>) {
+        t.apply(
+            &HfpEvent::CallAdded {
+                id: id.into(),
+                state,
+                number: number.map(str::to_owned),
+                name: None,
+            },
+            NOW,
+        );
+    }
+
+    fn set(t: &mut CallTracker, id: &str, state: RemoteState, at: u64) {
+        t.apply(
+            &HfpEvent::CallChanged {
+                id: id.into(),
+                state,
+                number: None,
+                name: None,
+            },
+            at,
+        );
+    }
+
+    #[test]
+    fn incoming_call_rings_and_answers() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(
+            &mut t,
+            "/ag0/call0",
+            RemoteState::Incoming,
+            Some("5550102030"),
+        );
+        assert!(t.ring_wanted());
+        assert!(!t.audio_wanted());
+        assert_eq!(t.ringing_id(), Some("/ag0/call0"));
+        let s = t.snapshot();
+        assert_eq!(s.status, CallStatus::Incoming);
+        assert_eq!(s.number.as_deref(), Some("5550102030"));
+
+        set(&mut t, "/ag0/call0", RemoteState::Active, 2_000);
+        assert!(!t.ring_wanted());
+        assert!(t.audio_wanted());
+        let s = t.snapshot();
+        assert_eq!(s.status, CallStatus::Active);
+        assert_eq!(s.active_since_unix_ms, Some(2_000));
+    }
+
+    #[test]
+    fn outgoing_call_walks_dialing_alerting_active() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "c", RemoteState::Dialing, Some("1"));
+        assert!(t.audio_wanted());
+        assert!(!t.ring_wanted());
+        assert_eq!(t.snapshot().status, CallStatus::Dialing);
+        set(&mut t, "c", RemoteState::Alerting, NOW);
+        assert_eq!(t.snapshot().status, CallStatus::Alerting);
+        assert_eq!(t.snapshot().active_since_unix_ms, None);
+        set(&mut t, "c", RemoteState::Active, 3_000);
+        assert_eq!(t.snapshot().status, CallStatus::Active);
+    }
+
+    #[test]
+    fn active_call_with_waiting_call() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Active, Some("1"));
+        add(&mut t, "b", RemoteState::Incoming, Some("2"));
+        // A call is active, so the second one does not ring the car.
+        assert!(!t.ring_wanted());
+        assert_eq!(t.primary_id(), Some("a"));
+        assert_eq!(t.waiting_id(), Some("b"));
+        assert_eq!(t.snapshot().number.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn held_call_is_primary_when_nothing_is_active() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Held, Some("1"));
+        add(&mut t, "b", RemoteState::Active, Some("2"));
+        assert_eq!(t.primary_id(), Some("b"));
+        set(&mut t, "b", RemoteState::Held, NOW);
+        set(&mut t, "a", RemoteState::Active, NOW);
+        assert_eq!(t.primary_id(), Some("a"));
+    }
+
+    #[test]
+    fn waiting_state_is_reported_as_incoming() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Active, Some("1"));
+        add(&mut t, "b", RemoteState::Waiting, Some("2"));
+        assert_eq!(t.waiting_id(), Some("b"));
+        assert!(t.waiting_id().is_some());
+        assert_eq!(status_of(RemoteState::Waiting), CallStatus::Incoming);
+    }
+
+    #[test]
+    fn waiting_state_call_is_the_waiting_call_while_another_is_active() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Active, Some("1"));
+        add(&mut t, "b", RemoteState::Waiting, Some("2"));
+        assert_eq!(t.waiting_id(), Some("b"));
+        // It does not ring the car, and the connected call stays primary.
+        assert_eq!(t.ringing_id(), None);
+        assert!(!t.ring_wanted());
+        assert_eq!(t.primary_id(), Some("a"));
+    }
+
+    #[test]
+    fn no_waiting_call_without_a_connected_call() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "b", RemoteState::Waiting, Some("2"));
+        assert_eq!(t.waiting_id(), None);
+    }
+
+    #[test]
+    fn call_ends_and_state_returns_to_idle() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "c", RemoteState::Active, Some("1"));
+        t.apply(&HfpEvent::CallRemoved { id: "c".into() }, NOW);
+        assert!(!t.has_calls());
+        assert!(!t.audio_wanted());
+        assert_eq!(t.snapshot().status, CallStatus::Idle);
+        assert!(t.snapshot().phone_connected);
+    }
+
+    #[test]
+    fn phone_disconnect_clears_everything() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "c", RemoteState::Active, None);
+        t.apply(&HfpEvent::PhoneDisconnected, NOW);
+        assert!(!t.has_calls());
+        assert!(t.phone().is_none());
+        assert!(!t.snapshot().phone_connected);
+    }
+
+    #[test]
+    fn name_is_kept_when_service_stops_sending_it() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        t.apply(
+            &HfpEvent::CallAdded {
+                id: "c".into(),
+                state: RemoteState::Incoming,
+                number: Some("5".into()),
+                name: Some("Ana".into()),
+            },
+            NOW,
+        );
+        set(&mut t, "c", RemoteState::Active, NOW);
+        assert_eq!(t.snapshot().name.as_deref(), Some("Ana"));
+    }
+
+    #[test]
+    fn phone_book_name_fills_unnamed_calls() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "c", RemoteState::Incoming, Some("5550102030"));
+        assert_eq!(
+            t.unnamed_numbers(),
+            vec![("c".to_owned(), "5550102030".to_owned())]
+        );
+        t.set_name("c", "Ana".into());
+        assert!(t.unnamed_numbers().is_empty());
+        assert_eq!(t.snapshot().name.as_deref(), Some("Ana"));
+    }
+
+    #[test]
+    fn change_for_unknown_call_is_adopted() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        set(&mut t, "ghost", RemoteState::Alerting, NOW);
+        assert_eq!(t.snapshot().status, CallStatus::Alerting);
+    }
+
+    #[test]
+    fn mute_is_reported_in_snapshot() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        t.set_muted(true);
+        assert!(t.snapshot().muted);
+        assert_eq!(t.snapshot().phone_name.as_deref(), Some("iPhone"));
+    }
+
+    #[test]
+    fn idle_snapshot_has_no_call_fields() {
+        let s = CallTracker::new().snapshot();
+        assert_eq!(s.status, CallStatus::Idle);
+        assert!(s.number.is_none());
+        assert!(!s.phone_connected);
+    }
+}

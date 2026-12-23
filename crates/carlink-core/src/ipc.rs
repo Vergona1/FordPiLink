@@ -1,0 +1,810 @@
+//! Daemon <-> shell IPC.
+//!
+//! Transport: one TCP connection on `127.0.0.1` (`shell.ipc_addr`), UTF-8
+//! JSON, one message per line (`\n` terminated, no embedded newlines).
+//! The shell sends [`ShellCommand`]s, the daemon sends [`ShellEvent`]s.
+//!
+//! Rules:
+//! * The first message in each direction is `Hello`; a major version mismatch
+//!   closes the connection.
+//! * Events are state snapshots, not deltas: after `Hello` the daemon replays
+//!   the current state, so a restarted shell needs no history.
+//! * Requests that expect an answer carry a `request_id` chosen by the shell
+//!   and echoed in the matching event.
+//! * Unknown message types and unknown fields are ignored by both sides
+//!   ([`decode_line`] returns `Ok(None)` for them), so either process can be
+//!   updated first.
+//! * Secrets never travel here. The shell learns only whether a key is
+//!   configured ([`SettingsSnapshot`]).
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::apps::{
+    AppId, AppInfo, AssistantUiState, CallState, Contact, MusicItem, MusicTarget, NowPlaying,
+    SeekTo, VideoItem, VideoStatus, VideoTarget,
+};
+use crate::error::{CoreError, ServiceError};
+use crate::event::{LinkStatus, ToastLevel};
+use crate::media::DisplayInfo;
+use crate::nav::{Destination, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion};
+use crate::vehicle::{MotionState, VehicleState};
+
+/// Protocol version. Bump the major part on incompatible changes.
+pub const IPC_VERSION: u32 = 1;
+
+/// Longest accepted line in bytes; longer lines are a protocol error.
+pub const MAX_LINE_BYTES: usize = 256 * 1024;
+
+/// Music transport commands from the now-playing screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MusicCommand {
+    /// Search the catalogue; answered by [`ShellEvent::MusicResults`].
+    Search {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// Free text.
+        query: String,
+    },
+    /// Play something.
+    Play {
+        /// What.
+        target: MusicTarget,
+    },
+    /// Queue something.
+    Queue {
+        /// What.
+        target: MusicTarget,
+    },
+    /// Pause.
+    Pause,
+    /// Resume.
+    Resume,
+    /// Next track.
+    Next,
+    /// Previous track.
+    Previous,
+    /// Seek.
+    Seek {
+        /// Where.
+        to: SeekTo,
+    },
+    /// Set volume 0..=100.
+    SetVolume {
+        /// Percent.
+        percent: u8,
+    },
+    /// Like or unlike the current track.
+    SetLiked {
+        /// New state.
+        liked: bool,
+    },
+}
+
+/// Video commands from the shell's YouTube controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VideoCommand {
+    /// Search; answered by [`ShellEvent::VideoResults`].
+    Search {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// Free text.
+        query: String,
+    },
+    /// Play something.
+    Play {
+        /// What.
+        target: VideoTarget,
+    },
+    /// Pause.
+    Pause,
+    /// Resume.
+    Resume,
+    /// Mute or unmute.
+    SetMuted {
+        /// New state.
+        muted: bool,
+    },
+    /// Set volume 0..=100.
+    SetVolume {
+        /// Percent.
+        percent: u8,
+    },
+    /// Seek.
+    Seek {
+        /// Where.
+        to: SeekTo,
+    },
+    /// Next video.
+    Next,
+    /// Previous video.
+    Previous,
+    /// Fullscreen on or off.
+    SetFullscreen {
+        /// New state.
+        fullscreen: bool,
+    },
+    /// Close the player.
+    Close,
+}
+
+/// Phone commands from the call screen and keypad.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CallCommand {
+    /// Dial a number.
+    Dial {
+        /// The number.
+        number: String,
+    },
+    /// Answer the incoming call.
+    Answer,
+    /// End or reject.
+    HangUp,
+    /// Send DTMF digits.
+    Dtmf {
+        /// Digits 0-9, `*`, `#`.
+        digits: String,
+    },
+    /// Mute or unmute our microphone.
+    SetMuted {
+        /// New state.
+        muted: bool,
+    },
+    /// Search contacts; answered by [`ShellEvent::Contacts`].
+    FindContacts {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// Name fragment.
+        query: String,
+    },
+}
+
+/// Pairing commands from Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PairingCommand {
+    /// Show a pairing code for "send from iPhone" (HTTP API).
+    StartHttpPairing,
+    /// Hide the code and stop accepting it.
+    CancelHttpPairing,
+    /// Revoke a paired HTTP device.
+    RevokeHttpDevice {
+        /// Id from [`PairedDevice`].
+        device_id: String,
+    },
+    /// Make the Pi discoverable and pairable over Bluetooth.
+    StartBluetoothPairing,
+    /// Stop being discoverable.
+    CancelBluetoothPairing,
+    /// Answer a Bluetooth passkey confirmation.
+    ConfirmBluetoothPasskey {
+        /// `true` when the code matches the phone.
+        accept: bool,
+    },
+    /// Forget a Bluetooth phone.
+    ForgetBluetoothDevice {
+        /// Bluetooth address.
+        address: String,
+    },
+}
+
+/// A text destination or a chosen suggestion, as entered on screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DestinationInput {
+    /// Free text typed on the keyboard.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// A row picked from the autocomplete list.
+    Suggestion {
+        /// The row.
+        suggestion: PlaceSuggestion,
+        /// The autocomplete session it came from.
+        session: String,
+    },
+    /// A place from search results or the fuel list.
+    Place {
+        /// The place.
+        place: Place,
+    },
+    /// An entry from recents (or a pending arrival).
+    Known {
+        /// The destination.
+        destination: Destination,
+    },
+}
+
+/// Shell -> daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ShellCommand {
+    /// First message: protocol version of the shell.
+    Hello {
+        /// [`IPC_VERSION`] of the sender.
+        version: u32,
+    },
+    /// Bring an app to the front.
+    Launch {
+        /// Which app.
+        app: AppId,
+    },
+    /// Return to the launcher.
+    GoHome,
+    /// The shell switched between its own screens (the daemon keeps track of
+    /// the foreground app for audio routing and the motion gates).
+    ScreenChanged {
+        /// The shell screen now visible.
+        app: AppId,
+    },
+    /// Autocomplete; answered by [`ShellEvent::Suggestions`].
+    Suggest {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// Text typed so far.
+        text: String,
+        /// Autocomplete session id (one per opened search screen).
+        session: String,
+    },
+    /// Start navigation; answered by [`ShellEvent::NavResult`].
+    Navigate {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// Where to.
+        input: DestinationInput,
+        /// App, or the configured default.
+        #[serde(default)]
+        app: Option<NavApp>,
+        /// What to do.
+        #[serde(default)]
+        action: NavAction,
+    },
+    /// Stop guidance.
+    CancelNavigation,
+    /// Ask for fuel stops; answered by [`ShellEvent::Places`].
+    FindFuel {
+        /// Echoed in the answer.
+        request_id: u64,
+    },
+    /// Ask for recents; answered by [`ShellEvent::Recents`].
+    GetRecents,
+    /// Answer the banner of a destination sent from the phone.
+    ResolveArrival {
+        /// Destination id.
+        id: uuid::Uuid,
+        /// `true` for Go, `false` for Dismiss.
+        accept: bool,
+    },
+    /// Type into the focused Android text field (keyboard fallback, spec 09 §4.5).
+    TypeText {
+        /// Text to insert.
+        text: String,
+    },
+    /// Music.
+    Music(MusicCommand),
+    /// Video.
+    Video(VideoCommand),
+    /// Phone.
+    Call(CallCommand),
+    /// Pairing.
+    Pairing(PairingCommand),
+    /// The on-screen microphone button, or the overlay's close button.
+    Assistant {
+        /// `true` to open or barge in, `false` to close.
+        start: bool,
+    },
+    /// Change a runtime setting; the daemon validates and persists it.
+    SetSetting {
+        /// Dotted config key, e.g. `nav.default_app`.
+        key: String,
+        /// New value as JSON.
+        value: serde_json::Value,
+    },
+    /// Ask for a fresh [`ShellEvent::Settings`].
+    GetSettings,
+    /// Keep-alive; answered by [`ShellEvent::Pong`].
+    Ping,
+}
+
+/// An HTTP device paired for "send from iPhone".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDevice {
+    /// Opaque id.
+    pub device_id: String,
+    /// Name given at pairing.
+    pub name: String,
+    /// Pairing time, ms since the Unix epoch.
+    pub created_unix_ms: u64,
+    /// Last request, ms since the Unix epoch.
+    #[serde(default)]
+    pub last_used_unix_ms: Option<u64>,
+}
+
+/// Pairing state for the Settings screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairingState {
+    /// The six-digit HTTP pairing code while pairing is open.
+    pub http_code: Option<String>,
+    /// Seconds until the code expires.
+    pub http_code_expires_s: Option<u32>,
+    /// URL to show next to the code (`http://car.local:8787/`).
+    pub http_url: Option<String>,
+    /// Paired HTTP devices.
+    pub http_devices: Vec<PairedDevice>,
+    /// Bluetooth pairing mode is on.
+    pub bluetooth_discoverable: bool,
+    /// Passkey waiting for confirmation.
+    pub bluetooth_passkey: Option<String>,
+    /// Name of the device asking to pair.
+    pub bluetooth_candidate: Option<String>,
+    /// Paired Bluetooth phones as `(address, name)`.
+    pub bluetooth_devices: Vec<(String, String)>,
+}
+
+/// Read-only settings summary. Never contains a secret.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsSnapshot {
+    /// Default navigation app.
+    pub default_nav_app: NavApp,
+    /// `safety.allow_video_in_motion`.
+    pub allow_video_in_motion: bool,
+    /// `safety.allow_keyboard_in_motion`.
+    pub allow_keyboard_in_motion: bool,
+    /// Imperial units in the UI.
+    pub imperial_units: bool,
+    /// Assistant enabled.
+    pub assistant_enabled: bool,
+    /// OpenAI key status: `None` when missing, otherwise a hint such as
+    /// "configured (ends in abcd)".
+    pub openai_key: Option<String>,
+    /// Spotify account status text.
+    pub spotify_account: Option<String>,
+    /// Wi-Fi network name when connected.
+    pub wifi_ssid: Option<String>,
+    /// Internet reachable.
+    pub online: bool,
+    /// Software version.
+    pub version: String,
+}
+
+/// Daemon -> shell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ShellEvent {
+    /// First message: protocol version of the daemon.
+    Hello {
+        /// [`IPC_VERSION`] of the sender.
+        version: u32,
+    },
+    /// Link to the car.
+    Link(LinkStatus),
+    /// The car's screen; the shell lays out for this size. Absent on the bench.
+    Display {
+        /// Negotiated display.
+        display: DisplayInfo,
+    },
+    /// Light or dark theme from the car.
+    NightMode {
+        /// `true` for dark.
+        night: bool,
+    },
+    /// Vehicle state (sent at most once per second, and on motion changes).
+    Vehicle {
+        /// Full state.
+        state: Box<VehicleState>,
+        /// Motion state computed by the daemon.
+        motion: MotionState,
+    },
+    /// The motion gates as they apply right now.
+    Gates {
+        /// The keyboard may be shown.
+        keyboard_allowed: bool,
+        /// Video may be shown.
+        video_allowed: bool,
+    },
+    /// Launcher entries.
+    Apps {
+        /// The entries.
+        apps: Vec<AppInfo>,
+    },
+    /// The app that owns the screen. For an external app (Waydroid, Chromium)
+    /// the shell hides its own window content.
+    Foreground {
+        /// The app.
+        app: AppId,
+    },
+    /// Answer to [`ShellCommand::Suggest`].
+    Suggestions {
+        /// Echo.
+        request_id: u64,
+        /// Rows.
+        items: Vec<PlaceSuggestion>,
+    },
+    /// Answer to [`ShellCommand::FindFuel`].
+    Places {
+        /// Echo.
+        request_id: u64,
+        /// Rows.
+        items: Vec<Place>,
+    },
+    /// Answer to [`ShellCommand::Navigate`].
+    NavResult {
+        /// Echo.
+        request_id: u64,
+        /// The outcome, or why it failed.
+        result: Result<NavOutcome, ServiceError>,
+    },
+    /// Navigation status.
+    Nav(NavStatus),
+    /// Recent destinations, newest first.
+    Recents {
+        /// The list.
+        items: Vec<Destination>,
+    },
+    /// A destination sent from the phone waits for Go / Dismiss.
+    Arrival {
+        /// The destination (its `sender` names the phone).
+        destination: Destination,
+        /// Seconds the banner stays.
+        timeout_s: u32,
+    },
+    /// Now playing; `None` when nothing is loaded.
+    NowPlaying {
+        /// The record.
+        now: Option<NowPlaying>,
+    },
+    /// Answer to [`MusicCommand::Search`].
+    MusicResults {
+        /// Echo.
+        request_id: u64,
+        /// Rows.
+        items: Vec<MusicItem>,
+    },
+    /// Video player status.
+    Video(VideoStatus),
+    /// Answer to [`VideoCommand::Search`].
+    VideoResults {
+        /// Echo.
+        request_id: u64,
+        /// Rows.
+        items: Vec<VideoItem>,
+    },
+    /// Phone and call state.
+    Call(CallState),
+    /// Answer to [`CallCommand::FindContacts`].
+    Contacts {
+        /// Echo.
+        request_id: u64,
+        /// Rows.
+        items: Vec<Contact>,
+    },
+    /// Assistant overlay.
+    Assistant(AssistantUiState),
+    /// Pairing state.
+    Pairing(PairingState),
+    /// Settings summary.
+    Settings(SettingsSnapshot),
+    /// A toast.
+    Toast {
+        /// Severity.
+        level: ToastLevel,
+        /// Text.
+        text: String,
+    },
+    /// A command failed and has no dedicated answer event.
+    CommandFailed {
+        /// What failed, e.g. `music.play`.
+        command: String,
+        /// Why.
+        error: ServiceError,
+    },
+    /// Answer to [`ShellCommand::Ping`].
+    Pong,
+}
+
+/// Serialises a message as one JSON line including the trailing `\n`.
+pub fn encode_line<T: Serialize>(message: &T) -> Result<String, CoreError> {
+    let mut line = serde_json::to_string(message).map_err(|e| CoreError::Ipc(e.to_string()))?;
+    if line.len() > MAX_LINE_BYTES {
+        return Err(CoreError::Ipc(format!(
+            "message of {} bytes exceeds the line limit",
+            line.len()
+        )));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// Parses one line.
+///
+/// * `Ok(Some(msg))`: a known message.
+/// * `Ok(None)`: an empty line, or valid JSON of a message type this build
+///   does not know (ignored for forward compatibility).
+/// * `Err`: not JSON, not an object, too long, or a known type with wrongly
+///   typed fields.
+pub fn decode_line<T: DeserializeOwned>(line: &str) -> Result<Option<T>, CoreError> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if line.len() > MAX_LINE_BYTES {
+        return Err(CoreError::Ipc("line exceeds the size limit".into()));
+    }
+    match serde_json::from_str::<T>(line) {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) => {
+            let value: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| CoreError::Ipc(e.to_string()))?;
+            if !value.is_object() {
+                return Err(CoreError::Ipc("message is not a JSON object".into()));
+            }
+            let text = err.to_string();
+            if text.contains("unknown variant") {
+                Ok(None)
+            } else {
+                Err(CoreError::Ipc(text))
+            }
+        }
+    }
+}
+
+/// Splits a byte stream into lines without tying the protocol to an I/O type.
+///
+/// Feed whatever the socket returned with [`LineBuffer::push`], then drain
+/// complete lines with [`LineBuffer::next_line`].
+#[derive(Debug, Default)]
+pub struct LineBuffer {
+    buf: Vec<u8>,
+    scanned: usize,
+}
+
+impl LineBuffer {
+    /// An empty buffer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends received bytes.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete line without its terminator, `Ok(None)` when more
+    /// bytes are needed. An over-long or non-UTF-8 line is an error and is
+    /// discarded so the stream can continue.
+    pub fn next_line(&mut self) -> Result<Option<String>, CoreError> {
+        match self.buf[self.scanned..].iter().position(|b| *b == b'\n') {
+            Some(offset) => {
+                let end = self.scanned + offset;
+                let mut line: Vec<u8> = self.buf.drain(..=end).collect();
+                self.scanned = 0;
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.len() > MAX_LINE_BYTES {
+                    return Err(CoreError::Ipc("line exceeds the size limit".into()));
+                }
+                String::from_utf8(line)
+                    .map(Some)
+                    .map_err(|_| CoreError::Ipc("line is not UTF-8".into()))
+            }
+            None => {
+                self.scanned = self.buf.len();
+                if self.buf.len() > MAX_LINE_BYTES {
+                    self.buf.clear();
+                    self.scanned = 0;
+                    return Err(CoreError::Ipc("line exceeds the size limit".into()));
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nav::{DestinationSource, GeoPoint, NavDelivery};
+
+    #[test]
+    fn commands_have_a_stable_wire_form() {
+        let line = encode_line(&ShellCommand::Hello {
+            version: IPC_VERSION,
+        })
+        .unwrap();
+        assert_eq!(line, "{\"cmd\":\"hello\",\"version\":1}\n");
+        let line = encode_line(&ShellCommand::Music(MusicCommand::Pause)).unwrap();
+        assert_eq!(line, "{\"cmd\":\"music\",\"op\":\"pause\"}\n");
+        let line = encode_line(&ShellCommand::Launch { app: AppId::Waze }).unwrap();
+        assert_eq!(line, "{\"cmd\":\"launch\",\"app\":{\"app\":\"waze\"}}\n");
+        let parsed: ShellCommand = decode_line(r#"{"cmd":"assistant","start":true}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, ShellCommand::Assistant { start: true });
+    }
+
+    #[test]
+    fn every_command_round_trips() {
+        let dest = Destination::from_coords(
+            "Franklin Barbecue",
+            GeoPoint::new(30.2701, -97.7313),
+            DestinationSource::Screen,
+        );
+        let commands = vec![
+            ShellCommand::GoHome,
+            ShellCommand::ScreenChanged { app: AppId::Search },
+            ShellCommand::Suggest {
+                request_id: 1,
+                text: "fra".into(),
+                session: "s".into(),
+            },
+            ShellCommand::Navigate {
+                request_id: 2,
+                input: DestinationInput::Known {
+                    destination: dest.clone(),
+                },
+                app: Some(NavApp::GoogleMaps),
+                action: NavAction::Navigate,
+            },
+            ShellCommand::Navigate {
+                request_id: 3,
+                input: DestinationInput::Text {
+                    text: "home".into(),
+                },
+                app: None,
+                action: NavAction::Preview,
+            },
+            ShellCommand::CancelNavigation,
+            ShellCommand::FindFuel { request_id: 4 },
+            ShellCommand::GetRecents,
+            ShellCommand::ResolveArrival {
+                id: dest.id,
+                accept: true,
+            },
+            ShellCommand::TypeText { text: "abc".into() },
+            ShellCommand::Video(VideoCommand::Seek {
+                to: SeekTo::Relative { seconds: 30.0 },
+            }),
+            ShellCommand::Video(VideoCommand::Play {
+                target: VideoTarget::Search {
+                    query: "trail".into(),
+                },
+            }),
+            ShellCommand::Call(CallCommand::Dial {
+                number: "+15125550100".into(),
+            }),
+            ShellCommand::Pairing(PairingCommand::ConfirmBluetoothPasskey { accept: true }),
+            ShellCommand::SetSetting {
+                key: "nav.default_app".into(),
+                value: serde_json::json!("waze"),
+            },
+            ShellCommand::GetSettings,
+            ShellCommand::Ping,
+        ];
+        for c in commands {
+            let line = encode_line(&c).unwrap();
+            assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'));
+            assert_eq!(decode_line::<ShellCommand>(&line).unwrap().unwrap(), c);
+        }
+    }
+
+    #[test]
+    fn events_round_trip() {
+        let dest = Destination::from_query("coffee", DestinationSource::Shortcut);
+        let events = vec![
+            ShellEvent::Hello {
+                version: IPC_VERSION,
+            },
+            ShellEvent::Link(LinkStatus::default()),
+            ShellEvent::Display {
+                display: DisplayInfo::new(1920, 720, 30),
+            },
+            ShellEvent::Vehicle {
+                state: Box::default(),
+                motion: MotionState::Unknown,
+            },
+            ShellEvent::Gates {
+                keyboard_allowed: true,
+                video_allowed: true,
+            },
+            ShellEvent::Foreground {
+                app: AppId::YouTube,
+            },
+            ShellEvent::NavResult {
+                request_id: 9,
+                result: Ok(NavOutcome {
+                    status: NavDelivery::Started,
+                    destination: dest.clone(),
+                    app: NavApp::Waze,
+                    candidates: vec![],
+                    reason: None,
+                }),
+            },
+            ShellEvent::NavResult {
+                request_id: 10,
+                result: Err(ServiceError::unavailable("Waydroid is starting")),
+            },
+            ShellEvent::Arrival {
+                destination: dest,
+                timeout_s: 20,
+            },
+            ShellEvent::NowPlaying { now: None },
+            ShellEvent::Call(CallState::default()),
+            ShellEvent::Assistant(AssistantUiState::default()),
+            ShellEvent::Pairing(PairingState::default()),
+            ShellEvent::Settings(SettingsSnapshot::default()),
+            ShellEvent::Toast {
+                level: ToastLevel::Warning,
+                text: "x".into(),
+            },
+            ShellEvent::CommandFailed {
+                command: "music.play".into(),
+                error: ServiceError::denied("no premium account"),
+            },
+            ShellEvent::Pong,
+        ];
+        for e in events {
+            let line = encode_line(&e).unwrap();
+            assert_eq!(decode_line::<ShellEvent>(&line).unwrap().unwrap(), e);
+        }
+    }
+
+    #[test]
+    fn unknown_messages_are_ignored_but_garbage_is_an_error() {
+        assert!(decode_line::<ShellCommand>("").unwrap().is_none());
+        assert!(
+            decode_line::<ShellCommand>(r#"{"cmd":"from_the_future","x":1}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            decode_line::<ShellEvent>(r#"{"event":"hologram"}"#)
+                .unwrap()
+                .is_none()
+        );
+        // Unknown extra fields on a known message are fine.
+        assert_eq!(
+            decode_line::<ShellCommand>(r#"{"cmd":"ping","extra":true}"#).unwrap(),
+            Some(ShellCommand::Ping)
+        );
+        assert!(decode_line::<ShellCommand>("not json").is_err());
+        assert!(decode_line::<ShellCommand>("[1,2]").is_err());
+        assert!(decode_line::<ShellCommand>(r#"{"cmd":"hello","version":"one"}"#).is_err());
+    }
+
+    #[test]
+    fn line_buffer_reassembles_fragments() {
+        let mut lb = LineBuffer::new();
+        lb.push(b"{\"cmd\":\"pi");
+        assert!(lb.next_line().unwrap().is_none());
+        lb.push(b"ng\"}\r\n{\"cmd\":\"go_home\"}\n{\"cmd\"");
+        assert_eq!(lb.next_line().unwrap().unwrap(), r#"{"cmd":"ping"}"#);
+        assert_eq!(lb.next_line().unwrap().unwrap(), r#"{"cmd":"go_home"}"#);
+        assert!(lb.next_line().unwrap().is_none());
+        lb.push(b":\"ping\"}\n");
+        let line = lb.next_line().unwrap().unwrap();
+        assert_eq!(
+            decode_line::<ShellCommand>(&line).unwrap(),
+            Some(ShellCommand::Ping)
+        );
+    }
+
+    #[test]
+    fn line_buffer_rejects_runaway_and_bad_utf8() {
+        let mut lb = LineBuffer::new();
+        lb.push(&vec![b'a'; MAX_LINE_BYTES + 1]);
+        assert!(lb.next_line().is_err());
+        lb.push(b"{\"cmd\":\"ping\"}\n");
+        assert_eq!(lb.next_line().unwrap().unwrap(), r#"{"cmd":"ping"}"#);
+        lb.push(&[0xff, 0xfe, b'\n']);
+        assert!(lb.next_line().is_err());
+        assert!(lb.next_line().unwrap().is_none());
+    }
+}

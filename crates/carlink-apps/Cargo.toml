@@ -1,0 +1,62 @@
+[package]
+name = "carlink-apps"
+description = "Waydroid, YouTube (Chromium/CDP), Spotify, destination router, geocoding and the phone-facing HTTP API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+carlink-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time", "process", "io-util", "fs"] }
+futures-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+sha2.workspace = true
+rand.workspace = true
+subtle.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+axum.workspace = true
+if-addrs = "0.13"
+
+# In-process Spotify Connect device (cargo feature `librespot`, off by
+# default). librespot 0.8.0 checked on crates.io on 2026-12-23. Its TLS stack
+# (hyper-rustls with a C-backed crypto provider) needs a C compiler for the
+# target, so none of these is built unless the feature is on. No librespot
+# audio back end is enabled: `connect.rs` writes PCM to a `pw-cat` child.
+librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-connect = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-playback = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+
+[features]
+default = []
+# Adds the in-process Connect device named `apps.spotify.device_name`.
+# Needs a C toolchain for the target (TLS crypto); not built by default.
+librespot = [
+    "dep:librespot-core",
+    "dep:librespot-connect",
+    "dep:librespot-playback",
+    "dep:librespot-oauth",
+    "dep:librespot-metadata",
+]
+
+[dev-dependencies]
+# `test-util` gives the paused clock used by the rate-gate tests.
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+
+[lints]
+workspace = true

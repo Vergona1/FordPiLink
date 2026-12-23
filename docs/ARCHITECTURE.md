@@ -1,0 +1,859 @@
+# carlink architecture
+
+carlink turns a Raspberry Pi 5 into the "iPhone" of a wired CarPlay connection. The Pi plugs into
+the CarPlay USB port of a 2022 Ford Bronco (SYNC 4), presents the USB identity of an iPhone, takes
+the USB host role when the car asks, runs iAP2 and a CarPlay (AirPlay) session in the phone role,
+and streams its own UI to the factory screen. Touch, steering-wheel buttons, the car microphone
+and the car speakers all work through that session.
+
+This document is the contract between the crates. The specifications it implements are in
+`docs/spec/01..09`. Everything those specs mark UNCONFIRMED for SYNC 4 is a configuration knob
+(section 8) with first-contact logging, because nothing here has run in the truck yet.
+
+Contents: 1 processes, 2 crates, 3 data flows, 4 `carlink-core`, 5 per-crate public API,
+6 `carlinkd` wiring, 7 threading / latency / RAM, 8 configuration, 9 build rules,
+10 first-drive test plan, 11 known gaps.
+
+---
+
+## 1. Processes
+
+```
+                         Raspberry Pi 5 (Raspberry Pi OS Trixie, arm64)
+ ┌──────────────────────────────────────────────────────────────────────────────────────┐
+ │ system services (not ours): BlueZ, PipeWire + WirePlumber, NetworkManager, labwc      │
+ │ (headless, WLR_BACKENDS=headless), waydroid-container, optional gpsd                  │
+ │                                                                                      │
+ │  carlinkd (Rust, one process, tokio)                 carlink-shell (Rust, egui)       │
+ │  ┌────────────────────────────────────────────┐      ┌─────────────────────────────┐ │
+ │  │ usb ─ iap2 ─ airplay ─ media               │ JSON │ launcher, search + keyboard, │ │
+ │  │ apps ─ phone ─ vehicle ─ assistant         │◄────►│ now playing, call, assistant │ │
+ │  └────────────────────────────────────────────┘ lines│ overlay, pairing, settings   │ │
+ │      │ spawns / drives                        127.0.0.1 └───────────┬───────────────┘ │
+ │      ▼                                                             │ Wayland client   │
+ │  pw-cat, pw-link, pw-cli   Chromium (kiosk, CDP)   waydroid shell  ▼                  │
+ │                            └──────────────┬────────────────┘   labwc headless output  │
+ │                                           └── Wayland clients ──►  (captured by       │
+ │                                                                     carlinkd/media)   │
+ └───────┬──────────────────────────────────────────────────────────────────┬───────────┘
+   USB-C │ one cable: 5 V in, USB 2.0 data (device, then host)       Wi-Fi  │  Bluetooth
+         ▼                                                                   ▼
+   Ford SYNC 4 (screen, touch, speakers, microphone, GPS)        Starlink AP │ iPhone (HFP, PBAP)
+```
+
+Two of our own processes:
+
+* **`carlinkd`**: the daemon. Owns the USB link, iAP2, the CarPlay session, capture and encode,
+  audio, the apps, the phone, vehicle data, the assistant and the phone-facing HTTP API.
+* **`carlink-shell`**: the UI. A normal Wayland client of labwc (and a normal desktop window on
+  Windows for development). It holds no state the daemon cannot replay and no secrets.
+
+A crash of the shell does not drop the CarPlay session; a crash of the daemon does (systemd
+restarts both). Third-party programs (Chromium, Waydroid, `pw-*`) are separate processes that the
+daemon supervises. Non-Rust configuration (device-tree overlay, systemd units, setup script,
+labwc and NetworkManager snippets) lives in `deploy/`.
+
+---
+
+## 2. Crates
+
+```
+                              carlink-core
+        ┌──────────┬──────────┬────┴─────┬──────────┬──────────┬───────────┬──────────┐
+   carlink-iap2 carlink-usb carlink-airplay carlink-media carlink-apps carlink-phone carlink-vehicle
+                                                                              carlink-assistant
+        └──────────┴──────────┴──────────┴─────┬────┴──────────┴───────────┴──────────┘
+                                            carlinkd                      carlink-shell (core only)
+```
+
+**Dependency rule: every library crate depends on `carlink-core` and on no sibling.** They meet
+only through core types, core traits and channels, and `carlinkd` is the only crate that sees
+them all. This is what lets the crates be built in parallel and checked one at a time.
+
+| Crate | Kind | Implements | Spec |
+|---|---|---|---|
+| `carlink-core` | lib | shared contract (section 4) | all |
+| `carlink-iap2` | lib, sans-IO | link layer, control-session codec, phone-role bring-up, location and vehicle status | 02 |
+| `carlink-usb` | lib + `carlink-probe` bin | iPhone gadget (configfs + FunctionFS), ep0 requests, role switch, nusb host transport, userspace CDC-NCM to TAP | 01, 05 §1-2 |
+| `carlink-airplay` | lib | mDNS, RTSP, bplist, pairing, modes arbiter, screen and audio streams, HID, timing, `SpeechAudio` | 03, 07 §3-7 |
+| `carlink-media` | lib | Wayland capture, RGB to I420, encoder trait, uinput touch, `pw-cat` audio, resampling, `LocalAudio` | 05 §3-4, 06 §7 |
+| `carlink-apps` | lib | Waydroid, YouTube over CDP, Spotify, destination router, geocoders, HTTP API + web page | 06 §1-3, 09 |
+| `carlink-phone` | lib | BlueZ agent, HFP call control, PBAP, call-audio bridge | 06 §4 |
+| `carlink-vehicle` | lib | NMEA parsing, iAP2 status conversion, ELM327, gpsd, range estimates | 02 §6.2-6.3, 06 §1.2 |
+| `carlink-assistant` | lib | OpenAI transcription / Responses / TTS, voice session, MCP server + bridge, tools | 07 §7, 08 |
+| `carlink-shell` | bin | the on-screen UI | 06 §6, 09 §4 |
+| `carlinkd` | bin | wiring, supervision, shell IPC server | - |
+
+---
+
+## 3. End-to-end data flows
+
+### 3.1 Boot to picture
+
+```
+power on ─► systemd ─► carlinkd
+  usb     CLEANUP ► BUILD (configfs, 4x FunctionFS) ► PRESENTED ► CONFIGURED
+          car: SET_IDLE, HID report descriptor, C0/53 ─► 01 00 00 00, 40/40 ─► ACK
+          car: 40/51 wValue=1 ─► ACK, write role-switch marker, wait ack_to_host_delay_ms
+          SWITCHING: unbind UDC, role := host ► car enumerates as FF/F0/00 + CDC-NCM
+          HOST: claim iAP2 bulk pair (nusb) + NCM interfaces; TAP "carlink0" up
+                 └─► UsbEvent::HostUp { iap2: BytePipe, net: NetLink }
+  iap2    detect FF 55 02 00 EE 10 ► SYN/ACK ► identification (reject 0x4301 by default)
+          ► authentication (the car proves itself; we need no MFi chip) ► Ready
+          ► StartLocationInformation, StartVehicleStatusUpdates
+                 └─► Iap2Event::Ready, then Nmea / VehicleStatus / CarPlayStart events
+  airplay netif sysctls (no DAD), fe80 address ► advertise _carplay-ctrl._tcp, browse _airplay._tcp
+          ► trigger (0x4301 hint | /ctrl-int/1/connect | self-start) ► timing socket ► TCP
+          ► SETUP (profile A; on refusal pair-setup PIN 3939 / pair-verify, profile B)
+          ► GET /info ► event channel ► keepalive ► RECORD ► modesChanged
+          ► SETUP screen (110) ─► VideoRequest::Start { display }
+  media   labwc output resized to the car's display ► capture ► I420 ► H.264
+          ► EncodedVideo::Config, IDR, frames ─► airplay packetizer ─► car screen
+  shell   ShellEvent::Display ► lays out for the car's pixels and millimetres
+```
+
+`usb.power.defer_heavy_work` keeps capture, encoder, Chromium and Waydroid stopped until `HOST`,
+so the Pi draws as little as possible while the car may dip VBUS (section 10, test 1).
+
+### 3.2 Touch and buttons
+
+```
+car ─ event channel POST /command hidSendReport ─► airplay::hid (descriptor-driven decode)
+    ─► InputEvent::Touch ─► mpsc ─► media::InputInjector ─► uinput MT device ─► labwc ─► focused client
+    ─► InputEvent::Button / Knob ─► injected as keys, and CoreEvent::Button on the event bus
+    ─► requestSiri {siriAction} ─► airplay::VoiceButton (gesture decoder) ─► InputEvent::Voice
+       ─► carlinkd ─► assistant trigger channel
+```
+
+Touch never crosses the shell IPC: latency matters and every client (shell, Chromium, Waydroid)
+must receive it the same way.
+
+### 3.3 Media audio
+
+```
+Spotify (librespot) / Chromium / Waydroid ─► PipeWire sink "carlink_media" (null sink, 48 kHz stereo)
+   ─► pw-cat --record on its monitor ─► PcmChunk ─► airplay MainAudio (type 100, media) ─► car speakers
+navigation prompts ─► sink "carlink_nav" ─► AltAudio (type 101), mixed by the car over media
+ringtone / chimes  ─► sink "carlink_alert" ─► MainAudio alert
+```
+
+One MainAudio stream exists at a time. `airplay::AudioStreamManager` owns it; priority is
+telephony > speech > alert > media (`AudioStreamKind::main_audio_priority`). When a higher kind
+opens, the manager tears media down, publishes `CoreEvent::MediaInterrupted(true)` (the apps
+pause their players), and restores it afterwards with `MediaInterrupted(false)`.
+
+### 3.4 Voice button to assistant
+
+```
+long press on the wheel ─► SYNC 4 ─► requestSiri 1/2/3 ─► VoiceTrigger::{Prewarm, Activate, Release}
+assistant::VoiceSession (spec 07 §7.3):
+  Preparing  guards (session up, no call, key present); pause media
+  Opening    SpeechAudio::open(Assistant) ─► airplay: TEARDOWN media, modesChanged (speech, MainAudio),
+             SETUP type 100 audioType "speechRecognition" input:true ─► SpeechStream { mic, speaker }
+  Listening  earcon; mic PcmChunk ─► resample to assistant.sample_rate ─► WebSocket
+             wss://api.openai.com/v1/realtime?intent=transcription  (model gpt-live-transcribe)
+             input_audio_buffer.append ... ; end of turn = button release (push to talk)
+             or local energy VAD (the model has no server VAD) ─► input_audio_buffer.commit
+             ─► ...input_audio_transcription.delta / .completed ─► user text
+  Thinking   POST https://api.openai.com/v1/responses  (model gpt-6-luna, stream)
+             tools = function tools generated from the MCP tool list + hosted web_search
+             function_call items ─► ToolBridge (policy, timeout) ─► rmcp client ─► in-process
+             rmcp server CarTools ─► core service traits ─► function_call_output ─► next round
+  Speaking   reply text, sentence by sentence ─► TTS ─► PCM 24 kHz ─► resample ─► SpeechStream.speaker
+             ─► airplay RTP ─► car speakers; SpeechControl::set_direction(Speaking)
+  Closing    SpeechControl::close ─► TEARDOWN, modesChanged back, media SETUP, resume media
+```
+
+`AssistantUiState` is published on the event bus at every step and shown by the shell overlay.
+The on-screen microphone button (`ShellCommand::Assistant`) produces the same triggers.
+
+### 3.5 Phone call
+
+```
+iPhone ─ Bluetooth HFP ─► BlueZ + WirePlumber (Pi is the hands-free unit)
+phone::CallControl (org.pipewire.Telephony or oFono over zbus) ─► CallState ─► CoreEvent::Call
+on Dialing / Alerting / Active:
+   SpeechAudio::open(Telephony) ─► airplay telephony stream (duplex, preempts media and speech)
+   LocalAudio::capture(HFP source of the phone) ─► resample ─► SpeechStream.speaker   (far end ─► car)
+   SpeechStream.mic ─► resample ─► LocalAudio::playback(HFP sink of the phone)        (car mic ─► far end)
+on Idle: close the stream; media resumes. Incoming ring: alert sink + call screen in the shell.
+```
+
+### 3.6 Destination entry
+
+```
+on screen:  shell search box + own keyboard ─ ShellCommand::Suggest ─► Navigator::suggest (geocoder,
+            biased to the car position) ─► ShellEvent::Suggestions ─ tap ─► ShellCommand::Navigate
+from phone: iOS Share Sheet shortcut or the Pi-served web page
+            ─► POST http://car.local:8787/api/v1/destination  (bearer token from pairing)
+            ─► apps::http ─► parse text / share URL (expand allow-listed short links)
+both:       ─► apps::DestinationRouter ─► Navigator::navigate ─► arrival policy
+            ─► `am start -a android.intent.action.VIEW -d <uri> -p <package>` via `waydroid shell`
+            ─► AppLauncher brings Waze / Google Maps to the front; recents persisted atomically
+pairing:    Settings ─ ShellCommand::Pairing(StartHttpPairing) ─► 6-digit code for 120 s
+            ─► POST /api/v1/pair ─► token (only its SHA-256 is stored)
+```
+
+### 3.7 Vehicle data
+
+```
+iAP2 0xFFFB NMEA ($GPGGA, $GPRMC, $PASCD speed+gear, $GPHDT) ─► Iap2Event::Nmea ──────┐
+iAP2 0xA101 range / temperatures ─► Iap2Event::VehicleStatus(Iap2VehicleStatus) ──────┤
+CarPlay /info (name, model, firmware, night mode, ...) ─► CarInfo, NightMode ────────┤
+ELM327 on USB-A (fuel level 2F, speed 0D, RPM 0C, coolant 05, voltage 42, ...) ─────────┼─► vehicle::VehicleHub
+gpsd TPV (optional USB GNSS) ───────────────────────────────────────────────────────┘      │ parse, convert, rank
+                                                                                             ▼
+                                      VehicleBus (tokio watch<VehicleState>, per-field source + timestamp)
+          ┌──────────────────────────┬──────────────────────────┬─────────────────────────┬───────────┐
+   Navigator (bias, fuel radius)  assistant get_vehicle_state  shell status + motion gates  NMEA FIFO ─► gpsd
+                                                                                           ─► Waydroid mock location
+```
+
+---
+
+## 4. `carlink-core`: the shared contract
+
+Fully implemented and tested (`cargo test -p carlink-core`: 62 tests). Read the rustdoc of each
+module; the summary below is what other crates may rely on.
+
+| Module | Contents |
+|---|---|
+| `config` | `Config` and every section struct (section 8); `Config::load / load_or_default / from_toml_str / to_toml_string / validate / unknown_keys / load_secret / load_openai_key / motion`; `SafetyConfig::video_allowed / keyboard_allowed` |
+| `secret` | `Secret` (no `Clone`, `Serialize` or `PartialEq`; `Debug`/`Display` print `[REDACTED]`; `expose()`, `hint()`, `from_file(path, enforce_mode)`), `SecretError`, `redact(&str) -> Cow<str>` |
+| `error` | `CoreError`; `ServiceError { Unavailable, NotFound, InvalidArgument, Timeout, Denied, NotSupported, Backend }` (`Clone + Serialize`), `ServiceResult<T>` |
+| `time` | `Stamp { mono_ms, unix_ms }`, `Stamp::now()`, `age_ms`, `is_stale`; `mono_ms()`, `unix_ms()` |
+| `vehicle` | `VehicleState`, `Sourced<T> { value, source, at }`, `DataSource` (+ `rank()`), `VehicleSample`, `VehicleReading`, `GeoFix`, `FixQuality`, `Gear`, `MotionState`, `CarInfo`, `Iap2VehicleStatus`, `VehicleBus` |
+| `media` | `PixelFormat`, `VideoFrame<'a>` (borrows pixels), `EncodedVideo { Config { sps, pps }, Frame { data, keyframe, pts_us } }`, `DisplayInfo`, `Rect`, `VideoRequest`, `AudioFormat`, `PcmChunk`, `AudioStreamKind` |
+| `input` | `TouchEvent { contacts: Vec<TouchContact>, time_ms }`, `TouchPhase`, `Button`, `ButtonEvent`, `KnobEvent`, `SiriAction`, `VoiceTrigger { Prewarm, PrewarmExpired, Activate, Release { held_ms }, Cancel }`, `InputEvent` |
+| `nav` | `NavApp`, `GeoPoint` (+ `distance_m`, `bearing_deg`), `Destination`, `DestinationSource`, `NavAction`, `NavRequest`, `NavOutcome`, `NavDelivery`, `NavStatus`, `Place`, `PlaceSuggestion`, `PlaceQuery`, `FuelQuery` |
+| `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState`, `CallStatus`, `Contact`, `PhoneNumber`, `AssistantPhase`, `AssistantUiState` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason` |
+| `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
+| `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
+| `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `CarPlayStartHint` |
+| `shutdown` | `ShutdownHandle::new() -> (ShutdownHandle, Shutdown)`, `Shutdown::wait()`, `is_triggered()`, `never()` |
+| `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced` |
+
+Conventions that hold everywhere:
+
+* **Units** are metric inside (m, m/s, km, °C, L, kPa, V); conversion happens at the UI and in the
+  spoken text (`general.units`).
+* **Time**: ages are computed from `Stamp::mono_ms`; `unix_ms` is for display and persistence. The
+  shell never compares `mono_ms` (different process).
+* **Traits** are `#[async_trait]`, object safe, `Send + Sync`, `&self` methods; hold them as
+  `Arc<dyn Trait>`. Implementations are actors behind a command channel and bound every call with
+  their own timeout.
+* **Errors**: `thiserror` enums in libraries, each crate has one `Error` type; anything crossing a
+  service trait is a `ServiceError`; `anyhow` only in the two binaries.
+* **Vehicle merge rule** (`VehicleState::apply`): a reading replaces a stored value unless the
+  stored one comes from a higher-ranked source and is fresher than `vehicle.stale_after_ms`.
+  Ranks: iAP2 50, CarPlay info 45, OBD 40, gpsd 30, derived 10, mock 1.
+* **Motion gates**: `safety.allow_video_in_motion` and `safety.allow_keyboard_in_motion` default to
+  `true` (owner requirement: a passenger types and watches). With a flag set to `false` the feature
+  is allowed only in `MotionState::Parked | Stopped` and refused when the state is `Unknown`.
+  Callers evaluate the gate (`Config::motion` + `SafetyConfig::*_allowed`); service
+  implementations do not.
+* **Files** that persist are written with `fsutil::write_atomic*`; the car cuts power without
+  warning.
+* **Secrets**: only `Secret`, only loaded from files, only `expose()`d at the point of use; log
+  text built from external errors goes through `redact`.
+
+---
+
+## 5. Public API each crate must expose
+
+Signatures are normative. Names inside a crate that are not listed here are free. `Arc<Config>` is
+`Arc<carlink_core::Config>`; all `mpsc` are `tokio::sync::mpsc`, bounded.
+
+### 5.1 `carlink-iap2`
+
+Platform neutral, no I/O, no tokio requirement in the state machines (an injected `Instant`).
+
+```rust
+pub struct Iap2Session { /* link layer + control session + features */ }
+
+impl Iap2Session {
+    pub fn new(cfg: &carlink_core::config::Iap2Config) -> Self;
+    /// The transport is open: queues the detect sequence.
+    pub fn start(&mut self, now: Instant);
+    /// Bytes from the car's bulk IN endpoint, any fragmentation.
+    pub fn handle_bytes(&mut self, data: &[u8], now: Instant);
+    /// Call when `next_deadline()` has passed.
+    pub fn handle_timeout(&mut self, now: Instant);
+    /// Next block for the car's bulk OUT endpoint.
+    pub fn poll_transmit(&mut self) -> Option<Bytes>;
+    pub fn poll_event(&mut self) -> Option<Iap2Event>;
+    pub fn next_deadline(&self) -> Option<Instant>;
+    pub fn send(&mut self, command: Iap2Command) -> Result<(), Iap2Error>;
+    pub fn state(&self) -> Iap2State;
+}
+
+pub enum Iap2State { Idle, Detecting, Negotiating, Identifying, Authenticating, Ready, Down }
+
+pub enum Iap2Event {
+    LinkUp { max_payload: usize },
+    /// The car's identification, decoded and raw (first-contact log).
+    Identified(Box<CarIdentification>),
+    /// Bring-up finished; `used_strategy` is what worked (persist it).
+    Ready { used_strategy: Iap2StartStrategy },
+    /// 0x4301 from the car.
+    CarPlayStart(CarPlayStartHint),
+    /// One checksum-verified NMEA sentence, without line ending.
+    Nmea(String),
+    VehicleStatus(Iap2VehicleStatus),
+    /// 0xAE03: informational.
+    PowerOffered { max_current_ma: u16 },
+    /// A message we do not handle: id and raw payload (logged once per id).
+    Unhandled { id: u16, payload: Bytes },
+    LinkRestarted,
+    Down(LinkDownReason),
+}
+
+pub enum Iap2Command {
+    NowPlaying(NowPlayingUpdate),        // title, artist, album, duration, position, playing
+    CallState(CallStateUpdate),          // mirrors carlink_core::CallState
+    CarPlayAvailability { wired: bool },
+    RequestStop,
+}
+
+pub struct CarIdentification {
+    pub name: Option<String>, pub model: Option<String>, pub manufacturer: Option<String>,
+    pub serial: Option<String>, pub firmware: Option<String>, pub hardware: Option<String>,
+    pub messages_sent_by_accessory: Vec<u16>, pub messages_received_by_accessory: Vec<u16>,
+    pub has_location_component: bool, pub location_sentences: Vec<String>,
+    pub has_vehicle_status_component: bool, pub raw: Bytes,
+}
+impl CarIdentification { pub fn to_car_info(&self) -> carlink_core::CarInfo; }
+
+/// Thin tokio driver: pumps a session over a BytePipe until the link goes down.
+pub async fn run(
+    cfg: Iap2Config,
+    pipe: BytePipe,
+    events: mpsc::Sender<Iap2Event>,
+    commands: mpsc::Receiver<Iap2Command>,
+    shutdown: Shutdown,
+) -> Result<LinkDownReason, Iap2Error>;
+
+pub mod packet;    // Header, Frame, FrameReader (resynchronising), checksum
+pub mod link;      // LinkLayer (sans-IO), Lsp, LinkEvent
+pub mod csm;       // Message, Param, typed readers, reassembly, message ids
+pub mod testing;   // FakeCar: an in-memory accessory for tests of this crate and of carlinkd
+```
+
+### 5.2 `carlink-usb`
+
+Pure parts (all platforms, unit tested): `descriptors` (FunctionFS blobs, HID report descriptor),
+`ep0::classify(setup) -> Answer` (table of spec 01 §2.1), `ncm` (NTB16 encode/decode),
+`identity` (serial generation and persistence). Linux parts behind `#[cfg(target_os = "linux")]`:
+`gadget`, `role`, `host`, `tap`. On other targets `UsbLink::run` returns `UsbError::Unsupported`.
+
+```rust
+pub struct UsbLink { /* state machine of spec 01 §6 */ }
+
+impl UsbLink {
+    pub fn new(cfg: Arc<Config>, events: EventBus) -> Self;
+    /// Runs attempts forever: present, wait for the role switch, become host, hand the session
+    /// out, wait for it to end, revert, wait `attempt_spacing_ms`, repeat.
+    /// Publishes CoreEvent::Link for the USB phases.
+    pub async fn run(self, sessions: mpsc::Sender<HostSession>, shutdown: Shutdown)
+        -> Result<(), UsbError>;
+}
+
+/// One host phase. Dropping it releases the interfaces and reverts the role.
+pub struct HostSession {
+    pub iap2: BytePipe,
+    pub net: NetLink,                 // TAP (userspace NCM) or the kernel netdev
+    pub car: CarUsbInfo,              // vid, pid, interface table, speed (first-contact log)
+    pub ended: watch::Receiver<Option<HostEnd>>,   // Some(..) when the car's device is gone
+}
+pub enum HostEnd { Disconnected, TransferError, Shutdown }
+
+pub mod ncm {
+    pub struct NcmDecoder;  // fn decode(&mut self, ntb: &[u8], out: &mut impl FnMut(&[u8])) -> Result<usize, NcmError>
+    pub struct NcmEncoder;  // fn push(&mut self, frame: &[u8]) -> bool; fn finish(&mut self) -> Option<Bytes>
+}
+```
+
+`carlink-probe` (binary in this crate, `anyhow` + `clap`): presents the gadget, logs every ep0
+request with a monotonic millisecond stamp, ACKs `40 51`, then samples `vcgencmd get_throttled`
+and the PMIC `EXT5V_V` reading every `usb.power.probe_sample_ms` for `probe_window_ms`, fsyncing
+each line to `usb.power.probe_log_path` (`fsutil::append_line_synced`). Flags: `--config`,
+`--no-switch` (stay a device after the ACK), `--switch` (also flip to host and list the car's
+interfaces). At start it reports whether the previous run ended inside the window (the power-dip
+verdict).
+
+Boot-loop guard: `UsbLink` writes `usb.power.switch_marker_path` before the role flip and removes
+it once the host phase is up. Finding the marker at boot `brownout_loop_limit` times in a row
+means the car cut power at the flip: stop presenting, publish a `Toast` and a `LinkStatus.detail`
+that says hold-up hardware or a separate 5 V feed is needed (`usb.power.supply`).
+
+### 5.3 `carlink-airplay`
+
+```rust
+/// Everything the session exchanges with the rest of the daemon.
+pub struct SessionIo {
+    pub video: mpsc::Receiver<EncodedVideo>,       // from media; bounded carplay.video.queue_frames
+    pub video_requests: mpsc::Sender<VideoRequest>,// to media
+    pub media_audio: mpsc::Receiver<PcmChunk>,     // 48 kHz stereo from the media sink
+    pub nav_audio: mpsc::Receiver<PcmChunk>,       // prompts -> AltAudio
+    pub alert_audio: mpsc::Receiver<PcmChunk>,     // ringtone -> MainAudio alert
+    pub input: mpsc::Sender<InputEvent>,           // touch, buttons, knob, voice
+    pub events: EventBus,                          // Link, Display, NightMode, ScreenOwned, MediaInterrupted
+    pub vehicle: VehicleBus,                       // set_car_info, NightMode sample
+}
+
+pub struct CarPlayService { /* owns SessionIo */ }
+#[derive(Clone)] pub struct CarPlayHandle { /* command channel */ }
+
+impl CarPlayService {
+    pub fn new(cfg: Arc<Config>, io: SessionIo) -> (CarPlayService, CarPlayHandle);
+    /// Runs one session after another. Each `LinkUp` starts a session on that link; when the
+    /// link's `ended` fires or the session fails it closes, backs off and waits for the next.
+    pub async fn run(self, links: mpsc::Receiver<LinkUp>, shutdown: Shutdown)
+        -> Result<(), AirPlayError>;
+}
+
+pub struct LinkUp {
+    pub net: NetLink,
+    pub hint: watch::Receiver<Option<CarPlayStartHint>>,   // filled when iAP2 delivers 0x4301
+    pub ended: watch::Receiver<bool>,                      // true when the USB host phase is over
+}
+
+impl CarPlayHandle {
+    pub fn is_streaming(&self) -> bool;
+    pub fn display(&self) -> Option<DisplayInfo>;
+    pub fn car_info(&self) -> Option<Arc<CarInfo>>;
+    /// Ask the car to show our UI (requestUI) / tell it which app state we hold.
+    pub async fn request_ui(&self) -> ServiceResult<()>;
+    pub async fn set_phone_call_active(&self, active: bool) -> ServiceResult<()>;
+    pub async fn set_turn_by_turn_active(&self, active: bool) -> ServiceResult<()>;
+}
+#[async_trait] impl SpeechAudio for CarPlayHandle { /* spec 07 §5, telephony and speechRecognition */ }
+
+// Sans-IO building blocks, each unit tested against vectors from spec 03:
+pub mod bplist;   // encode / decode with tolerant typed accessors
+pub mod rtsp;     // request/response framing, CSeq matching, encrypted framing
+pub mod pairing;  // TLV8, SRP-6a (3072-bit, SHA-512), pair-setup M1..M6, pair-verify, HKDF keys
+pub mod modes;    // ModesArbiter: the only sender of modesChanged
+pub mod screen;   // 128-byte frame header, AVCC conversion, AES-CTR / ChaCha20-Poly1305
+pub mod audio;    // RTP PCM packetizer / depacketizer, jitter buffer, AudioStreamManager
+pub mod hid;      // report-descriptor parser, touch / button / knob decoding
+pub mod voice;    // VoiceButton gesture decoder (spec 07 §7.2)
+pub mod timing;   // NTP-style timing responder
+pub mod testing;  // FakeCar receiver stub implementing spec 03 §4-8 from the car side
+```
+
+First-contact logging (spec 03 §15) is written to `general.log_dir/first-contact-<car id>.log`
+when `carplay.first_contact_dump` is set.
+
+### 5.4 `carlink-media`
+
+```rust
+pub trait H264Encoder: Send {
+    /// Encodes one frame, appending zero or more outputs (Config before the first Frame and
+    /// whenever SPS/PPS change).
+    fn encode(&mut self, frame: &VideoFrame<'_>, force_keyframe: bool,
+              out: &mut Vec<EncodedVideo>) -> Result<(), MediaError>;
+    fn set_bitrate(&mut self, kbps: u32) -> Result<(), MediaError>;
+    fn name(&self) -> &'static str;
+}
+/// Constrained baseline, one slice, no B-frames, Annex-B output. Errors with
+/// `MediaError::NoEncoder` when no implementation is compiled in.
+pub fn make_encoder(cfg: &Config, display: DisplayInfo) -> Result<Box<dyn H264Encoder>, MediaError>;
+
+/// Capture + convert + encode. Idle until VideoRequest::Start; obeys every VideoRequest.
+/// Sends with try_send; on a full queue it drops frames and forces the next one to IDR.
+pub async fn run_video(cfg: Arc<Config>, requests: mpsc::Receiver<VideoRequest>,
+                       out: mpsc::Sender<EncodedVideo>, shutdown: Shutdown) -> Result<(), MediaError>;
+
+/// uinput multi-touch + key device; forwards Button / Knob / Voice to `passthrough`.
+pub async fn run_input(cfg: Arc<Config>, display: watch::Receiver<Option<DisplayInfo>>,
+                       input: mpsc::Receiver<InputEvent>, passthrough: mpsc::Sender<InputEvent>,
+                       shutdown: Shutdown) -> Result<(), MediaError>;
+
+pub struct AudioGraph { /* pw-cli / pw-cat / pw-link subprocesses */ }
+impl AudioGraph {
+    /// Creates the null sinks and the car-mic source of spec 06 §7.2 (idempotent).
+    pub async fn start(cfg: Arc<Config>, shutdown: Shutdown) -> Result<Arc<AudioGraph>, MediaError>;
+    pub async fn link(&self, output_node: &str, input_node: &str) -> Result<(), MediaError>;
+}
+#[async_trait] impl LocalAudio for AudioGraph { /* capture, playback, find_nodes */ }
+
+pub struct Resampler;   // new(from: AudioFormat, to: AudioFormat); process(&PcmChunk) -> PcmChunk
+pub mod convert;        // xrgb_to_i420, channel up/down-mix (pure, unit tested)
+pub mod capture;        // trait FrameSource; wlr-screencopy, ext-image-copy-capture, TestPattern
+```
+
+Cargo features: `openh264` (off by default; needs a C++ compiler, so it cannot be built on the
+Windows development machine and is built natively on the Pi). With no encoder feature the crate
+still compiles and `make_encoder` falls back to `media.encoder = "external"` or `NoEncoder`.
+
+### 5.5 `carlink-apps`
+
+```rust
+pub struct AppsDeps { pub vehicle: VehicleBus, pub events: EventBus }
+
+pub struct Apps {
+    pub navigator: Arc<dyn Navigator>,
+    pub music: Arc<dyn MusicPlayer>,
+    pub video: Arc<dyn VideoPlayer>,
+    pub launcher: Arc<dyn AppLauncher>,
+    pub pairing: PairingManager,
+    pub router: DestinationRouter,
+}
+/// Starts the actors (lazy: Waydroid and Chromium start on first use unless configured
+/// otherwise) and, when http.enabled, the phone-facing HTTP server.
+pub async fn start(cfg: Arc<Config>, deps: AppsDeps, shutdown: Shutdown) -> Result<Apps, AppsError>;
+
+#[derive(Clone)] pub struct PairingManager;
+impl PairingManager {
+    pub async fn start_pairing(&self) -> ServiceResult<(String /* code */, u32 /* ttl s */)>;
+    pub async fn cancel_pairing(&self);
+    pub async fn devices(&self) -> Vec<PairedDevice>;
+    pub async fn revoke(&self, device_id: &str) -> ServiceResult<()>;
+    pub fn watch(&self) -> watch::Receiver<PairingState>;      // http_* fields only
+}
+
+#[derive(Clone)] pub struct DestinationRouter;
+impl DestinationRouter {
+    /// Answer of the Go / Dismiss banner for a destination sent from the phone.
+    pub async fn resolve_arrival(&self, id: Uuid, accept: bool) -> ServiceResult<NavOutcome>;
+    /// Keyboard fallback: type into the focused Android text field.
+    pub async fn type_text(&self, text: &str) -> ServiceResult<()>;
+}
+
+pub mod uri;     // nav intent URIs, shared-text / share-URL parsing (pure, unit tested)
+pub mod cdp;     // minimal Chrome DevTools Protocol client (JSON over WebSocket)
+```
+
+HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, else the IPv4
+address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
+(pause / resume the active player) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
+`DestinationArrived`. Cargo feature `librespot` (off by default: its audio back ends need C) adds
+the in-process Connect device; without it Spotify is controlled through the Web API on whatever
+Connect device carries `apps.spotify.device_name`.
+
+### 5.6 `carlink-phone`
+
+```rust
+pub struct PhoneDeps {
+    pub events: EventBus,
+    pub speech: Arc<dyn SpeechAudio>,    // telephony stream to the car
+    pub audio: Arc<dyn LocalAudio>,      // HFP nodes in PipeWire
+}
+pub struct Phone { pub telephony: Arc<dyn Telephony>, pub bluetooth: BluetoothPairing }
+pub async fn start(cfg: Arc<Config>, deps: PhoneDeps, shutdown: Shutdown) -> Result<Phone, PhoneError>;
+
+#[derive(Clone)] pub struct BluetoothPairing;
+impl BluetoothPairing {
+    pub async fn start_pairing(&self) -> ServiceResult<()>;        // discoverable + pairable
+    pub async fn cancel_pairing(&self) -> ServiceResult<()>;
+    pub async fn confirm_passkey(&self, accept: bool) -> ServiceResult<()>;
+    pub async fn forget(&self, address: &str) -> ServiceResult<()>;
+    pub fn watch(&self) -> watch::Receiver<PairingState>;         // bluetooth_* fields only
+}
+pub mod vcard;   // PBAP vCard parsing, name matching (pure, unit tested)
+```
+
+Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
+`ServiceError::Unavailable`, so the shell and assistant run on the bench.
+
+### 5.7 `carlink-vehicle`
+
+```rust
+#[derive(Clone)] pub struct VehicleHub;
+impl VehicleHub {
+    pub fn new(cfg: Arc<Config>, bus: VehicleBus, events: EventBus) -> Self;
+    /// One NMEA sentence (iAP2 or any other feed). Bad checksums are counted and dropped.
+    pub fn ingest_nmea(&self, sentence: &str, source: DataSource);
+    pub fn ingest_iap2_status(&self, status: &Iap2VehicleStatus);
+    pub fn ingest(&self, reading: VehicleReading);
+    /// The link went away: forget what that source reported.
+    pub fn source_lost(&self, source: DataSource);
+    /// Runs the configured own-I/O sources (OBD, gpsd), the derived values (range estimate,
+    /// low-range toast), the optional NMEA FIFO and the optional clock step.
+    pub async fn run(self, shutdown: Shutdown) -> Result<(), VehicleError>;
+}
+/// Compact, unit-converted JSON for the assistant and the HTTP status endpoint. Values older
+/// than vehicle.max_age_ms are reported as null with their age.
+pub fn summary(state: &VehicleState, cfg: &Config, now: Stamp) -> serde_json::Value;
+
+pub mod nmea;    // checksum, GGA / RMC / HDT / PASCD -> Vec<VehicleSample>
+pub mod obd;     // ELM327 init script, PID encode / decode, impl VehicleDataSource
+pub mod gpsd;    // TPV / SKY JSON -> samples, impl VehicleDataSource
+pub mod range;   // range from fuel level and learned consumption
+```
+
+### 5.8 `carlink-assistant`
+
+```rust
+pub struct AssistantDeps {
+    pub speech: Arc<dyn SpeechAudio>,
+    pub navigator: Arc<dyn Navigator>,
+    pub music: Arc<dyn MusicPlayer>,
+    pub video: Arc<dyn VideoPlayer>,
+    pub telephony: Arc<dyn Telephony>,
+    pub launcher: Arc<dyn AppLauncher>,
+    pub vehicle: VehicleBus,
+    pub events: EventBus,
+}
+
+pub struct Assistant;
+impl Assistant {
+    /// Never fails for a missing key: the assistant then answers every trigger with a toast.
+    pub fn new(cfg: Arc<Config>, deps: AssistantDeps) -> Self;
+    /// Voice-session state machine; publishes CoreEvent::Assistant.
+    pub async fn run(self, triggers: mpsc::Receiver<VoiceTrigger>, shutdown: Shutdown)
+        -> Result<(), AssistantError>;
+}
+/// "configured (ends in abcd)" or None. For SettingsSnapshot.openai_key.
+pub fn key_status(cfg: &Config) -> Option<String>;
+
+pub mod tools;      // CarTools: the rmcp ServerHandler; serve_in_process(), serve_http(), serve_stdio()
+pub mod bridge;     // ToolBridge: rmcp client -> OpenAI function tools, policy gate, timeouts
+pub mod openai;     // transcription (WebSocket), responses (HTTP + SSE), tts (realtime | speech endpoint)
+pub mod session;    // VoiceSession state machine (pure core + async shell), earcons, energy VAD
+```
+
+Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refer to these):
+
+| Group | Tools |
+|---|---|
+| YouTube | `youtube_search`, `youtube_play`, `youtube_pause`, `youtube_resume`, `youtube_mute`, `youtube_unmute`, `youtube_set_volume`, `youtube_seek`, `youtube_next`, `youtube_previous`, `youtube_fullscreen`, `youtube_close`, `youtube_status` |
+| Spotify | `spotify_search`, `spotify_play`, `spotify_pause`, `spotify_resume`, `spotify_next`, `spotify_previous`, `spotify_queue`, `spotify_set_volume`, `spotify_now_playing`, `spotify_like` |
+| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status` |
+| Phone | `phone_call`, `phone_answer`, `phone_hang_up`, `phone_find_contact`, `phone_status` |
+| Vehicle | `get_vehicle_state` |
+| Apps | `open_app`, `go_home` |
+| Web | hosted `web_search` (runs at OpenAI, no local handler) |
+
+Every tool returns a JSON object with `ok: bool` and, on failure, `error` (the `ServiceError`
+kind and a short speakable message). `phone_call` requires `confirmed: true` after a spoken
+read-back when `assistant.tools.confirm_calls` is set. Video tools check
+`SafetyConfig::video_allowed`. The API key is read with `Config::load_openai_key`, sent only as
+the `Authorization` header to hosts in `assistant.allowed_hosts`, and is never given to the MCP
+server, the shell or the log.
+
+### 5.9 `carlink-shell`
+
+Binary. `carlink-shell [--ipc 127.0.0.1:8790] [--config PATH] [--size WxH]`. Connects to the
+daemon, sends `ShellCommand::Hello`, renders from `ShellEvent`s only. Without a daemon it shows a
+"connecting" screen and retries every second; `--demo` feeds canned events for UI work on
+Windows. Screens: launcher with dock, destination search (own keyboard, autocomplete, recents,
+fuel), now playing, phone (keypad, contacts, call), assistant overlay, pairing, settings. When
+`ShellEvent::Foreground` names an external app the shell draws only its dock/status strip (or
+nothing, per layout) so Waydroid or Chromium shows through labwc's stacking.
+
+### 5.10 `carlinkd`
+
+Binary. `carlinkd [--config PATH] [--check-config] [--print-default-config]`. Section 6.
+
+---
+
+## 6. `carlinkd` wiring
+
+Start-up order (each step logs one line; failure of an optional subsystem degrades, it does not
+exit):
+
+1. Load `Config` (`Config::default_path()`), log `unknown_keys` as warnings, init `tracing`.
+2. Install the rustls crypto provider (section 9). Create `EventBus`, `VehicleBus`,
+   `ShutdownHandle` (SIGTERM / SIGINT trigger it).
+3. `vehicle::VehicleHub::new` + spawn `run`.
+4. `media::AudioGraph::start`; spawn `media::run_video` and `media::run_input` (idle until a
+   display exists).
+5. `airplay::CarPlayService::new(io)` and spawn `run`; keep the `CarPlayHandle`.
+6. `apps::start`, `phone::start` (given `CarPlayHandle` as `SpeechAudio`, `AudioGraph` as
+   `LocalAudio`), `Assistant::new` + spawn `run`.
+7. Shell IPC server on `shell.ipc_addr`; spawn the shell if `shell.spawn`.
+8. `usb::UsbLink::new` + spawn `run`. For each `HostSession`: spawn `iap2::run` on its
+   `BytePipe`, send `LinkUp { net, hint, ended }` to the CarPlay service, pump `Iap2Event`s.
+
+Channels created by the daemon:
+
+| Channel | Type, depth | From | To |
+|---|---|---|---|
+| host sessions | `mpsc<HostSession>`, 1 | usb | daemon |
+| iAP2 events | `mpsc<Iap2Event>`, 64 | iap2 driver | daemon: `Nmea` -> `VehicleHub::ingest_nmea(.., Iap2Location)`; `VehicleStatus` -> `ingest_iap2_status`; `Identified` -> `VehicleBus::set_car_info`; `CarPlayStart` -> the `hint` watch; `Down` -> `source_lost` |
+| iAP2 commands | `mpsc<Iap2Command>`, 16 | daemon (NowPlaying and Call events, rate limited to 2/s) | iap2 driver |
+| links | `mpsc<LinkUp>`, 1 | daemon | airplay |
+| video | `mpsc<EncodedVideo>`, `carplay.video.queue_frames` | media | airplay |
+| video requests | `mpsc<VideoRequest>`, 8 | airplay | media |
+| media / nav / alert audio | `mpsc<PcmChunk>`, 16 each | daemon tasks reading `LocalAudio::capture` of each sink monitor | airplay |
+| input | `mpsc<InputEvent>`, 64 | airplay | media `run_input` |
+| input passthrough | `mpsc<InputEvent>`, 16 | media | daemon: `Voice` -> assistant triggers; `Button` -> media keys / call keys |
+| assistant triggers | `mpsc<VoiceTrigger>`, 8 | daemon | assistant |
+| events | `EventBus`, 256 | everyone | everyone |
+| vehicle | `VehicleBus` | vehicle hub | everyone |
+
+Shell IPC handler: one task per connection. `ShellCommand`s map one-to-one onto the service
+traits (`Music(..)` -> `MusicPlayer`, `Video(..)` -> `VideoPlayer`, `Call(..)` -> `Telephony`,
+`Launch` / `GoHome` -> `AppLauncher`, `Suggest` / `Navigate` / `FindFuel` / `GetRecents` ->
+`Navigator`, `Pairing(..)` -> `PairingManager` / `BluetoothPairing`, `Assistant { start }` ->
+trigger `Activate` / `Cancel`). `CoreEvent`s map onto `ShellEvent`s; `VehicleState` is forwarded
+at most once per second plus on every `MotionState` change, together with `Gates`. Failures
+without a dedicated answer become `ShellEvent::CommandFailed`.
+
+Button policy in the daemon: `PlayPause` / `Next` / `Previous` go to the foreground media owner
+(Spotify or YouTube); `PhoneAccept` / `PhoneEnd` go to `Telephony`; `Home` -> `AppLauncher::go_home`.
+
+---
+
+## 7. Threading, latency and RAM
+
+**Threads.** One multi-thread tokio runtime with 2 workers for all I/O. Dedicated OS threads:
+capture + convert + encode (one thread, pinned to `media.encoder_core`, default core 3; the
+Wayland dispatch for capture runs on it), and the uinput writer is plain non-blocking writes on
+the runtime. No `block_on` inside async code; subprocess pipes use `tokio::process`.
+Chromium and Waydroid get the remaining cores (spec 06 §9).
+
+**Back-pressure.** Every channel is bounded. Video and microphone audio drop instead of queueing
+(a late frame is worthless; after a drop the next frame is an IDR). Speaker audio back-pressures
+the producer (`speaker.send().await`). The event bus drops the oldest for a lagging subscriber,
+which then resynchronises from state getters.
+
+**Latency targets** (to be measured in the truck):
+
+| Path | Budget |
+|---|---|
+| touch on glass -> uinput event | <= 15 ms after the HID report arrives |
+| frame damage -> bytes on the wire | <= 45 ms at 30 fps (capture <= 8, convert <= 3, encode <= 25, packetize <= 2) |
+| `requestSiri` reply | <= 50 ms |
+| voice button -> listening earcon | 0.5 - 1.2 s (TEARDOWN + modesChanged + SETUP on the car) |
+| end of speech -> first reply audio | <= 2.5 s on Starlink (transcript final <= 0.5, model first sentence <= 1.2, TTS first audio <= 0.6) |
+| media audio added latency | <= 60 ms (pw-cat block 10 ms + RTP packet 7.3 ms + queue) |
+| power on -> gadget presented | <= 12 s (the car may give up on a slow "phone"; measure) |
+
+**RAM budget for our code** (8 GB board; the heavy users are Chromium and Waydroid, not us):
+
+| Component | Budget |
+|---|---|
+| `carlinkd` total RSS | <= 90 MB |
+| - capture shm buffers (1920x720x4, two) | 11 MB |
+| - I420 scratch + encoder | 15 MB |
+| - video queue (4 frames, bounded by bitrate) | <= 2 MB |
+| - audio queues and jitter buffers | <= 1 MB |
+| - TLS / HTTP / WebSocket clients, contacts, recents | <= 15 MB |
+| `carlink-shell` RSS | <= 120 MB (egui + GL context + icon atlas) |
+
+Rules that keep it there: `VideoFrame` borrows the compositor's buffer; `EncodedVideo` and iAP2
+payloads are `Bytes` (shared, not copied) from producer to socket; PCM is copied once per hop in
+10 ms blocks; no unbounded `Vec` growth on any car-controlled length (bplist documents are capped
+at 1 MiB, iAP2 reassembly at the negotiated maximum, IPC lines at 256 KiB, HTTP bodies at 4 KiB).
+
+---
+
+## 8. Configuration
+
+One file, `/etc/carlink/carlink.toml` (override with `$CARLINK_CONFIG` or `--config`). Every key
+is optional. The generated reference with all defaults is `deploy/carlink.example.toml`
+(`cargo run -p carlink-core --example default_config`). Unknown keys are warned about, not fatal.
+
+| Section | Owner crate | What it holds |
+|---|---|---|
+| `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale` |
+| `[safety]` | daemon, shell, assistant, apps | `allow_video_in_motion = true`, `allow_keyboard_in_motion = true`, `moving_threshold_mps` |
+| `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
+| `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, device name, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
+| `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, forced size / fps / bitrate / keyframe interval / `extended_video_config`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
+| `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
+| `[shell]` | shell, daemon | `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
+| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[nav]`, `.geocoder`, `.link_expansion` | apps | default app, arrival policy, recents, home / work, provider order and key files, short-link allow-list and limits, fuel radius rules |
+| `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
+| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, alias, pairing timeout, auto-connect, PBAP, ringtone, `bridge_audio` |
+| `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs, NMEA FIFO, ELM327 device / baud / protocol / intervals / extra PIDs, gpsd address |
+| `[assistant]`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "pipeline"`, `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD; Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; alternative Live and Realtime back ends; tool timeouts, call confirmation, disabled tools |
+| `[mcp]` | assistant | optional loopback HTTP transport for the tool server |
+
+Secrets: `assistant.api_key_file`, `apps.spotify.refresh_token_file`, `nav.geocoder.*_key_file`.
+A relative name is looked up under `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=` /
+`LoadCredentialEncrypted=`), then `general.secrets_dir`. Files must be mode 0600 or stricter.
+Installing the OpenAI key on the Pi:
+
+```
+sudo install -d -m 0700 -o carlink -g carlink /etc/carlink/secrets
+sudo install -m 0600 -o carlink -g carlink /dev/stdin /etc/carlink/secrets/openai_api_key   # paste, Ctrl-D
+```
+
+Validation refuses: a non-loopback `shell.ipc_addr` or `mcp.http_bind`; any assistant URL that is
+not `https`/`wss` or whose host is not in `assistant.allowed_hosts`; sample rates other than
+16000 / 24000; and the range errors listed in `Config::validate`.
+
+---
+
+## 9. Build rules
+
+* Toolchain: stable Rust, edition 2024, resolver 3. Lints come from `[workspace.lints]`
+  (`unsafe_code = "deny"`; a module that needs an ioctl uses a local
+  `#![allow(unsafe_code)]` with a safety comment; `todo!` / `unimplemented!` / `dbg!` are errors;
+  `unwrap` / `expect` / `panic!` warn outside tests).
+* The development machine is Windows with no C compiler for any target. Therefore:
+  1. Protocol and logic code is platform neutral and tested with `cargo test -p <crate>`.
+  2. Linux-only code sits behind `#[cfg(target_os = "linux")]` and must pass
+     `cargo check -p <crate> --target aarch64-unknown-linux-gnu`.
+  3. Dependencies must be pure Rust for the target. Anything needing C (openh264, librespot
+     audio back ends, ring, aws-lc) is behind an off-by-default feature.
+* **TLS.** `ring` and `aws-lc-rs` need a C compiler for the target, so HTTPS and WSS use rustls
+  with no built-in provider plus the pure-Rust `rustls-rustcrypto` provider. Library crates take
+  `reqwest`, `rustls` and `tokio-tungstenite` from `[workspace.dependencies]` unchanged; the
+  binary calls `rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider())`
+  once at start (tests that open TLS connections do the same). This combination was verified to
+  pass `cargo check --target aarch64-unknown-linux-gnu` here. `rustls-rustcrypto` is an alpha
+  crate: before the truck is relied on, switch the Pi build to a C-backed provider behind a
+  `carlinkd` feature (built natively on the Pi).
+* **Windows path length.** The workspace sits under a very long path and MSVC `link.exe` fails
+  (LNK1104) on build-script executables in `<workspace>/target`. `.cargo/config.toml` (git-ignored,
+  development machine only) redirects `target-dir` to a short directory. Do not copy it to the Pi.
+* One shared target directory: always pass `-p <crate>`; never run `cargo clean`.
+* Finish every change with `cargo fmt -p <crate>`, `cargo clippy -p <crate> --all-targets`,
+  `cargo test -p <crate>`, `cargo check -p <crate> --target aarch64-unknown-linux-gnu`.
+
+---
+
+## 10. First-drive test plan, ordered by risk
+
+Each step retires the UNCONFIRMED items named; do not go on until a step passes or its fallback
+knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V supply as plan B.
+
+| # | Where | Test | Pass criterion | If it fails |
+|---|---|---|---|---|
+| 0 | bench | `carlinkd` against `iap2::testing::FakeCar` + `airplay::testing::FakeCar` over a `BytePipe` and loopback; shell on the bench | picture, touch, audio, voice turn, call bridge in the fakes | fix before the truck |
+| 1 | bench | custom overlay: role switch device -> host -> device by sysfs with VBUS supplied externally (spec 05 §1.6) | the `usb_role` knob exists, a USB stick enumerates in host mode, Pi stays up | `usb.role_switch = "path"` with the dwc2 knob; otherwise the project needs a different USB controller |
+| 2 | truck | car port current: meter + Pi idle and under load (spec 05 §2) | >= 1.5 A without droop below 4.8 V | `supply = "separate5v"` hardware |
+| 3 | truck | `carlink-probe --no-switch`: enumeration and ep0 log | car reads 4 configs, sends `C0 53`, `40 40`, `40 51 wValue=1` | A/B identity knobs one at a time: `uac1_direction`, `bcd_device`, `serial_format`, `rotate_serial_on_failure` |
+| 4 | truck | `carlink-probe --switch`: VBUS across the flip | no reset, `EXT5V_V` stays above 4.7 V for 2 s | hold-up stage (`car_vbus_holdup`) or separate 5 V; the boot-loop guard prevents endless resets meanwhile |
+| 5 | truck | host phase: car's VID:PID and interface table; userspace NCM link comes up | TAP has a `fe80::` address, car answers neighbour discovery | `ncm_alt_setting_delay_ms`, NTB caps, then `ncm = "kernel"` |
+| 6 | truck | iAP2 bring-up, log of identification | `Ready`; note whether 0x4301 is listed and whether rejection is honoured | `iap2.start_strategy = "modern"` |
+| 7 | truck | CarPlay bootstrap; first-contact dump | SETUP accepted (profile A) or pairing with PIN 3939 succeeds; `/info` logged | `security_order`, `setup_path`, `start_trigger`, `record_before_streams` |
+| 8 | truck | screen stream with the test pattern, then the shell | stable picture at the car's size for 10 min | `extended_video_config`, `initial_screen_sync`, bitrate, forced size |
+| 9 | truck | touch and buttons | taps land within 3 mm at all four corners; HID descriptors logged | per-device quirks in `airplay::hid` |
+| 10 | truck | media audio; then borrow / return by the car (FM, reverse camera) | audio plays, pauses and resumes correctly | `audio_sync_packets`, `frames_per_packet` |
+| 11 | truck | voice: long press; `requestSiri` actions and the `speechRecognition` formats in `/info` | actions 2 and 3 arrive, mic packets arrive within 2 s, reply audible | on-screen mic button; `single_speech_mode`; telephony-type stream as mic fallback |
+| 12 | truck | location and vehicle status over iAP2 | NMEA at 1 Hz, gear in `$PASCD`, range and temperature plausible | `iap2_range_unit`, `iap2_temperature_divisor`; gpsd dongle; OBD for fuel |
+| 13 | truck | HFP call through the car speakers and microphone | both directions clear, no echo complaint from the far end | `phone.backend = "ofono"`; `bridge_audio = false` (audio stays on the phone) |
+| 14 | truck | engine crank, auto start-stop, ignition off and on | session recovers within 30 s each time, no file corruption | read-only root, hold-up hardware |
+| 15 | truck | Starlink: assistant latency, Waze routing, YouTube 720p, send-from-iPhone over `car.local` | budgets of section 7; phone reaches the Pi | DHCP reservation + fixed IP in the shortcut |
+| 16 | truck | ELM327 on USB-A (optional) | fuel level, speed, RPM, coolant decoded; no warning lights; bus sleeps after ignition off | `protocol`, `baud`, `pause_when_engine_off` |
+
+---
+
+## 11. Known gaps and decisions for the owner
+
+* **Power is the largest risk.** A Pi 5 fed only from the car's data port may brown out, and the
+  car may cut VBUS for about 220 ms at the role flip. Tests 2 and 4 decide whether the single
+  cable is enough or a hold-up stage / separate 5 V feed is required. The software tolerates all
+  three (`usb.power.supply`).
+* **The Pi 5 role switch is unproven** (spec 05 §1.6): it needs the custom overlay in `deploy/`.
+* **Text to speech**: OpenAI's `/v1/audio/speech` models are announced to shut down on
+  2027-01-06 and new integrations are pointed at the Realtime API, so `assistant.tts.mode`
+  defaults to `realtime` with `speech_endpoint` as a knob. `gpt-live-transcribe` has no server
+  VAD: end of speech is the button release or the local energy VAD.
+* **Motion gates are off by default** at the owner's request. They are one config line away
+  (`[safety]`), and the driver remains responsible for not using the keyboard or video while
+  driving.
+* **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
+  there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
+* **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the
+  Windows machine the video path is exercised with the test pattern and a stub encoder only.
+* "Looks like CarPlay" means the design language (icon grid, dock, large targets, light/dark),
+  with original artwork and an open font. Apple's icons, fonts and CarPlay assets are not used.

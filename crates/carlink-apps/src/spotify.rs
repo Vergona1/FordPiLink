@@ -1,0 +1,1520 @@
+//! Spotify through the Web API, controlling a Connect device (spec 06 section 2).
+//!
+//! The owner's own developer app (client id) and refresh token are used. The
+//! player on the Pi is a Connect device named `apps.spotify.device_name`:
+//! the in-process librespot device when the crate is built with the cargo
+//! feature `librespot` (see `connect.rs`), else any other Connect device
+//! that carries the name (see the README).
+//!
+//! Login: [`SpotifyPlayer::begin_login`] returns the authorize URL and opens a
+//! loopback listener on the redirect URI. The URL must be opened in the
+//! browser **on the Pi** (the redirect goes to `127.0.0.1`, which on a phone
+//! would be the phone). The browser comes back to that listener, the `state`
+//! is compared in constant time, the code is exchanged with the PKCE
+//! verifier, and the refresh token is written to `refresh_token_file` (mode
+//! 0600). Codes, verifiers and tokens are never logged.
+//!
+//! The Web API calls are plain HTTPS with a bearer token. A background poller
+//! publishes now-playing while music plays.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use carlink_core::ServiceError;
+use carlink_core::ServiceResult;
+use carlink_core::ToastLevel;
+use carlink_core::apps::{MediaSource, MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo};
+use carlink_core::config::{Config, SpotifyConfig};
+use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::fsutil;
+use carlink_core::services::MusicPlayer;
+use carlink_core::shutdown::Shutdown;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use percent_encoding::percent_decode_str;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+
+use crate::encode::{base64url, random_bytes, random_token, sha256};
+use crate::uri::enc;
+
+/// Scopes the owner grants once (spec 06 section 2.3). `user-library-modify`
+/// is beyond the spec list: the "like" tool saves to the library and gets 403
+/// without it. The README explains the extra grant.
+pub const SCOPES: &str = "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read user-library-modify playlist-read-private user-read-recently-played user-top-read";
+
+/// Refresh the access token this long before it expires.
+const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+
+/// How long a started login waits for the browser to come back.
+pub const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Longest callback request line accepted, bytes.
+const CALLBACK_MAX_BYTES: usize = 4 * 1024;
+
+/// A connection to the callback listener must send its request line within
+/// this long. A browser preconnect that never sends anything is dropped then.
+pub const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connections to the callback listener read at the same time, at most.
+const CALLBACK_MAX_CONNECTIONS: usize = 8;
+
+/// Toast shown when a new refresh token could not be written.
+pub const SAVE_FAILED_TOAST: &str = "Spotify sign-in could not be saved";
+
+/// Toast shown at start when Spotify is configured but has no saved login.
+pub const NOT_SIGNED_IN_TOAST: &str = "Spotify is not signed in: open Settings";
+
+/// A PKCE code verifier: 43 URL-safe characters.
+pub fn code_verifier() -> String {
+    base64url(&random_bytes::<32>())
+}
+
+/// The PKCE S256 challenge of a verifier.
+pub fn code_challenge(verifier: &str) -> String {
+    base64url(&sha256(verifier.as_bytes()))
+}
+
+/// The browser URL that starts the authorization-code flow for the Web API
+/// scopes ([`SCOPES`]).
+pub fn authorize_url(
+    accounts_base: &str,
+    client_id: &str,
+    redirect: &str,
+    challenge: &str,
+    state: &str,
+) -> String {
+    authorize_url_for(accounts_base, client_id, redirect, SCOPES, challenge, state)
+}
+
+/// [`authorize_url`] with an explicit, space-separated scope list.
+pub fn authorize_url_for(
+    accounts_base: &str,
+    client_id: &str,
+    redirect: &str,
+    scopes: &str,
+    challenge: &str,
+    state: &str,
+) -> String {
+    format!(
+        "{}/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge_method=S256&code_challenge={}&state={}",
+        accounts_base.trim_end_matches('/'),
+        enc(client_id),
+        enc(redirect),
+        enc(scopes).replace("%20", "+"),
+        enc(challenge),
+        enc(state)
+    )
+}
+
+/// `application/x-www-form-urlencoded` body from pairs.
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v).replace("%20", "+")))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// A token endpoint reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenReply {
+    /// Bearer token for the Web API.
+    pub access_token: String,
+    /// Lifetime in seconds.
+    pub expires_in: u64,
+    /// A rotated refresh token, when the service issues one.
+    pub refresh_token: Option<String>,
+}
+
+/// Parses a token endpoint reply.
+pub fn parse_token_reply(v: &Value) -> Option<TokenReply> {
+    Some(TokenReply {
+        access_token: v.get("access_token")?.as_str()?.to_string(),
+        expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600),
+        refresh_token: v
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// `spotify:<kind>:<22 base62 characters>` to its parts.
+pub fn parse_spotify_uri(uri: &str) -> Option<(MusicKind, String)> {
+    let mut parts = uri.split(':');
+    if parts.next()? != "spotify" {
+        return None;
+    }
+    let kind = match parts.next()? {
+        "track" => MusicKind::Track,
+        "album" => MusicKind::Album,
+        "playlist" => MusicKind::Playlist,
+        "artist" => MusicKind::Artist,
+        "show" => MusicKind::Show,
+        "episode" => MusicKind::Episode,
+        _ => return None,
+    };
+    let id = parts.next()?;
+    if parts.next().is_some() || id.len() != 22 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((kind, id.to_string()))
+}
+
+fn kind_name(kind: MusicKind) -> &'static str {
+    match kind {
+        MusicKind::Track => "track",
+        MusicKind::Album => "album",
+        MusicKind::Playlist => "playlist",
+        MusicKind::Artist => "artist",
+        MusicKind::Show => "show",
+        MusicKind::Episode => "episode",
+    }
+}
+
+fn kind_from_key(key: &str) -> Option<MusicKind> {
+    Some(match key {
+        "tracks" => MusicKind::Track,
+        "albums" => MusicKind::Album,
+        "playlists" => MusicKind::Playlist,
+        "artists" => MusicKind::Artist,
+        "shows" => MusicKind::Show,
+        "episodes" => MusicKind::Episode,
+        _ => return None,
+    })
+}
+
+/// Artist names joined, or the owner of a playlist.
+fn artists_of(item: &Value) -> Option<String> {
+    let names: Vec<&str> = item
+        .get("artists")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("name").and_then(Value::as_str))
+        .collect();
+    if names.is_empty() {
+        item.get("owner")
+            .and_then(|o| o.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        Some(names.join(", "))
+    }
+}
+
+/// One item of any kind as a [`MusicItem`]; `None` for a null or unnamed item.
+pub fn parse_item(item: &Value, kind: MusicKind) -> Option<MusicItem> {
+    if item.is_null() {
+        return None;
+    }
+    let title = item.get("name")?.as_str()?.to_string();
+    let uri = item.get("uri")?.as_str()?.to_string();
+    let image_url = item
+        .get("images")
+        .or_else(|| item.get("album").and_then(|a| a.get("images")))
+        .and_then(Value::as_array)
+        .and_then(|imgs| imgs.first())
+        .and_then(|i| i.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(MusicItem {
+        kind,
+        uri,
+        title,
+        subtitle: artists_of(item),
+        duration_ms: item.get("duration_ms").and_then(Value::as_u64),
+        image_url,
+    })
+}
+
+/// The `search` reply, every requested kind, nulls skipped.
+pub fn parse_search(v: &Value) -> Vec<MusicItem> {
+    let Some(obj) = v.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, page) in obj {
+        let Some(kind) = kind_from_key(key) else {
+            continue;
+        };
+        for item in page
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(m) = parse_item(item, kind) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// `GET /me/player/devices`: `(name, id, active)` per device.
+pub fn parse_devices(v: &Value) -> Vec<(String, String, bool)> {
+    v.get("devices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            Some((
+                d.get("name")?.as_str()?.to_string(),
+                d.get("id")?.as_str()?.to_string(),
+                d.get("is_active").and_then(Value::as_bool).unwrap_or(false),
+            ))
+        })
+        .collect()
+}
+
+/// `GET /me/player`: what is playing, `None` when nothing is loaded.
+pub fn parse_now_playing(v: &Value, now_unix_ms: u64) -> Option<NowPlaying> {
+    let item = v.get("item").filter(|i| !i.is_null())?;
+    let title = item.get("name")?.as_str()?.to_string();
+    let album = item
+        .get("album")
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let image_url = item
+        .get("album")
+        .and_then(|a| a.get("images"))
+        .and_then(Value::as_array)
+        .and_then(|i| i.first())
+        .and_then(|i| i.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(NowPlaying {
+        source: MediaSource::Spotify,
+        title,
+        artist: artists_of(item),
+        album,
+        uri: item.get("uri").and_then(Value::as_str).map(str::to_string),
+        image_url,
+        duration_ms: item.get("duration_ms").and_then(Value::as_u64),
+        position_ms: v.get("progress_ms").and_then(Value::as_u64),
+        playing: v
+            .get("is_playing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        volume_pct: v
+            .get("device")
+            .and_then(|d| d.get("volume_percent"))
+            .and_then(Value::as_u64)
+            .map(|p| p.min(100) as u8),
+        liked: None,
+        updated_unix_ms: now_unix_ms,
+    })
+}
+
+/// What the browser's return to the loopback listener said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callback {
+    /// The owner approved; the code to exchange.
+    Code(String),
+    /// The owner refused, or Spotify reported an error (the text is not kept).
+    Denied,
+    /// The `state` did not match the one this login started with.
+    StateMismatch,
+    /// Not the callback path, or no code.
+    Missing,
+}
+
+/// `true` when `got` equals `expected`, compared in constant time.
+pub fn state_matches(got: &str, expected: &str) -> bool {
+    !expected.is_empty() && bool::from(got.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+/// Reads the callback request target (`/spotify/callback?code=..&state=..`).
+pub fn read_callback(target: &str, path: &str, expected_state: &str) -> Callback {
+    let (route, query) = target.split_once('?').unwrap_or((target, ""));
+    if route != path {
+        return Callback::Missing;
+    }
+    let mut code = None;
+    let mut state = None;
+    let mut error = false;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode_str(&value.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        match key {
+            "code" => code = Some(value),
+            "state" => state = Some(value),
+            "error" => error = true,
+            _ => {}
+        }
+    }
+    if error {
+        return Callback::Denied;
+    }
+    if !state
+        .as_deref()
+        .is_some_and(|s| state_matches(s, expected_state))
+    {
+        return Callback::StateMismatch;
+    }
+    match code {
+        Some(c) if !c.is_empty() => Callback::Code(c),
+        _ => Callback::Missing,
+    }
+}
+
+/// The redirect URI must be plain HTTP on the loopback address; Spotify allows
+/// nothing else for a local listener. Returns the path to listen for.
+pub fn loopback_redirect_path(redirect: &str) -> Option<String> {
+    let url = url::Url::parse(redirect).ok()?;
+    let loopback =
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
+    loopback.then(|| url.path().to_string())
+}
+
+/// Replaces an expired-token error message so the caller retries once.
+const SESSION_EXPIRED: &str = "Spotify session expired; retry";
+
+/// How often the poller checks while nothing plays.
+const IDLE_POLL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Default)]
+struct Token {
+    value: Option<(String, Instant)>,
+}
+
+/// The Spotify player. Cheap to share through `Arc`.
+#[derive(Debug)]
+pub struct SpotifyPlayer {
+    cfg: SpotifyConfig,
+    root: Arc<Config>,
+    client: reqwest::Client,
+    events: EventBus,
+    token: AsyncMutex<Token>,
+    backoff_until: Mutex<Option<Instant>>,
+    api_base: String,
+    /// The task waiting for the browser to come back, when a login runs.
+    login: AsyncMutex<Option<JoinHandle<()>>>,
+}
+
+/// Reads the request line of one callback connection. `None` when the peer
+/// sent nothing within [`CALLBACK_READ_TIMEOUT`] or closed the connection.
+async fn read_request_target(mut stream: TcpStream) -> Option<(String, TcpStream)> {
+    let mut line = String::new();
+    let read = {
+        let mut reader = BufReader::new((&mut stream).take(CALLBACK_MAX_BYTES as u64));
+        tokio::time::timeout(CALLBACK_READ_TIMEOUT, reader.read_line(&mut line)).await
+    };
+    match read {
+        Ok(Ok(n)) if n > 0 => {
+            let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            Some((target, stream))
+        }
+        _ => None,
+    }
+}
+
+/// How a wait on the callback listener ended.
+#[derive(Debug)]
+pub(crate) enum CallbackEnd {
+    /// The browser came back with a code and the right `state`. The
+    /// connection is still open: answer it with [`respond`] after the
+    /// exchange.
+    Code(String, TcpStream),
+    /// The owner refused, or the `state` was wrong. Already answered.
+    Refused,
+    /// Nobody came back in time.
+    TimedOut,
+}
+
+/// Serves the loopback callback listener until the browser comes back, the
+/// sign-in is refused, or `ttl` passes. Connections are read side by side,
+/// each with [`CALLBACK_READ_TIMEOUT`], so a browser preconnect or a stray
+/// local connection never takes the place of the real redirect. Requests for
+/// other paths get a 404 and the listener keeps going.
+pub(crate) async fn wait_for_callback(
+    listener: TcpListener,
+    path: &str,
+    state: &str,
+    ttl: Duration,
+) -> CallbackEnd {
+    let deadline = tokio::time::Instant::now() + ttl;
+    let mut reading = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return CallbackEnd::TimedOut,
+            accepted = listener.accept(), if reading.len() < CALLBACK_MAX_CONNECTIONS => {
+                match accepted {
+                    Ok((stream, _)) => reading.push(read_request_target(stream)),
+                    // Out of descriptors or similar: do not spin.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+            Some(request) = reading.next(), if !reading.is_empty() => {
+                // A silent or closed connection is simply dropped.
+                let Some((target, stream)) = request else {
+                    continue;
+                };
+                match read_callback(&target, path, state) {
+                    Callback::Missing => respond(stream, "404 Not Found", FAILED_PAGE).await,
+                    Callback::Code(code) => return CallbackEnd::Code(code, stream),
+                    Callback::Denied => {
+                        respond(stream, "400 Bad Request", FAILED_PAGE).await;
+                        return CallbackEnd::Refused;
+                    }
+                    Callback::StateMismatch => {
+                        tracing::warn!("Spotify callback state did not match; sign-in stopped");
+                        respond(stream, "400 Bad Request", FAILED_PAGE).await;
+                        return CallbackEnd::Refused;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answers one callback connection with a static page and closes it.
+pub(crate) async fn respond(mut stream: TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+impl SpotifyPlayer {
+    /// Creates the player; nothing is contacted until a command runs.
+    pub fn new(root: Arc<Config>, client: reqwest::Client, events: EventBus) -> Self {
+        let cfg = root.apps.spotify.clone();
+        let api_base = cfg.api_base.trim_end_matches('/').to_string();
+        Self {
+            cfg,
+            root,
+            client,
+            events,
+            token: AsyncMutex::new(Token::default()),
+            backoff_until: Mutex::new(None),
+            api_base,
+            login: AsyncMutex::new(None),
+        }
+    }
+
+    /// `true` when Spotify is enabled and a client id is configured.
+    pub fn configured(&self) -> bool {
+        self.cfg.enabled && !self.cfg.client_id.trim().is_empty()
+    }
+
+    /// `true` when a refresh token is stored (the file loads). Says nothing
+    /// about whether Spotify still accepts it.
+    pub async fn signed_in(&self) -> bool {
+        self.load_refresh().await.is_some()
+    }
+
+    /// Reads the stored refresh token off the async runtime.
+    async fn load_refresh(&self) -> Option<carlink_core::secret::Secret> {
+        let root = Arc::clone(&self.root);
+        let file = self.cfg.refresh_token_file.clone();
+        tokio::task::spawn_blocking(move || root.load_secret(&file).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Writes a refresh token (atomic, fsynced, mode 0600) off the async
+    /// runtime. A failure is shown on the car screen: the previous token may
+    /// already be dead, so the owner has to know the new one was lost.
+    async fn save_refresh(&self, token: String) -> ServiceResult<()> {
+        let path = self.refresh_path();
+        let written = tokio::task::spawn_blocking(move || {
+            fsutil::write_atomic_private(&path, token.as_bytes()).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        written.map_err(|e| {
+            tracing::warn!(error = %e, "could not save the Spotify refresh token");
+            self.events.toast(ToastLevel::Warning, SAVE_FAILED_TOAST);
+            ServiceError::backend(format!("could not save the login: {e}"))
+        })
+    }
+
+    /// Starts the browser login. Returns the authorize URL, which must be
+    /// opened in the browser on the Pi (the kiosk browser): the redirect URI
+    /// is `http://127.0.0.1:<port>/...`, so only a browser on this machine
+    /// can come back to the listener started here. A login that is still
+    /// waiting is cancelled first, so calling this again always works. The
+    /// listener gives up after [`LOGIN_TTL`].
+    pub async fn begin_login(self: &Arc<Self>) -> ServiceResult<String> {
+        if !self.cfg.enabled {
+            return Err(ServiceError::not_supported("Spotify is disabled"));
+        }
+        if self.cfg.client_id.trim().is_empty() {
+            return Err(ServiceError::invalid(
+                "apps.spotify.client_id is not set in the configuration",
+            ));
+        }
+        let path = loopback_redirect_path(&self.cfg.redirect_uri).ok_or_else(|| {
+            ServiceError::invalid("the Spotify redirect must be http://127.0.0.1:<port>/<path>")
+        })?;
+        let port = url::Url::parse(&self.cfg.redirect_uri)
+            .ok()
+            .and_then(|u| u.port())
+            .ok_or_else(|| ServiceError::invalid("the Spotify redirect needs a port"))?;
+
+        // One login at a time: the earlier listener is stopped and its port
+        // released before the new one binds.
+        let mut login = self.login.lock().await;
+        if let Some(previous) = login.take() {
+            previous.abort();
+            let _ = previous.await;
+        }
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .map_err(|e| ServiceError::Unavailable(format!("callback port busy: {}", e.kind())))?;
+
+        let verifier = code_verifier();
+        let state = random_token();
+        let url = authorize_url(
+            &self.cfg.accounts_base,
+            &self.cfg.client_id,
+            &self.cfg.redirect_uri,
+            &code_challenge(&verifier),
+            &state,
+        );
+        let player = Arc::clone(self);
+        let redirect = self.cfg.redirect_uri.clone();
+        *login = Some(tokio::spawn(async move {
+            player
+                .serve_callback(listener, &path, &state, &verifier, &redirect)
+                .await;
+        }));
+        tracing::info!("Spotify login started; waiting for the browser to return");
+        Ok(url)
+    }
+
+    /// Waits for the browser (see [`wait_for_callback`]), exchanges the code
+    /// and saves the refresh token.
+    async fn serve_callback(
+        &self,
+        listener: TcpListener,
+        path: &str,
+        state: &str,
+        verifier: &str,
+        redirect: &str,
+    ) {
+        match wait_for_callback(listener, path, state, LOGIN_TTL).await {
+            CallbackEnd::Code(code, stream) => {
+                match self.exchange_code(&code, verifier, redirect).await {
+                    Ok(()) => {
+                        tracing::info!("Spotify login saved");
+                        self.events.toast(ToastLevel::Info, "Spotify signed in");
+                        respond(stream, "200 OK", SIGNED_IN_PAGE).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(kind = e.kind(), "Spotify login failed");
+                        respond(stream, "502 Bad Gateway", FAILED_PAGE).await;
+                    }
+                }
+            }
+            CallbackEnd::Refused => tracing::info!("Spotify login was refused"),
+            CallbackEnd::TimedOut => {
+                tracing::warn!("Spotify login timed out before the browser came back");
+            }
+        }
+    }
+
+    /// Trades the authorization code for tokens and saves the refresh token.
+    async fn exchange_code(&self, code: &str, verifier: &str, redirect: &str) -> ServiceResult<()> {
+        let body = form_body(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("client_id", self.cfg.client_id.as_str()),
+            ("code_verifier", verifier),
+        ]);
+        let url = format!("{}/api/token", self.cfg.accounts_base.trim_end_matches('/'));
+        let response = self
+            .client
+            .post(url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                ServiceError::Unavailable(format!("Spotify login: {}", e.without_url()))
+            })?;
+        if !response.status().is_success() {
+            return Err(ServiceError::denied("Spotify refused the sign-in code"));
+        }
+        let v: Value = response
+            .json()
+            .await
+            .map_err(|_| ServiceError::backend("Spotify login reply was not JSON"))?;
+        let reply = parse_token_reply(&v)
+            .ok_or_else(|| ServiceError::backend("Spotify login reply had no token"))?;
+        let refresh = reply
+            .refresh_token
+            .ok_or_else(|| ServiceError::backend("Spotify sent no refresh token"))?;
+        self.save_refresh(refresh).await?;
+        let until = Instant::now() + Duration::from_secs(reply.expires_in);
+        self.token.lock().await.value = Some((reply.access_token, until));
+        Ok(())
+    }
+
+    fn refresh_path(&self) -> PathBuf {
+        self.root.resolve_secret_path(&self.cfg.refresh_token_file)
+    }
+
+    /// A valid access token, refreshed with the stored refresh token when needed.
+    async fn access_token(&self) -> ServiceResult<String> {
+        let mut token = self.token.lock().await;
+        if let Some((value, until)) = token.value.as_ref()
+            && Instant::now() + TOKEN_MARGIN < *until
+        {
+            return Ok(value.clone());
+        }
+        if !self.cfg.enabled {
+            return Err(ServiceError::not_supported("Spotify is disabled"));
+        }
+        let refresh = self
+            .load_refresh()
+            .await
+            .ok_or_else(|| ServiceError::denied("Spotify is not signed in on this Pi"))?;
+        let body = form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.expose()),
+            ("client_id", &self.cfg.client_id),
+        ]);
+        let url = format!("{}/api/token", self.cfg.accounts_base.trim_end_matches('/'));
+        let response = self
+            .client
+            .post(url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                ServiceError::Unavailable(format!("Spotify login: {}", e.without_url()))
+            })?;
+        if !response.status().is_success() {
+            return Err(ServiceError::denied(
+                "Spotify refused the saved login; sign in again",
+            ));
+        }
+        let v: Value = response
+            .json()
+            .await
+            .map_err(|_| ServiceError::backend("Spotify login reply was not JSON"))?;
+        let reply = parse_token_reply(&v)
+            .ok_or_else(|| ServiceError::backend("Spotify login reply had no token"))?;
+        if let Some(rotated) = reply
+            .refresh_token
+            .as_deref()
+            .filter(|r| *r != refresh.expose())
+        {
+            // The access token just issued still works for its lifetime, so
+            // this call goes on; `save_refresh` has told the owner when the
+            // new refresh token could not be stored.
+            let _ = self.save_refresh(rotated.to_string()).await;
+        }
+        let until = Instant::now() + Duration::from_secs(reply.expires_in);
+        token.value = Some((reply.access_token.clone(), until));
+        Ok(reply.access_token)
+    }
+
+    fn check_backoff(&self) -> ServiceResult<()> {
+        let guard = self.backoff_until.lock().unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            Some(until) if until > Instant::now() => Err(ServiceError::Unavailable(format!(
+                "Spotify rate limit, retry in {} s",
+                until.duration_since(Instant::now()).as_secs() + 1
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// One Web API call. A 401 drops the cached token and the call is tried
+    /// once more with a fresh one; a second 401 is returned.
+    async fn api(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> ServiceResult<Option<Value>> {
+        match self
+            .api_once(method.clone(), path, query, body.clone())
+            .await
+        {
+            Err(ServiceError::Unavailable(ref m)) if m == SESSION_EXPIRED => {
+                self.api_once(method, path, query, body).await
+            }
+            other => other,
+        }
+    }
+
+    async fn api_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> ServiceResult<Option<Value>> {
+        self.check_backoff()?;
+        let mut url = format!("{}{}", self.api_base, path);
+        if !query.is_empty() {
+            let q: Vec<String> = query
+                .iter()
+                .map(|(k, v)| format!("{k}={}", enc(v)))
+                .collect();
+            url.push('?');
+            url.push_str(&q.join("&"));
+        }
+        let token = self.access_token().await?;
+        let mut request = self.client.request(method, &url).bearer_auth(token);
+        if let Some(b) = body {
+            request = request.json(&b);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ServiceError::Unavailable(format!("Spotify: {}", e.without_url())))?;
+        let status = response.status();
+        match status.as_u16() {
+            200..=299 => {
+                if status.as_u16() == 204 {
+                    return Ok(None);
+                }
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|_| ServiceError::backend("Spotify reply cut short"))?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| ServiceError::backend("Spotify reply was not JSON"))
+            }
+            401 => {
+                self.token.lock().await.value = None;
+                Err(ServiceError::Unavailable(SESSION_EXPIRED.into()))
+            }
+            403 => Err(ServiceError::denied(
+                "Spotify refused: Premium or permission needed",
+            )),
+            404 => Err(ServiceError::Unavailable("no active Spotify device".into())),
+            429 => {
+                let secs = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(5);
+                *self.backoff_until.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Instant::now() + Duration::from_secs(secs));
+                Err(ServiceError::Unavailable(format!(
+                    "Spotify rate limit, retry in {secs} s"
+                )))
+            }
+            code => Err(ServiceError::backend(format!("Spotify answered {code}"))),
+        }
+    }
+
+    /// Id of the Connect device named in the configuration.
+    async fn device_id(&self) -> ServiceResult<String> {
+        let v = self
+            .api(reqwest::Method::GET, "/me/player/devices", &[], None)
+            .await?
+            .unwrap_or(Value::Null);
+        parse_devices(&v)
+            .into_iter()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(&self.cfg.device_name))
+            .map(|(_, id, _)| id)
+            .ok_or_else(|| {
+                ServiceError::Unavailable(format!(
+                    "Spotify device '{}' is not online; open Spotify on it once",
+                    self.cfg.device_name
+                ))
+            })
+    }
+
+    /// The Spotify URI to start for a target, with its metadata when known.
+    async fn resolve(&self, target: MusicTarget) -> ServiceResult<(String, Option<MusicItem>)> {
+        match target {
+            MusicTarget::Uri { uri } => {
+                let (kind, id) = parse_spotify_uri(&uri)
+                    .ok_or_else(|| ServiceError::invalid("not a Spotify URI"))?;
+                let meta = self
+                    .api(
+                        reqwest::Method::GET,
+                        &format!("/{}s/{}", kind_name(kind), id),
+                        &[],
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| parse_item(&v, kind));
+                Ok((uri, meta))
+            }
+            MusicTarget::Search { query, kind } => {
+                let first = self
+                    .search_kinds(&query, &kind.into_iter().collect::<Vec<_>>(), 1)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| ServiceError::not_found("nothing matched"))?;
+                Ok((first.uri.clone(), Some(first)))
+            }
+        }
+    }
+
+    async fn search_kinds(
+        &self,
+        query: &str,
+        kinds: &[MusicKind],
+        limit: usize,
+    ) -> ServiceResult<Vec<MusicItem>> {
+        let wanted: Vec<&str> = if kinds.is_empty() {
+            vec!["track", "album", "playlist"]
+        } else {
+            kinds.iter().map(|k| kind_name(*k)).collect()
+        };
+        let params = vec![
+            ("q", query.to_string()),
+            ("type", wanted.join(",")),
+            ("limit", limit.clamp(1, 50).to_string()),
+            ("market", self.cfg.market.clone()),
+        ];
+        let v = self
+            .api(reqwest::Method::GET, "/search", &params, None)
+            .await?
+            .unwrap_or(Value::Null);
+        Ok(parse_search(&v))
+    }
+
+    async fn now_playing_json(&self) -> ServiceResult<Option<Value>> {
+        self.api(reqwest::Method::GET, "/me/player", &[], None)
+            .await
+    }
+
+    /// Fetches now-playing and publishes it; a failed fetch publishes nothing.
+    async fn refresh_now(&self) {
+        if let Ok(v) = self.now_playing_json().await {
+            self.publish_now(v.and_then(|v| parse_now_playing(&v, Self::now_ms())));
+        }
+    }
+
+    fn publish_now(&self, np: Option<NowPlaying>) {
+        self.events
+            .publish(CoreEvent::NowPlaying(np.map(std::sync::Arc::new)));
+    }
+
+    fn now_ms() -> u64 {
+        carlink_core::time::unix_ms()
+    }
+}
+
+/// The page shown after a successful sign-in. Static: no request data is echoed.
+pub(crate) const SIGNED_IN_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title></head><body><p>Signed in. You can close this tab.</p></body></html>";
+
+/// The page shown when the sign-in did not complete. Static.
+pub(crate) const FAILED_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Sign-in failed</title></head><body><p>Sign-in did not complete. Start it again from the car.</p></body></html>";
+
+/// Polls now-playing while music plays, so the car screen and the phone see
+/// progress and changes made in the Spotify app. Idle polling is slower. Does
+/// nothing when Spotify is disabled.
+pub fn spawn_poller(player: Arc<SpotifyPlayer>, mut stop: Shutdown) {
+    if !player.cfg.enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut was_playing = false;
+        loop {
+            let playing = match player.now_playing().await {
+                Ok(np) => {
+                    let playing = np.as_ref().is_some_and(|n| n.playing);
+                    if playing || was_playing {
+                        player.publish_now(np);
+                    }
+                    playing
+                }
+                Err(e) => {
+                    tracing::debug!(kind = e.kind(), "Spotify poll skipped");
+                    false
+                }
+            };
+            was_playing = playing;
+            let wait = if playing {
+                Duration::from_millis(player.cfg.poll_interval_ms.max(500))
+            } else {
+                IDLE_POLL
+            };
+            tokio::select! {
+                _ = stop.wait() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    });
+}
+
+#[async_trait]
+impl MusicPlayer for SpotifyPlayer {
+    async fn search(
+        &self,
+        query: &str,
+        kinds: &[MusicKind],
+        limit: usize,
+    ) -> ServiceResult<Vec<MusicItem>> {
+        if query.trim().is_empty() {
+            return Err(ServiceError::invalid("empty search"));
+        }
+        self.search_kinds(query, kinds, limit).await
+    }
+
+    async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        let (uri, meta) = self.resolve(target).await?;
+        let device = self.device_id().await?;
+        let kind = parse_spotify_uri(&uri)
+            .map(|(k, _)| k)
+            .unwrap_or(MusicKind::Track);
+        let body = if kind == MusicKind::Track || kind == MusicKind::Episode {
+            json!({"uris": [uri]})
+        } else {
+            json!({"context_uri": uri})
+        };
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/play",
+            &[("device_id", device)],
+            Some(body),
+        )
+        .await?;
+        let item = meta.unwrap_or_else(|| MusicItem {
+            kind,
+            uri: uri.clone(),
+            title: uri.clone(),
+            subtitle: None,
+            duration_ms: None,
+            image_url: None,
+        });
+        self.events
+            .publish(CoreEvent::Foreground(carlink_core::apps::AppId::Spotify));
+        self.refresh_now().await;
+        Ok(item)
+    }
+
+    async fn pause(&self) -> ServiceResult<()> {
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/pause",
+            &[("device_id", device)],
+            None,
+        )
+        .await?;
+        let np = self
+            .now_playing_json()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| parse_now_playing(&v, Self::now_ms()));
+        self.publish_now(np);
+        Ok(())
+    }
+
+    async fn resume(&self) -> ServiceResult<()> {
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/play",
+            &[("device_id", device)],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn next(&self) -> ServiceResult<()> {
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::POST,
+            "/me/player/next",
+            &[("device_id", device)],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn previous(&self) -> ServiceResult<()> {
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::POST,
+            "/me/player/previous",
+            &[("device_id", device)],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn seek(&self, to: SeekTo) -> ServiceResult<()> {
+        let device = self.device_id().await?;
+        let position_ms = match to {
+            SeekTo::Absolute { seconds } => {
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(ServiceError::invalid("seek position must be zero or more"));
+                }
+                (seconds * 1000.0) as u64
+            }
+            SeekTo::Relative { seconds } => {
+                let now = self.now_playing_json().await?.unwrap_or(Value::Null);
+                let current = now
+                    .get("progress_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                ((current + seconds * 1000.0).max(0.0)) as u64
+            }
+        };
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/seek",
+            &[
+                ("device_id", device),
+                ("position_ms", position_ms.to_string()),
+            ],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn queue(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        let (uri, meta) = self.resolve(target).await?;
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::POST,
+            "/me/player/queue",
+            &[("uri", uri.clone()), ("device_id", device)],
+            None,
+        )
+        .await?;
+        let kind = parse_spotify_uri(&uri)
+            .map(|(k, _)| k)
+            .unwrap_or(MusicKind::Track);
+        Ok(meta.unwrap_or(MusicItem {
+            kind,
+            uri: uri.clone(),
+            title: uri,
+            subtitle: None,
+            duration_ms: None,
+            image_url: None,
+        }))
+    }
+
+    async fn set_volume(&self, percent: u8) -> ServiceResult<()> {
+        if percent > 100 {
+            return Err(ServiceError::invalid("volume is 0 to 100"));
+        }
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/volume",
+            &[
+                ("device_id", device),
+                ("volume_percent", percent.to_string()),
+            ],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>> {
+        let v = self.now_playing_json().await?;
+        Ok(v.as_ref()
+            .and_then(|v| parse_now_playing(v, Self::now_ms())))
+    }
+
+    async fn set_liked(&self, liked: bool) -> ServiceResult<()> {
+        let v = self
+            .now_playing_json()
+            .await?
+            .ok_or_else(|| ServiceError::not_found("nothing is playing"))?;
+        let uri = v
+            .get("item")
+            .and_then(|i| i.get("uri"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ServiceError::not_found("the current item cannot be saved"))?
+            .to_string();
+        // Saving goes through the library endpoint (UNCONFIRMED for 2026: see README).
+        let method = if liked {
+            reqwest::Method::PUT
+        } else {
+            reqwest::Method::DELETE
+        };
+        self.api(method, "/me/library", &[("uris", uri)], None)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_pair_is_consistent() {
+        let v = code_verifier();
+        assert_eq!(v.len(), 43);
+        assert_eq!(code_challenge(&v).len(), 43);
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn authorize_url_carries_pkce_and_scopes() {
+        let u = authorize_url(
+            "https://accounts.spotify.com/",
+            "cid",
+            "http://127.0.0.1:8791/spotify/callback",
+            "CH",
+            "st",
+        );
+        assert!(u.starts_with(
+            "https://accounts.spotify.com/authorize?response_type=code&client_id=cid"
+        ));
+        assert!(u.contains("code_challenge_method=S256"));
+        assert!(u.contains("scope=user-read-playback-state+user-modify-playback-state"));
+        assert!(!u.contains(' '));
+    }
+
+    #[test]
+    fn callback_needs_the_matching_state() {
+        let path = "/spotify/callback";
+        assert_eq!(
+            read_callback("/spotify/callback?code=C1&state=S1", path, "S1"),
+            Callback::Code("C1".into())
+        );
+        assert_eq!(
+            read_callback("/spotify/callback?code=C1&state=S2", path, "S1"),
+            Callback::StateMismatch
+        );
+        assert_eq!(
+            read_callback("/spotify/callback?code=C1", path, "S1"),
+            Callback::StateMismatch
+        );
+        assert_eq!(
+            read_callback("/spotify/callback?error=access_denied&state=S1", path, "S1"),
+            Callback::Denied
+        );
+        assert_eq!(
+            read_callback("/other?code=C1&state=S1", path, "S1"),
+            Callback::Missing
+        );
+        assert_eq!(
+            read_callback("/spotify/callback?code=&state=S1", path, "S1"),
+            Callback::Missing
+        );
+        // An empty expected state never matches anything.
+        assert!(!state_matches("", ""));
+    }
+
+    #[test]
+    fn callback_values_are_decoded() {
+        assert_eq!(
+            read_callback(
+                "/spotify/callback?state=a%2Bb&code=x%20y",
+                "/spotify/callback",
+                "a+b"
+            ),
+            Callback::Code("x y".into())
+        );
+    }
+
+    #[test]
+    fn redirect_must_be_loopback_http_with_a_port() {
+        assert_eq!(
+            loopback_redirect_path("http://127.0.0.1:8791/spotify/callback").as_deref(),
+            Some("/spotify/callback")
+        );
+        assert!(loopback_redirect_path("https://127.0.0.1:8791/cb").is_none());
+        assert!(loopback_redirect_path("http://car.local:8791/cb").is_none());
+        assert!(loopback_redirect_path("http://0.0.0.0:8791/cb").is_none());
+        assert!(loopback_redirect_path("http://127.0.0.1/cb").is_none());
+    }
+
+    /// A token endpoint on loopback that answers every request with `body`.
+    async fn token_endpoint(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    // Read the whole request (head and form body) first.
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let body_len = text[..head_end]
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if seen.len() >= head_end + 4 + body_len {
+                                break;
+                            }
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A port that was free a moment ago.
+    async fn free_port() -> u16 {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    async fn login_player(
+        dir: &std::path::Path,
+        accounts: String,
+    ) -> (Arc<SpotifyPlayer>, u16, EventBus) {
+        crate::install_test_crypto();
+        let port = free_port().await;
+        let mut cfg = Config::default();
+        cfg.general.secrets_dir = dir.to_path_buf();
+        cfg.general.enforce_secret_permissions = false;
+        cfg.apps.spotify.client_id = "cid".into();
+        cfg.apps.spotify.accounts_base = accounts;
+        cfg.apps.spotify.redirect_uri = format!("http://127.0.0.1:{port}/spotify/callback");
+        cfg.apps.spotify.refresh_token_file = "spotify_refresh_token".into();
+        let events = EventBus::new(16);
+        let client = crate::geocode::build_client(Duration::from_secs(5)).unwrap();
+        let player = Arc::new(SpotifyPlayer::new(Arc::new(cfg), client, events.clone()));
+        (player, port, events)
+    }
+
+    fn state_of(authorize: &str) -> String {
+        url::Url::parse(authorize)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap()
+    }
+
+    async fn http_get(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply).await;
+        reply
+    }
+
+    #[tokio::test]
+    async fn idle_connection_does_not_take_the_place_of_the_real_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts =
+            token_endpoint(r#"{"access_token":"AT","expires_in":3600,"refresh_token":"RT-1"}"#)
+                .await;
+        let (player, port, _events) = login_player(dir.path(), accounts).await;
+        assert!(player.configured());
+        assert!(!player.signed_in().await);
+
+        let authorize = player.begin_login().await.unwrap();
+        let state = state_of(&authorize);
+
+        // A browser preconnect: connects first and never sends a byte.
+        let idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // A request for something else is answered and does not end the login.
+        let other = http_get(port, "/favicon.ico").await;
+        assert!(other.starts_with("HTTP/1.1 404"), "{other}");
+
+        // The real redirect is served long before the idle one times out.
+        let reply = tokio::time::timeout(
+            CALLBACK_READ_TIMEOUT - Duration::from_secs(1),
+            http_get(port, &format!("/spotify/callback?code=C1&state={state}")),
+        )
+        .await
+        .expect("the callback is served while another connection idles");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(player.signed_in().await);
+        let saved = std::fs::read_to_string(dir.path().join("spotify_refresh_token")).unwrap();
+        assert_eq!(saved, "RT-1");
+        // The reply page is static: nothing from the request is echoed.
+        assert!(!reply.contains("C1") && !reply.contains(&state));
+        drop(idle);
+    }
+
+    #[tokio::test]
+    async fn a_second_login_replaces_the_first_and_its_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts =
+            token_endpoint(r#"{"access_token":"AT","expires_in":3600,"refresh_token":"RT-2"}"#)
+                .await;
+        let (player, port, _events) = login_player(dir.path(), accounts).await;
+        let first = player.begin_login().await.unwrap();
+        // The first login is still waiting; starting again must not report a busy port.
+        let second = player.begin_login().await.unwrap();
+        let (old_state, new_state) = (state_of(&first), state_of(&second));
+        assert_ne!(old_state, new_state);
+        // Only the second login's state is accepted now.
+        let reply = http_get(
+            port,
+            &format!("/spotify/callback?code=C2&state={new_state}"),
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(player.signed_in().await);
+    }
+
+    #[tokio::test]
+    async fn wrong_state_ends_the_login_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts =
+            token_endpoint(r#"{"access_token":"AT","expires_in":3600,"refresh_token":"RT-3"}"#)
+                .await;
+        let (player, port, _events) = login_player(dir.path(), accounts).await;
+        player.begin_login().await.unwrap();
+        let reply = http_get(port, "/spotify/callback?code=C3&state=forged").await;
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert!(!player.signed_in().await);
+    }
+
+    #[tokio::test]
+    async fn unsaved_refresh_token_is_reported_on_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (player, _port, events) = login_player(dir.path(), "http://127.0.0.1:9".into()).await;
+        let mut rx = events.subscribe();
+        // The secrets "directory" is a file: nothing can be written below it.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut cfg = (*player.root).clone();
+        cfg.general.secrets_dir = blocker;
+        let client = crate::geocode::build_client(Duration::from_secs(1)).unwrap();
+        let broken = SpotifyPlayer::new(Arc::new(cfg), client, events.clone());
+        assert!(broken.save_refresh("RT".into()).await.is_err());
+        let toast = rx.try_recv().unwrap();
+        assert_eq!(
+            toast,
+            CoreEvent::Toast {
+                level: ToastLevel::Warning,
+                text: SAVE_FAILED_TOAST.into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn login_needs_a_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (player, _port, events) = login_player(dir.path(), "http://127.0.0.1:9".into()).await;
+        let mut cfg = (*player.root).clone();
+        cfg.apps.spotify.client_id = String::new();
+        let client = crate::geocode::build_client(Duration::from_secs(1)).unwrap();
+        let bare = Arc::new(SpotifyPlayer::new(Arc::new(cfg), client, events));
+        assert!(!bare.configured());
+        assert!(matches!(
+            bare.begin_login().await,
+            Err(ServiceError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn form_bodies_are_encoded() {
+        assert_eq!(form_body(&[("a", "x y"), ("b", "c&d")]), "a=x+y&b=c%26d");
+    }
+
+    #[test]
+    fn token_reply() {
+        let v = json!({"access_token": "AT", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "RT2"});
+        let r = parse_token_reply(&v).unwrap();
+        assert_eq!(r.access_token, "AT");
+        assert_eq!(r.refresh_token.as_deref(), Some("RT2"));
+        assert!(parse_token_reply(&json!({"error": "invalid_grant"})).is_none());
+    }
+
+    #[test]
+    fn spotify_uris() {
+        assert_eq!(
+            parse_spotify_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC"),
+            Some((MusicKind::Track, "4uLU6hMCjMI75M1A2tKUQC".into()))
+        );
+        assert!(parse_spotify_uri("spotify:user:someone").is_none());
+        assert!(parse_spotify_uri("spotify:track:short").is_none());
+        assert!(parse_spotify_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC;rm").is_none());
+        assert!(parse_spotify_uri("https://open.spotify.com/track/x").is_none());
+    }
+
+    #[test]
+    fn search_skips_null_items() {
+        let v = json!({
+            "tracks": {"items": [{"name": "Free Fallin'", "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                "duration_ms": 258000, "artists": [{"name": "Tom Petty"}], "album": {"name": "Full Moon Fever", "images": [{"url": "https://i/x.jpg"}]}}]},
+            "playlists": {"items": [null, {"name": "Road Trip", "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", "owner": {"display_name": "Spotify"}}]}
+        });
+        let items = parse_search(&v);
+        assert_eq!(items.len(), 2);
+        let track = items.iter().find(|i| i.kind == MusicKind::Track).unwrap();
+        assert_eq!(track.subtitle.as_deref(), Some("Tom Petty"));
+        assert_eq!(track.duration_ms, Some(258_000));
+        assert_eq!(track.image_url.as_deref(), Some("https://i/x.jpg"));
+        let pl = items
+            .iter()
+            .find(|i| i.kind == MusicKind::Playlist)
+            .unwrap();
+        assert_eq!(pl.subtitle.as_deref(), Some("Spotify"));
+    }
+
+    #[test]
+    fn devices_and_now_playing() {
+        let d = json!({"devices": [{"id": "abc", "name": "Bronco", "is_active": true}, {"id": "x", "name": "Laptop"}]});
+        let devices = parse_devices(&d);
+        assert_eq!(devices[0], ("Bronco".into(), "abc".into(), true));
+        assert!(!devices[1].2);
+
+        let np = json!({"is_playing": true, "progress_ms": 1200, "device": {"volume_percent": 40},
+            "item": {"name": "Wildflowers", "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "duration_ms": 200000,
+                     "artists": [{"name": "Tom Petty"}, {"name": "Guest"}], "album": {"name": "Wildflowers"}}});
+        let now = parse_now_playing(&np, 42).unwrap();
+        assert_eq!(now.artist.as_deref(), Some("Tom Petty, Guest"));
+        assert_eq!(now.position_ms, Some(1200));
+        assert_eq!(now.volume_pct, Some(40));
+        assert!(now.playing);
+        assert!(parse_now_playing(&json!({"item": null}), 0).is_none());
+    }
+}

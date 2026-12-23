@@ -1,0 +1,166 @@
+# OBD-II PID table, data-driven. Loaded by src/obd.rs.
+#
+# Each [[pid]] entry is one request/response pair:
+#   mode    service byte: 1 (SAE J1979 current data) or 0x22 (Ford / GM extended)
+#   pid     PID (1 byte for mode 1) or DID (2 bytes for mode 0x22)
+#   bytes   how many leading data bytes form the big-endian raw integer (1..=4)
+#   scale   value = raw * scale + offset
+#   offset  see above
+#   sample  what the value means: engine_rpm, speed_kmh, fuel_level_pct,
+#           coolant_temp_c, outside_temp_c, intake_temp_c, battery_volts,
+#           fuel_rate_lph, odometer_km, barometric_kpa, engine_load_pct,
+#           throttle_pct, or extra:<snake_case_name> for anything else
+#   group   fast (vehicle.obd.fast_interval_ms) or slow (vehicle.obd.slow_interval_ms)
+#   header  optional CAN request header for ATSH (mode 0x22 needs one, e.g. "7E0"
+#           for the PCM); absent means the functional broadcast header 7DF
+#   note    provenance and caveats
+#
+# Mode 01 formulas: SAE J1979 as tabulated on en.wikipedia.org/wiki/OBD-II_PIDs
+# (checked 2026-12-23). Standard PIDs are the only ones in this table: no Ford
+# mode 22 DID is listed because no verified DID list for the 2022 Bronco could be
+# found. Add verified mode 0x22 entries here (with a header) once captured in the
+# truck; the code path already supports them.
+
+[[pid]]
+name = "engine_rpm"
+mode = 1
+pid = 0x0C
+bytes = 2
+scale = 0.25
+sample = "engine_rpm"
+group = "fast"
+note = "(256A+B)/4 rpm"
+
+[[pid]]
+name = "vehicle_speed"
+mode = 1
+pid = 0x0D
+bytes = 1
+scale = 1.0
+sample = "speed_kmh"
+group = "fast"
+note = "A km/h"
+
+[[pid]]
+name = "fuel_level"
+mode = 1
+pid = 0x2F
+bytes = 1
+scale = 0.392156862745098
+sample = "fuel_level_pct"
+group = "slow"
+note = "100/255 * A percent of tank"
+
+[[pid]]
+name = "coolant_temp"
+mode = 1
+pid = 0x05
+bytes = 1
+scale = 1.0
+offset = -40.0
+sample = "coolant_temp_c"
+group = "slow"
+note = "A - 40 degrees C"
+
+[[pid]]
+name = "ambient_air_temp"
+mode = 1
+pid = 0x46
+bytes = 1
+scale = 1.0
+offset = -40.0
+sample = "outside_temp_c"
+group = "slow"
+note = "A - 40 degrees C; ambient, not the iAP2 outside temperature"
+
+[[pid]]
+name = "intake_air_temp"
+mode = 1
+pid = 0x0F
+bytes = 1
+scale = 1.0
+offset = -40.0
+sample = "intake_temp_c"
+group = "slow"
+note = "A - 40 degrees C"
+
+[[pid]]
+name = "control_module_voltage"
+mode = 1
+pid = 0x42
+bytes = 2
+scale = 0.001
+sample = "battery_volts"
+group = "slow"
+note = "(256A+B)/1000 volts"
+
+[[pid]]
+name = "engine_fuel_rate"
+mode = 1
+pid = 0x5E
+bytes = 2
+scale = 0.05
+sample = "fuel_rate_lph"
+group = "slow"
+note = "(256A+B)/20 L/h"
+
+[[pid]]
+name = "odometer"
+mode = 1
+pid = 0xA6
+bytes = 4
+scale = 0.1
+sample = "odometer_km"
+group = "slow"
+note = "(A*2^24 + B*2^16 + C*2^8 + D)/10 km; support varies by vehicle"
+
+[[pid]]
+name = "barometric_pressure"
+mode = 1
+pid = 0x33
+bytes = 1
+scale = 1.0
+sample = "barometric_kpa"
+group = "slow"
+note = "A kPa"
+
+[[pid]]
+name = "engine_load"
+mode = 1
+pid = 0x04
+bytes = 1
+scale = 0.392156862745098
+sample = "engine_load_pct"
+group = "slow"
+note = "100/255 * A percent"
+
+[[pid]]
+name = "throttle_position"
+mode = 1
+pid = 0x11
+bytes = 1
+scale = 0.392156862745098
+sample = "throttle_pct"
+group = "slow"
+note = "100/255 * A percent"
+
+[[pid]]
+name = "engine_oil_temp"
+mode = 1
+pid = 0x5C
+bytes = 1
+scale = 1.0
+offset = -40.0
+sample = "extra:obd_engine_oil_temp_c"
+group = "slow"
+note = "A - 40 degrees C"
+
+[[pid]]
+name = "distance_since_codes_cleared"
+mode = 1
+pid = 0x31
+bytes = 2
+scale = 1.0
+sample = "extra:obd_distance_since_clear_km"
+group = "slow"
+note = "256A+B km"

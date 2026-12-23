@@ -1,0 +1,16 @@
+/target
+*.swp
+/.cargo/config.toml
+
+# Secrets and device-specific files: never commit these
+*.nmconnection
+tskey*
+*.key
+*.pem
+id_ed25519*
+id_rsa*
+*_ed25519
+*_ed25519.pub
+.env
+carlink.toml
+*.log

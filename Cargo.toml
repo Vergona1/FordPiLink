@@ -1,0 +1,134 @@
+# carlink workspace. The root manifest is owned by the foundation step: crate
+# implementers add third-party dependencies in their own crate manifest (using
+# `workspace = true` where an entry exists below) and report anything missing.
+[workspace]
+resolver = "3"
+members = [
+    "crates/carlink-core",
+    "crates/carlink-iap2",
+    "crates/carlink-usb",
+    "crates/carlink-airplay",
+    "crates/carlink-media",
+    "crates/carlink-apps",
+    "crates/carlink-phone",
+    "crates/carlink-vehicle",
+    "crates/carlink-assistant",
+    "crates/carlink-shell",
+    "crates/carlinkd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Versions checked on crates.io on 2026-12-23. Everything listed here is pure
+# Rust for aarch64-unknown-linux-gnu unless the comment says otherwise.
+[workspace.dependencies]
+# --- workspace crates -------------------------------------------------------
+carlink-core = { path = "crates/carlink-core" }
+carlink-iap2 = { path = "crates/carlink-iap2" }
+carlink-usb = { path = "crates/carlink-usb" }
+carlink-airplay = { path = "crates/carlink-airplay" }
+carlink-media = { path = "crates/carlink-media" }
+carlink-apps = { path = "crates/carlink-apps" }
+carlink-phone = { path = "crates/carlink-phone" }
+carlink-vehicle = { path = "crates/carlink-vehicle" }
+carlink-assistant = { path = "crates/carlink-assistant" }
+
+# --- runtime and plumbing ---------------------------------------------------
+tokio = { version = "1.55", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+async-trait = "0.1.92"
+bytes = "1.12"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "ansi", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+uuid = { version = "1.30", features = ["v4", "serde"] }
+clap = { version = "4.6", features = ["derive"] }
+tempfile = "3.27"
+hex = "0.4"
+base64 = "0.23"
+url = "2.5"
+percent-encoding = "2.3"
+rand = "0.10"
+subtle = "2.6"
+socket2 = "0.6"
+rustix = { version = "1.1", default-features = false, features = ["std"] }
+libc = "0.2"
+
+# --- crypto (RustCrypto, pure Rust) ----------------------------------------
+sha2 = "0.11"
+hkdf = "0.13"
+chacha20poly1305 = "0.11"
+aes = "0.9"
+ctr = "0.10"
+ed25519-dalek = "3.0"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+srp = "0.6"
+num-bigint = "0.5"
+
+# --- network clients --------------------------------------------------------
+# TLS: ring and aws-lc-rs need a C compiler for the target, which this
+# development machine does not have. HTTPS/WSS therefore uses rustls with NO
+# built-in provider plus the pure-Rust `rustls-rustcrypto` provider, installed
+# once by the binary through `rustls::crypto::CryptoProvider::install_default`.
+# Verified here: `cargo check --target aarch64-unknown-linux-gnu` passes with
+# exactly these four entries.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "0.0.2-alpha"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+mdns-sd = "0.23"
+
+# --- platform ---------------------------------------------------------------
+nusb = "0.2.10"
+zbus = { version = "6.8", default-features = false, features = ["tokio"] }
+wayland-client = "0.31.15"
+wayland-protocols = "0.32.13"
+wayland-protocols-wlr = "0.3.12"
+rubato = "5.1"
+
+# --- assistant / UI ---------------------------------------------------------
+rmcp = "3.17"
+schemars = "1.2"
+eframe = { version = "0.38", default-features = false }
+egui = "0.38"
+
+# --- optional, need a C toolchain: only behind off-by-default features ------
+openh264 = "0.9"
+librespot = { version = "0.8", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+print_stdout = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = "debuginfo"

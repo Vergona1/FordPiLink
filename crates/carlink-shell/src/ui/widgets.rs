@@ -1,0 +1,623 @@
+//! Drawing and hit-testing helpers shared by the screens. Everything is placed at
+//! absolute window coordinates from [`crate::layout::Layout`]; a widget is a painted
+//! rectangle plus an `interact` on the same rectangle.
+
+use std::hash::Hash;
+use std::ops::Range;
+use std::time::Duration;
+
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, pos2,
+    vec2,
+};
+
+use crate::icons::{self, IconKind};
+use crate::keyboard::{Key, KeyOutcome, KeyRepeat, Keyboard};
+use crate::layout::Layout;
+use crate::theme::Palette;
+
+/// Visual role of a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Ordinary surface.
+    Normal,
+    /// Main action (accent).
+    Primary,
+    /// Selected toggle.
+    Selected,
+    /// Destructive action.
+    Danger,
+    /// Positive action (call, go).
+    Ok,
+    /// Flat, for keyboard helper keys.
+    Ghost,
+}
+
+/// Hit-test rectangle with a stable id from `salt`.
+pub fn hit(ui: &Ui, rect: Rect, salt: impl Hash + std::fmt::Debug) -> Response {
+    ui.interact(rect, ui.scope_id().with(salt), Sense::click())
+}
+
+/// Hit-test rectangle for a keyboard key. It senses drags as well as clicks, so a
+/// press that wanders or lasts too long for a click is still followed to its
+/// release (see [`released_on`]).
+fn key_hit(ui: &Ui, rect: Rect, salt: impl Hash + std::fmt::Debug) -> Response {
+    ui.interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
+}
+
+/// `true` on the frame a press that began on this key ends on it: an ordinary
+/// click, or a press that moved or lasted past the click limits and was lifted
+/// inside `rect`. A finger that slides off the key before lifting types nothing.
+fn released_on(response: &Response, rect: Rect) -> bool {
+    if response.clicked() {
+        return true;
+    }
+    response.drag_stopped()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|pos| rect.contains(pos))
+}
+
+fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
+    match look {
+        Look::Normal => (p.surface, p.text),
+        Look::Primary => (p.accent, p.on_accent),
+        Look::Selected => (p.surface_hi, p.accent),
+        Look::Danger => (p.danger, p.on_accent),
+        Look::Ok => (p.ok, p.on_accent),
+        Look::Ghost => (p.dock, p.text),
+    }
+}
+
+fn corner(height: f32) -> CornerRadius {
+    CornerRadius::same((height * 0.2).clamp(4.0, 40.0) as u8)
+}
+
+/// Paints a button without hit-testing (used by the keyboard, which tests its keys
+/// once for all of them).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_button(
+    painter: &Painter,
+    rect: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    look: Look,
+    p: &Palette,
+    text_size: f32,
+    enabled: bool,
+    pressed: bool,
+) {
+    let (mut fill, mut fg) = colours(look, p);
+    if pressed && enabled {
+        fill = p.surface_hi;
+    }
+    if !enabled {
+        fill = fill.gamma_multiply(0.5);
+        fg = fg.gamma_multiply(0.6);
+    }
+    painter.rect_filled(rect, corner(rect.height()), fill);
+    let icon_size = (rect.height() * 0.5).min(text_size * 1.6);
+    match (icon, label.is_empty()) {
+        (Some(kind), true) => {
+            let s = (rect.width().min(rect.height()) * 0.5).max(8.0);
+            icons::paint(
+                painter,
+                kind,
+                Rect::from_center_size(rect.center(), vec2(s, s)),
+                fg,
+            );
+        }
+        (Some(kind), false) => {
+            let left = rect.left() + rect.height() * 0.25;
+            let icon_rect = Rect::from_center_size(
+                pos2(left + icon_size / 2.0, rect.center().y),
+                vec2(icon_size, icon_size),
+            );
+            icons::paint(painter, kind, icon_rect, fg);
+            let text_x = icon_rect.right() + rect.height() * 0.2;
+            let text_rect_center = pos2((text_x + rect.right()) / 2.0, rect.center().y);
+            painter.text(
+                text_rect_center,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(text_size),
+                fg,
+            );
+        }
+        (None, _) => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(text_size),
+                fg,
+            );
+        }
+    }
+}
+
+/// A tappable button. Returns `true` on the frame it is clicked.
+#[allow(clippy::too_many_arguments)]
+pub fn button(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    look: Look,
+    enabled: bool,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
+    let salt = ("btn", label, rect.min.x as i32, rect.min.y as i32);
+    let response = hit(ui, rect, salt);
+    let pressed = response.is_pointer_button_down_on();
+    paint_button(
+        ui.painter(),
+        rect,
+        label,
+        icon,
+        look,
+        p,
+        text_size,
+        enabled,
+        pressed,
+    );
+    enabled && response.clicked()
+}
+
+/// Draws text at a position.
+pub fn text(painter: &Painter, pos: Pos2, align: Align2, value: &str, size: f32, color: Color32) {
+    painter.text(pos, align, value, FontId::proportional(size), color);
+}
+
+/// Draws a card (a plain rounded rectangle).
+pub fn card(painter: &Painter, rect: Rect, fill: Color32) {
+    painter.rect_filled(rect, corner(rect.height().min(rect.width())), fill);
+}
+
+/// Draws a text field: the text (or the placeholder) with a caret when `caret` is set.
+pub fn text_field(
+    painter: &Painter,
+    rect: Rect,
+    value: &str,
+    placeholder: &str,
+    p: &Palette,
+    size: f32,
+    caret: bool,
+) {
+    painter.rect_filled(rect, corner(rect.height()), p.surface);
+    let x = rect.left() + rect.height() * 0.3;
+    let y = rect.center().y;
+    let (shown, color) = if value.is_empty() {
+        (placeholder, p.text_dim)
+    } else {
+        (value, p.text)
+    };
+    let max_chars = ((rect.width() - rect.height() * 1.2) / (size * 0.6)).max(4.0) as usize;
+    let tail = tail_chars(shown, max_chars);
+    painter.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        tail,
+        FontId::proportional(size),
+        color,
+    );
+    if caret && !value.is_empty() {
+        let width = tail.chars().count() as f32 * size * 0.56;
+        let cx = x + width + 2.0;
+        painter.line_segment(
+            [pos2(cx, y - size * 0.5), pos2(cx, y + size * 0.5)],
+            Stroke::new(2.0, p.accent),
+        );
+    }
+}
+
+/// The last `max` characters of `s` (the end of a long text stays visible).
+pub fn tail_chars(s: &str, max: usize) -> &str {
+    let count = s.chars().count();
+    if count <= max {
+        return s;
+    }
+    let skip = count - max;
+    match s.char_indices().nth(skip) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
+/// Shortens `s` to `max` characters with an ellipsis.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let keep: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{keep}…")
+}
+
+/// The index range of a scrolled list that shows `capacity` rows of `count`.
+pub fn window(offset: usize, count: usize, capacity: usize) -> Range<usize> {
+    let start = offset.min(count.saturating_sub(capacity));
+    start..(start + capacity).min(count)
+}
+
+/// Previous / next buttons for a list. Changes `offset` when tapped.
+pub fn pager(
+    ui: &Ui,
+    rect: Rect,
+    offset: &mut usize,
+    count: usize,
+    capacity: usize,
+    p: &Palette,
+    text_size: f32,
+) {
+    if count <= capacity {
+        return;
+    }
+    let half = (rect.width() - rect.height() * 0.2) / 2.0;
+    let up = Rect::from_min_size(rect.left_top(), vec2(half, rect.height()));
+    let down = Rect::from_min_size(
+        pos2(up.right() + rect.height() * 0.2, rect.top()),
+        vec2(half, rect.height()),
+    );
+    if button(
+        ui,
+        up,
+        "",
+        Some(IconKind::Previous),
+        Look::Normal,
+        *offset > 0,
+        p,
+        text_size,
+    ) {
+        *offset = offset.saturating_sub(capacity);
+    }
+    let more = *offset + capacity < count;
+    if button(
+        ui,
+        down,
+        "",
+        Some(IconKind::Next),
+        Look::Normal,
+        more,
+        p,
+        text_size,
+    ) && more
+    {
+        *offset += capacity;
+    }
+}
+
+/// Tap-and-hold keyboard. Edits `text` in place and returns what happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyboardOutput {
+    /// The text changed.
+    pub edited: bool,
+    /// Go was pressed.
+    pub submit: bool,
+}
+
+/// Draws the keyboard inside `rect` and processes its presses.
+#[allow(clippy::too_many_arguments)]
+pub fn keyboard(
+    ui: &Ui,
+    rect: Rect,
+    layout: &Layout,
+    p: &Palette,
+    kb: &mut Keyboard,
+    repeat: &mut KeyRepeat,
+    text: &mut String,
+    now_ms: u64,
+) -> KeyboardOutput {
+    let cells: Vec<_> = kb.rows().concat();
+    let keys = layout.keyboard_keys(rect, &cells);
+    let mut out = KeyboardOutput::default();
+    let size = layout.body_text;
+
+    // Keys fire when the finger lifts over the key it went down on, however far it
+    // moved inside the key and however long it stayed: in a moving car a press is
+    // rarely still enough, or short enough, for a strict click.
+    let mut pressed_key: Option<Key> = None;
+    for (i, (key, key_rect)) in keys.iter().enumerate() {
+        let response = key_hit(ui, *key_rect, ("key", i));
+        let down = response.is_pointer_button_down_on();
+        if down {
+            pressed_key = Some(*key);
+        }
+        if *key == Key::Backspace {
+            if down {
+                if repeat.held_key() != Some(Key::Backspace) {
+                    repeat.press(Key::Backspace, now_ms);
+                    record(kb.press(Key::Backspace, text), &mut out);
+                } else if repeat.tick(now_ms) {
+                    record(kb.press(Key::Backspace, text), &mut out);
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
+            } else if repeat.held_key() == Some(Key::Backspace) {
+                repeat.release();
+            }
+        } else if released_on(&response, *key_rect) {
+            record(kb.press(*key, text), &mut out);
+            pressed_key = Some(*key);
+        }
+    }
+
+    for (key, key_rect) in &keys {
+        let label = key.label(kb.layer(), kb.shifted());
+        let (look, icon) = match key {
+            Key::Go => (Look::Primary, None),
+            Key::Backspace => (Look::Ghost, Some(IconKind::Backspace)),
+            Key::Shift => (
+                if kb.shifted() {
+                    Look::Selected
+                } else {
+                    Look::Ghost
+                },
+                None,
+            ),
+            Key::Space | Key::Layer => (Look::Ghost, None),
+            Key::Char(_) => (Look::Normal, None),
+        };
+        let label = if *key == Key::Backspace {
+            ""
+        } else {
+            label.as_str()
+        };
+        let held = repeat.held_key() == Some(*key) || pressed_key == Some(*key);
+        paint_button(
+            ui.painter(),
+            *key_rect,
+            label,
+            icon,
+            look,
+            p,
+            size,
+            true,
+            held,
+        );
+    }
+    out
+}
+
+/// The keyboard, or the "off while driving" card when the motion gate is closed.
+/// Every screen with a keyboard goes through here, so the gate cannot be skipped by
+/// one of them. With the gate closed nothing is drawn as input and `text` is
+/// untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_keyboard(
+    ui: &Ui,
+    rect: Rect,
+    layout: &Layout,
+    p: &Palette,
+    keyboard_allowed: bool,
+    kb: &mut Keyboard,
+    repeat: &mut KeyRepeat,
+    text: &mut String,
+    now_ms: u64,
+) -> KeyboardOutput {
+    if keyboard_allowed {
+        return keyboard(ui, rect, layout, p, kb, repeat, text, now_ms);
+    }
+    let painter = ui.painter();
+    card(painter, rect, p.surface);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Keyboard is off while driving",
+        FontId::proportional(layout.body_text),
+        p.warning,
+    );
+    KeyboardOutput::default()
+}
+
+fn record(outcome: KeyOutcome, out: &mut KeyboardOutput) {
+    match outcome {
+        KeyOutcome::Edited => out.edited = true,
+        KeyOutcome::Submit => out.submit = true,
+        KeyOutcome::Layout | KeyOutcome::Nothing => {}
+    }
+}
+
+/// Splits `s` into lines of at most `width` characters at word boundaries.
+pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let word_len = word.chars().count();
+        if !line.is_empty() && line.chars().count() + 1 + word_len > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if word_len > width {
+            // A word longer than the line is cut.
+            for chunk in word.chars().collect::<Vec<_>>().chunks(width) {
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                lines.push(chunk.iter().collect());
+            }
+        } else {
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Draws wrapped text inside `rect`, top-down, at most as many lines as fit.
+pub fn paragraph(painter: &Painter, rect: Rect, s: &str, size: f32, color: Color32) {
+    let chars_per_line = (rect.width() / (size * 0.55)).max(8.0) as usize;
+    let line_h = size * 1.35;
+    let max_lines = (rect.height() / line_h).floor().max(1.0) as usize;
+    for (i, line) in wrap_text(s, chars_per_line)
+        .into_iter()
+        .take(max_lines)
+        .enumerate()
+    {
+        painter.text(
+            pos2(rect.left(), rect.top() + line_h * i as f32),
+            Align2::LEFT_TOP,
+            line,
+            FontId::proportional(size),
+            color,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+
+    /// Runs one frame of the keyboard with `events` at time `t`.
+    fn key_frame(
+        ctx: &egui::Context,
+        layout: &Layout,
+        rect: Rect,
+        state: &mut (Keyboard, KeyRepeat, String),
+        events: Vec<Event>,
+        t: f64,
+    ) -> KeyboardOutput {
+        let palette = Palette::DARK;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0))),
+            time: Some(t),
+            events,
+            ..RawInput::default()
+        };
+        let mut out = KeyboardOutput::default();
+        let mut full = ctx.run_ui(input, |ui| {
+            let (kb, repeat, text) = &mut *state;
+            out = keyboard(
+                ui,
+                rect,
+                layout,
+                &palette,
+                kb,
+                repeat,
+                text,
+                (t * 1000.0) as u64,
+            );
+        });
+        // The font upload is not needed here; it must still be consumed before drop.
+        full.textures_delta.clear();
+        out
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Presses at `down`, moves to `up` and lifts there, one event per frame, with
+    /// `hold_s` seconds between press and lift. Returns the text typed.
+    fn press_move_release(
+        down_at: impl Fn(Rect) -> Pos2,
+        up_at: impl Fn(Rect) -> Pos2,
+        hold_s: f64,
+    ) -> String {
+        let ctx = egui::Context::default();
+        let layout = Layout::new(800, 480, 0, 12.0, None);
+        let rect = layout.search(layout.content_rect()).keyboard;
+        let keys = layout.keyboard_keys(rect, &Keyboard::new().rows().concat());
+        let key_rect = keys
+            .iter()
+            .find(|(key, _)| *key == Key::Char('g'))
+            .map(|(_, r)| *r)
+            .expect("the g key");
+        assert!(key_rect.width() > 40.0 && key_rect.height() > 40.0);
+        let (down, up) = (down_at(key_rect), up_at(key_rect));
+        let mut state = (Keyboard::new(), KeyRepeat::default(), String::new());
+
+        let mut edits = 0;
+        let frames: Vec<(Vec<Event>, f64)> = vec![
+            (vec![], 0.0),
+            (vec![Event::PointerMoved(down)], 0.1),
+            (vec![button(down, true)], 0.2),
+            (vec![Event::PointerMoved(up)], 0.2 + hold_s / 2.0),
+            (vec![], 0.2 + hold_s * 0.75),
+            // A touch screen lifts and removes the pointer in the same frame.
+            (vec![button(up, false), Event::PointerGone], 0.2 + hold_s),
+            (vec![], 0.3 + hold_s),
+            (vec![], 0.4 + hold_s),
+        ];
+        for (events, t) in frames {
+            if key_frame(&ctx, &layout, rect, &mut state, events, t).edited {
+                edits += 1;
+            }
+        }
+        assert!(edits <= 1, "one press types at most one character");
+        state.2
+    }
+
+    #[test]
+    fn a_key_types_when_the_finger_moves_15_px_inside_it() {
+        // egui's own limits here are the defaults (6 px, 0.8 s): the keys must not
+        // depend on them.
+        let typed = press_move_release(
+            |r| r.center() - vec2(8.0, 0.0),
+            |r| r.center() + vec2(7.0, 0.0),
+            0.2,
+        );
+        assert_eq!(typed, "g");
+    }
+
+    #[test]
+    fn a_key_types_on_a_plain_tap_and_on_a_long_press() {
+        assert_eq!(press_move_release(|r| r.center(), |r| r.center(), 0.1), "g");
+        assert_eq!(
+            press_move_release(|r| r.center(), |r| r.center() + vec2(2.0, 1.0), 3.0),
+            "g",
+            "held well past egui's click time"
+        );
+    }
+
+    #[test]
+    fn a_finger_that_slides_off_the_key_types_nothing() {
+        let typed = press_move_release(
+            |r| r.center(),
+            |r| r.center() + vec2(r.width() * 3.0, 0.0),
+            0.2,
+        );
+        assert_eq!(typed, "");
+    }
+
+    #[test]
+    fn window_clamps_to_the_list() {
+        assert_eq!(window(0, 10, 4), 0..4);
+        assert_eq!(
+            window(8, 10, 4),
+            6..10,
+            "offset is pulled back so the last page is full"
+        );
+        assert_eq!(window(0, 2, 4), 0..2);
+        assert_eq!(window(0, 0, 4), 0..0);
+    }
+
+    #[test]
+    fn wrapping_respects_width_and_words() {
+        assert_eq!(wrap_text("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap_text("", 5), Vec::<String>::new());
+        assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        for line in wrap_text("the quick brown fox jumps over the lazy dog", 9) {
+            assert!(line.chars().count() <= 9, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn truncation_and_tails() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("a very long label", 6), "a ver…");
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        assert_eq!(tail_chars("ab", 5), "ab");
+        assert_eq!(tail_chars("héllo", 2), "lo");
+    }
+}

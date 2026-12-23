@@ -1,0 +1,1702 @@
+//! The telephony service: one actor that owns the call tracker, the phone book,
+//! the call audio bridge and the ringtone, and implements [`Telephony`].
+//!
+//! Everything that talks to the phone goes through [`CallBackend`], so the
+//! actor is tested with a scripted backend and the Linux D-Bus code stays a
+//! thin adapter.
+//!
+//! Flow (spec 06 section 4.5 and 4.6):
+//! * backend events -> [`CallTracker`] -> [`CoreEvent::Call`] on the bus and
+//!   the `watch` channel behind `Telephony::watch_calls`;
+//! * incoming ring (and `ringtone = true`, no call audio yet) -> ringtone on a
+//!   car telephony stream;
+//! * a call that is dialing, alerting, active or held -> the bridge task opens
+//!   the car stream and links the HFP nodes to it;
+//! * the bridge and ringtone run in their own tasks and report back through a
+//!   channel; the actor never waits for them.
+//!
+//! Media is not paused here. Opening the car telephony stream (the bridge) and
+//! playing on the alert sink (the ringtone) make the `AudioStreamManager` in the
+//! airplay crate interrupt media on its own.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use carlink_core::config::PhoneConfig;
+use carlink_core::{
+    AudioFormat, CallState, Contact, CoreEvent, EventBus, LocalAudio, ServiceError, ServiceResult,
+    Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind, SpeechRequest, SpeechStream, Telephony,
+    ToastLevel,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
+
+use crate::PhoneDeps;
+use crate::audio::{self, BridgeEnd, BridgeIo, HFP_RATE, RingTone};
+use crate::call::CallTracker;
+use crate::contacts::ContactBook;
+use crate::hfp::HfpEvent;
+use crate::number;
+
+/// Longest any single call to the phone may take.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// After this long without a phone audio link the call stays on the phone.
+const CAR_AUDIO_DEADLINE: Duration = Duration::from_secs(5);
+/// Pause between attempts to open the call audio bridge.
+const BRIDGE_RETRY: Duration = Duration::from_secs(2);
+/// Pause before the bridge is reopened after the car preempted it. The car
+/// took the stream for something of its own, so asking again at once would
+/// only be preempted again.
+const BRIDGE_RETRY_PREEMPTED: Duration = Duration::from_secs(10);
+/// Pause before a ringtone is tried again after a failure.
+const RING_RETRY: Duration = Duration::from_secs(30);
+/// Period of the actor's housekeeping tick.
+const TICK: Duration = Duration::from_millis(250);
+/// Ringtone frame length.
+const RING_FRAME: Duration = Duration::from_millis(20);
+/// Ringtone sample rate on the alert sink (the sink is 48 kHz).
+const RING_RATE: u32 = 48_000;
+
+/// The telephony implementation the daemon talks to. One call-control
+/// backend (PipeWire telephony or oFono) sits behind it.
+#[async_trait]
+pub trait CallBackend: Send + Sync + 'static {
+    /// Runs until `shutdown` fires, sending every change into `events`. It
+    /// reconnects by itself and reports problems through tracing.
+    async fn run(&self, events: mpsc::Sender<HfpEvent>, shutdown: Shutdown);
+    /// Dials a validated dial string.
+    async fn dial(&self, number: &str) -> ServiceResult<()>;
+    /// Answers the ringing call `call_id`.
+    async fn answer(&self, call_id: &str) -> ServiceResult<()>;
+    /// Ends the call `call_id` (or rejects it while ringing).
+    async fn hang_up(&self, call_id: &str) -> ServiceResult<()>;
+    /// Answers the waiting call `waiting_id` after releasing or holding the
+    /// connected call.
+    async fn answer_waiting(&self, waiting_id: &str) -> ServiceResult<()>;
+    /// Sends DTMF tones (validated digits).
+    async fn send_tones(&self, digits: &str) -> ServiceResult<()>;
+}
+
+/// Commands from the [`Telephony`] handle to the actor.
+enum Command {
+    Dial {
+        number: String,
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    Answer {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    HangUp {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    Dtmf {
+        digits: String,
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    SetMuted {
+        muted: bool,
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    Contacts {
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<ServiceResult<Vec<Contact>>>,
+    },
+}
+
+/// Messages from the audio tasks to the actor.
+#[derive(Debug)]
+enum TaskMsg {
+    BridgeStarted,
+    BridgeFailed(String),
+    BridgeEnded(BridgeEnd),
+    RingStarted,
+    RingFailed(String),
+    RingEnded,
+}
+
+/// Handle to the running telephony service. Cheap to clone.
+#[derive(Clone)]
+pub struct PhoneTelephony {
+    cmd: mpsc::Sender<Command>,
+    calls: watch::Receiver<CallState>,
+}
+
+impl std::fmt::Debug for PhoneTelephony {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneTelephony").finish_non_exhaustive()
+    }
+}
+
+impl PhoneTelephony {
+    async fn request<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<ServiceResult<T>>) -> Command,
+    ) -> ServiceResult<T> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd
+            .send(make(tx))
+            .await
+            .map_err(|_| ServiceError::unavailable("phone service stopped"))?;
+        rx.await
+            .map_err(|_| ServiceError::unavailable("phone service stopped"))?
+    }
+}
+
+#[async_trait]
+impl Telephony for PhoneTelephony {
+    async fn dial(&self, number: &str) -> ServiceResult<()> {
+        let number =
+            number::dial_string(number).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        self.request(|reply| Command::Dial { number, reply }).await
+    }
+
+    async fn answer(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::Answer { reply }).await
+    }
+
+    async fn hang_up(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::HangUp { reply }).await
+    }
+
+    async fn send_dtmf(&self, digits: &str) -> ServiceResult<()> {
+        let digits =
+            number::dtmf_string(digits).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        self.request(|reply| Command::Dtmf { digits, reply }).await
+    }
+
+    async fn set_muted(&self, muted: bool) -> ServiceResult<()> {
+        self.request(|reply| Command::SetMuted { muted, reply })
+            .await
+    }
+
+    async fn call_state(&self) -> ServiceResult<CallState> {
+        Ok(self.calls.borrow().clone())
+    }
+
+    fn watch_calls(&self) -> watch::Receiver<CallState> {
+        self.calls.clone()
+    }
+
+    async fn find_contacts(&self, query: &str, limit: usize) -> ServiceResult<Vec<Contact>> {
+        let query = query.to_owned();
+        self.request(|reply| Command::Contacts {
+            query,
+            limit,
+            reply,
+        })
+        .await
+    }
+}
+
+/// A running bridge or ringtone task as the actor sees it.
+struct Slot {
+    stop: watch::Sender<bool>,
+    /// Mute state for the bridge; `None` for the ringtone.
+    muted: Option<watch::Sender<bool>>,
+    /// The car stream is open and media is held.
+    running: bool,
+    /// Stop has been requested; the slot is removed when the task reports.
+    stopping: bool,
+}
+
+impl Slot {
+    fn request_stop(&mut self) {
+        if !self.stopping {
+            self.stopping = true;
+            self.stop.send_replace(true);
+        }
+    }
+}
+
+/// Why the call audio bridge is not being started although a call wants it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeBlock {
+    /// The phone's Bluetooth address is not known, so its nodes cannot be found.
+    NoAddress,
+    /// The CarPlay session offers no telephony stream (or there is no session).
+    NoCarStream,
+}
+
+/// The actor's state.
+struct Actor {
+    cfg: PhoneConfig,
+    events: EventBus,
+    speech: Arc<dyn SpeechAudio>,
+    audio: Arc<dyn LocalAudio>,
+    backend: Arc<dyn CallBackend>,
+    tracker: CallTracker,
+    book: ContactBook,
+    book_path: PathBuf,
+    calls_tx: watch::Sender<CallState>,
+    cmd_rx: mpsc::Receiver<Command>,
+    hfp_rx: mpsc::Receiver<HfpEvent>,
+    task_tx: mpsc::Sender<TaskMsg>,
+    task_rx: mpsc::Receiver<TaskMsg>,
+    bridge: Option<Slot>,
+    ring: Option<Slot>,
+    next_bridge_try: Option<Instant>,
+    ring_retry_at: Option<Instant>,
+    audio_since: Option<Instant>,
+    toast_shown: bool,
+    /// The first bridge failure of the current call has been logged at info.
+    bridge_failure_logged: bool,
+    /// The precondition that last kept the bridge from starting during the
+    /// current call and has been logged; each reason is logged once per call.
+    bridge_block_logged: Option<BridgeBlock>,
+    /// "The car took the call audio" has been shown for the current call.
+    preempt_toast_shown: bool,
+    /// The PipeWire node list of the current call has been logged.
+    node_dump_logged: Arc<AtomicBool>,
+    /// The local sink the ringtone plays on (`media.alert_sink`).
+    alert_sink: String,
+}
+
+/// Starts the telephony service. Returns the handle; the actor and the backend
+/// run as tasks until `shutdown` fires. `alert_sink` is the local PipeWire sink
+/// the ringtone plays on.
+pub fn spawn(
+    cfg: PhoneConfig,
+    alert_sink: String,
+    deps: PhoneDeps,
+    backend: Arc<dyn CallBackend>,
+    book: ContactBook,
+    shutdown: Shutdown,
+) -> PhoneTelephony {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let (hfp_tx, hfp_rx) = mpsc::channel(64);
+    let (task_tx, task_rx) = mpsc::channel(16);
+    let (calls_tx, calls_rx) = watch::channel(CallTracker::new().snapshot());
+
+    let runner = Arc::clone(&backend);
+    let backend_shutdown = shutdown.clone();
+    tokio::spawn(async move { runner.run(hfp_tx, backend_shutdown).await });
+
+    let book_path = cfg.contacts_cache_path.clone();
+    let actor = Actor {
+        cfg,
+        events: deps.events,
+        speech: deps.speech,
+        audio: deps.audio,
+        backend,
+        tracker: CallTracker::new(),
+        book,
+        book_path,
+        calls_tx,
+        cmd_rx,
+        hfp_rx,
+        task_tx,
+        task_rx,
+        bridge: None,
+        ring: None,
+        next_bridge_try: None,
+        ring_retry_at: None,
+        audio_since: None,
+        toast_shown: false,
+        bridge_failure_logged: false,
+        bridge_block_logged: None,
+        preempt_toast_shown: false,
+        node_dump_logged: Arc::new(AtomicBool::new(false)),
+        alert_sink,
+    };
+    tokio::spawn(actor.run(shutdown));
+    PhoneTelephony {
+        cmd: cmd_tx,
+        calls: calls_rx,
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+impl Actor {
+    async fn run(mut self, mut shutdown: Shutdown) {
+        let mut tick = interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        self.reconcile();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait() => break,
+                Some(cmd) = self.cmd_rx.recv() => self.command(cmd),
+                Some(ev) = self.hfp_rx.recv() => self.hfp(ev),
+                Some(msg) = self.task_rx.recv() => self.task_msg(msg),
+                _ = tick.tick() => self.on_tick(),
+            }
+            self.reconcile();
+        }
+        if let Some(slot) = self.bridge.as_mut() {
+            slot.request_stop();
+        }
+        if let Some(slot) = self.ring.as_mut() {
+            slot.request_stop();
+        }
+        tracing::info!("phone service stopped");
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Dial { number, reply } => {
+                if self.tracker.phone().is_none() {
+                    let _ = reply.send(Err(ServiceError::unavailable("no phone connected")));
+                } else if self.tracker.has_calls() {
+                    let _ = reply.send(Err(ServiceError::denied("a call is already in progress")));
+                } else {
+                    self.call_backend(reply, move |b| async move { b.dial(&number).await });
+                }
+            }
+            Command::Answer { reply } => {
+                // With a call connected, a second call is the waiting one. The
+                // service reports it as Incoming or as Waiting (PipeWire and oFono
+                // use "waiting"), so both are looked at.
+                let target = self
+                    .tracker
+                    .waiting_id()
+                    .or_else(|| self.tracker.ringing_id())
+                    .map(str::to_owned);
+                let Some(target) = target else {
+                    let _ = reply.send(Err(ServiceError::not_found("no incoming call")));
+                    return;
+                };
+                if self.tracker.has_active_or_held() {
+                    self.call_backend(
+                        reply,
+                        move |b| async move { b.answer_waiting(&target).await },
+                    );
+                } else {
+                    self.call_backend(reply, move |b| async move { b.answer(&target).await });
+                }
+            }
+            Command::HangUp { reply } => {
+                let Some(id) = self.tracker.primary_id().map(str::to_owned) else {
+                    let _ = reply.send(Err(ServiceError::not_found("no call")));
+                    return;
+                };
+                self.call_backend(reply, move |b| async move { b.hang_up(&id).await });
+            }
+            Command::Dtmf { digits, reply } => {
+                if !self.tracker.has_active_or_held() {
+                    let _ = reply.send(Err(ServiceError::not_found("no connected call")));
+                } else {
+                    self.call_backend(reply, move |b| async move { b.send_tones(&digits).await });
+                }
+            }
+            Command::SetMuted { muted, reply } => {
+                self.tracker.set_muted(muted);
+                if let Some(muted_tx) = self.bridge.as_ref().and_then(|s| s.muted.as_ref()) {
+                    muted_tx.send_replace(muted);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Command::Contacts {
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(Ok(self.book.find(&query, limit)));
+            }
+        }
+    }
+
+    /// Runs one backend call in its own task, bounded by [`COMMAND_TIMEOUT`].
+    fn call_backend<T, F, Fut>(&self, reply: oneshot::Sender<ServiceResult<T>>, f: F)
+    where
+        F: FnOnce(Arc<dyn CallBackend>) -> Fut + Send + 'static,
+        Fut: Future<Output = ServiceResult<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let backend = Arc::clone(&self.backend);
+        tokio::spawn(async move {
+            let result = match timeout(COMMAND_TIMEOUT, f(backend)).await {
+                Ok(r) => r,
+                Err(_) => Err(ServiceError::timeout("the phone did not respond in time")),
+            };
+            let _ = reply.send(result);
+        });
+    }
+
+    fn hfp(&mut self, ev: HfpEvent) {
+        let ev = match ev {
+            // Taken by value: the list moves into the book, it is not copied.
+            // The call tracker has no use for it.
+            HfpEvent::PhoneBook(contacts) => {
+                // The count is logged; the names never are.
+                tracing::info!(count = contacts.len(), "phone book downloaded");
+                self.book.replace(contacts);
+                self.save_book();
+                self.fill_names();
+                return;
+            }
+            other => other,
+        };
+        match &ev {
+            HfpEvent::PhoneConnected { .. } => tracing::info!("phone connected"),
+            HfpEvent::PhoneDisconnected => tracing::info!("phone disconnected"),
+            _ => {}
+        }
+        self.tracker.apply(&ev, unix_ms());
+        self.fill_names();
+    }
+
+    fn fill_names(&mut self) {
+        for (id, number) in self.tracker.unnamed_numbers() {
+            if let Some(name) = self.book.name_for_number(&number) {
+                self.tracker.set_name(&id, name);
+            }
+        }
+    }
+
+    fn save_book(&self) {
+        let book = self.book.clone();
+        let path = self.book_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = book.save(&path) {
+                tracing::warn!(error = %e, "phone book cache not saved");
+            }
+        });
+    }
+
+    fn task_msg(&mut self, msg: TaskMsg) {
+        let now = Instant::now();
+        match msg {
+            TaskMsg::BridgeStarted => {
+                if let Some(slot) = self.bridge.as_mut() {
+                    slot.running = true;
+                }
+                tracing::info!("call audio bridge open");
+            }
+            TaskMsg::BridgeFailed(reason) => {
+                // Retried every few seconds for the whole call, so only the
+                // first failure of a call is news.
+                if self.bridge_failure_logged {
+                    tracing::debug!(%reason, "call audio not available yet");
+                } else {
+                    self.bridge_failure_logged = true;
+                    tracing::info!(%reason, "call audio not available yet");
+                }
+                self.bridge = None;
+                self.next_bridge_try = Some(now + BRIDGE_RETRY);
+            }
+            TaskMsg::BridgeEnded(end) => {
+                tracing::info!(?end, "call audio bridge closed");
+                self.bridge = None;
+                self.next_bridge_try = match end {
+                    // Stopped by this actor (the call ended): nothing failed,
+                    // so the next call gets its audio at once.
+                    BridgeEnd::Stopped => None,
+                    BridgeEnd::CarClosed(Some(SpeechCloseReason::Preempted)) => {
+                        Some(now + BRIDGE_RETRY_PREEMPTED)
+                    }
+                    BridgeEnd::CarClosed(_) | BridgeEnd::PhoneEnded => Some(now + BRIDGE_RETRY),
+                };
+                if let BridgeEnd::CarClosed(Some(SpeechCloseReason::Preempted)) = end
+                    && !self.preempt_toast_shown
+                {
+                    // Once per call: the car may preempt every reopened stream.
+                    self.preempt_toast_shown = true;
+                    self.events
+                        .toast(ToastLevel::Warning, "The car took the call audio");
+                }
+            }
+            TaskMsg::RingStarted => tracing::debug!("ringtone playing"),
+            TaskMsg::RingFailed(reason) => {
+                tracing::info!(%reason, "ringtone not available");
+                self.ring = None;
+                self.ring_retry_at = Some(now + RING_RETRY);
+            }
+            TaskMsg::RingEnded => self.ring = None,
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        if !self.tracker.audio_wanted() {
+            self.bridge_failure_logged = false;
+            self.bridge_block_logged = None;
+            self.preempt_toast_shown = false;
+            self.node_dump_logged.store(false, Ordering::SeqCst);
+        }
+        if self.tracker.has_active_or_held() {
+            // Spec 4.6: the toast counts from the moment the call is connected,
+            // not from dialing or ring-back.
+            let since = *self.audio_since.get_or_insert(now);
+            let car_audio_up = self.bridge.as_ref().is_some_and(|s| s.running);
+            // With bridging switched off the phone keeps the audio by
+            // configuration; that is not worth a warning on every call.
+            if self.cfg.bridge_audio
+                && !self.toast_shown
+                && !car_audio_up
+                && now.duration_since(since) >= CAR_AUDIO_DEADLINE
+            {
+                self.toast_shown = true;
+                self.events
+                    .toast(ToastLevel::Warning, "Call audio stays on the phone");
+            }
+        } else {
+            self.audio_since = None;
+            self.toast_shown = false;
+        }
+    }
+
+    /// Brings the audio tasks in line with the call state. Never blocks.
+    fn reconcile(&mut self) {
+        if !self.tracker.has_calls() && self.tracker.muted() {
+            self.tracker.set_muted(false);
+        }
+        self.publish();
+
+        let now = Instant::now();
+        let ring_wanted = self.cfg.ringtone && self.tracker.ring_wanted();
+        let audio_wanted = self.cfg.bridge_audio && self.tracker.audio_wanted();
+
+        // Ringtone: on the local alert sink while ringing. It never opens a car
+        // telephony stream, so the car stays in media mode until the call.
+        if let Some(slot) = self.ring.as_mut() {
+            if !ring_wanted || self.bridge.is_some() {
+                slot.request_stop();
+            }
+        } else if ring_wanted
+            && self.bridge.is_none()
+            && self.ring_retry_at.is_none_or(|t| now >= t)
+        {
+            let (stop, stop_rx) = watch::channel(false);
+            self.ring = Some(Slot {
+                stop,
+                muted: None,
+                running: false,
+                stopping: false,
+            });
+            let done = self.task_tx.clone();
+            tokio::spawn(run_ringtone(
+                Arc::clone(&self.audio),
+                self.alert_sink.clone(),
+                stop_rx,
+                done,
+            ));
+        }
+
+        // Call audio: while a call needs it, and only when the phone is known and
+        // a CarPlay session offers the telephony stream. It does not wait for the
+        // ringtone to finish: the ringtone stops itself once the bridge exists.
+        if let Some(slot) = self.bridge.as_mut() {
+            if !audio_wanted {
+                slot.request_stop();
+            }
+        } else if audio_wanted && self.next_bridge_try.is_none_or(|t| now >= t) {
+            let address = self.tracker.phone().and_then(|p| p.address.clone());
+            match address {
+                None => self.note_bridge_block(BridgeBlock::NoAddress),
+                Some(_) if !self.speech.is_available(SpeechKind::Telephony) => {
+                    self.note_bridge_block(BridgeBlock::NoCarStream);
+                }
+                Some(address) => self.start_bridge(address),
+            }
+        }
+    }
+
+    /// Logs why the bridge is not started, once per reason per call, so the
+    /// "Call audio stays on the phone" toast can be explained from the log.
+    fn note_bridge_block(&mut self, block: BridgeBlock) {
+        if self.bridge_block_logged == Some(block) {
+            return;
+        }
+        self.bridge_block_logged = Some(block);
+        match block {
+            BridgeBlock::NoAddress => tracing::info!(
+                "call audio not bridged: phone address unknown (check phone.adapter and the system bus)"
+            ),
+            BridgeBlock::NoCarStream => {
+                tracing::info!("call audio not bridged: the car offers no telephony stream");
+            }
+        }
+    }
+
+    fn start_bridge(&mut self, address: String) {
+        let (stop, stop_rx) = watch::channel(false);
+        let (muted_tx, muted_rx) = watch::channel(self.tracker.muted());
+        self.bridge = Some(Slot {
+            stop,
+            muted: Some(muted_tx),
+            running: false,
+            stopping: false,
+        });
+        tokio::spawn(run_call_audio(
+            Arc::clone(&self.speech),
+            Arc::clone(&self.audio),
+            address,
+            stop_rx,
+            muted_rx,
+            Arc::clone(&self.node_dump_logged),
+            self.task_tx.clone(),
+        ));
+    }
+
+    fn publish(&mut self) {
+        let snapshot = self.tracker.snapshot();
+        if *self.calls_tx.borrow() != snapshot {
+            self.calls_tx.send_replace(snapshot.clone());
+            self.events.publish(CoreEvent::Call(snapshot));
+        }
+    }
+}
+
+/// The first node whose name contains `pattern`, if any.
+async fn first_node(audio: &Arc<dyn LocalAudio>, pattern: &str) -> Result<Option<String>, String> {
+    audio
+        .find_nodes(pattern)
+        .await
+        .map(|nodes| nodes.into_iter().next())
+        .map_err(|e| e.to_string())
+}
+
+/// `true` when `text` contains any of `words`.
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
+/// The HFP input (phone to Pi) and output (Pi to phone) nodes of the phone at
+/// `address`, as `(input, output)`.
+///
+/// The BlueZ node names are not confirmed for this stack, so the lookup is
+/// tolerant: the BlueZ naming with the address in upper case, then lower case,
+/// then any `bluez` node that carries the address and says input or output in
+/// some form. When that also finds nothing, the names PipeWire reports are
+/// logged once per call (for tuning on the truck); later misses log at debug.
+/// The returned reason never contains the address.
+async fn find_hfp_nodes(
+    audio: &Arc<dyn LocalAudio>,
+    address: &str,
+    dumped: &AtomicBool,
+) -> Result<(String, String), String> {
+    let upper = address.replace(':', "_").to_ascii_uppercase();
+    let lower = upper.to_ascii_lowercase();
+    let mut input = None;
+    let mut output = None;
+    for form in [&upper, &lower] {
+        if input.is_none() {
+            input = first_node(audio, &format!("bluez_input.{form}")).await?;
+        }
+        if output.is_none() {
+            output = first_node(audio, &format!("bluez_output.{form}")).await?;
+        }
+    }
+    if let (Some(i), Some(o)) = (&input, &output) {
+        return Ok((i.clone(), o.clone()));
+    }
+
+    let bluez = audio.find_nodes("bluez").await.map_err(|e| e.to_string())?;
+    for name in &bluez {
+        let l = name.to_ascii_lowercase();
+        if !l.contains(&lower) {
+            continue;
+        }
+        if input.is_none() && has_any(&l, &["input", "source", "capture"]) {
+            input = Some(name.clone());
+        } else if output.is_none() && has_any(&l, &["output", "sink", "playback"]) {
+            output = Some(name.clone());
+        }
+    }
+    match (input, output) {
+        (Some(i), Some(o)) => Ok((i, o)),
+        _ => {
+            if dumped.swap(true, Ordering::SeqCst) {
+                tracing::debug!(nodes = bluez.len(), "no HFP audio node for the phone");
+            } else {
+                tracing::info!(
+                    nodes = ?bluez,
+                    "no HFP audio node for the phone; these bluez nodes exist, tune the lookup"
+                );
+            }
+            Err("no HFP audio node for the phone".to_owned())
+        }
+    }
+}
+
+/// Opens the car stream, links the HFP nodes to it and bridges until the call
+/// audio ends. Reports through `done`; exactly one terminal message is sent.
+async fn run_call_audio(
+    speech: Arc<dyn SpeechAudio>,
+    audio: Arc<dyn LocalAudio>,
+    address: String,
+    stop: watch::Receiver<bool>,
+    muted: watch::Receiver<bool>,
+    dumped: Arc<AtomicBool>,
+    done: mpsc::Sender<TaskMsg>,
+) {
+    let (in_node, out_node) = match find_hfp_nodes(&audio, &address, &dumped).await {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let _ = done.send(TaskMsg::BridgeFailed(reason)).await;
+            return;
+        }
+    };
+    let stream = match speech
+        .open(SpeechRequest {
+            kind: SpeechKind::Telephony,
+            preferred_rate: HFP_RATE,
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
+            return;
+        }
+    };
+    let hfp_in = match audio.capture(&in_node, AudioFormat::SPEECH_16K).await {
+        Ok(rx) => rx,
+        Err(e) => {
+            let _ = stream.control.close().await;
+            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
+            return;
+        }
+    };
+    let hfp_out = match audio.playback(&out_node, AudioFormat::SPEECH_16K).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            let _ = stream.control.close().await;
+            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
+            return;
+        }
+    };
+
+    let SpeechStream {
+        format,
+        mic,
+        speaker,
+        control,
+    } = stream;
+    let closed = control.closed();
+    let latency = Arc::clone(&control);
+    let _ = done.send(TaskMsg::BridgeStarted).await;
+    let end = audio::run_bridge(BridgeIo {
+        car_mic: mic,
+        car_speaker: speaker,
+        car_rate: format.sample_rate,
+        hfp_in,
+        hfp_out,
+        muted,
+        stop,
+        closed,
+        queued_ms: Box::new(move || latency.queued_ms()),
+    })
+    .await;
+    let _ = control.close().await;
+    let _ = done.send(TaskMsg::BridgeEnded(end)).await;
+}
+
+/// Plays the ringtone on the local alert sink until stopped. Reports through
+/// `done`. Audio that does not fit the sink's queue is dropped, never waited on.
+async fn run_ringtone(
+    audio: Arc<dyn LocalAudio>,
+    alert_sink: String,
+    mut stop: watch::Receiver<bool>,
+    done: mpsc::Sender<TaskMsg>,
+) {
+    let speaker = match audio
+        .playback(&alert_sink, AudioFormat::new(RING_RATE, 1))
+        .await
+    {
+        Ok(tx) => tx,
+        Err(e) => {
+            let _ = done.send(TaskMsg::RingFailed(e.to_string())).await;
+            return;
+        }
+    };
+    let mut tone = RingTone::new(RING_RATE);
+    let frames = (u64::from(RING_RATE) * RING_FRAME.as_millis() as u64 / 1000) as usize;
+    let mut pace = interval(RING_FRAME);
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _ = done.send(TaskMsg::RingStarted).await;
+    loop {
+        tokio::select! {
+            res = stop.changed() => {
+                if res.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = pace.tick() => {
+                match speaker.try_send(tone.next_chunk(frames.max(1))) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
+        }
+    }
+    // Dropping the sender ends the playback stream.
+    drop(speaker);
+    let _ = done.send(TaskMsg::RingEnded).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hfp::RemoteState;
+    use carlink_core::{
+        AudioFormat, CallStatus, PcmChunk, PhoneNumber, ShutdownHandle, SpeechControl,
+    };
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A scripted call backend: the test feeds events, the backend records
+    /// every action it was asked to perform.
+    struct FakeBackend {
+        events: StdMutex<Option<mpsc::Receiver<HfpEvent>>>,
+        log: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl FakeBackend {
+        fn new() -> (Arc<Self>, mpsc::Sender<HfpEvent>) {
+            let (tx, rx) = mpsc::channel(64);
+            let backend = Self {
+                events: StdMutex::new(Some(rx)),
+                log: Arc::new(StdMutex::new(Vec::new())),
+            };
+            (Arc::new(backend), tx)
+        }
+
+        fn record(&self, entry: String) -> ServiceResult<()> {
+            self.log.lock().unwrap().push(entry);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl CallBackend for FakeBackend {
+        async fn run(&self, events: mpsc::Sender<HfpEvent>, mut shutdown: Shutdown) {
+            let taken = self.events.lock().unwrap().take();
+            let Some(mut rx) = taken else { return };
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(ev) => {
+                            if events.send(ev).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                    _ = shutdown.wait() => return,
+                }
+            }
+        }
+
+        async fn dial(&self, number: &str) -> ServiceResult<()> {
+            self.record(format!("dial:{number}"))
+        }
+
+        async fn answer(&self, call_id: &str) -> ServiceResult<()> {
+            self.record(format!("answer:{call_id}"))
+        }
+
+        async fn hang_up(&self, call_id: &str) -> ServiceResult<()> {
+            self.record(format!("hangup:{call_id}"))
+        }
+
+        async fn answer_waiting(&self, waiting_id: &str) -> ServiceResult<()> {
+            self.record(format!("answer_waiting:{waiting_id}"))
+        }
+
+        async fn send_tones(&self, digits: &str) -> ServiceResult<()> {
+            self.record(format!("tones:{digits}"))
+        }
+    }
+
+    struct FakeControl {
+        closed: watch::Sender<Option<SpeechCloseReason>>,
+        closes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SpeechControl for FakeControl {
+        async fn set_direction(&self, _d: carlink_core::SpeechDirection) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn flush_playout(&self) -> ServiceResult<()> {
+            Ok(())
+        }
+        fn queued_ms(&self) -> u32 {
+            0
+        }
+        async fn close(&self) -> ServiceResult<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            self.closed.send_replace(Some(SpeechCloseReason::Done));
+            Ok(())
+        }
+        fn closed(&self) -> watch::Receiver<Option<SpeechCloseReason>> {
+            self.closed.subscribe()
+        }
+    }
+
+    /// Hands out car streams; keeps the far ends alive so they stay open.
+    #[derive(Default)]
+    struct FakeSpeech {
+        opens: AtomicUsize,
+        fail: AtomicBool,
+        /// `is_available` answers `false` while set.
+        unavailable: AtomicBool,
+        controls: StdMutex<Vec<Arc<FakeControl>>>,
+        keep: StdMutex<Vec<(mpsc::Receiver<PcmChunk>, mpsc::Sender<PcmChunk>)>>,
+    }
+
+    #[async_trait]
+    impl SpeechAudio for FakeSpeech {
+        fn is_available(&self, _kind: SpeechKind) -> bool {
+            !self.unavailable.load(Ordering::SeqCst)
+        }
+
+        async fn open(&self, _request: SpeechRequest) -> ServiceResult<SpeechStream> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(ServiceError::denied("another stream is active"));
+            }
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let (speaker_tx, speaker_rx) = mpsc::channel(16);
+            let (mic_tx, mic_rx) = mpsc::channel(16);
+            let (closed, _) = watch::channel(None);
+            let control = Arc::new(FakeControl {
+                closed,
+                closes: AtomicUsize::new(0),
+            });
+            self.controls.lock().unwrap().push(Arc::clone(&control));
+            self.keep.lock().unwrap().push((speaker_rx, mic_tx));
+            Ok(SpeechStream {
+                format: AudioFormat::SPEECH_16K,
+                mic: mic_rx,
+                speaker: speaker_tx,
+                control,
+            })
+        }
+    }
+
+    /// The HFP nodes of the test phone, in the BlueZ naming.
+    const HFP_NAMES: [&str; 2] = [
+        "bluez_input.AA_BB_CC_DD_EE_01.0",
+        "bluez_output.AA_BB_CC_DD_EE_01.0",
+    ];
+
+    /// PipeWire nodes by name. A lookup returns the names containing its
+    /// pattern; captures and playbacks stay open and are recorded.
+    #[derive(Default)]
+    struct FakeAudio {
+        names: StdMutex<Vec<String>>,
+        find_calls: AtomicUsize,
+        playbacks: StdMutex<Vec<String>>,
+        keep: StdMutex<Vec<mpsc::Sender<PcmChunk>>>,
+        keep_rx: StdMutex<Vec<mpsc::Receiver<PcmChunk>>>,
+    }
+
+    impl FakeAudio {
+        fn set_names(&self, names: &[&str]) {
+            *self.names.lock().unwrap() = names.iter().map(|n| (*n).to_owned()).collect();
+        }
+    }
+
+    #[async_trait]
+    impl LocalAudio for FakeAudio {
+        async fn capture(
+            &self,
+            _node: &str,
+            _format: AudioFormat,
+        ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
+            let (tx, rx) = mpsc::channel(16);
+            self.keep.lock().unwrap().push(tx);
+            Ok(rx)
+        }
+
+        async fn playback(
+            &self,
+            node: &str,
+            _format: AudioFormat,
+        ) -> ServiceResult<mpsc::Sender<PcmChunk>> {
+            let (tx, rx) = mpsc::channel(16);
+            self.playbacks.lock().unwrap().push(node.to_owned());
+            self.keep_rx.lock().unwrap().push(rx);
+            Ok(tx)
+        }
+
+        async fn find_nodes(&self, pattern: &str) -> ServiceResult<Vec<String>> {
+            self.find_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .names
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|n| n.contains(pattern))
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct Harness {
+        telephony: PhoneTelephony,
+        events: mpsc::Sender<HfpEvent>,
+        log: Arc<StdMutex<Vec<String>>>,
+        speech: Arc<FakeSpeech>,
+        audio: Arc<FakeAudio>,
+        bus: EventBus,
+        _shutdown: ShutdownHandle,
+        _dir: tempfile::TempDir,
+    }
+
+    fn contact(name: &str, number: &str) -> Contact {
+        Contact {
+            name: name.into(),
+            numbers: vec![PhoneNumber {
+                label: "mobile".into(),
+                number: number.into(),
+            }],
+            address: None,
+        }
+    }
+
+    fn harness(tweak: impl FnOnce(&mut PhoneConfig), book: ContactBook) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = PhoneConfig {
+            contacts_cache_path: dir.path().join("contacts.json"),
+            ringtone: false,
+            ..PhoneConfig::default()
+        };
+        tweak(&mut cfg);
+        let (backend, events) = FakeBackend::new();
+        let log = Arc::clone(&backend.log);
+        let speech = Arc::new(FakeSpeech::default());
+        let audio = Arc::new(FakeAudio::default());
+        let bus = EventBus::new(256);
+        let (shutdown_handle, shutdown) = ShutdownHandle::new();
+        let telephony = spawn(
+            cfg,
+            "carlink_alert".to_owned(),
+            PhoneDeps {
+                events: bus.clone(),
+                speech: speech.clone(),
+                audio: audio.clone(),
+            },
+            backend,
+            book,
+            shutdown,
+        );
+        Harness {
+            telephony,
+            events,
+            log,
+            speech,
+            audio,
+            bus,
+            _shutdown: shutdown_handle,
+            _dir: dir,
+        }
+    }
+
+    fn phone() -> HfpEvent {
+        HfpEvent::PhoneConnected {
+            address: Some("AA:BB:CC:DD:EE:01".into()),
+            name: Some("iPhone".into()),
+        }
+    }
+
+    fn added(id: &str, state: RemoteState, number: Option<&str>) -> HfpEvent {
+        HfpEvent::CallAdded {
+            id: id.into(),
+            state,
+            number: number.map(str::to_owned),
+            name: None,
+        }
+    }
+
+    async fn wait_state(
+        rx: &mut watch::Receiver<CallState>,
+        pred: impl Fn(&CallState) -> bool,
+    ) -> CallState {
+        let state = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| pred(s)))
+            .await
+            .expect("call state did not change")
+            .expect("service stopped");
+        state.clone()
+    }
+
+    async fn wait_for_bus(
+        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        pred: impl Fn(&CoreEvent) -> bool,
+    ) -> CoreEvent {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("no matching event on the bus")
+                .expect("bus closed");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    async fn until(pred: impl Fn() -> bool) {
+        // Longer than the slowest retry the actor makes (after a preemption).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !pred() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn incoming_call_is_announced_and_named_from_the_phone_book() {
+        let book = ContactBook::from_contacts(vec![contact("Ana", "555-010-2030")]);
+        let h = harness(|_| {}, book);
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added(
+                "/ag0/call0",
+                RemoteState::Incoming,
+                Some("5550102030"),
+            ))
+            .await
+            .unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+        assert_eq!(state.name.as_deref(), Some("Ana"));
+        assert_eq!(state.number.as_deref(), Some("5550102030"));
+        assert_eq!(state.phone_name.as_deref(), Some("iPhone"));
+        assert!(h.telephony.call_state().await.unwrap().phone_connected);
+    }
+
+    #[tokio::test]
+    async fn answer_and_hang_up_drive_the_backend() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Incoming, None))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+
+        h.telephony.answer().await.unwrap();
+        assert_eq!(h.log.lock().unwrap().last().unwrap(), "answer:/ag0/call0");
+
+        h.events
+            .send(HfpEvent::CallChanged {
+                id: "/ag0/call0".into(),
+                state: RemoteState::Active,
+                number: None,
+                name: None,
+            })
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        h.telephony.hang_up().await.unwrap();
+        assert_eq!(h.log.lock().unwrap().last().unwrap(), "hangup:/ag0/call0");
+    }
+
+    #[tokio::test]
+    async fn answer_without_a_ringing_call_is_not_found() {
+        let h = harness(|_| {}, ContactBook::new());
+        let err = h.telephony.answer().await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+        let err = h.telephony.hang_up().await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+    }
+
+    #[tokio::test]
+    async fn waiting_call_is_answered_with_hold_and_answer() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        // PipeWire and oFono report the second call as "waiting".
+        h.events
+            .send(added("/ag0/call1", RemoteState::Waiting, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.number.as_deref() == Some("1")).await;
+        h.telephony.answer().await.unwrap();
+        assert_eq!(
+            h.log.lock().unwrap().last().unwrap(),
+            "answer_waiting:/ag0/call1"
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_second_call_is_answered_with_hold_and_answer() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        h.events
+            .send(added("/ag0/call1", RemoteState::Incoming, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.number.as_deref() == Some("1")).await;
+        h.telephony.answer().await.unwrap();
+        assert_eq!(
+            h.log.lock().unwrap().last().unwrap(),
+            "answer_waiting:/ag0/call1"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_is_validated_and_refused_while_busy() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        let err = h.telephony.dial("5550102030").await.unwrap_err();
+        assert_eq!(err.kind(), "unavailable", "no phone yet");
+
+        h.events.send(phone()).await.unwrap();
+        wait_state(&mut calls, |s| s.phone_connected).await;
+        let err = h.telephony.dial("call me").await.unwrap_err();
+        assert_eq!(err.kind(), "invalid_argument");
+
+        h.telephony.dial("(555) 010-2030").await.unwrap();
+        assert_eq!(h.log.lock().unwrap().last().unwrap(), "dial:5550102030");
+
+        h.events
+            .send(added(
+                "/ag0/call0",
+                RemoteState::Dialing,
+                Some("5550102030"),
+            ))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Dialing).await;
+        let err = h.telephony.dial("5550102031").await.unwrap_err();
+        assert_eq!(err.kind(), "denied");
+    }
+
+    #[tokio::test]
+    async fn call_audio_bridge_opens_for_a_connected_call_and_closes_at_hangup() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+
+        h.events
+            .send(HfpEvent::CallRemoved {
+                id: "/ag0/call0".into(),
+            })
+            .await
+            .unwrap();
+        until(|| {
+            h.speech
+                .controls
+                .lock()
+                .unwrap()
+                .first()
+                .is_some_and(|c| c.closes.load(Ordering::SeqCst) >= 1)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn call_audio_finds_lower_case_bluez_node_names() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&[
+            "bluez_input.aa_bb_cc_dd_ee_01.0",
+            "bluez_output.aa_bb_cc_dd_ee_01.0",
+        ]);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn call_audio_finds_nodes_by_address_when_the_naming_differs() {
+        let h = harness(|_| {}, ContactBook::new());
+        // Another prefix and suffix, the address in lower case: only the
+        // fallback search can match these.
+        h.audio.set_names(&[
+            "bluez5.hfp.source.aa_bb_cc_dd_ee_01",
+            "bluez5.hfp.sink.aa_bb_cc_dd_ee_01",
+        ]);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn unrelated_nodes_keep_the_call_on_the_phone_and_retry_quietly() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&[
+            "alsa_output.pci-0000_00_1f.3.analog-stereo",
+            "carlink_alert",
+        ]);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        // The bridge keeps looking every retry period; no car stream opens.
+        until(|| h.audio.find_calls.load(Ordering::SeqCst) >= 6).await;
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_stays_on_the_phone_when_no_nodes_appear() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut bus = h.bus.subscribe();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        let ev = wait_for_bus(&mut bus, |e| {
+            matches!(e, CoreEvent::Toast { level: ToastLevel::Warning, text } if text.contains("phone"))
+        })
+        .await;
+        assert!(matches!(ev, CoreEvent::Toast { .. }));
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_toast_waits_for_the_connected_call_not_for_dialing() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut bus = h.bus.subscribe();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Dialing, Some("1")))
+            .await
+            .unwrap();
+        // Dialing for longer than the deadline: no toast yet.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let toasted = tokio::time::timeout(Duration::from_millis(1), async {
+            loop {
+                if let Ok(CoreEvent::Toast { .. }) = bus.recv().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(toasted.is_err(), "toast shown during ring-back");
+
+        h.events
+            .send(HfpEvent::CallChanged {
+                id: "/ag0/call0".into(),
+                state: RemoteState::Active,
+                number: None,
+                name: None,
+            })
+            .await
+            .unwrap();
+        wait_for_bus(&mut bus, |e| matches!(e, CoreEvent::Toast { .. })).await;
+    }
+
+    fn removed(id: &str) -> HfpEvent {
+        HfpEvent::CallRemoved { id: id.into() }
+    }
+
+    /// Every toast text waiting on the bus.
+    fn drain_toasts(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> Vec<String> {
+        let mut texts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::Toast { text, .. } = ev {
+                texts.push(text);
+            }
+        }
+        texts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_right_after_hang_up_gets_its_audio_without_the_retry_pause() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+
+        h.events.send(removed("/ag0/call0")).await.unwrap();
+        until(|| {
+            h.speech
+                .controls
+                .lock()
+                .unwrap()
+                .first()
+                .is_some_and(|c| c.closes.load(Ordering::SeqCst) >= 1)
+        })
+        .await;
+
+        let redial = Instant::now();
+        h.events
+            .send(added("/ag0/call1", RemoteState::Dialing, Some("2")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 2).await;
+        assert!(
+            redial.elapsed() < Duration::from_millis(500),
+            "bridge reopened only after {:?}",
+            redial.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preemption_is_announced_once_per_call_and_retried_slowly() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        let mut bus = h.bus.subscribe();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+
+        let preempt = |n: usize| {
+            h.speech.controls.lock().unwrap()[n]
+                .closed
+                .send_replace(Some(SpeechCloseReason::Preempted));
+        };
+
+        let first = Instant::now();
+        preempt(0);
+        wait_for_bus(
+            &mut bus,
+            |e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("took")),
+        )
+        .await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 2).await;
+        let waited = first.elapsed();
+        assert!(
+            waited >= BRIDGE_RETRY_PREEMPTED && waited < BRIDGE_RETRY_PREEMPTED + TICK * 2,
+            "reopened after {waited:?}"
+        );
+
+        // The car takes it again: retried again, not announced again.
+        preempt(1);
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 3).await;
+        let again = drain_toasts(&mut bus);
+        assert!(
+            !again.iter().any(|t| t.contains("took")),
+            "second preemption toast: {again:?}"
+        );
+
+        // A new call may announce it once more.
+        h.events.send(removed("/ag0/call0")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        h.events
+            .send(added("/ag0/call1", RemoteState::Active, Some("2")))
+            .await
+            .unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 4).await;
+        preempt(3);
+        wait_for_bus(
+            &mut bus,
+            |e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("took")),
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_audio_toast_when_bridging_is_switched_off() {
+        let h = harness(|cfg| cfg.bridge_audio = false, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        let mut bus = h.bus.subscribe();
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        tokio::time::sleep(CAR_AUDIO_DEADLINE * 4).await;
+        assert_eq!(drain_toasts(&mut bus), Vec::<String>::new());
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_waits_for_the_phone_address_and_the_car_stream() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.speech.unavailable.store(true, Ordering::SeqCst);
+        let mut calls = h.telephony.watch_calls();
+        // A phone whose address could not be read (no system bus).
+        h.events
+            .send(HfpEvent::PhoneConnected {
+                address: None,
+                name: None,
+            })
+            .await
+            .unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(h.audio.find_calls.load(Ordering::SeqCst), 0);
+
+        // The address becomes known, the car still has no telephony stream.
+        h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(h.audio.find_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+
+        // The car offers the stream: the bridge opens on the next tick.
+        h.speech.unavailable.store(false, Ordering::SeqCst);
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn mute_dtmf_and_contacts_work_during_a_call() {
+        let book = ContactBook::from_contacts(vec![contact("Ana Lopez", "5550102030")]);
+        let h = harness(|_| {}, book);
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("5550102030")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+
+        h.telephony.set_muted(true).await.unwrap();
+        assert!(h.telephony.call_state().await.unwrap().muted);
+
+        h.telephony.send_dtmf("1#").await.unwrap();
+        assert_eq!(h.log.lock().unwrap().last().unwrap(), "tones:1#");
+        assert_eq!(
+            h.telephony.send_dtmf("1,2").await.unwrap_err().kind(),
+            "invalid_argument"
+        );
+
+        let hits = h.telephony.find_contacts("ana", 5).await.unwrap();
+        assert_eq!(hits[0].name, "Ana Lopez");
+
+        h.events
+            .send(HfpEvent::CallRemoved {
+                id: "/ag0/call0".into(),
+            })
+            .await
+            .unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Idle).await;
+        assert!(!state.muted, "mute is cleared when the call ends");
+    }
+
+    #[tokio::test]
+    async fn phone_book_from_the_phone_names_a_call_already_ringing() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added(
+                "/ag0/call0",
+                RemoteState::Incoming,
+                Some("5550102030"),
+            ))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+        assert!(
+            h.telephony
+                .find_contacts("ana", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        h.events
+            .send(HfpEvent::PhoneBook(vec![contact("Ana", "555-010-2030")]))
+            .await
+            .unwrap();
+        let state = wait_state(&mut calls, |s| s.name.is_some()).await;
+        assert_eq!(state.name.as_deref(), Some("Ana"));
+        // The cache is written from a blocking task; wait for it.
+        until(|| ContactBook::load(&h._dir.path().join("contacts.json")).len() == 1).await;
+    }
+
+    #[tokio::test]
+    async fn ringtone_plays_on_the_alert_sink_and_yields_to_the_call_audio() {
+        let h = harness(|cfg| cfg.ringtone = true, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Incoming, Some("1")))
+            .await
+            .unwrap();
+        until(|| {
+            h.audio
+                .playbacks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "carlink_alert")
+        })
+        .await;
+        // Ringing never opens a car telephony stream.
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+
+        h.events
+            .send(HfpEvent::CallChanged {
+                id: "/ag0/call0".into(),
+                state: RemoteState::Active,
+                number: Some("1".into()),
+                name: None,
+            })
+            .await
+            .unwrap();
+        // The call audio opens once the call is connected.
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn dtmf_needs_a_connected_call() {
+        let h = harness(|_| {}, ContactBook::new());
+        let err = h.telephony.send_dtmf("1").await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_service() {
+        let h = harness(|_| {}, ContactBook::new());
+        let Harness {
+            telephony,
+            _shutdown,
+            ..
+        } = h;
+        drop(_shutdown);
+        // Once the actor stops, requests report that the service is gone.
+        let mut gone = false;
+        for _ in 0..50 {
+            if telephony
+                .answer()
+                .await
+                .is_err_and(|e| e.kind() == "unavailable")
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gone);
+    }
+}

@@ -1,0 +1,701 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+//! Tool policy: motion gates, the phone read-back, argument validation, the bridge's
+//! refusals and timeouts. Services are in-memory fakes that record what the car asked for.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use carlink_assistant::AssistantError;
+use carlink_assistant::bridge::ToolBridge;
+use carlink_assistant::tools::{CarTools, ToolDeps, serve_http, serve_in_process};
+use carlink_core::apps::{
+    AppInfo, CallState, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, PhoneNumber,
+    SeekTo, VideoItem, VideoStatus, VideoTarget,
+};
+use carlink_core::config::Config;
+use carlink_core::nav::{
+    Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
+    PlaceSuggestion,
+};
+use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, Telephony, VideoPlayer};
+use carlink_core::shutdown::ShutdownHandle;
+use carlink_core::time::Stamp;
+use carlink_core::vehicle::{DataSource, VehicleBus, VehicleReading, VehicleSample};
+use carlink_core::{AppId, ServiceError, ServiceResult};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+fn unavailable<T>() -> ServiceResult<T> {
+    Err(ServiceError::unavailable("not used in this test"))
+}
+
+#[derive(Default)]
+struct FakeMusic {
+    pauses: AtomicU32,
+    plays: AtomicU32,
+    /// Pausing takes two seconds, to exercise the timeout.
+    slow: bool,
+    /// Playing never returns, like a service that hangs.
+    hang_play: bool,
+}
+
+#[async_trait]
+impl MusicPlayer for FakeMusic {
+    async fn search(&self, _: &str, _: &[MusicKind], _: usize) -> ServiceResult<Vec<MusicItem>> {
+        unavailable()
+    }
+    async fn play(&self, _: MusicTarget) -> ServiceResult<MusicItem> {
+        self.plays.fetch_add(1, Ordering::SeqCst);
+        if self.hang_play {
+            std::future::pending::<()>().await;
+        }
+        unavailable()
+    }
+    async fn pause(&self) -> ServiceResult<()> {
+        if self.slow {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        self.pauses.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn resume(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn next(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn previous(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn seek(&self, _: SeekTo) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn queue(&self, _: MusicTarget) -> ServiceResult<MusicItem> {
+        unavailable()
+    }
+    async fn set_volume(&self, _: u8) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>> {
+        Ok(None)
+    }
+    async fn set_liked(&self, _: bool) -> ServiceResult<()> {
+        unavailable()
+    }
+}
+
+struct FakeNav;
+
+#[async_trait]
+impl Navigator for FakeNav {
+    async fn navigate(&self, _: NavRequest) -> ServiceResult<NavOutcome> {
+        unavailable()
+    }
+    async fn search_places(&self, _: PlaceQuery) -> ServiceResult<Vec<Place>> {
+        unavailable()
+    }
+    async fn suggest(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<GeoPoint>,
+    ) -> ServiceResult<Vec<PlaceSuggestion>> {
+        unavailable()
+    }
+    async fn resolve_suggestion(&self, _: &PlaceSuggestion, _: &str) -> ServiceResult<Place> {
+        unavailable()
+    }
+    async fn find_fuel(&self, _: FuelQuery) -> ServiceResult<Vec<Place>> {
+        unavailable()
+    }
+    async fn cancel(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn status(&self) -> ServiceResult<NavStatus> {
+        Ok(NavStatus::default())
+    }
+    async fn recents(&self, _: usize) -> ServiceResult<Vec<Destination>> {
+        unavailable()
+    }
+}
+
+/// Counts what reached the video player.
+#[derive(Default)]
+struct FakeVideo {
+    plays: AtomicU32,
+    pauses: AtomicU32,
+}
+
+#[async_trait]
+impl VideoPlayer for FakeVideo {
+    async fn search(&self, _: &str, _: usize) -> ServiceResult<Vec<VideoItem>> {
+        Ok(Vec::new())
+    }
+    async fn play(&self, _: VideoTarget) -> ServiceResult<VideoItem> {
+        self.plays.fetch_add(1, Ordering::SeqCst);
+        unavailable()
+    }
+    async fn pause(&self) -> ServiceResult<()> {
+        self.pauses.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn resume(&self) -> ServiceResult<()> {
+        self.plays.fetch_add(1, Ordering::SeqCst);
+        unavailable()
+    }
+    async fn set_muted(&self, _: bool) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn set_volume(&self, _: u8) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn seek(&self, _: SeekTo) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn next(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn previous(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn set_fullscreen(&self, _: bool) -> ServiceResult<()> {
+        self.plays.fetch_add(1, Ordering::SeqCst);
+        unavailable()
+    }
+    async fn close(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn status(&self) -> ServiceResult<VideoStatus> {
+        Ok(VideoStatus::default())
+    }
+}
+
+/// Records dialled numbers. Two contacts: Alice and Bob.
+struct FakePhone {
+    calls: Arc<watch::Sender<CallState>>,
+    dialed: Mutex<Vec<String>>,
+}
+
+impl FakePhone {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(watch::channel(CallState::default()).0),
+            dialed: Mutex::new(Vec::new()),
+        }
+    }
+    fn dialed(&self) -> Vec<String> {
+        self.dialed.lock().unwrap().clone()
+    }
+}
+
+fn contact(name: &str, number: &str) -> Contact {
+    Contact {
+        name: name.into(),
+        numbers: vec![PhoneNumber {
+            label: "mobile".into(),
+            number: number.into(),
+        }],
+        address: None,
+    }
+}
+
+#[async_trait]
+impl Telephony for FakePhone {
+    async fn dial(&self, number: &str) -> ServiceResult<()> {
+        self.dialed.lock().unwrap().push(number.to_string());
+        Ok(())
+    }
+    async fn answer(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn hang_up(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn send_dtmf(&self, _: &str) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn set_muted(&self, _: bool) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn call_state(&self) -> ServiceResult<CallState> {
+        Ok(CallState::default())
+    }
+    fn watch_calls(&self) -> watch::Receiver<CallState> {
+        self.calls.subscribe()
+    }
+    async fn find_contacts(&self, query: &str, _: usize) -> ServiceResult<Vec<Contact>> {
+        Ok(match query.to_ascii_lowercase().as_str() {
+            "alice" => vec![contact("Alice", "+1 512 555 4821")],
+            "bob" => vec![contact("Bob", "+1 512 555 9000")],
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// Records what was launched.
+#[derive(Default)]
+struct FakeLauncher {
+    launched: Mutex<Vec<AppId>>,
+}
+
+#[async_trait]
+impl AppLauncher for FakeLauncher {
+    async fn launch(&self, app: AppId) -> ServiceResult<()> {
+        self.launched.lock().unwrap().push(app);
+        Ok(())
+    }
+    async fn close(&self, _: AppId) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn go_home(&self) -> ServiceResult<()> {
+        unavailable()
+    }
+    async fn foreground(&self) -> ServiceResult<AppId> {
+        Ok(AppId::Home)
+    }
+    async fn list(&self) -> ServiceResult<Vec<AppInfo>> {
+        Ok(Vec::new())
+    }
+}
+
+struct Rig {
+    tools: Arc<CarTools>,
+    music: Arc<FakeMusic>,
+    video: Arc<FakeVideo>,
+    phone: Arc<FakePhone>,
+    launcher: Arc<FakeLauncher>,
+    vehicle: VehicleBus,
+}
+
+fn rig(cfg: Config, slow_music: bool) -> Rig {
+    rig_with(
+        cfg,
+        FakeMusic {
+            slow: slow_music,
+            ..FakeMusic::default()
+        },
+    )
+}
+
+fn rig_with(cfg: Config, music: FakeMusic) -> Rig {
+    let cfg = Arc::new(cfg);
+    let music = Arc::new(music);
+    let launcher = Arc::new(FakeLauncher::default());
+    let video = Arc::new(FakeVideo::default());
+    let phone = Arc::new(FakePhone::new());
+    let vehicle = VehicleBus::new(5_000);
+    let deps = ToolDeps {
+        navigator: Arc::new(FakeNav),
+        music: Arc::clone(&music) as Arc<dyn MusicPlayer>,
+        video: Arc::clone(&video) as Arc<dyn VideoPlayer>,
+        telephony: Arc::clone(&phone) as Arc<dyn Telephony>,
+        launcher: Arc::clone(&launcher) as Arc<dyn AppLauncher>,
+        vehicle: vehicle.clone(),
+    };
+    Rig {
+        tools: Arc::new(CarTools::new(cfg, deps)),
+        music,
+        video,
+        phone,
+        launcher,
+        vehicle,
+    }
+}
+
+/// Reports a fresh speed of 10 m/s, which is moving.
+fn drive(vehicle: &VehicleBus) {
+    vehicle.apply(&VehicleReading {
+        source: DataSource::Gpsd,
+        at: Stamp::now(),
+        sample: VehicleSample::SpeedMps(10.0),
+    });
+}
+
+fn kind_of(v: &Value) -> &str {
+    v["kind"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn video_is_refused_while_moving_when_the_gate_is_off() {
+    let mut cfg = Config::default();
+    cfg.safety.allow_video_in_motion = false;
+    let r = rig(cfg, false);
+    drive(&r.vehicle);
+
+    for (name, args) in [
+        ("youtube_play", json!({"query": "tiny house"})),
+        ("youtube_search", json!({"query": "tiny house"})),
+        ("youtube_resume", json!({})),
+        ("youtube_fullscreen", json!({"on": true})),
+        ("open_app", json!({"app": "youtube"})),
+    ] {
+        let v = r.tools.invoke(name, &args).await;
+        assert_eq!(v["ok"], json!(false), "{name}: {v}");
+        assert_eq!(kind_of(&v), "denied", "{name}: {v}");
+    }
+    assert_eq!(r.video.plays.load(Ordering::SeqCst), 0);
+
+    // Stopping a video is always allowed.
+    let v = r.tools.invoke("youtube_pause", &json!({})).await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(r.video.pauses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn video_is_allowed_while_moving_by_default() {
+    let r = rig(Config::default(), false);
+    drive(&r.vehicle);
+    let v = r
+        .tools
+        .invoke("youtube_search", &json!({"query": "tiny house"}))
+        .await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+}
+
+#[tokio::test]
+async fn a_read_back_is_never_confirmed_in_the_same_turn() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.confirm_calls = true;
+    let r = rig(cfg, false);
+    r.tools.begin_user_turn();
+
+    // (a) The first call only reads back.
+    let first = r
+        .tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    assert_eq!(first["needs_confirmation"], json!(true), "{first}");
+    assert!(r.phone.dialed().is_empty());
+
+    // (b) The model's own confirmation in the same turn does not dial.
+    let same = r
+        .tools
+        .invoke(
+            "phone_call",
+            &json!({"contact": "Alice", "confirmed": true}),
+        )
+        .await;
+    assert_eq!(same["needs_confirmation"], json!(true), "{same}");
+    assert!(r.phone.dialed().is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_in_a_later_turn_dials_once_and_a_different_contact_does_not() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.confirm_calls = true;
+    let r = rig(cfg, false);
+    r.tools.begin_user_turn();
+    r.tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+
+    // (e) A different contact in the next turn is read back, not dialled.
+    r.tools.begin_user_turn();
+    let other = r
+        .tools
+        .invoke("phone_call", &json!({"contact": "Bob", "confirmed": true}))
+        .await;
+    assert_eq!(other["needs_confirmation"], json!(true), "{other}");
+    assert!(r.phone.dialed().is_empty());
+
+    // (c) The read-back for Bob was just made, so a yes must come one turn later. Alice's
+    // read-back was replaced; ask for Alice again and confirm in a later turn.
+    r.tools.begin_user_turn();
+    let again = r
+        .tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    assert_eq!(again["needs_confirmation"], json!(true), "{again}");
+    r.tools.begin_user_turn();
+    let yes = r
+        .tools
+        .invoke(
+            "phone_call",
+            &json!({"contact": "Alice", "confirmed": true}),
+        )
+        .await;
+    assert_eq!(yes["dialed"], json!(true), "{yes}");
+    assert_eq!(r.phone.dialed(), vec!["+1 512 555 4821".to_string()]);
+
+    // Once dialled, the read-back is gone: a repeat confirmation does not dial again.
+    r.tools.begin_user_turn();
+    r.tools
+        .invoke(
+            "phone_call",
+            &json!({"contact": "Alice", "confirmed": true}),
+        )
+        .await;
+    assert_eq!(r.phone.dialed().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_the_read_back_stops_a_later_yes() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.confirm_calls = true;
+    let r = rig(cfg, false);
+    r.tools.begin_user_turn();
+    r.tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    // Barge-in or cancel drops the read-back, so a later yes has nothing to confirm.
+    r.tools.clear_pending();
+    r.tools.begin_user_turn();
+    let v = r
+        .tools
+        .invoke(
+            "phone_call",
+            &json!({"contact": "Alice", "confirmed": true}),
+        )
+        .await;
+    assert_eq!(v["needs_confirmation"], json!(true), "{v}");
+    assert!(r.phone.dialed().is_empty());
+}
+
+#[tokio::test]
+async fn calls_dial_at_once_when_confirmation_is_off() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.confirm_calls = false;
+    let r = rig(cfg, false);
+    r.tools.begin_user_turn();
+    let v = r
+        .tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    assert_eq!(v["dialed"], json!(true), "{v}");
+    assert_eq!(r.phone.dialed().len(), 1);
+}
+
+#[tokio::test]
+async fn unsafe_media_targets_are_refused_before_any_service_call() {
+    let r = rig(Config::default(), false);
+    for args in [
+        json!({"url": "file://youtube.com/x"}),
+        json!({"url": "http://youtube.com/x"}),
+        json!({"url": "https://user@youtube.com/x"}),
+    ] {
+        let v = r.tools.invoke("youtube_play", &args).await;
+        assert_eq!(v["ok"], json!(false), "{args}: {v}");
+        assert_eq!(kind_of(&v), "invalid_argument", "{args}: {v}");
+    }
+    for uri in [
+        "spotify:track:abc;rm",
+        "spotify:track:",
+        "spotify:bogus:abc",
+    ] {
+        let v = r.tools.invoke("spotify_play", &json!({ "uri": uri })).await;
+        assert_eq!(v["ok"], json!(false), "{uri}: {v}");
+        assert_eq!(kind_of(&v), "invalid_argument", "{uri}: {v}");
+    }
+    // A well-formed URI is accepted: media actions are validated now and run after the reply.
+    let v = r
+        .tools
+        .invoke(
+            "spotify_play",
+            &json!({"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC"}),
+        )
+        .await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(v["deferred"], json!(true), "{v}");
+    assert!(r.tools.has_deferred());
+}
+
+#[tokio::test]
+async fn the_bridge_refuses_unknown_bad_and_disabled_calls() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.disabled = vec!["spotify_pause".into()];
+    let r = rig(cfg.clone(), false);
+    let bridge = ToolBridge::connect(Arc::clone(&r.tools), Arc::new(cfg))
+        .await
+        .expect("bridge");
+
+    assert!(!bridge.tool_names().iter().any(|n| n == "spotify_pause"));
+    assert!(
+        !bridge
+            .responses_tools(false, "web_search")
+            .iter()
+            .any(|t| t["name"] == json!("spotify_pause"))
+    );
+
+    let cases = [
+        ("no_such_tool", "{}"),
+        ("youtube_search", "not json"),
+        ("youtube_search", "[1]"),
+        ("youtube_search", r#"{"query":"x","extra":1}"#),
+        ("spotify_pause", "{}"),
+    ];
+    for (name, args) in cases {
+        let text = bridge.call(name, args).await;
+        let v: Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(v["ok"], json!(false), "{name} {args}: {text}");
+    }
+    let no_music = r.music.pauses.load(Ordering::SeqCst);
+    assert_eq!(no_music, 0);
+}
+
+#[tokio::test]
+async fn media_starts_wait_for_run_deferred() {
+    let r = rig(Config::default(), false);
+    let v = r
+        .tools
+        .invoke(
+            "spotify_play",
+            &json!({"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC"}),
+        )
+        .await;
+    assert_eq!(v["deferred"], json!(true), "{v}");
+    assert_eq!(
+        r.music.plays.load(Ordering::SeqCst),
+        0,
+        "nothing played yet"
+    );
+    r.tools.run_deferred().await;
+    assert_eq!(
+        r.music.plays.load(Ordering::SeqCst),
+        1,
+        "played after the reply"
+    );
+    assert!(!r.tools.has_deferred());
+}
+
+#[tokio::test]
+async fn the_http_endpoint_refuses_non_loopback_addresses() {
+    let mut cfg = Config::default();
+    cfg.mcp.http_bind = "0.0.0.0:8765".into();
+    let mcp = cfg.mcp.clone();
+    let r = rig(cfg, false);
+    let (_handle, shutdown) = ShutdownHandle::new();
+    let err = serve_http(Arc::clone(&r.tools), &mcp, shutdown)
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, AssistantError::Config(_)), "{err}");
+}
+
+#[tokio::test]
+async fn the_in_process_server_lists_every_enabled_tool() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.disabled = vec!["go_home".into()];
+    let r = rig(cfg, false);
+    let (client, _task) = serve_in_process(Arc::clone(&r.tools)).await.expect("serve");
+    let listed = client.list_all_tools().await.expect("list");
+    assert_eq!(listed.len(), 35);
+    assert!(!listed.iter().any(|t| t.name == "go_home"));
+}
+
+#[tokio::test]
+async fn a_slow_tool_returns_a_timeout_object() {
+    let mut cfg = Config::default();
+    cfg.assistant.tools.default_timeout_ms = 100;
+    let r = rig(cfg.clone(), true);
+    let bridge = ToolBridge::connect(Arc::clone(&r.tools), Arc::new(cfg))
+        .await
+        .expect("bridge");
+    let started = std::time::Instant::now();
+    let text = bridge.call("spotify_pause", "{}").await;
+    let v: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(v["ok"], json!(false), "{text}");
+    assert_eq!(v["kind"], json!("timeout"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+const TRACK: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+
+#[tokio::test]
+async fn dropped_media_actions_never_run() {
+    let r = rig(Config::default(), false);
+    r.tools
+        .invoke("spotify_play", &json!({ "uri": TRACK }))
+        .await;
+    r.tools
+        .invoke("youtube_play", &json!({"query": "trail review"}))
+        .await;
+    assert!(r.tools.has_deferred());
+    // Cancel, barge-in, a call, an error or the session time limit.
+    assert_eq!(r.tools.clear_deferred(), 2);
+    assert!(!r.tools.has_deferred());
+    r.tools.run_deferred().await;
+    assert_eq!(r.music.plays.load(Ordering::SeqCst), 0);
+    assert_eq!(r.video.plays.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_hung_media_service_cannot_hold_run_deferred() {
+    let mut cfg = Config::default();
+    cfg.assistant
+        .tools
+        .timeouts_ms
+        .retain(|(name, _)| name != "spotify_play" && name != "spotify_resume");
+    cfg.assistant.tools.default_timeout_ms = 150;
+    let limit = Duration::from_millis(cfg.assistant.tools.timeout_ms("spotify_play"));
+    assert_eq!(limit, Duration::from_millis(150));
+    let r = rig_with(
+        cfg,
+        FakeMusic {
+            hang_play: true,
+            ..FakeMusic::default()
+        },
+    );
+    r.tools
+        .invoke("spotify_play", &json!({ "uri": TRACK }))
+        .await;
+    // A second action behind the hung one still gets its turn.
+    r.tools.invoke("spotify_resume", &json!({})).await;
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), r.tools.run_deferred())
+        .await
+        .expect("run_deferred returned");
+    let took = started.elapsed();
+    assert!(took >= limit, "returned before the timeout: {took:?}");
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert_eq!(r.music.plays.load(Ordering::SeqCst), 1, "it was attempted");
+    assert!(!r.tools.has_deferred());
+}
+
+#[tokio::test]
+async fn open_app_takes_its_apps_from_the_configuration() {
+    let mut cfg = Config::default();
+    cfg.apps.waydroid.extra_apps = vec![("com.gaiagps.android".into(), "Gaia GPS".into())];
+    let r = rig(cfg.clone(), false);
+
+    // The owner's app is in the advertised schema and reaches the launcher by package.
+    let (client, _task) = serve_in_process(Arc::clone(&r.tools)).await.expect("serve");
+    let listed = client.list_all_tools().await.expect("list");
+    let open = listed.iter().find(|t| t.name == "open_app").expect("tool");
+    let apps = open.input_schema["properties"]["app"]["enum"]
+        .as_array()
+        .expect("enum")
+        .clone();
+    assert!(apps.contains(&json!("Gaia GPS")), "{apps:?}");
+    assert!(apps.contains(&json!("google_maps")), "{apps:?}");
+
+    for app in ["Gaia GPS", "now_playing", "waze"] {
+        let v = r.tools.invoke("open_app", &json!({ "app": app })).await;
+        assert_eq!(v["ok"], json!(true), "{app}: {v}");
+    }
+    assert_eq!(
+        *r.launcher.launched.lock().unwrap(),
+        vec![
+            AppId::Android("com.gaiagps.android".into()),
+            AppId::NowPlaying,
+            AppId::Waze,
+        ]
+    );
+
+    // Anything else is still refused before the launcher is asked.
+    for app in ["com.evil.app", "assistant", ""] {
+        let v = r.tools.invoke("open_app", &json!({ "app": app })).await;
+        assert_eq!(v["ok"], json!(false), "{app}: {v}");
+        assert_eq!(kind_of(&v), "invalid_argument", "{app}: {v}");
+    }
+    assert_eq!(r.launcher.launched.lock().unwrap().len(), 3);
+
+    // Without the configuration entry the same name is not offered.
+    let plain = rig(Config::default(), false);
+    let v = plain
+        .tools
+        .invoke("open_app", &json!({"app": "Gaia GPS"}))
+        .await;
+    assert_eq!(v["ok"], json!(false), "{v}");
+}

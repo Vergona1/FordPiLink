@@ -1,0 +1,42 @@
+[package]
+name = "carlink-airplay"
+description = "CarPlay (AirPlay) session, phone role: discovery, RTSP, pairing, modes, screen and audio streams, HID."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+carlink-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "macros", "fs"] }
+sha2.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+aes.workspace = true
+ctr.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+
+rand.workspace = true
+subtle.workspace = true
+uuid.workspace = true
+srp.workspace = true
+num-bigint.workspace = true
+
+# Linux-only: the mDNS responder and the ctrl listener need SO_REUSEPORT and
+# SO_BINDTODEVICE. Pure Rust (libc bindings only), so the aarch64 check works.
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { workspace = true, features = ["all"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "rt", "macros"] }
+
+[lints]
+workspace = true

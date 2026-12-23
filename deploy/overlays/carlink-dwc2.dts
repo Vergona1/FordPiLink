@@ -1,0 +1,46 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * carlink-dwc2: the Raspberry Pi 5 USB-C port as a dual-role controller whose
+ * role can be switched from userspace (spec 01 section 4.2, spec 05 section 1.6).
+ *
+ * Changes against the stock dwc2 overlay:
+ *   - dr_mode = "otg":        the controller can be device or host.
+ *   - usb-role-switch:        dwc2 registers a usb_role class device
+ *                             (/sys/class/usb_role/<udc>-role-switch/role) and
+ *                             sets allow_userspace_control.
+ *   - role-switch-default-mode = "peripheral":
+ *                             with role "none" the controller comes up as a device
+ *                             with B-session valid.
+ *   - g-tx-fifo-size:         the 7 TX FIFOs of the stock overlay.
+ *
+ * Build and install on the Pi (as root):
+ *   dtc -@ -I dts -O dtb -o /boot/firmware/overlays/carlink-dwc2.dtbo carlink-dwc2.dts
+ *   echo "dtoverlay=carlink-dwc2" >> /boot/firmware/config.txt   (under [all])
+ *   reboot
+ *
+ * Then check: ls /sys/class/usb_role/ (expect <udc>-role-switch) and
+ *             cat /sys/class/udc/*/state.
+ *
+ * UNCONFIRMED on hardware: the UDC name (expected 1000480000.usb) and whether
+ * the role knob accepts "host" with car-supplied VBUS. Do not use
+ * dtoverlay=dwc2 together with this overlay.
+ */
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&usb>;
+		__overlay__ {
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "peripheral";
+			g-rx-fifo-size = <256>;
+			g-np-tx-fifo-size = <32>;
+			g-tx-fifo-size = <512 512 512 512 512 256 256>;
+			status = "okay";
+		};
+	};
+};

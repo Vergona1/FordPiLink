@@ -1,0 +1,73 @@
+//! Shared contract of the carlink workspace.
+//!
+//! Every other crate depends on this one and on nothing else it does not need,
+//! so that crates built in parallel fit together and `carlinkd` can wire them:
+//!
+//! * [`config`]: the single TOML configuration file, with defaults for every knob.
+//! * [`secret`]: a wrapper for API keys and tokens that never prints its value.
+//! * [`error`]: error types shared across crate boundaries.
+//! * [`time`]: timestamps that work before the clock is set.
+//! * [`vehicle`]: [`VehicleState`] with per-field source and timestamp, and its bus.
+//! * [`media`]: video and PCM audio types exchanged between capture, encoder and session.
+//! * [`input`]: touch, button, knob and voice-button events coming from the car.
+//! * [`nav`], [`apps`]: destinations, places, music, video, calls and app identifiers.
+//! * [`services`]: the object-safe traits that decouple the crates.
+//! * [`ipc`]: daemon <-> shell messages (JSON lines on 127.0.0.1).
+//! * [`event`]: the daemon-internal event bus.
+//! * [`shutdown`]: cooperative shutdown signal.
+//! * [`transport`]: hand-off types between USB, iAP2 and the CarPlay session.
+//! * [`fsutil`]: power-cut-safe file writes.
+//!
+//! The crate is platform neutral and has no I/O beyond reading the config and
+//! secret files and the atomic file writer.
+
+pub mod apps;
+pub mod config;
+pub mod error;
+pub mod event;
+pub mod fsutil;
+pub mod input;
+pub mod ipc;
+pub mod media;
+pub mod nav;
+pub mod secret;
+pub mod services;
+pub mod shutdown;
+pub mod time;
+pub mod transport;
+pub mod vehicle;
+
+pub use apps::{
+    AppId, AppInfo, AssistantPhase, AssistantUiState, CallState, CallStatus, Contact, MediaSource,
+    MusicItem, MusicKind, MusicTarget, NowPlaying, PhoneNumber, SeekTo, VideoItem, VideoStatus,
+    VideoTarget,
+};
+pub use config::Config;
+pub use error::{CoreError, ServiceError, ServiceResult};
+pub use event::{CoreEvent, EventBus, LinkPhase, LinkStatus, ToastLevel};
+pub use input::{
+    Button, ButtonEvent, InputEvent, KnobEvent, SiriAction, TouchContact, TouchEvent, TouchPhase,
+    VoiceTrigger,
+};
+pub use ipc::{ShellCommand, ShellEvent};
+pub use media::{
+    AudioFormat, AudioStreamKind, DisplayInfo, EncodedVideo, PcmChunk, PixelFormat, VideoFrame,
+    VideoRequest,
+};
+pub use nav::{
+    Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavApp, NavDelivery,
+    NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion,
+};
+pub use secret::Secret;
+pub use services::{
+    AppLauncher, LocalAudio, MusicPlayer, Navigator, SpeechAudio, SpeechCloseReason, SpeechControl,
+    SpeechDirection, SpeechKind, SpeechRequest, SpeechStream, Telephony, VehicleDataSource,
+    VideoPlayer,
+};
+pub use shutdown::{Shutdown, ShutdownHandle};
+pub use time::Stamp;
+pub use transport::{BytePipe, CarPlayStartHint, NetLink};
+pub use vehicle::{
+    CarInfo, DataSource, FixQuality, Gear, GeoFix, Iap2VehicleStatus, MotionState, Sourced,
+    VehicleBus, VehicleReading, VehicleSample, VehicleState,
+};

@@ -1,0 +1,751 @@
+//! The Android container (Waydroid): session, app launch, intents, input and
+//! the mock GPS fix (spec 06 section 4, spec 09 section 3).
+//!
+//! Commands that need root on the host (`waydroid shell`, `am`, `input`,
+//! `cmd location`) go through the helper binary `carlink-intent`, run with
+//! `sudo -n` and a single sudoers line. The daemon never runs `waydroid shell`
+//! itself.
+//!
+//! Locking: the `state` mutex is only held for short reads and writes, never
+//! across a sleep or a child process. Starts are serialised by a separate
+//! `starting` lock, so [`AndroidHost::is_ready`] never waits behind a start.
+
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use carlink_core::ServiceError;
+use carlink_core::config::WaydroidConfig;
+use carlink_core::nav::{GeoPoint, NavApp};
+use tokio::process::Child;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::process::{self, APP_LIST_CAPTURE, ChildEnv};
+use crate::uri;
+
+/// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
+pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
+
+/// Timeout for quick `waydroid` queries.
+const QUICK: Duration = Duration::from_secs(8);
+
+/// Timeout for launches, intents and helper calls. The helper bounds its own
+/// work to 15 s (see `FIRE_BUDGET` in `src/bin/carlink-intent.rs`), so it has
+/// always finished before this expires and `sudo` is never killed under it.
+const LAUNCH: Duration = Duration::from_secs(20);
+
+/// Longest piece of the helper's error text kept for the log.
+const HELPER_DETAIL_CHARS: usize = 200;
+
+/// The helper's own words about a failure (its stderr), shortened for a log
+/// line. Empty when it said nothing.
+pub fn helper_detail(stderr: &str) -> String {
+    stderr
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(HELPER_DETAIL_CHARS)
+        .collect()
+}
+
+/// Readiness seen this long ago is no longer trusted.
+pub const READY_FRESH: Duration = Duration::from_secs(30);
+
+/// Session and container state from `waydroid status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionStatus {
+    /// `Session: RUNNING`.
+    pub session_running: bool,
+    /// `Container: RUNNING`.
+    pub container_running: bool,
+    /// `Container: FROZEN`: the container sleeps until an app is launched.
+    pub frozen: bool,
+}
+
+impl SessionStatus {
+    /// Apps can be started. A frozen container counts: `app launch` thaws it.
+    pub const fn ready(self) -> bool {
+        self.session_running && (self.container_running || self.frozen)
+    }
+}
+
+/// Parses the `Session:` and `Container:` lines of `waydroid status`.
+pub fn parse_status(text: &str) -> SessionStatus {
+    let mut status = SessionStatus::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Session" => status.session_running = value.eq_ignore_ascii_case("RUNNING"),
+            "Container" => {
+                status.container_running = value.eq_ignore_ascii_case("RUNNING");
+                status.frozen = value.eq_ignore_ascii_case("FROZEN");
+            }
+            _ => {}
+        }
+    }
+    status
+}
+
+/// Package names from `waydroid app list` (lines `packageName: x`).
+pub fn parse_app_list(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("packageName:"))
+        .map(|p| p.trim().to_string())
+        .filter(|p| valid_package(p))
+        .collect()
+}
+
+/// Android package names: at least two dot-separated segments of lowercase
+/// letters, digits and underscores, each starting with a letter.
+pub fn valid_package(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    let segments: Vec<&str> = name.split('.').collect();
+    segments.len() >= 2
+        && segments.iter().all(|s| {
+            s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
+}
+
+/// Text the helper may type into an Android field (keyboard fallback).
+pub fn valid_typed_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= 200
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " .,-_@".contains(c))
+}
+
+/// Keys the keyboard fallback can send (spec 09 section 4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidKey {
+    /// `KEYCODE_ENTER` (66).
+    Enter,
+    /// `KEYCODE_DEL` (67).
+    Backspace,
+}
+
+impl AndroidKey {
+    /// Name the helper accepts.
+    pub const fn helper_name(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Backspace => "backspace",
+        }
+    }
+}
+
+/// Converts a navigation URI to the form transport B (`waydroid app intent`)
+/// accepts. That path has no package targeting, so only URIs whose scheme
+/// names the app are allowed: `waze://` and `google.navigation:`.
+/// Waze `https://waze.com/ul?...` links become `waze://?...`.
+pub fn transport_b_uri(app: NavApp, uri_text: &str) -> Result<String, ServiceError> {
+    let lower = uri_text.to_ascii_lowercase();
+    match app {
+        NavApp::Waze => {
+            if lower.starts_with("waze://") {
+                return Ok(uri_text.to_string());
+            }
+            let query = uri_text
+                .strip_prefix("https://waze.com/ul?")
+                .or_else(|| uri_text.strip_prefix("https://www.waze.com/ul?"))
+                .ok_or_else(|| ServiceError::not_supported("this link needs the am start path"))?;
+            Ok(format!("waze://?{query}"))
+        }
+        NavApp::GoogleMaps => {
+            if lower.starts_with("google.navigation:") {
+                Ok(uri_text.to_string())
+            } else {
+                Err(ServiceError::not_supported(
+                    "this link needs the am start path",
+                ))
+            }
+        }
+    }
+}
+
+/// The container controls the rest of the service uses. Implemented by
+/// [`Waydroid`]; tests use a recording fake.
+#[async_trait]
+pub trait AndroidHost: Send + Sync + std::fmt::Debug {
+    /// The container answered recently as ready (no process is started).
+    async fn is_ready(&self) -> bool;
+    /// Starts an installed app in the single Android window.
+    async fn launch(&self, package: &str) -> Result<(), ServiceError>;
+    /// Stops an app.
+    async fn force_stop(&self, package: &str) -> Result<(), ServiceError>;
+    /// Fires a navigation intent (spec 09 section 3.3).
+    async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError>;
+    /// Types text into the focused field.
+    async fn type_text(&self, text: &str) -> Result<(), ServiceError>;
+    /// Presses a key in the focused field.
+    async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
+    /// Feeds one position to Android as the mock GPS fix. Returns the first
+    /// words of Android's reply, for the log.
+    async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError>;
+}
+
+#[derive(Debug, Default)]
+struct State {
+    apps: Option<Vec<String>>,
+    session: Option<Child>,
+    ui: Option<Child>,
+    ready_seen: Option<Instant>,
+}
+
+/// Controller of the Android container. Cheap to share.
+#[derive(Debug)]
+pub struct Waydroid {
+    cfg: WaydroidConfig,
+    /// Session environment (compositor socket) for every `waydroid` command.
+    env: ChildEnv,
+    /// No additions: used for the `sudo -n carlink-intent` calls.
+    helper_env: ChildEnv,
+    state: StdMutex<State>,
+    starting: AsyncMutex<()>,
+}
+
+impl Waydroid {
+    /// Creates the controller; nothing is started yet. `env` is added to
+    /// every `waydroid` command (see [`ChildEnv::session`]); the root helper
+    /// is always run with the inherited environment only.
+    pub fn new(cfg: WaydroidConfig, env: ChildEnv) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            env,
+            helper_env: ChildEnv::inherit(),
+            state: StdMutex::new(State::default()),
+            starting: AsyncMutex::new(()),
+        })
+    }
+
+    /// `true` when the configuration allows Waydroid at all.
+    pub fn enabled(&self) -> bool {
+        self.cfg.enabled
+    }
+
+    /// `true` when the configuration asks for a mock GPS feed.
+    pub fn mock_location(&self) -> bool {
+        self.cfg.mock_location
+    }
+
+    /// `true` when the configuration asks for a start at boot.
+    pub fn start_at_boot(&self) -> bool {
+        self.cfg.start_at_boot
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn command(&self) -> String {
+        self.cfg.command.to_string_lossy().into_owned()
+    }
+
+    fn mark_ready(&self) {
+        self.lock().ready_seen = Some(Instant::now());
+    }
+
+    fn mark_not_ready(&self) {
+        self.lock().ready_seen = None;
+    }
+
+    /// `true` while the last ready answer is younger than [`READY_FRESH`].
+    fn recently_ready(&self) -> bool {
+        self.lock()
+            .ready_seen
+            .is_some_and(|t| t.elapsed() < READY_FRESH)
+    }
+
+    /// Queries the session state.
+    pub async fn status(&self) -> Result<SessionStatus, ServiceError> {
+        let out = process::run(&self.command(), &["status"], &self.env, None, QUICK).await?;
+        Ok(parse_status(&out.stdout))
+    }
+
+    /// Asks the container for its state and updates the readiness mark.
+    /// Called on a timer by the service, so readiness tracks reality.
+    pub async fn refresh(&self) -> bool {
+        match self.status().await {
+            Ok(s) if s.ready() => {
+                self.mark_ready();
+                true
+            }
+            _ => {
+                self.mark_not_ready();
+                false
+            }
+        }
+    }
+
+    /// Starts the session if needed and waits until apps can run.
+    pub async fn ensure_ready(&self) -> Result<(), ServiceError> {
+        if !self.cfg.enabled {
+            return Err(ServiceError::not_supported(
+                "Waydroid is disabled in the configuration",
+            ));
+        }
+        // One start at a time. Callers that queue here do not block is_ready().
+        let _turn = self.starting.lock().await;
+        if self.status().await?.ready() {
+            self.mark_ready();
+            return self.show_ui();
+        }
+        self.mark_not_ready();
+        {
+            let command = self.command();
+            let mut st = self.lock();
+            let gone = match st.session.as_mut() {
+                Some(child) => child.try_wait().map(|s| s.is_some()).unwrap_or(true),
+                None => true,
+            };
+            if gone {
+                st.session = Some(process::spawn_detached(
+                    &command,
+                    &["session", "start"],
+                    &self.env,
+                )?);
+                // A new session may have different apps; forget the cached list.
+                st.apps = None;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // A failed query while the session is still starting is not fatal.
+            if let Ok(s) = self.status().await
+                && s.ready()
+            {
+                self.mark_ready();
+                tracing::info!("Waydroid container is ready");
+                return self.show_ui();
+            }
+            if Instant::now() >= deadline {
+                return Err(ServiceError::timeout("Waydroid did not become ready"));
+            }
+        }
+    }
+
+    /// Opens the single fullscreen window of the Android UI once per session.
+    fn show_ui(&self) -> Result<(), ServiceError> {
+        let command = self.command();
+        let mut st = self.lock();
+        let alive = st
+            .ui
+            .as_mut()
+            .map(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false))
+            .unwrap_or(false);
+        if !alive {
+            st.ui = Some(process::spawn_detached(
+                &command,
+                &["show-full-ui"],
+                &self.env,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Installed package names. The list is cached; a miss in
+    /// [`Waydroid::ensure_installed`] and a session restart both drop it.
+    pub async fn installed(&self) -> Result<Vec<String>, ServiceError> {
+        if let Some(apps) = self.lock().apps.clone() {
+            return Ok(apps);
+        }
+        let out = process::run_capped(
+            &self.command(),
+            &["app", "list"],
+            &self.env,
+            None,
+            QUICK,
+            APP_LIST_CAPTURE,
+        )
+        .await?;
+        let apps = parse_app_list(&out.stdout);
+        if !out.success || apps.is_empty() {
+            return Err(ServiceError::Unavailable(
+                "could not list the Android apps".into(),
+            ));
+        }
+        self.lock().apps = Some(apps.clone());
+        Ok(apps)
+    }
+
+    /// Fails with `NotFound` when `package` is not installed.
+    async fn ensure_installed(&self, package: &str, name: &str) -> Result<(), ServiceError> {
+        if self.installed().await?.iter().any(|p| p == package) {
+            return Ok(());
+        }
+        // The owner may have installed the app since the list was read: ask
+        // the container once more before answering "not installed".
+        self.lock().apps = None;
+        if self.installed().await?.iter().any(|p| p == package) {
+            Ok(())
+        } else {
+            Err(ServiceError::not_found(format!("{name} is not installed")))
+        }
+    }
+
+    /// Starts an installed app in the single Android window.
+    pub async fn launch(&self, package: &str) -> Result<(), ServiceError> {
+        if !valid_package(package) {
+            return Err(ServiceError::invalid("bad Android package name"));
+        }
+        self.ensure_ready().await?;
+        let out = process::run(
+            &self.command(),
+            &["app", "launch", package],
+            &self.env,
+            None,
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(())
+        } else if out.stdout.contains("not installed") || out.stderr.contains("not installed") {
+            Err(ServiceError::not_found(format!(
+                "{package} is not installed in Waydroid"
+            )))
+        } else {
+            Err(ServiceError::backend(format!("could not start {package}")))
+        }
+    }
+
+    /// Stops an app (cancels navigation: the app loses its route).
+    pub async fn force_stop(&self, package: &str) -> Result<(), ServiceError> {
+        if !valid_package(package) {
+            return Err(ServiceError::invalid("bad Android package name"));
+        }
+        if !self.recently_ready() {
+            return Ok(());
+        }
+        let out = process::run(
+            "sudo",
+            &["-n", HELPER_PATH, "stop", package],
+            &self.helper_env,
+            None,
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(ServiceError::backend("could not stop the app"))
+        }
+    }
+
+    /// Fires a navigation intent into the app (spec 09 section 3.3).
+    pub async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError> {
+        uri::check_fire(app, uri_text).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        self.ensure_ready().await?;
+        self.ensure_installed(app.package(), app.display_name())
+            .await?;
+        if self.status().await?.frozen {
+            // Transport A needs an awake container: `app launch` thaws it.
+            self.launch(app.package()).await?;
+        }
+        if self.cfg.use_am_start {
+            let tag = match app {
+                NavApp::Waze => "waze",
+                NavApp::GoogleMaps => "gmaps",
+            };
+            let out = process::run(
+                "sudo",
+                &["-n", HELPER_PATH, "fire", tag, uri_text],
+                &self.helper_env,
+                None,
+                LAUNCH,
+            )
+            .await?;
+            if out.success {
+                Ok(())
+            } else {
+                tracing::warn!(
+                    detail = %helper_detail(&out.stderr),
+                    "the intent helper refused a destination"
+                );
+                Err(ServiceError::backend(format!(
+                    "{} did not accept the destination",
+                    app.display_name()
+                )))
+            }
+        } else {
+            let uri = transport_b_uri(app, uri_text)?;
+            let out = process::run(
+                &self.command(),
+                &["app", "intent", "android.intent.action.VIEW", &uri],
+                &self.env,
+                None,
+                LAUNCH,
+            )
+            .await?;
+            if out.success {
+                Ok(())
+            } else {
+                Err(ServiceError::backend(format!(
+                    "{} did not accept the destination",
+                    app.display_name()
+                )))
+            }
+        }
+    }
+
+    /// Types text into the focused Android field through the helper. The text
+    /// travels on the helper's stdin, never in its argument list.
+    pub async fn type_text(&self, text: &str) -> Result<(), ServiceError> {
+        if !valid_typed_text(text) {
+            return Err(ServiceError::invalid(
+                "only letters, digits, spaces and . , - _ @ can be typed",
+            ));
+        }
+        self.ensure_ready().await?;
+        let out = process::run(
+            "sudo",
+            &["-n", HELPER_PATH, "type"],
+            &self.helper_env,
+            Some(text),
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(ServiceError::backend("typing into Android failed"))
+        }
+    }
+
+    /// Presses Enter or Backspace in the focused Android field.
+    pub async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
+        self.ensure_ready().await?;
+        let out = process::run(
+            "sudo",
+            &["-n", HELPER_PATH, "key", key.helper_name()],
+            &self.helper_env,
+            None,
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(ServiceError::backend("key press into Android failed"))
+        }
+    }
+
+    /// Feeds one position to Android as a mock GPS fix (spec 06 1.3.7, option
+    /// L2). Does not start the container: the caller checks readiness first,
+    /// so this can run once a second.
+    pub async fn set_location(
+        &self,
+        point: GeoPoint,
+        accuracy_m: f64,
+    ) -> Result<String, ServiceError> {
+        if !self.recently_ready() {
+            return Err(ServiceError::unavailable("Waydroid is not ready"));
+        }
+        let out = process::run(
+            "sudo",
+            &[
+                "-n",
+                HELPER_PATH,
+                "location",
+                &format!("{:.6}", point.lat),
+                &format!("{:.6}", point.lon),
+                &format!("{:.1}", accuracy_m.clamp(1.0, 1000.0)),
+            ],
+            &self.helper_env,
+            None,
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(out.stdout)
+        } else {
+            // The helper's stderr carries Android's own words (the `cmd
+            // location` syntax is UNCONFIRMED), so the feed can log them.
+            let detail = helper_detail(&out.stderr);
+            Err(ServiceError::backend(if detail.is_empty() {
+                "the mock location was refused".to_string()
+            } else {
+                format!("the mock location was refused: {detail}")
+            }))
+        }
+    }
+}
+
+#[async_trait]
+impl AndroidHost for Waydroid {
+    async fn is_ready(&self) -> bool {
+        self.recently_ready()
+    }
+
+    async fn launch(&self, package: &str) -> Result<(), ServiceError> {
+        Waydroid::launch(self, package).await
+    }
+
+    async fn force_stop(&self, package: &str) -> Result<(), ServiceError> {
+        Waydroid::force_stop(self, package).await
+    }
+
+    async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError> {
+        Waydroid::fire_intent(self, app, uri_text).await
+    }
+
+    async fn type_text(&self, text: &str) -> Result<(), ServiceError> {
+        Waydroid::type_text(self, text).await
+    }
+
+    async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
+        Waydroid::press(self, key).await
+    }
+
+    async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError> {
+        Waydroid::set_location(self, point, accuracy_m).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_lines() {
+        let s = parse_status("Session:\tRUNNING\nContainer:\tRUNNING\nVendor:\tofficial\n");
+        assert!(s.ready());
+        assert!(!s.frozen);
+        assert!(!parse_status("Session:\tSTOPPED\n").session_running);
+        assert_eq!(parse_status(""), SessionStatus::default());
+    }
+
+    #[test]
+    fn frozen_container_is_ready_and_marked() {
+        let f = parse_status("Session:\tRUNNING\nContainer:\tFROZEN\n");
+        assert!(f.session_running);
+        assert!(f.frozen);
+        assert!(!f.container_running);
+        assert!(f.ready(), "a frozen container is thawed by app launch");
+        let stopped = parse_status("Session:\tRUNNING\nContainer:\tSTOPPED\n");
+        assert!(!stopped.ready());
+    }
+
+    #[test]
+    fn app_list_parsing() {
+        let text = "Name: Waze\npackageName: com.waze\nversion: 1\n\nName: Maps\npackageName: com.google.android.apps.maps\n";
+        assert_eq!(
+            parse_app_list(text),
+            vec![
+                "com.waze".to_string(),
+                "com.google.android.apps.maps".to_string()
+            ]
+        );
+        assert!(parse_app_list("packageName: bad;rm\n").is_empty());
+    }
+
+    #[test]
+    fn package_names() {
+        assert!(valid_package("com.waze"));
+        assert!(valid_package("com.google.android.apps.maps"));
+        assert!(!valid_package("waze"));
+        assert!(!valid_package("com.Waze"));
+        assert!(!valid_package("com.waze;reboot"));
+        assert!(!valid_package("com. waze"));
+        assert!(!valid_package(""));
+    }
+
+    #[test]
+    fn typed_text_is_restricted() {
+        assert!(valid_typed_text("Franklin Barbecue 2"));
+        assert!(!valid_typed_text("a'b"));
+        assert!(!valid_typed_text("a;b"));
+        assert!(!valid_typed_text(""));
+        assert!(!valid_typed_text(&"a".repeat(201)));
+    }
+
+    #[test]
+    fn transport_b_speaks_waze_and_gmaps_schemes_only() {
+        assert_eq!(
+            transport_b_uri(
+                NavApp::Waze,
+                "https://waze.com/ul?ll=30.1%2C-97.2&navigate=yes"
+            )
+            .unwrap(),
+            "waze://?ll=30.1%2C-97.2&navigate=yes"
+        );
+        assert_eq!(
+            transport_b_uri(NavApp::Waze, "waze://?q=Austin").unwrap(),
+            "waze://?q=Austin"
+        );
+        assert_eq!(
+            transport_b_uri(NavApp::GoogleMaps, "google.navigation:q=1,2&mode=d").unwrap(),
+            "google.navigation:q=1,2&mode=d"
+        );
+        assert!(transport_b_uri(NavApp::GoogleMaps, "geo:0,0?q=1,2").is_err());
+        assert!(transport_b_uri(NavApp::Waze, "geo:1,2").is_err());
+        assert!(transport_b_uri(NavApp::Waze, "https://evil.example/ul?x=1").is_err());
+    }
+
+    #[test]
+    fn helper_detail_is_short_and_printable() {
+        assert_eq!(
+            helper_detail("  carlink-intent: refused\n"),
+            "carlink-intent: refused"
+        );
+        assert_eq!(helper_detail("a\u{1b}[31mb"), "a[31mb");
+        assert_eq!(helper_detail(&"x".repeat(900)).chars().count(), 200);
+        assert_eq!(helper_detail(" \n"), "");
+    }
+
+    #[test]
+    fn key_names_map_to_helper_arguments() {
+        assert_eq!(AndroidKey::Enter.helper_name(), "enter");
+        assert_eq!(AndroidKey::Backspace.helper_name(), "backspace");
+    }
+
+    #[tokio::test]
+    async fn invalid_package_is_refused_before_any_process() {
+        let w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        assert!(matches!(
+            w.launch("com.x;y").await,
+            Err(ServiceError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            w.force_stop("nope").await,
+            Err(ServiceError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bad_uri_is_refused_before_any_process() {
+        let w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        assert!(matches!(
+            w.fire_intent(NavApp::Waze, "https://waze.com/ul?q=a'b")
+                .await,
+            Err(ServiceError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn readiness_is_not_claimed_without_a_recent_answer() {
+        let w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        assert!(!w.is_ready().await);
+        w.mark_ready();
+        assert!(w.is_ready().await);
+        w.mark_not_ready();
+        assert!(!w.is_ready().await);
+    }
+
+    #[tokio::test]
+    async fn stale_readiness_expires() {
+        let w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        {
+            let mut st = w.lock();
+            st.ready_seen = Some(Instant::now() - READY_FRESH - Duration::from_secs(1));
+        }
+        assert!(!w.is_ready().await);
+    }
+}

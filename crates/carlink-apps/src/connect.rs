@@ -9,11 +9,18 @@
 //!
 //! What it does:
 //!
-//! - Signs in with librespot's cached reusable credentials
-//!   (`<data_dir>/spotify/credentials.json`). Without them it uses the refresh
-//!   token of an earlier device sign-in, and without that it waits for
-//!   [`ConnectDevice::begin_login`] (browser on the Pi, PKCE, loopback
-//!   redirect). Credentials and tokens are never logged.
+//! - Shows up in the Spotify app of a phone on the same Wi-Fi (see
+//!   `discovery.rs`). Picking it there signs it in, also when somebody else is
+//!   signed in.
+//! - Signs in with librespot's reusable credentials
+//!   (`<data_dir>/spotify/credentials.json`, mode 0600). Without them it uses
+//!   the refresh token of an earlier device sign-in, and without that it waits
+//!   for the Spotify app or for [`ConnectDevice::begin_login`] (browser on the
+//!   Pi, PKCE, loopback redirect). Credentials and tokens are never logged.
+//! - Keeps a new sign-in only after Spotify said that the account is Premium.
+//!   librespot ends the process for any other account; a stored one would
+//!   do that at every start.
+//! - Takes commands from the car screen directly ([`LocalPlayer`]).
 //! - Appears as a Connect device named `apps.spotify.device_name`, type
 //!   automobile, at the configured bitrate.
 //! - Plays 44.1 kHz s16 stereo into a `pw-cat --playback --target
@@ -40,7 +47,7 @@ use carlink_core::config::Config;
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::{ServiceError, ServiceResult, ToastLevel, fsutil};
-use librespot_connect::{ConnectConfig, Spirc};
+use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, Spirc};
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
@@ -55,12 +62,14 @@ use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent};
+use librespot_protocol::authentication::AuthenticationType;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::accounts::{LoginEnd, LoginStarted, SignIn};
+use crate::discovery;
 use crate::encode::random_token;
 use crate::process::ChildEnv;
 use crate::spotify::{
@@ -68,9 +77,13 @@ use crate::spotify::{
     form_body, parse_token_reply, respond, wait_for_callback,
 };
 use crate::spotify_device as plan;
+use crate::spotify_local::{LocalCommand, LocalPlayer, Playback, volume_steps};
 
 /// How long a stopping `pw-cat` gets to play out its buffer before it is killed.
 const SINK_DRAIN: Duration = Duration::from_millis(300);
+
+/// How often a new sign-in is checked until it can be stored.
+const PROOF_POLL: Duration = Duration::from_secs(1);
 
 /// How long the Connect event loop gets to say goodbye at shutdown.
 const SPIRC_GOODBYE: Duration = Duration::from_secs(3);
@@ -207,6 +220,15 @@ enum SessionEnd {
     AuthFailed,
     /// The session ended or could not be set up; try again later.
     Lost,
+    /// Somebody signed in anew.
+    Replaced,
+}
+
+/// A sign-in that just happened and is not stored yet.
+struct Fresh {
+    credentials: Credentials,
+    /// Refresh token of a sign-in in the browser on the Pi.
+    refresh: Option<String>,
 }
 
 /// The Connect device. Cheap to share.
@@ -215,8 +237,16 @@ pub(crate) struct ConnectDevice {
     env: ChildEnv,
     events: EventBus,
     http: reqwest::Client,
-    /// Credentials from a sign-in that just completed, for the device thread.
-    fresh: Mutex<Option<Credentials>>,
+    /// A sign-in that just completed, for the device thread.
+    fresh: Mutex<Option<Fresh>>,
+    /// Whether a sign-in is stored. Sent for every sign-in and refusal.
+    stored: watch::Sender<bool>,
+    /// The running Connect session.
+    spirc: Mutex<Option<Spirc>>,
+    /// What the player has loaded.
+    playback: Mutex<Playback>,
+    /// Whether it plays.
+    playing: watch::Sender<bool>,
     /// Wakes the device thread when `fresh` was filled.
     signed_in: Notify,
     /// The task waiting for the browser, while a sign-in runs.
@@ -239,7 +269,14 @@ impl ConnectDevice {
         http: reqwest::Client,
         shutdown: Shutdown,
     ) -> Arc<Self> {
+        let dir = plan::state_dir(&cfg);
+        let stored =
+            plan::credentials_file(&dir).is_file() || plan::refresh_token_file(&dir).is_file();
         let device = Arc::new(Self {
+            stored: watch::channel(stored).0,
+            spirc: Mutex::new(None),
+            playback: Mutex::default(),
+            playing: watch::channel(false).0,
             cfg,
             env,
             events,
@@ -256,7 +293,13 @@ impl ConnectDevice {
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime.block_on(runner.run(shutdown)),
+                    Ok(runtime) => runtime.block_on(async {
+                        let name = runner.cfg.apps.spotify.device_name.clone();
+                        tokio::join!(
+                            Arc::clone(&runner).run(shutdown.clone()),
+                            discovery::run(&name, |c| runner.picked(c), shutdown),
+                        );
+                    }),
                     Err(e) => tracing::error!(error = %e, "Spotify device runtime did not start"),
                 }
             });
@@ -270,14 +313,22 @@ impl ConnectDevice {
         plan::state_dir(&self.cfg)
     }
 
-    /// `true` when reusable credentials or a device refresh token are stored.
+    /// `true` when a sign-in is stored or was just completed.
     pub(crate) async fn signed_in(&self) -> bool {
-        let dir = self.dir();
-        tokio::task::spawn_blocking(move || {
-            plan::credentials_file(&dir).is_file() || plan::refresh_token_file(&dir).is_file()
-        })
-        .await
-        .unwrap_or(false)
+        *self.stored.borrow() || lock(&self.fresh).is_some()
+    }
+
+    /// Whether a sign-in is stored, sent again for every sign-in and refusal.
+    pub(crate) fn stored(&self) -> watch::Receiver<bool> {
+        self.stored.subscribe()
+    }
+
+    /// The owner of a phone picked the car in the Spotify app.
+    fn picked(&self, credentials: Credentials) {
+        self.hand_over(Fresh {
+            credentials,
+            refresh: None,
+        });
     }
 
     /// The client id librespot signs in with.
@@ -385,20 +436,68 @@ impl ConnectDevice {
             .map_err(|_| ServiceError::backend("Spotify sign-in reply was not JSON"))?;
         let reply = parse_token_reply(&v)
             .ok_or_else(|| ServiceError::backend("Spotify sign-in reply had no token"))?;
-        if let Some(refresh) = reply.refresh_token {
-            self.save_refresh(refresh).await;
-        }
-        self.hand_over(Credentials::with_access_token(reply.access_token));
+        self.hand_over(Fresh {
+            credentials: Credentials::with_access_token(reply.access_token),
+            refresh: reply.refresh_token,
+        });
         Ok(())
     }
 
-    fn hand_over(&self, credentials: Credentials) {
-        *self.fresh.lock().unwrap_or_else(|p| p.into_inner()) = Some(credentials);
+    fn hand_over(&self, fresh: Fresh) {
+        *lock(&self.fresh) = Some(fresh);
         self.signed_in.notify_one();
     }
 
-    fn take_fresh(&self) -> Option<Credentials> {
-        self.fresh.lock().unwrap_or_else(|p| p.into_inner()).take()
+    /// Reads the stored reusable credentials.
+    async fn load_credentials(&self) -> Option<Credentials> {
+        let file = plan::credentials_file(&self.dir());
+        let bytes = tokio::task::spawn_blocking(move || fsutil::read_optional(&file).ok())
+            .await
+            .ok()
+            .flatten()
+            .flatten()?;
+        serde_json::from_slice(&bytes)
+            .inspect_err(|_| tracing::warn!("the stored Spotify credentials are damaged"))
+            .ok()
+    }
+
+    /// Stores the sign-in of a session, and what came with a new one.
+    async fn keep(&self, session: &Session, fresh: Option<Option<String>>) {
+        let credentials = Credentials {
+            username: Some(session.username()),
+            auth_type: AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+            auth_data: session.auth_data(),
+        };
+        if fresh.is_none() && self.load_credentials().await.as_ref() == Some(&credentials) {
+            return;
+        }
+        let dir = self.dir();
+        let written = tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&credentials).map_err(|e| e.to_string())?;
+            fsutil::write_atomic_private(&plan::credentials_file(&dir), &bytes)
+                .map_err(|e| e.to_string())?;
+            if fresh == Some(None) {
+                // The refresh token belongs to whoever was signed in before.
+                let _ = std::fs::remove_file(plan::refresh_token_file(&dir));
+            }
+            Ok::<_, String>(fresh.flatten())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match written {
+            Ok(refresh) => {
+                if let Some(refresh) = refresh {
+                    self.save_refresh(refresh).await;
+                }
+                tracing::info!("the Spotify sign-in of the player is stored");
+                self.stored.send_replace(true);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not store the Spotify sign-in of the player");
+                self.events
+                    .toast(ToastLevel::Warning, spotify::SAVE_FAILED_TOAST);
+            }
+        }
     }
 
     async fn save_refresh(&self, token: String) {
@@ -454,7 +553,9 @@ impl ConnectDevice {
 
     fn open_cache(&self) -> Option<Cache> {
         let dir = self.dir();
-        match Cache::new(Some(dir.clone()), Some(dir), None, None) {
+        // Only the volume: librespot would store credentials with the mode of
+        // any file, and before the account is known to work.
+        match Cache::new(None, Some(dir), None, None) {
             Ok(cache) => Some(cache),
             Err(e) => {
                 tracing::warn!(error = %e, "Spotify device state directory is not usable");
@@ -463,15 +564,38 @@ impl ConnectDevice {
         }
     }
 
+    /// Marks that a new sign-in is being tried, or that this is over. Returns
+    /// whether the mark was there.
+    async fn mark_trying(&self, on: bool) -> bool {
+        let dir = self.dir();
+        tokio::task::spawn_blocking(move || {
+            let file = plan::trying_file(&dir);
+            if on {
+                fsutil::write_atomic_private(&file, b"").is_ok()
+            } else {
+                std::fs::remove_file(file).is_ok()
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The device loop: find credentials, run a session, reconnect.
     async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+        if self.mark_trying(false).await {
+            tracing::warn!("the last Spotify sign-in ended the daemon; it was not stored");
+            self.events
+                .toast(ToastLevel::Warning, plan::NOT_PREMIUM_TOAST);
+        }
         let mut failures: u32 = 0;
         let mut told_owner = false;
         loop {
             let cache = self.open_cache();
-            let mut credentials = self
-                .take_fresh()
-                .or_else(|| cache.as_ref().and_then(Cache::credentials));
+            let fresh = lock(&self.fresh).take();
+            let (mut credentials, refresh) = match fresh {
+                Some(fresh) => (Some(fresh.credentials), Some(fresh.refresh)),
+                None => (self.load_credentials().await, None),
+            };
             if credentials.is_none() {
                 credentials = self.credentials_from_refresh().await;
             }
@@ -479,8 +603,9 @@ impl ConnectDevice {
                 if !told_owner {
                     told_owner = true;
                     tracing::warn!("the Spotify Connect device has no sign-in");
+                    let name = &self.cfg.apps.spotify.device_name;
                     self.events
-                        .toast(ToastLevel::Warning, plan::DEVICE_NOT_SIGNED_IN_TOAST);
+                        .toast(ToastLevel::Info, plan::not_signed_in_toast(name));
                 }
                 tokio::select! {
                     _ = shutdown.wait() => return,
@@ -490,18 +615,59 @@ impl ConnectDevice {
             told_owner = false;
 
             let started = Instant::now();
-            let end = self.session(credentials, cache, &mut shutdown).await;
+            let new = refresh.is_some();
+            let mut again = None;
+            if let Some(refresh) = &refresh {
+                self.mark_trying(true).await;
+                again = Some(Fresh {
+                    credentials: credentials.clone(),
+                    refresh: refresh.clone(),
+                });
+            }
+            let end = self
+                .session(credentials, refresh, cache, &mut shutdown)
+                .await;
+            *lock(&self.spirc) = None;
+            self.stopped();
+            // The mark is still there when the sign-in was not stored yet.
+            let unproven = new && self.mark_trying(false).await;
             match end {
                 SessionEnd::Shutdown => return,
+                SessionEnd::Replaced => {
+                    failures = 0;
+                    continue;
+                }
+                SessionEnd::AuthFailed if new => {
+                    // Says nothing about the sign-in that is stored.
+                    tracing::warn!("Spotify refused the new device sign-in");
+                    let stored = *self.stored.borrow();
+                    self.stored.send_replace(stored);
+                    failures = failures.saturating_add(1);
+                }
                 SessionEnd::AuthFailed => {
                     // The stored credentials are dead: forget them, so the
                     // next round uses the refresh token or asks the owner.
                     tracing::warn!("Spotify refused the device credentials");
-                    let file = plan::credentials_file(&self.dir());
-                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(file)).await;
+                    let dir = self.dir();
+                    let left = tokio::task::spawn_blocking(move || {
+                        // Credentials made from the refresh token leave no
+                        // file: then the token itself leads nowhere.
+                        if std::fs::remove_file(plan::credentials_file(&dir)).is_err() {
+                            let _ = std::fs::remove_file(plan::refresh_token_file(&dir));
+                        }
+                        plan::refresh_token_file(&dir).is_file()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    self.stored.send_replace(left);
                     failures = failures.saturating_add(1);
                 }
                 SessionEnd::Lost => {
+                    if unproven && let Some(again) = again {
+                        // The network failed, not the sign-in: try it again,
+                        // unless there is a newer one.
+                        lock(&self.fresh).get_or_insert(again);
+                    }
                     if started.elapsed() >= plan::STABLE_SESSION {
                         failures = 1;
                     } else {
@@ -519,10 +685,12 @@ impl ConnectDevice {
         }
     }
 
-    /// One Connect session, from sign-in to its end.
+    /// One Connect session, from sign-in to its end. `fresh` is there for a
+    /// sign-in that is not stored yet, with its refresh token.
     async fn session(
         &self,
         credentials: Credentials,
+        fresh: Option<Option<String>>,
         cache: Option<Cache>,
         shutdown: &mut Shutdown,
     ) -> SessionEnd {
@@ -581,31 +749,56 @@ impl ConnectDevice {
                 }
             };
         tracing::info!(device = %spotify_cfg.device_name, "Spotify Connect device is online");
+        *lock(&self.spirc) = Some(spirc);
 
         tokio::pin!(spirc_task);
-        let mut current: Option<Box<AudioItem>> = None;
+        let mut to_keep = Some(fresh);
+        let mut proof = tokio::time::interval(PROOF_POLL);
         loop {
             tokio::select! {
+                _ = proof.tick(), if to_keep.is_some() => {
+                    // librespot sets this after it accepted the account.
+                    if session.get_user_attribute("type").as_deref() == Some("premium")
+                        && let Some(fresh) = to_keep.take()
+                    {
+                        let new = fresh.is_some();
+                        self.keep(&session, fresh).await;
+                        if new {
+                            self.mark_trying(false).await;
+                        }
+                    }
+                }
+                _ = self.signed_in.notified() => {
+                    if lock(&self.fresh).is_none() {
+                        // The signal of the sign-in that this session uses.
+                        continue;
+                    }
+                    let same = lock(&self.fresh).as_ref().is_some_and(|f| {
+                        f.refresh.is_none() && f.credentials.username == Some(session.username())
+                    });
+                    if same {
+                        // Picked again by the same person: the music goes on.
+                        lock(&self.fresh).take();
+                        continue;
+                    }
+                    self.say_goodbye();
+                    let _ = tokio::time::timeout(SPIRC_GOODBYE, &mut spirc_task).await;
+                    session.shutdown();
+                    return SessionEnd::Replaced;
+                }
                 _ = &mut spirc_task => {
                     tracing::warn!("Spotify Connect session ended");
                     session.shutdown();
                     return SessionEnd::Lost;
                 }
                 _ = shutdown.wait() => {
-                    let _ = spirc.shutdown();
+                    self.say_goodbye();
                     let _ = tokio::time::timeout(SPIRC_GOODBYE, &mut spirc_task).await;
                     session.shutdown();
                     return SessionEnd::Shutdown;
                 }
                 event = player_events.recv() => match event {
-                    Some(PlayerEvent::TrackChanged { audio_item }) => current = Some(audio_item),
-                    Some(PlayerEvent::Playing { position_ms, .. }) => {
-                        self.publish(current.as_deref(), position_ms, true);
-                    }
-                    Some(PlayerEvent::Paused { position_ms, .. }) => {
-                        self.publish(current.as_deref(), position_ms, false);
-                    }
-                    Some(_) => {}
+                    Some(event) => self.on_player(event),
                     None => {
                         session.shutdown();
                         return SessionEnd::Lost;
@@ -615,37 +808,140 @@ impl ConnectDevice {
         }
     }
 
-    /// Publishes what the device plays, ahead of the next Web API poll.
-    fn publish(&self, item: Option<&AudioItem>, position_ms: u32, playing: bool) {
-        let Some(item) = item else {
-            return;
-        };
-        let (artist, album) = match &item.unique_fields {
-            UniqueFields::Track { artists, album, .. } => {
-                let names: Vec<&str> = artists.iter().map(|a| a.name.as_str()).collect();
-                (
-                    (!names.is_empty()).then(|| names.join(", ")),
-                    Some(album.clone()),
-                )
+    fn say_goodbye(&self) {
+        if let Some(spirc) = lock(&self.spirc).as_ref() {
+            let _ = spirc.shutdown();
+        }
+    }
+
+    /// Follows the player and publishes what changed, ahead of the next Web
+    /// API poll and also without one.
+    fn on_player(&self, event: PlayerEvent) {
+        let changed = {
+            let mut state = lock(&self.playback);
+            match event {
+                PlayerEvent::TrackChanged { audio_item } => {
+                    state.loaded(describe(&audio_item));
+                    None
+                }
+                PlayerEvent::Playing { position_ms, .. } => state.moved(position_ms, true),
+                PlayerEvent::Paused { position_ms, .. } => state.moved(position_ms, false),
+                PlayerEvent::Seeked { position_ms, .. }
+                | PlayerEvent::PositionCorrection { position_ms, .. } => state.sought(position_ms),
+                PlayerEvent::VolumeChanged { volume } => {
+                    state.volume(volume);
+                    state.now()
+                }
+                PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. } => {
+                    drop(state);
+                    self.stopped();
+                    None
+                }
+                _ => None,
             }
-            UniqueFields::Local { artists, album, .. } => (artists.clone(), album.clone()),
-            UniqueFields::Episode { show_name, .. } => (Some(show_name.clone()), None),
         };
-        let now = NowPlaying {
-            source: MediaSource::Spotify,
-            title: item.name.clone(),
-            artist,
-            album,
-            uri: Some(item.uri.clone()),
-            image_url: item.covers.first().map(|c| c.url.clone()),
-            duration_ms: Some(u64::from(item.duration_ms)),
-            position_ms: Some(u64::from(position_ms)),
-            playing,
-            volume_pct: None,
-            liked: None,
-            updated_unix_ms: carlink_core::time::unix_ms(),
+        if let Some(now) = changed {
+            let playing = now.playing;
+            self.events
+                .publish(CoreEvent::NowPlaying(Some(Arc::new(now))));
+            self.set_playing(playing);
+        }
+    }
+
+    /// Nothing is loaded in this player any more.
+    fn stopped(&self) {
+        let had = {
+            let mut state = lock(&self.playback);
+            let had = state.now().is_some();
+            state.stopped();
+            had
         };
-        self.events
-            .publish(CoreEvent::NowPlaying(Some(Arc::new(now))));
+        if had {
+            self.events.publish(CoreEvent::NowPlaying(None));
+        }
+        self.set_playing(false);
+    }
+
+    fn set_playing(&self, playing: bool) {
+        self.playing.send_if_modified(|was| {
+            let changed = *was != playing;
+            *was = playing;
+            changed
+        });
+    }
+}
+
+impl LocalPlayer for ConnectDevice {
+    fn online(&self) -> bool {
+        lock(&self.spirc).is_some()
+    }
+
+    fn now(&self) -> Option<NowPlaying> {
+        lock(&self.playback).now()
+    }
+
+    fn send(&self, command: LocalCommand) -> ServiceResult<()> {
+        let guard = lock(&self.spirc);
+        let spirc = guard
+            .as_ref()
+            .ok_or_else(|| ServiceError::unavailable("Spotify is not connected"))?;
+        let sent = match command {
+            LocalCommand::Resume => spirc.play(),
+            LocalCommand::Pause => spirc.pause(),
+            LocalCommand::Next => spirc.next(),
+            LocalCommand::Previous => spirc.prev(),
+            LocalCommand::Seek(ms) => spirc.set_position_ms(ms),
+            LocalCommand::Volume(percent) => spirc.set_volume(volume_steps(percent)),
+            LocalCommand::TakeOver => spirc.transfer(None),
+            LocalCommand::Play(uri) => {
+                let options = LoadRequestOptions {
+                    start_playing: true,
+                    ..LoadRequestOptions::default()
+                };
+                // Without effect when this is the active device already.
+                spirc
+                    .activate()
+                    .and_then(|()| spirc.load(LoadRequest::from_context_uri(uri, options)))
+            }
+        };
+        sent.map_err(|_| ServiceError::unavailable("Spotify is not connected"))
+    }
+
+    fn playing(&self) -> watch::Receiver<bool> {
+        self.playing.subscribe()
+    }
+}
+
+/// The data of these small locks is consistent even after a panic.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// An item as the car screen shows it.
+fn describe(item: &AudioItem) -> NowPlaying {
+    let (artist, album) = match &item.unique_fields {
+        UniqueFields::Track { artists, album, .. } => {
+            let names: Vec<&str> = artists.iter().map(|a| a.name.as_str()).collect();
+            (
+                (!names.is_empty()).then(|| names.join(", ")),
+                Some(album.clone()),
+            )
+        }
+        UniqueFields::Local { artists, album, .. } => (artists.clone(), album.clone()),
+        UniqueFields::Episode { show_name, .. } => (Some(show_name.clone()), None),
+    };
+    NowPlaying {
+        source: MediaSource::Spotify,
+        title: item.name.clone(),
+        artist,
+        album,
+        uri: Some(item.uri.clone()),
+        image_url: item.covers.first().map(|c| c.url.clone()),
+        duration_ms: Some(u64::from(item.duration_ms)),
+        position_ms: None,
+        playing: false,
+        volume_pct: None,
+        liked: None,
+        updated_unix_ms: carlink_core::time::unix_ms(),
     }
 }

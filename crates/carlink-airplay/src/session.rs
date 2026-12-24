@@ -595,10 +595,7 @@ impl<'a> Boot<'a> {
     async fn establish(&self) -> Result<(Conn, Profile, Value), AirPlayError> {
         let store_path = self.cfg.pairing_store_path.clone();
         let key = self.car_key.clone();
-        let stored = blocking(move || {
-            PairingStore::load(&store_path).map(|store| store.get(&key).is_some())
-        })
-        .await??;
+        let stored = blocking(move || PairingStore::load(&store_path).get(&key).is_some()).await?;
         let mut conn = Some(self.connect().await?);
         self.first.step("TCP connect");
         if stored {
@@ -761,9 +758,9 @@ impl<'a> Boot<'a> {
     /// On return the control channel is encrypted.
     async fn homekit(&self, conn: &Conn) -> Result<[u8; 32], AirPlayError> {
         let identity_path = self.cfg.identity.identity_path.clone();
-        let identity = Arc::new(blocking(move || Identity::load_or_create(&identity_path)).await??);
+        let identity = Arc::new(blocking(move || Identity::load_or_create(&identity_path)).await?);
         let store_path = self.cfg.pairing_store_path.clone();
-        let mut store = blocking(move || PairingStore::load(&store_path)).await??;
+        let mut store = blocking(move || PairingStore::load(&store_path)).await?;
         let verified = match store.get(&self.car_key).cloned() {
             Some(car) => match self.verify(conn, &identity, &car).await {
                 Ok(verified) => verified,
@@ -780,9 +777,10 @@ impl<'a> Boot<'a> {
                         let key = self.car_key.clone();
                         store = blocking(move || {
                             let mut store = store;
-                            store.forget(&key).map(|()| store)
+                            store.forget(&key);
+                            store
                         })
-                        .await??;
+                        .await?;
                     }
                     self.pair_again(conn, &identity, store).await?
                 }
@@ -843,7 +841,7 @@ impl<'a> Boot<'a> {
         };
         let key = self.car_key.clone();
         let stored = car.clone();
-        blocking(move || store.put(&key, stored)).await??;
+        blocking(move || store.put(&key, stored)).await?;
         Ok(car)
     }
 

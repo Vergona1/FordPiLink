@@ -24,10 +24,18 @@ const FIELD_FN_JS: &str = r#"
     if (e.tagName === 'TEXTAREA') { return !e.readOnly && !e.disabled ? e : null; }
     return e.isContentEditable ? e : null;
   };
+  // A "show password" button turns a password field into a text field, so every
+  // password field is remembered while it still is one.
+  const secretive = e => {
+    if (e.type === 'password') { e.__carlinkSecret = true; }
+    return e.__carlinkSecret === true
+      || ['autocomplete', 'name', 'id'].some(a => /pass|pwd/i.test(e.getAttribute(a) ?? ''));
+  };
   const report = () => {
+    document.querySelectorAll('input[type=password]').forEach(secretive);
     const e = field();
     if (!e) { return null; }
-    const secret = e.type === 'password';
+    const secret = secretive(e);
     return { secret, text: secret ? '' : String(e.value ?? e.textContent ?? '').slice(0, 500) };
   };
 "#;
@@ -39,12 +47,14 @@ const SELECT_JS: &str = r#"
   return e.tagName === 'INPUT' ? 'line' : 'area';
 "#;
 
-/// `true` when the form around the field has another visible field that is
-/// still empty: Enter would send a user name without its password.
+/// `true` when the form around the field (or the page, for fields outside any
+/// form) has another visible field that is still empty: Enter would send a user
+/// name without its password.
 const UNFINISHED_JS: &str = r#"
   const e = field();
-  return !!(e && e.form) && [...e.form.elements].some(o =>
-    o !== e && o.tagName === 'INPUT' && ['text', 'email', 'password', 'tel'].includes(o.type)
+  return !!e && [...e.getRootNode().querySelectorAll('input')].some(o =>
+    o !== e && o.form === e.form
+    && ['text', 'email', 'password', 'tel', 'number'].includes(o.type)
     && !o.value && !o.disabled && !o.readOnly && o.tabIndex >= 0
     && o.getClientRects().length > 0 && getComputedStyle(o).visibility === 'visible');
 "#;
@@ -138,5 +148,85 @@ mod tests {
     #[test]
     fn a_password_never_leaves_the_page() {
         assert!(with_field("").contains("text: secret ? '' :"));
+    }
+
+    /// A page for Node.js: `inputs` are its fields, the first has the focus.
+    const PAGE_JS: &str = r#"
+      const input = (type, attrs = {}, more = {}) => ({
+        tagName: 'INPUT', type, value: '', form: null, tabIndex: 0,
+        getAttribute: a => attrs[a] ?? null, getRootNode: () => document,
+        getClientRects: () => [1], ...more });
+      let inputs = [];
+      const document = {
+        get activeElement() { return inputs[0]; },
+        querySelectorAll: q => inputs.filter(i => q === 'input' || i.type === 'password') };
+      const getComputedStyle = () => ({ visibility: 'visible' });
+      const same = (what, got, want) => {
+        if (JSON.stringify(got) !== JSON.stringify(want)) {
+          console.error(what, got); process.exitCode = 1;
+        }
+      };
+    "#;
+
+    /// Runs the page scripts for real where Node.js is installed.
+    fn check_in_node(checks: &str) {
+        let script = format!("{PAGE_JS}{checks}");
+        match std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(_) => eprintln!("skipped: Node.js is not installed"),
+        }
+    }
+
+    #[test]
+    fn a_password_made_visible_stays_secret() {
+        let report = with_field("return report();");
+        check_in_node(&format!(
+            r#"
+            const report = () => {report};
+            const hidden = {{ secret: true, text: '' }};
+            // Seen as a password field before it has the focus, then shown.
+            const box = input('password', {{}}, {{ value: 'hunter2' }});
+            inputs = [input('text', {{ name: 'user' }}, {{ value: 'me' }}), box];
+            same('user name', report(), {{ secret: false, text: 'me' }});
+            box.type = 'text';
+            inputs = [box];
+            same('shown', report(), hidden);
+            // Shown before it was ever looked at.
+            for (const attrs of [{{ autocomplete: 'current-password' }}, {{ name: 'Passwd' }},
+                                 {{ id: 'login-password' }}]) {{
+              inputs = [input('text', attrs, {{ value: 'hunter2' }})];
+              same('by name', report(), hidden);
+            }}
+            "#
+        ));
+    }
+
+    #[test]
+    fn enter_waits_for_every_visible_field() {
+        let unfinished = with_field(UNFINISHED_JS);
+        check_in_node(&format!(
+            r#"
+            const unfinished = () => {unfinished};
+            const user = input('email', {{}}, {{ value: 'me' }});
+            inputs = [user, input('password')];
+            same('no form', unfinished(), true);
+            inputs = [user, input('password', {{}}, {{ value: 'x' }})];
+            same('all filled', unfinished(), false);
+            inputs = [user, input('password', {{}}, {{ tabIndex: -1 }})];
+            same('decoy', unfinished(), false);
+            const form = {{}};
+            inputs = [input('number', {{}}, {{ form, value: '1' }}), input('number', {{}}, {{ form }})];
+            same('code boxes', unfinished(), true);
+            inputs = [input('text', {{}}, {{ form, value: '1' }}), input('text')];
+            same('field of another form', unfinished(), false);
+            "#
+        ));
     }
 }

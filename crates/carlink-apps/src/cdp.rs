@@ -124,11 +124,17 @@ pub fn parse_targets(json_text: &str) -> Vec<Target> {
         .collect()
 }
 
-/// The WebSocket of the first page target.
-pub fn pick_page(targets: &[Target]) -> Option<String> {
-    targets
-        .iter()
-        .find(|t| t.kind == "page" && t.ws.is_some())
+/// The WebSocket of the first page target whose address `ours` accepts, else
+/// of the first page target.
+pub fn pick_page(targets: &[Target], ours: impl Fn(&str) -> bool) -> Option<String> {
+    let pages = || {
+        targets
+            .iter()
+            .filter(|t| t.kind == "page" && t.ws.is_some())
+    };
+    pages()
+        .find(|t| ours(&t.url))
+        .or_else(|| pages().next())
         .and_then(|t| t.ws.clone())
 }
 
@@ -170,11 +176,16 @@ pub async fn http_get(port: u16, path: &str, budget: Duration) -> Result<String,
             .await
             .map_err(|e| CdpError::Io(e.to_string()))?;
         let mut raw = Vec::new();
-        (&mut stream)
-            .take(HTTP_REPLY_CAP)
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| CdpError::Io(e.to_string()))?;
+        let mut reply = (&mut stream).take(HTTP_REPLY_CAP);
+        // Chromium keeps the connection open whatever the request says, so the
+        // announced length ends the reply; without one, the end of the stream.
+        while !reply_complete(&raw)
+            && reply
+                .read_buf(&mut raw)
+                .await
+                .map_err(|e| CdpError::Io(e.to_string()))?
+                > 0
+        {}
         if raw.len() as u64 >= HTTP_REPLY_CAP {
             return Err(CdpError::Protocol("DevTools reply too large".into()));
         }
@@ -199,6 +210,22 @@ pub async fn http_get(port: u16, path: &str, budget: Duration) -> Result<String,
         .unwrap_or(Err(CdpError::Timeout))
 }
 
+/// Whether a reply holds its header and as much body as `Content-Length` says.
+fn reply_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    String::from_utf8_lossy(&raw[..split])
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, len)| len.trim().parse::<usize>().ok())
+        .is_some_and(|len| raw.len() - split - 4 >= len)
+}
+
+/// How long the browser may take to accept a session.
+const CONNECT_BUDGET: Duration = Duration::from_secs(5);
+
 /// A WebSocket session with one page.
 #[derive(Debug)]
 pub struct CdpSocket {
@@ -219,8 +246,10 @@ impl CdpSocket {
                 "DevTools endpoint must be loopback ws://".into(),
             ));
         }
-        let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+        let opening = tokio_tungstenite::connect_async(ws_url);
+        let (ws, _) = tokio::time::timeout(CONNECT_BUDGET, opening)
             .await
+            .map_err(|_| CdpError::Timeout)?
             .map_err(|_| CdpError::Unreachable)?;
         Ok(Self { ws, next_id: 1 })
     }
@@ -319,6 +348,25 @@ impl CdpSocket {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_reply_ends_at_its_length_while_the_connection_stays_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // As Chromium 156 answers: in pieces, and it never closes.
+        let _server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request).await.unwrap();
+            for part in ["HTTP/1.1 200 OK\r\nContent-Length:5\r\n", "\r\nab", "cde"] {
+                stream.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        let body = http_get(port, "/json/list", Duration::from_secs(5)).await;
+        assert_eq!(body.unwrap(), "abcde");
+    }
+
     #[test]
     fn chunked_size_overflow_is_refused_not_a_panic() {
         // A declared size near usize::MAX must not wrap around the length check.
@@ -366,10 +414,31 @@ mod tests {
         let targets = parse_targets(json_text);
         assert_eq!(targets.len(), 2);
         assert_eq!(
-            pick_page(&targets).as_deref(),
+            pick_page(&targets, |_| false).as_deref(),
             Some("ws://127.0.0.1:9222/devtools/page/P1")
         );
-        assert!(pick_page(&[]).is_none());
+        assert!(pick_page(&[], |_| true).is_none());
+    }
+
+    #[test]
+    fn our_own_page_is_picked_before_a_foreign_one() {
+        let page = |url: &str, ws: &str| Target {
+            kind: "page".into(),
+            url: url.into(),
+            ws: Some(ws.into()),
+        };
+        let targets = [page("https://a.example/", "A"), page("data:x", "B")];
+        let picked = pick_page(&targets, |url| url.starts_with("data:"));
+        assert_eq!(picked.as_deref(), Some("B"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_never_accepts_the_session_is_given_up() {
+        // The connection is made, but nobody answers the upgrade.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/devtools/page/1", silent.local_addr().unwrap());
+        let opened = tokio::time::timeout(Duration::from_secs(60), CdpSocket::connect(&url)).await;
+        assert!(matches!(opened, Ok(Err(CdpError::Timeout))), "{opened:?}");
     }
 
     #[test]

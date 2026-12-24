@@ -1,9 +1,13 @@
-// Destination page for the car. Plain DOM APIs only: every server value is
-// written with textContent, never as HTML.
+// Pairing and the destination view; setup.js has the other one. Plain DOM APIs
+// only: every server value is written with textContent, never as HTML.
 (() => {
   "use strict";
 
   const TOKEN_KEY = "carlink.token";
+  // Only after pairing by QR code: what seals changes (see seal.js).
+  const DEVICE_KEY = "carlink.device";
+  const SEAL_KEY = "carlink.key";
+  const COUNTER_KEY = "carlink.counter";
   const SESSION_KEY = "carlink.session";
   const SUGGEST_DEBOUNCE_MS = 300;
 
@@ -16,6 +20,31 @@
   let picked = null;
 
   function token() { return localStorage.getItem(TOKEN_KEY); }
+
+  // Keeps what a pairing gave, or forgets everything.
+  function remember(entries) {
+    [TOKEN_KEY, DEVICE_KEY, SEAL_KEY, COUNTER_KEY].forEach((name) => localStorage.removeItem(name));
+    Object.entries(entries).forEach(([name, value]) => localStorage.setItem(name, value));
+  }
+
+  // Sends a change so that nobody on the Wi-Fi can read or repeat it.
+  async function change(action, value) {
+    for (let again = true; ; again = false) {
+      const last = Number(localStorage.getItem(COUNTER_KEY)) || 0;
+      const counter = Math.max(last + 1, Date.now());
+      localStorage.setItem(COUNTER_KEY, String(counter));
+      const sealed = carlinkSeal.seal(
+        localStorage.getItem(SEAL_KEY), action, localStorage.getItem(DEVICE_KEY),
+        counter, JSON.stringify(value));
+      try {
+        return await api("POST", "/api/v1/setup/" + action, sealed);
+      } catch (e) {
+        if (e.status !== 409 || !again) throw e;
+        // The car has seen a higher counter: go on from there, once.
+        localStorage.setItem(COUNTER_KEY, String(e.data.counter));
+      }
+    }
+  }
 
   function sessionId() {
     let s = sessionStorage.getItem(SESSION_KEY);
@@ -33,6 +62,14 @@
 
   function clearError() { show($("error"), false); }
 
+  const setup = carlinkSetup({
+    get: (path) => api("GET", path),
+    change,
+    canSeal: () => Boolean(localStorage.getItem(SEAL_KEY) && localStorage.getItem(DEVICE_KEY)),
+    fail,
+    clearError,
+  });
+
   async function api(method, path, body) {
     const headers = { "Accept": "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -47,7 +84,7 @@
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (res.status === 401 && path !== "/api/v1/pair") {
-      localStorage.removeItem(TOKEN_KEY);
+      remember({});
       showPairing();
     }
     if (!res.ok) {
@@ -59,18 +96,65 @@
     return data;
   }
 
-  function showPairing() {
-    show($("send"), false);
-    show($("pair"), true);
-    $("code").focus();
+  function view(name, title) {
+    ["pair", "send", "setup"].forEach((id) => show($(id), id === name));
+    show($("tabs"), name !== "pair");
+    [["tab-send", "send"], ["tab-setup", "setup"]].forEach(([tab, id]) => {
+      if (id === name) $(tab).setAttribute("aria-current", "page");
+      else $(tab).removeAttribute("aria-current");
+    });
+    $("title").textContent = title;
+    if (name === "setup") setup.open();
+    else setup.close();
   }
 
+  function showPairing() { view("pair", "Your car"); }
+
   function showSend() {
-    show($("pair"), false);
-    show($("send"), true);
+    view("send", "Send a destination to the car");
     loadStatus();
     loadRecents();
-    $("input").focus();
+  }
+
+  function showSetup() { view("setup", "Set up the car"); }
+
+  $("tab-send").addEventListener("click", () => { clearError(); showSend(); });
+  $("tab-setup").addEventListener("click", () => { clearError(); showSetup(); });
+
+  // A name for the list of paired browsers; the owner can tell them apart.
+  function ownName() {
+    const agent = navigator.userAgent;
+    const known = ["iPhone", "iPad", "Android", "Windows", "Mac", "Linux"].find((n) => agent.includes(n));
+    return known || "Browser";
+  }
+
+  // The QR code opens this page with a one-time secret behind the "#". It is
+  // taken out of the address before anything else and never sent: the page
+  // proves that it has it and keeps a key made from it.
+  async function pairByLink() {
+    const secret = location.hash.slice(1);
+    if (!secret) return false;
+    history.replaceState(null, "", location.pathname);
+    clearError();
+    try {
+      const reply = await api("POST", "/api/v1/pair", {
+        proof: carlinkSeal.proof(secret),
+        device: ownName(),
+      });
+      remember({
+        [TOKEN_KEY]: reply.token,
+        [DEVICE_KEY]: reply.device_id,
+        [SEAL_KEY]: carlinkSeal.deviceKey(secret),
+        [COUNTER_KEY]: "0",
+      });
+    } catch (e) {
+      if (token()) showSetup();
+      else showPairing();
+      fail(e.message);
+      return true;
+    }
+    showSetup();
+    return true;
   }
 
   $("pair-form").addEventListener("submit", async (ev) => {
@@ -81,7 +165,7 @@
         code: $("code").value.trim(),
         device: $("device").value.trim(),
       });
-      localStorage.setItem(TOKEN_KEY, reply.token);
+      remember({ [TOKEN_KEY]: reply.token });
       $("code").value = "";
       showSend();
     } catch (e) {
@@ -238,9 +322,12 @@
     }
   }
 
-  if (token()) {
-    showSend();
-  } else {
-    showPairing();
-  }
+  // A phone may scan the code while the page is still open in a tab.
+  addEventListener("hashchange", pairByLink);
+
+  pairByLink().then((handled) => {
+    if (handled) return;
+    if (token()) showSend();
+    else showPairing();
+  });
 })();

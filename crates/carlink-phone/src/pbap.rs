@@ -6,11 +6,22 @@
 
 use std::time::Duration;
 
+/// Pauses before a download that brought nothing is repeated, in minutes and in
+/// order. After the last one only the regular refresh asks again, so a phone
+/// that refuses is left in peace.
+const RETRY_MIN: [u32; 3] = [2, 10, 30];
+
 /// `true` when the phone book of a phone that stayed connected is to be read
-/// again: `refresh_min` minutes (`phone.contacts_refresh_min`, 0 for never)
-/// have passed since the last download started, and that one has ended.
-pub fn refresh_due(since_start: Duration, ended: bool, refresh_min: u32) -> bool {
-    refresh_min > 0 && ended && since_start >= Duration::from_secs(u64::from(refresh_min) * 60)
+/// again: the last download has ended, and enough time has passed since it
+/// started. That is `refresh_min` minutes (`phone.contacts_refresh_min`, 0 for
+/// never), or less after `failures` downloads in a row that brought nothing.
+pub fn refresh_due(since_start: Duration, ended: bool, failures: u32, refresh_min: u32) -> bool {
+    let retry = (failures as usize)
+        .checked_sub(1)
+        .and_then(|i| RETRY_MIN.get(i).copied());
+    let refresh = (refresh_min > 0).then_some(refresh_min);
+    let wait = retry.into_iter().chain(refresh).min();
+    ended && wait.is_some_and(|min| since_start >= Duration::from_secs(u64::from(min) * 60))
 }
 
 /// How a phone-book transfer ended.
@@ -80,12 +91,26 @@ mod tests {
     #[test]
     fn the_phone_book_is_refreshed_after_the_configured_time() {
         let min = |m: u64| Duration::from_secs(m * 60);
-        assert!(!refresh_due(min(719), true, 720));
-        assert!(refresh_due(min(720), true, 720));
+        assert!(!refresh_due(min(719), true, 0, 720));
+        assert!(refresh_due(min(720), true, 0, 720));
         // A download still running is left alone.
-        assert!(!refresh_due(min(720), false, 720));
+        assert!(!refresh_due(min(720), false, 0, 720));
         // 0 switches the refresh off.
-        assert!(!refresh_due(min(1_000_000), true, 0));
+        assert!(!refresh_due(min(1_000_000), true, 0, 0));
+    }
+
+    #[test]
+    fn a_failed_download_is_repeated_a_few_times_only() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        for (failures, wait) in [(1, 2), (2, 10), (3, 30), (4, 720)] {
+            assert!(!refresh_due(min(wait - 1), true, failures, 720));
+            assert!(refresh_due(min(wait), true, failures, 720), "{failures}");
+            assert!(!refresh_due(min(wait), false, failures, 720));
+        }
+        // The retries do not depend on the refresh, and never delay it.
+        assert!(refresh_due(min(2), true, 1, 0));
+        assert!(!refresh_due(min(1_000_000), true, 4, 0));
+        assert!(refresh_due(min(5), true, 3, 5));
     }
 
     #[test]

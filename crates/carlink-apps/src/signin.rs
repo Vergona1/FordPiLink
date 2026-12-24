@@ -26,13 +26,35 @@ use url::Url;
 use crate::cdp::{self, CdpError, CdpSocket, Event};
 use crate::field::{self, After};
 use crate::process::{self, ChildEnv};
+use crate::youtube::NO_MENU_JS;
 
 /// Spotify's sign-in host.
 pub const SPOTIFY_ACCOUNTS_HOST: &str = "accounts.spotify.com";
 
-/// Sites a sign-in may pass through (with their subdomains): Spotify itself
-/// and the services it offers to continue with.
-const SIGN_IN_SITES: [&str; 4] = ["spotify.com", "google.com", "facebook.com", "apple.com"];
+/// Hosts a sign-in may pass through, next to the configured ones: Spotify and
+/// the services it offers to continue with. Only hosts that do nothing else:
+/// `www.google.com` would be an open browser.
+const SIGN_IN_HOSTS: [&str; 5] = [
+    SPOTIFY_ACCOUNTS_HOST,
+    "challenge.spotify.com",
+    "accounts.google.com",
+    "appleid.apple.com",
+    "idmsa.apple.com",
+];
+
+/// Google sets its cookies here in the middle of a sign-in: host and path.
+const GOOGLE_COOKIE_PAGE: (&str, &str) = ("accounts.youtube.com", "/accounts/");
+
+/// Facebook has no host of its own for signing in, only these pages.
+const FACEBOOK_HOSTS: [&str; 2] = ["www.facebook.com", "m.facebook.com"];
+const FACEBOOK_PAGES: [&str; 6] = [
+    "login",
+    "login.php",
+    "dialog",
+    "checkpoint",
+    "two_factor",
+    "two_step_verification",
+];
 
 /// How long the browser may take to open its window.
 const OPEN_BUDGET: Duration = Duration::from_secs(20);
@@ -40,25 +62,26 @@ const OPEN_BUDGET: Duration = Duration::from_secs(20);
 /// How long one DevTools command may take.
 const COMMAND_BUDGET: Duration = Duration::from_secs(6);
 
-/// File Chromium writes its DevTools port to, in the profile directory.
-const PORT_FILE: &str = "DevToolsActivePort";
-
 /// The first page: nothing, on the shell's dark background.
 const BLANK_PAGE: &str = "data:text/html,<title>Sign in</title><body style=background:%23111>";
 
-/// Command line of the sign-in window. It holds no address.
-pub fn sign_in_args(cfg: &YouTubeConfig, profile: &Path) -> Vec<String> {
+/// Command line of the sign-in window. It holds no address. `port` is the
+/// DevTools port, never 0: that is how test tools start Chromium, which then
+/// tells every page that it is automated.
+pub fn sign_in_args(cfg: &YouTubeConfig, profile: &Path, port: u16) -> Vec<String> {
     let mut args = vec![
         "--ozone-platform=wayland".to_string(),
         format!("--user-data-dir={}", profile.display()),
         "--no-first-run".into(),
         "--noerrdialogs".into(),
+        // No desktop keyring: its password prompt, which nobody sees, would hold
+        // up every page for ever. Sign-ins are kept in the profile (mode 0700).
+        "--password-store=basic".into(),
         "--disable-session-crashed-bubble".into(),
         // A second window would not be kept on the sign-in sites.
         "--block-new-web-contents".into(),
         "--remote-debugging-address=127.0.0.1".into(),
-        // Chromium picks a free port and writes it to `PORT_FILE`.
-        "--remote-debugging-port=0".into(),
+        format!("--remote-debugging-port={port}"),
         format!("--app={BLANK_PAGE}"),
     ];
     args.extend(cfg.chromium_args.iter().cloned());
@@ -88,9 +111,10 @@ pub fn checked_sign_in_url(raw: &str, hosts: &[String]) -> ServiceResult<Url> {
     }
 }
 
-/// `true` when the window itself may show `raw`: a sign-in site over https,
-/// or one of the loopback listeners the sign-in returns to.
-pub fn page_allowed(raw: &str, return_ports: &[u16]) -> bool {
+/// `true` when the window itself may show `raw`: a sign-in page over https (on
+/// one of `hosts` or of the known ones), or one of the loopback listeners the
+/// sign-in returns to.
+pub fn page_allowed(raw: &str, hosts: &[String], return_ports: &[u16]) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
     };
@@ -98,39 +122,94 @@ pub fn page_allowed(raw: &str, return_ports: &[u16]) -> bool {
         return false;
     };
     match url.scheme() {
-        "https" => SIGN_IN_SITES.iter().any(|site| {
-            host.strip_suffix(site)
-                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
-        }),
+        "https" => {
+            let (cookie_host, cookie_path) = GOOGLE_COOKIE_PAGE;
+            url.port().is_none()
+                && (SIGN_IN_HOSTS.contains(&host)
+                    || hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+                    || (host == cookie_host && url.path().starts_with(cookie_path))
+                    || (FACEBOOK_HOSTS.contains(&host) && facebook_page(url.path())))
+        }
         "http" => host == "127.0.0.1" && url.port().is_some_and(|p| return_ports.contains(&p)),
         _ => false,
     }
 }
 
-/// The answer to a paused document request: the command and its parameters.
-/// `frame` is the window's own frame; frames inside the page (a captcha) may
-/// load any https page.
-fn fence(event: &Event, frame: &str, return_ports: &[u16]) -> Option<(&'static str, Value)> {
-    if event.method != "Fetch.requestPaused" {
-        return None;
-    }
-    let id = event.params.get("requestId")?.as_str()?;
-    let url = event.params["request"]["url"].as_str().unwrap_or_default();
-    let inner = event.params["frameId"].as_str().is_some_and(|f| f != frame);
-    if page_allowed(url, return_ports) || (inner && url.starts_with("https://")) {
-        Some(("Fetch.continueRequest", json!({"requestId": id})))
-    } else {
-        Some((
-            "Fetch.failRequest",
-            json!({"requestId": id, "errorReason": "BlockedByClient"}),
-        ))
+/// `true` for a path of Facebook's sign-in, with or without an API version in
+/// front (`/v19.0/dialog/oauth`).
+fn facebook_page(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    let first = parts.next().unwrap_or_default();
+    let version = first
+        .strip_prefix('v')
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    let page = if version { parts.next() } else { Some(first) };
+    page.is_some_and(|p| FACEBOOK_PAGES.contains(&p))
+}
+
+/// What keeps the window on the sign-in pages.
+#[derive(Debug)]
+struct Fence {
+    /// DevTools id of the window's page.
+    target: String,
+    /// The window's own frame; frames inside the page (a captcha) may load
+    /// any https page.
+    frame: String,
+    hosts: Vec<String>,
+    return_ports: Vec<u16>,
+}
+
+impl Fence {
+    /// The answer to a paused document request or to another window: the
+    /// command and its parameters.
+    fn answer(&self, event: &Event) -> Option<(&'static str, Value)> {
+        match event.method.as_str() {
+            "Fetch.requestPaused" => {
+                let id = event.params.get("requestId")?.as_str()?;
+                let url = event.params["request"]["url"].as_str().unwrap_or_default();
+                let inner = event.params["frameId"]
+                    .as_str()
+                    .is_some_and(|f| f != self.frame);
+                if page_allowed(url, &self.hosts, &self.return_ports)
+                    || (inner && url.starts_with("https://"))
+                {
+                    Some(("Fetch.continueRequest", json!({"requestId": id})))
+                } else {
+                    // "Aborted" leaves the page as it is. Other reasons replace
+                    // it with an error page, and there is no way back.
+                    Some((
+                        "Fetch.failRequest",
+                        json!({"requestId": id, "errorReason": "Aborted"}),
+                    ))
+                }
+            }
+            // A second page would have no fence.
+            "Target.targetCreated" => {
+                let info = &event.params["targetInfo"];
+                let id = info["targetId"].as_str()?;
+                (info["type"] == "page" && id != self.target)
+                    .then(|| ("Target.closeTarget", json!({"targetId": id})))
+            }
+            _ => None,
+        }
     }
 }
 
+/// The guard's session with the window.
+struct Attached {
+    socket: CdpSocket,
+    /// WebSocket address of the window's page.
+    page: String,
+    frame: String,
+}
+
 /// Connects to the window on `port`, puts up the fence and sends the window
-/// to `url`. Returns the session and the id of the window's frame.
-async fn attach(port: u16, url: &Url) -> Result<(CdpSocket, String), CdpError> {
-    let mut socket = page_session(port).await?;
+/// to `url`.
+async fn attach(port: u16, url: &Url) -> Result<Attached, CdpError> {
+    let body = cdp::http_get(port, "/json/list", COMMAND_BUDGET).await?;
+    let page = cdp::pick_page(&cdp::parse_targets(&body), |u| u.starts_with("data:"))
+        .ok_or(CdpError::Unreachable)?;
+    let mut socket = CdpSocket::connect(&page).await?;
     let tree = socket
         .call("Page.getFrameTree", json!({}), COMMAND_BUDGET)
         .await?;
@@ -145,18 +224,36 @@ async fn attach(port: u16, url: &Url) -> Result<(CdpSocket, String), CdpError> {
             COMMAND_BUDGET,
         )
         .await?;
-    // Not awaited: the navigation is itself paused until the fence answers.
+    // Chromium runs the script only while the Page domain is on.
+    for (method, params) in [
+        ("Page.enable", json!({})),
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": NO_MENU_JS}),
+        ),
+    ] {
+        socket.call(method, params, COMMAND_BUDGET).await?;
+    }
+    // Neither is awaited: the guard must see the windows announced before the
+    // reply, and the navigation is itself paused until the fence answers.
+    socket
+        .send("Target.setDiscoverTargets", json!({"discover": true}))
+        .await?;
     socket
         .send("Page.navigate", json!({"url": url.as_str()}))
         .await?;
-    Ok((socket, frame))
+    Ok(Attached {
+        socket,
+        page,
+        frame,
+    })
 }
 
 /// Answers the paused requests until the browser is gone.
-async fn guard(mut socket: CdpSocket, frame: String, return_ports: Vec<u16>) {
+async fn guard(mut socket: CdpSocket, fence: Fence) {
     while let Ok(event) = socket.next_event().await {
-        if let Some((method, params)) = fence(&event, &frame, &return_ports) {
-            if method == "Fetch.failRequest" {
+        if let Some((method, params)) = fence.answer(&event) {
+            if method != "Fetch.continueRequest" {
                 tracing::info!("the sign-in window was kept on the sign-in pages");
             }
             if socket.send(method, params).await.is_err() {
@@ -171,8 +268,8 @@ struct Window {
     /// Killed when dropped.
     browser: Option<Child>,
     guard: JoinHandle<()>,
-    /// DevTools port.
-    port: u16,
+    /// WebSocket address of the window's page.
+    page: String,
     /// Session for the keyboard, apart from the guard's: that one must answer
     /// at once. Opened when first needed.
     keys: Option<CdpSocket>,
@@ -184,16 +281,17 @@ impl Window {
     async fn take_keys(&mut self) -> Result<CdpSocket, CdpError> {
         match self.keys.take() {
             Some(keys) => Ok(keys),
-            None => page_session(self.port).await,
+            None => CdpSocket::connect(&self.page).await,
         }
     }
 }
 
-/// A session with the page of the window on `port`.
-async fn page_session(port: u16) -> Result<CdpSocket, CdpError> {
-    let body = cdp::http_get(port, "/json/list", COMMAND_BUDGET).await?;
-    let ws = cdp::pick_page(&cdp::parse_targets(&body)).ok_or(CdpError::Unreachable)?;
-    CdpSocket::connect(&ws).await
+/// A loopback port nobody listens on.
+fn free_port() -> ServiceResult<u16> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|_| ServiceError::unavailable("no free port for the browser"))
 }
 
 fn no_answer(_: CdpError) -> ServiceError {
@@ -247,10 +345,8 @@ impl SignInWindow {
         let mut window = self.window.lock().await;
         self.end(&mut window).await;
         let profile = sign_in_profile(&self.cfg);
-        let port_file = profile.join(PORT_FILE);
-        // A file left by the last window would name a dead port.
-        let _ = tokio::fs::remove_file(&port_file).await;
-        let args = sign_in_args(&self.cfg, &profile);
+        let port = free_port()?;
+        let args = sign_in_args(&self.cfg, &profile, port);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let program = self.cfg.chromium_command.to_string_lossy().into_owned();
         let mut browser = process::spawn_owned(&program, &refs, &self.env)?;
@@ -261,18 +357,16 @@ impl SignInWindow {
                 if !matches!(browser.try_wait(), Ok(None)) {
                     return Err(ServiceError::unavailable("the browser did not start"));
                 }
-                if let Some(port) = read_port(&port_file).await
-                    && let Ok(session) = attach(port, &url).await
-                {
-                    return Ok((port, session));
+                if let Ok(attached) = attach(port, &url).await {
+                    return Ok(attached);
                 }
             }
         })
         .await
         .unwrap_or_else(|_| Err(ServiceError::timeout("the browser did not open in time")));
         match opening {
-            Ok((port, session)) => {
-                *window = Some(self.guarded(Some(browser), port, session));
+            Ok(attached) => {
+                *window = Some(self.guarded(Some(browser), attached));
                 Ok(())
             }
             Err(e) => {
@@ -282,21 +376,26 @@ impl SignInWindow {
         }
     }
 
-    fn guarded(
-        &self,
-        browser: Option<Child>,
-        port: u16,
-        (socket, frame): (CdpSocket, String),
-    ) -> Window {
+    fn guarded(&self, browser: Option<Child>, attached: Attached) -> Window {
+        let Attached {
+            socket,
+            page,
+            frame,
+        } = attached;
         self.open.send_replace(true);
         let open = self.open.clone();
-        let ports = self.return_ports.clone();
+        let fence = Fence {
+            target: page.rsplit('/').next().unwrap_or_default().to_string(),
+            frame,
+            hosts: self.hosts.clone(),
+            return_ports: self.return_ports.clone(),
+        };
         Window {
             browser,
-            port,
+            page,
             keys: None,
             guard: tokio::spawn(async move {
-                guard(socket, frame, ports).await;
+                guard(socket, fence).await;
                 open.send_replace(false);
             }),
         }
@@ -375,12 +474,6 @@ impl SignInWindow {
     }
 }
 
-/// The DevTools port Chromium wrote, once the file is there.
-async fn read_port(file: &Path) -> Option<u16> {
-    let text = tokio::fs::read_to_string(file).await.ok()?;
-    text.lines().next()?.trim().parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,17 +515,32 @@ mod tests {
 
     #[test]
     fn the_window_stays_on_sign_in_pages_and_the_return_address() {
+        let hosts = ["login.example".to_string()];
         for ok in [
             LOGIN,
+            "https://login.example/authorize",
             "https://challenge.spotify.com/c/1",
             "https://accounts.google.com/o/oauth2",
+            "https://accounts.youtube.com/accounts/SetSID?ssdc=1",
             "https://appleid.apple.com/auth",
+            "https://www.facebook.com/v19.0/dialog/oauth?client_id=1",
+            "https://m.facebook.com/login.php?next=1",
+            "https://www.facebook.com/login/device-based/",
             "http://127.0.0.1:8791/spotify/callback?code=1",
         ] {
-            assert!(page_allowed(ok, &[8791]), "{ok}");
+            assert!(page_allowed(ok, &hosts, &[8791]), "{ok}");
         }
         for bad in [
             "https://notspotify.com/",
+            "https://open.spotify.com/",
+            "https://www.google.com/search?q=x",
+            "https://sites.google.com/view/x",
+            "https://accounts.youtube.com/",
+            "https://www.youtube.com/accounts/",
+            "https://www.facebook.com/",
+            "https://www.facebook.com/v19.0/",
+            "https://www.facebook.com/groups/login",
+            "https://accounts.google.com:8443/",
             "https://spotify.com.evil.example/",
             "http://accounts.spotify.com/",
             "http://127.0.0.1:9222/json",
@@ -440,7 +548,7 @@ mod tests {
             "file:///etc/passwd",
             "chrome://settings",
         ] {
-            assert!(!page_allowed(bad, &[8791]), "{bad}");
+            assert!(!page_allowed(bad, &hosts, &[8791]), "{bad}");
         }
     }
 
@@ -452,9 +560,14 @@ mod tests {
         };
         let profile = sign_in_profile(&cfg);
         assert_eq!(profile, Path::new("/var/lib/carlink/chromium-signin"));
-        let args = sign_in_args(&cfg, &profile);
-        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        // A real port: with 0 Chromium says that it is automated.
+        let port = free_port().unwrap();
+        assert_ne!(port, 0);
+        let args = sign_in_args(&cfg, &profile, port);
+        assert!(args.contains(&format!("--remote-debugging-port={port}")));
         assert!(!args.iter().any(|a| a.contains("spotify")));
+        // A keyring prompt would hold up every page.
+        assert!(args.iter().any(|a| a == "--password-store=basic"));
     }
 
     fn reply(method: &str, _: &Value) -> Value {
@@ -473,13 +586,20 @@ mod tests {
         let browser = FakeBrowser::start(Box::new(reply)).await;
         let w = window();
         let url = Url::parse(LOGIN).unwrap();
-        let session = attach(browser.port(), &url).await.unwrap();
-        *w.window.lock().await = Some(w.guarded(None, browser.port(), session));
+        let attached = attach(browser.port(), &url).await.unwrap();
+        *w.window.lock().await = Some(w.guarded(None, attached));
         assert!(w.is_open());
         browser.wait_for(|m, _| m == "Page.navigate").await;
         let methods: Vec<String> = browser.calls().into_iter().map(|(m, _)| m).collect();
         let at = |m: &str| methods.iter().position(|x| x == m).unwrap();
-        assert!(at("Fetch.enable") < at("Page.navigate"));
+        for first in [
+            "Fetch.enable",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Target.setDiscoverTargets",
+        ] {
+            assert!(at(first) < at("Page.navigate"), "{first}");
+        }
+        assert!(at("Page.enable") < at("Page.addScriptToEvaluateOnNewDocument"));
 
         let send = |id: &str, frame: &str, url: &str| {
             browser.emit("Fetch.requestPaused", paused(id, frame, url));
@@ -499,6 +619,19 @@ mod tests {
         assert!(!verdict("R2").await);
         assert!(verdict("R3").await);
         assert!(!verdict("R4").await);
+        // A blocked link leaves the page in place.
+        let blocked = browser.wait_for(|_, p| p["requestId"] == "R2").await;
+        assert_eq!(blocked["errorReason"], "Aborted");
+
+        // Another window is closed; this one (P1) and workers are not.
+        for (id, kind) in [("P1", "page"), ("W1", "service_worker"), ("P2", "page")] {
+            browser.emit(
+                "Target.targetCreated",
+                json!({"targetInfo": {"targetId": id, "type": kind}}),
+            );
+        }
+        let closed = browser.wait_for(|m, _| m == "Target.closeTarget").await;
+        assert_eq!(closed["targetId"], "P2");
 
         // A browser that ends is noticed.
         let mut open = w.watch();
@@ -516,7 +649,7 @@ mod tests {
                 let script = params["expression"].as_str().unwrap_or_default();
                 let value = if script.contains("return report()") {
                     json!({"secret": true, "text": ""})
-                } else if script.contains("e.form.elements") {
+                } else if script.contains("getRootNode") {
                     json!(unfinished)
                 } else {
                     json!("line")
@@ -531,8 +664,8 @@ mod tests {
             assert_eq!(w.field().await.unwrap(), None);
             assert!(w.type_text("hunter2").await.is_err());
             let url = Url::parse(LOGIN).unwrap();
-            let session = attach(browser.port(), &url).await.unwrap();
-            *w.window.lock().await = Some(w.guarded(None, browser.port(), session));
+            let attached = attach(browser.port(), &url).await.unwrap();
+            *w.window.lock().await = Some(w.guarded(None, attached));
 
             assert!(w.field().await.unwrap().unwrap().secret);
             w.type_text("hunter2").await.unwrap();

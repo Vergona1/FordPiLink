@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use carlink_core::fsutil::{read_optional, write_atomic_private};
 use num_bigint::BigUint;
@@ -451,6 +452,9 @@ impl std::fmt::Debug for Identity {
     }
 }
 
+/// Identities that could not be written, by file.
+static UNSAVED: Mutex<Vec<(PathBuf, Identity)>> = Mutex::new(Vec::new());
+
 #[derive(Serialize, Deserialize)]
 struct IdentityFile {
     pairing_id: String,
@@ -467,25 +471,36 @@ impl Identity {
         }
     }
 
-    /// Loads the identity file or creates and stores one.
-    pub fn load_or_create(path: &Path) -> Result<Self, PairingError> {
-        match read_optional(path).map_err(|e| PairingError::Store(e.to_string()))? {
-            Some(bytes) => {
-                let file: IdentityFile = serde_json::from_slice(&bytes)
-                    .map_err(|_| PairingError::Store("identity file is not valid".into()))?;
-                let seed = unhex32(&file.ed25519_seed)
-                    .ok_or_else(|| PairingError::Store("identity seed is not 32 bytes".into()))?;
-                Ok(Self {
-                    pairing_id: file.pairing_id,
-                    seed,
-                })
-            }
-            None => {
-                let id = Self::generate();
-                id.save(path)?;
-                Ok(id)
-            }
+    /// Loads the identity file or creates and stores one. A damaged file is
+    /// replaced: the car then pairs again by itself, which beats no CarPlay.
+    /// An identity that cannot be stored lasts until the process ends.
+    pub fn load_or_create(path: &Path) -> Self {
+        let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, id)) = unsaved.iter().find(|(file, _)| file == path) {
+            return id.clone();
         }
+        match read_optional(path) {
+            Ok(Some(bytes)) => match Self::parse(&bytes) {
+                Some(id) => return id,
+                None => tracing::error!("the pairing identity is damaged; making a new one"),
+            },
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, "the pairing identity cannot be read"),
+        }
+        let id = Self::generate();
+        if let Err(e) = id.save(path) {
+            tracing::error!(error = %e, "the pairing identity is not saved; the car pairs again after a restart");
+            unsaved.push((path.to_path_buf(), id.clone()));
+        }
+        id
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let file: IdentityFile = serde_json::from_slice(bytes).ok()?;
+        Some(Self {
+            seed: unhex32(&file.ed25519_seed)?,
+            pairing_id: file.pairing_id,
+        })
     }
 
     fn save(&self, path: &Path) -> Result<(), PairingError> {
@@ -532,18 +547,24 @@ pub struct PairingStore {
 }
 
 impl PairingStore {
-    /// Loads the store. A missing file is an empty store; a corrupt file is an
-    /// error so the operator sees it instead of silently re-pairing.
-    pub fn load(path: &Path) -> Result<Self, PairingError> {
-        let file = match read_optional(path).map_err(|e| PairingError::Store(e.to_string()))? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| PairingError::Store("pairing store is not valid".into()))?,
-            None => StoreFile::default(),
+    /// Loads the store. A missing, damaged or unreadable file is an empty
+    /// store: the car pairs again without anybody's help.
+    pub fn load(path: &Path) -> Self {
+        let file = match read_optional(path) {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                tracing::error!("the pairing store is damaged; the car has to pair again");
+                StoreFile::default()
+            }),
+            Ok(None) => StoreFile::default(),
+            Err(e) => {
+                tracing::error!(error = %e, "the pairing store cannot be read");
+                StoreFile::default()
+            }
         };
-        Ok(Self {
+        Self {
             path: path.to_path_buf(),
             file,
-        })
+        }
     }
 
     /// The stored pairing for a car.
@@ -552,23 +573,26 @@ impl PairingStore {
     }
 
     /// Stores or replaces a pairing and writes the file.
-    pub fn put(&mut self, car_id: &str, car: PairedCar) -> Result<(), PairingError> {
+    pub fn put(&mut self, car_id: &str, car: PairedCar) {
         self.file.pairings.insert(car_id.to_owned(), car);
-        self.save()
+        self.save();
     }
 
     /// Forgets a pairing (pair-verify failed; pair again next time).
-    pub fn forget(&mut self, car_id: &str) -> Result<(), PairingError> {
+    pub fn forget(&mut self, car_id: &str) {
         if self.file.pairings.remove(car_id).is_some() {
-            self.save()?;
+            self.save();
         }
-        Ok(())
     }
 
-    fn save(&self) -> Result<(), PairingError> {
-        let bytes = serde_json::to_vec_pretty(&self.file)
-            .map_err(|e| PairingError::Store(e.to_string()))?;
-        write_atomic_private(&self.path, &bytes).map_err(|e| PairingError::Store(e.to_string()))
+    /// A failed write only costs a new pairing next time; this session goes on.
+    fn save(&self) {
+        let written = serde_json::to_vec_pretty(&self.file)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| write_atomic_private(&self.path, &bytes).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            tracing::error!(error = %e, "the pairing with the car is not saved");
+        }
     }
 }
 
@@ -836,6 +860,49 @@ impl std::fmt::Debug for SrpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("carlink-pairing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    #[test]
+    fn damaged_state_files_are_replaced() {
+        let dir = scratch_dir();
+        let (id_file, cars) = (dir.join("id.json"), dir.join("cars.json"));
+        let car = PairedCar {
+            accessory_id: "car".to_owned(),
+            public_key: hex(&[7; 32]),
+        };
+        for junk in [&b""[..], b"{\"pairing_id\":\"x\",\"ed255", &[0; 64]] {
+            std::fs::write(&id_file, junk).expect("write");
+            std::fs::write(&cars, junk).expect("write");
+            let id = Identity::load_or_create(&id_file);
+            assert_eq!(Identity::load_or_create(&id_file), id);
+            let mut store = PairingStore::load(&cars);
+            assert!(store.get("car").is_none());
+            store.put("car", car.clone());
+            assert_eq!(PairingStore::load(&cars).get("car"), Some(&car));
+        }
+    }
+
+    #[test]
+    fn without_a_disk_the_identity_lasts_for_the_run() {
+        let dir = scratch_dir();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, "x").expect("write");
+        let path = blocker.join("id.json");
+        let id = Identity::load_or_create(&path);
+        assert_eq!(Identity::load_or_create(&path), id);
+        let mut store = PairingStore::load(&blocker.join("cars.json"));
+        let car = PairedCar {
+            accessory_id: "car".to_owned(),
+            public_key: hex(&[7; 32]),
+        };
+        store.put("car", car.clone());
+        assert_eq!(store.get("car"), Some(&car));
+    }
 
     #[test]
     fn tlv_fragmentation_round_trip() {

@@ -37,7 +37,10 @@ use carlink_core::services::{
 };
 use carlink_core::shutdown::ShutdownHandle;
 use carlink_core::vehicle::VehicleBus;
-use carlink_core::{AppId, CoreEvent, EventBus, Secret, ServiceError, ServiceResult, VoiceTrigger};
+use carlink_core::{
+    AppId, AssistantPhase, CoreEvent, EventBus, Secret, ServiceError, ServiceResult, ToastLevel,
+    VoiceTrigger,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,6 +65,8 @@ struct FakeMusic {
     volumes: AtomicU32,
     /// Pausing takes this long, to hold a tool call open.
     pause_ms: u64,
+    /// Starting to play takes this long.
+    play_ms: u64,
     log: ToolLog,
 }
 
@@ -72,6 +77,7 @@ impl MusicPlayer for FakeMusic {
     }
     async fn play(&self, _: MusicTarget) -> ServiceResult<MusicItem> {
         self.plays.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(self.play_ms)).await;
         unavailable()
     }
     async fn pause(&self) -> ServiceResult<()> {
@@ -376,6 +382,7 @@ struct Seen {
     http_bodies: Mutex<Vec<Value>>,
     http_auth: Mutex<Vec<String>>,
     http_heads: AtomicU32,
+    transcriber_connections: AtomicU32,
     ws_transcription: Mutex<Vec<String>>,
     ws_tts: Mutex<Vec<String>>,
     ws_tts_requests: Mutex<Vec<Value>>,
@@ -390,6 +397,14 @@ struct Mock {
     tts_hold_ms: u64,
     /// Requests carrying this bearer key get HTTP 401.
     reject_key: Option<String>,
+    /// HTTP status of the first requests to the model; 0 never answers. Later ones are served.
+    failures: Vec<u16>,
+    /// The function calls of the model's first round in every later turn.
+    later_calls: Vec<(&'static str, &'static str)>,
+    /// What the transcriber hears, turn by turn; "pause the music" after the last one.
+    transcripts: Vec<&'static str>,
+    /// The transcription socket closes after its first transcript, and no new one opens.
+    transcriber_drop: bool,
     /// The function calls of the model's first round: `(name, arguments JSON)`.
     calls: Vec<(&'static str, &'static str)>,
     /// The transcription socket answers `session.update` with an error and never transcribes.
@@ -398,6 +413,8 @@ struct Mock {
     transcriber_close: bool,
     /// `spotify_pause` takes this long.
     pause_ms: u64,
+    /// Starting media takes this long.
+    play_ms: u64,
     /// The driver repeats the utterance.
     repeat_mic: bool,
     /// Opening the car audio takes this long.
@@ -422,10 +439,15 @@ impl Default for Mock {
             silent_tts: false,
             tts_hold_ms: 0,
             reject_key: None,
+            failures: Vec::new(),
+            later_calls: Vec::new(),
+            transcripts: Vec::new(),
+            transcriber_drop: false,
             calls: vec![("spotify_pause", "{}")],
             transcriber_error: false,
             transcriber_close: false,
             pause_ms: 0,
+            play_ms: 0,
             repeat_mic: false,
             open_ms: 0,
             transcriber_hang: false,
@@ -533,9 +555,30 @@ async fn spawn_http(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                     return;
                 }
                 let request: Value = serde_json::from_str(&body).expect("request JSON");
-                let has_output = request["input"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|i| i["type"] == "function_call_output"));
+                let earlier = seen.http_bodies.lock().unwrap().len();
+                if let Some(status) = mock.failures.get(earlier) {
+                    seen.http_bodies.lock().unwrap().push(request);
+                    if *status == 0 {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return;
+                    }
+                    let body = r#"{"error":{"code":"some_code","message":"some reason"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 {status} Failed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let is_output = |i: &Value| i["type"] == "function_call_output";
+                let items = request["input"].as_array().cloned().unwrap_or_default();
+                let later = !mock.later_calls.is_empty() && items.iter().any(is_output);
+                let has_output = if later {
+                    items.last().is_some_and(is_output)
+                } else {
+                    items.iter().any(is_output)
+                };
                 seen.http_bodies.lock().unwrap().push(request);
                 let events = if has_output && !mock.always_call {
                     vec![
@@ -552,8 +595,13 @@ async fn spawn_http(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                         events.push(json!({"type": "response.output_text.delta", "delta": text}));
                         events.push(json!({"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}}));
                     }
-                    for (i, (name, arguments)) in mock.calls.iter().enumerate() {
-                        let n = i + 1;
+                    let calls = if later {
+                        &mock.later_calls
+                    } else {
+                        &mock.calls
+                    };
+                    for (i, (name, arguments)) in calls.iter().enumerate() {
+                        let n = i + 1 + usize::from(later) * 10;
                         events.push(json!({"type": "response.output_item.done", "item": {"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"), "name": name, "arguments": arguments}}));
                     }
                     events.push(json!({"type": "response.completed", "response": {"usage": {"total_tokens": 42}}}));
@@ -583,8 +631,10 @@ async fn spawn_transcriber(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
             };
             let seen = Arc::clone(&seen);
             let mock = mock.clone();
+            let earlier = seen.transcriber_connections.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                if mock.transcriber_hang {
+                let mut turn = 0;
+                if mock.transcriber_hang || (mock.transcriber_drop && earlier > 0) {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     drop(sock);
                     return;
@@ -612,12 +662,18 @@ async fn spawn_transcriber(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                         }
                     }
                     if kind == "input_audio_buffer.commit" && !mock.transcriber_error {
-                        let reply = json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "pause the music"});
+                        let text = mock.transcripts.get(turn).unwrap_or(&"pause the music");
+                        turn += 1;
+                        let reply = json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": text});
                         if ws
                             .send(Message::Text(reply.to_string().into()))
                             .await
                             .is_err()
                         {
+                            return;
+                        }
+                        if mock.transcriber_drop {
+                            let _ = ws.close(None).await;
                             return;
                         }
                     }
@@ -749,6 +805,7 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
     let tool_log = ToolLog::default();
     let music = Arc::new(FakeMusic {
         pause_ms: mock.pause_ms,
+        play_ms: mock.play_ms,
         log: Arc::clone(&tool_log),
         ..FakeMusic::default()
     });
@@ -921,6 +978,318 @@ async fn dictation_can_be_stopped_cancelled_or_handed_to_the_assistant() {
         assert_eq!(last.phase, carlink_core::DictationPhase::Idle);
         assert_eq!(last.text, text, "{press:?}");
         assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictation_can_be_stopped_while_the_car_opens() {
+    for (press, assistant) in [
+        (VoiceTrigger::DictateStop, false),
+        (VoiceTrigger::Cancel, false),
+        (VoiceTrigger::Activate, true),
+    ] {
+        install_crypto();
+        let mock = Mock {
+            open_ms: 5_000,
+            ..Mock::default()
+        };
+        let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+        let mut events = h.events.subscribe();
+        let rt = runtime(&h, loopback_policy());
+        let (tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+        let (_handle, mut shutdown) = ShutdownHandle::new();
+        tx.send(press).await.unwrap();
+        let run = rt.run_dictation(&mut rx, &mut shutdown);
+        let got = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .expect("ends on the press");
+        assert_eq!(got, assistant, "{press:?}");
+        let states = dictated(&drain(&mut events));
+        let last = states.last().unwrap();
+        assert_eq!(last.phase, carlink_core::DictationPhase::Idle);
+        assert_eq!(last.text, "", "{press:?}");
+        assert!(
+            !states
+                .iter()
+                .any(|s| s.phase == carlink_core::DictationPhase::Listening),
+            "{press:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_while_media_starts_drops_it_and_is_handed_on() {
+    for (press, handed_on) in [
+        (VoiceTrigger::Activate, Some(VoiceTrigger::Activate)),
+        (VoiceTrigger::Dictate, Some(VoiceTrigger::Dictate)),
+        (VoiceTrigger::Cancel, None),
+    ] {
+        install_crypto();
+        let mock = Mock {
+            calls: vec![
+                ("spotify_play", r#"{"query":"jazz"}"#),
+                ("spotify_play", r#"{"query":"blues"}"#),
+            ],
+            play_ms: 4_000,
+            ..Mock::default()
+        };
+        let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+        let rt = runtime(&h, loopback_policy());
+        let (tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+        let (_handle, mut shutdown) = ShutdownHandle::new();
+        let music = Arc::clone(&h.music);
+        let presser = tokio::spawn(async move {
+            while music.plays.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The release of an earlier press changes nothing.
+            tx.send(VoiceTrigger::Release { held_ms: 900 })
+                .await
+                .unwrap();
+            tx.send(press).await.unwrap();
+            (tx, std::time::Instant::now())
+        });
+        let run = rt.run_session(&mut rx, &mut shutdown);
+        let got = tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("ended");
+        let (_tx, pressed_at) = presser.await.unwrap();
+        assert!(pressed_at.elapsed() < Duration::from_secs(2), "{press:?}");
+        assert_eq!(got, handed_on, "{press:?}");
+        assert_eq!(h.music.plays.load(Ordering::SeqCst), 1, "{press:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_model_does_not_block_the_key() {
+    install_crypto();
+    let mock = Mock {
+        failures: vec![403, 403],
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+    let mut events = h.events.subscribe();
+    let rt = runtime(&h, loopback_policy());
+    let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    for request in 1..=2 {
+        let run = rt.run_session(&mut rx, &mut shutdown);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("ended");
+        assert_eq!(h.seen.http_bodies.lock().unwrap().len(), request);
+    }
+    let events = drain(&mut events);
+    assert!(events.iter().any(|e| is_error_with(e, "refused")));
+    assert!(!events.iter().any(|e| is_error_with(e, "key")));
+}
+
+/// How often a failure was shown: the error states and the error toasts.
+fn failures_shown(events: &[CoreEvent]) -> (usize, usize) {
+    let states = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::Assistant(s) if s.phase == AssistantPhase::Error))
+        .count();
+    let toasts = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    ..
+                }
+            )
+        })
+        .count();
+    (states, toasts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_any_failure_the_next_press_works() {
+    install_crypto();
+    let failures = [429, 500, 503, 0];
+    let mock = Mock {
+        failures: failures.to_vec(),
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.responses.timeout_ms = 1_500;
+    })
+    .await;
+    let rt = runtime(&h, loopback_policy());
+    let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    for (nth, status) in failures.iter().enumerate() {
+        let mut events = h.events.subscribe();
+        let run = rt.run_session(&mut rx, &mut shutdown);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("ended");
+        assert_eq!(h.seen.http_bodies.lock().unwrap().len(), nth + 1);
+        let events = drain(&mut events);
+        assert_eq!(failures_shown(&events), (1, 1), "HTTP {status}");
+        assert_eq!(h.closes.load(Ordering::SeqCst) as usize, nth + 1);
+    }
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 0);
+    let mut events = h.events.subscribe();
+    let run = rt.run_session(&mut rx, &mut shutdown);
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("ended");
+    assert_eq!(failures_shown(&drain(&mut events)), (0, 0));
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_network_every_press_gives_one_message() {
+    for backend in [AssistantBackend::Pipeline, AssistantBackend::Live] {
+        install_crypto();
+        // Nobody listens on this port any more.
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gone.local_addr().unwrap();
+        drop(gone);
+        let h = harness_with(AudioFormat::SPEECH_16K, Mock::default(), |cfg| {
+            cfg.assistant.backend = backend;
+            cfg.assistant.live.url = format!("ws://{addr}/v1/live");
+            cfg.assistant.transcription.url = format!("ws://{addr}/v1/realtime");
+        })
+        .await;
+        let rt = runtime(&h, loopback_policy());
+        let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+        let (_handle, mut shutdown) = ShutdownHandle::new();
+        for press in 1..=3 {
+            let mut events = h.events.subscribe();
+            let run = rt.run_session(&mut rx, &mut shutdown);
+            tokio::time::timeout(Duration::from_secs(20), run)
+                .await
+                .expect("ended");
+            let events = drain(&mut events);
+            assert_eq!(failures_shown(&events), (1, 1), "{backend:?} {press}");
+            assert!(events.iter().any(|e| is_error_with(e, "connection")));
+            let last = events.iter().rev().find_map(|e| match e {
+                CoreEvent::Assistant(s) => Some(s.phase),
+                _ => None,
+            });
+            assert_eq!(last, Some(AssistantPhase::Idle), "{backend:?} {press}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_can_be_added_replaced_and_removed_while_running() {
+    /// Like the component that writes it: a new file is moved over the old one.
+    fn put(file: &std::path::Path, key: &str) {
+        let new = file.with_extension("new");
+        std::fs::write(&new, key).unwrap();
+        std::fs::rename(&new, file).unwrap();
+    }
+    install_crypto();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (h, assistant, file) = assistant_with_key_file(Mock::default(), dir.path()).await;
+    std::fs::remove_file(&file).unwrap();
+    let mut events = h.events.subscribe();
+    let (tx, rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (shutdown_handle, shutdown) = ShutdownHandle::new();
+    let task = tokio::spawn(assistant.run(rx, shutdown));
+
+    for key in [None, Some(OLD_KEY), Some(NEW_KEY), None, Some(OLD_KEY)] {
+        match key {
+            Some(key) => put(&file, key),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        let before = h.seen.http_auth.lock().unwrap().len();
+        tx.send(VoiceTrigger::Activate).await.unwrap();
+        if let Some(key) = key {
+            let ended = wait_for(&mut events, Duration::from_secs(20), |e| {
+                matches!(e, CoreEvent::MediaInterrupted(false))
+            });
+            assert!(ended.await);
+            let auth = h.seen.http_auth.lock().unwrap().clone();
+            assert!(auth.len() > before);
+            let right = auth[before..].iter().all(|a| a.ends_with(key));
+            assert!(right, "another key was used");
+        } else {
+            let told = wait_for(
+                &mut events,
+                Duration::from_secs(5),
+                |e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("not set up")),
+            );
+            assert!(told.await);
+            assert_eq!(h.seen.http_auth.lock().unwrap().len(), before);
+        }
+    }
+
+    shutdown_handle.trigger();
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("run stops");
+    assert!(result.unwrap().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_the_transcriber_can_be_cancelled() {
+    install_crypto();
+    let mock = Mock {
+        transcriber_drop: true,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.max_followups = 3;
+    })
+    .await;
+    let rt = runtime(&h, loopback_policy());
+    let (tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    let seen = Arc::clone(&h.seen);
+    let canceller = tokio::spawn(async move {
+        while seen.transcriber_connections.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.send(VoiceTrigger::Cancel).await.unwrap();
+        (tx, std::time::Instant::now())
+    });
+    let run = rt.run_session(&mut rx, &mut shutdown);
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("ended");
+    let (_tx, cancelled_at) = canceller.await.unwrap();
+    // The cancel tone and closing take a moment; the connection would take five seconds.
+    let took = cancelled_at.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pipeline_dials_only_after_the_drivers_own_yes() {
+    for (answer, dials) in [("Yes, please.", 1), ("What time is it?", 0)] {
+        install_crypto();
+        let mock = Mock {
+            calls: vec![("phone_call", r#"{"number":"+15551234567"}"#)],
+            later_calls: vec![(
+                "phone_call",
+                r#"{"number":"+15551234567","confirmed":true}"#,
+            )],
+            transcripts: vec!["Call the office", answer],
+            repeat_mic: true,
+            ..Mock::default()
+        };
+        let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+            cfg.assistant.max_followups = 1;
+            cfg.assistant.idle_close_s = 6;
+        })
+        .await;
+        let rt = runtime(&h, loopback_policy());
+        let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+        let (_handle, mut shutdown) = ShutdownHandle::new();
+        let run = rt.run_session(&mut rx, &mut shutdown);
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("ended");
+        assert_eq!(h.seen.http_bodies.lock().unwrap().len(), 4, "{answer}");
+        assert_eq!(h.dials.load(Ordering::SeqCst), dials, "{answer}");
     }
 }
 

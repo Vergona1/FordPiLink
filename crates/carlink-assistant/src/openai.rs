@@ -1031,7 +1031,11 @@ async fn check_status(response: reqwest::Response) -> Result<reqwest::Response, 
     match code {
         401 | 403 => {
             tracing::warn!(code, detail = %detail, "OpenAI refused the request");
-            Err(AssistantError::Unauthorized)
+            Err(if code == 401 {
+                AssistantError::Unauthorized
+            } else {
+                AssistantError::Forbidden
+            })
         }
         429 => {
             tracing::warn!(code, detail = %detail, "OpenAI rate limit or quota");
@@ -1078,9 +1082,8 @@ fn map_reqwest(e: reqwest::Error) -> AssistantError {
 fn map_ws(e: &tokio_tungstenite::tungstenite::Error) -> AssistantError {
     use tokio_tungstenite::tungstenite::Error as WsError;
     match e {
-        WsError::Http(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
-            AssistantError::Unauthorized
-        }
+        WsError::Http(resp) if resp.status().as_u16() == 401 => AssistantError::Unauthorized,
+        WsError::Http(resp) if resp.status().as_u16() == 403 => AssistantError::Forbidden,
         WsError::Http(resp) if resp.status().as_u16() == 429 => AssistantError::RateLimited,
         // The service answered and refused: not a connection problem.
         WsError::Http(resp) if resp.status().is_client_error() => {

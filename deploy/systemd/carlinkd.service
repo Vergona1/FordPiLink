@@ -29,11 +29,20 @@ StateDirectory=carlink
 StateDirectoryMode=0750
 ExecStart=/usr/local/bin/carlinkd --config /etc/carlink/carlink.toml
 # Spec 01 section 7: a car that is offered a new "phone" every few seconds stops
-# answering, so a restart waits 20 s.
+# answering. So the first restart is quick, and repeated ones wait up to 20 s.
 Restart=always
-RestartSec=20
+RestartSec=2
+RestartSteps=4
+RestartMaxDelaySec=20
 TimeoutStopSec=15
 KillMode=mixed
+# carlinkd says every few seconds that it still moves (crates/carlinkd/src/
+# watchdog.rs). A hung one is killed at once: it would not answer a gentler
+# signal, and a core file would put keys and contacts on the card.
+WatchdogSec=30
+WatchdogSignal=SIGKILL
+NotifyAccess=main
+LimitCORE=0
 # The privileges are file capabilities on the binary (install.sh), not
 # AmbientCapabilities: Chromium, Waydroid and the pw-* tools started by the
 # daemon must not inherit them. For the same reason there is no sandboxing here:

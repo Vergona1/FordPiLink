@@ -72,8 +72,8 @@ const PLAYOUT_WAIT: Duration = Duration::from_secs(10);
 /// Longest wait for a tone to come out from behind other audio.
 const TONE_WAIT: Duration = Duration::from_secs(2);
 
-/// How long new sessions are refused after the service reports a rate limit.
-const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+/// How long the pipeline serves alone after the service refused the live session.
+const LIVE_RETRY: Duration = Duration::from_secs(600);
 
 /// How a voice session ended. Media actions the model asked for only start after
 /// [`SessionEnd::Completed`].
@@ -243,7 +243,7 @@ async fn record(open_at: &Option<Instant>, mic: &mut mpsc::Receiver<PcmChunk>) -
 enum Opening<B> {
     Ready(SpeechStream, B),
     /// Interrupted before both were ready; nothing is left open.
-    Ended(SessionEnd),
+    Ended(Stop),
 }
 
 /// Why new sessions are refused.
@@ -251,10 +251,9 @@ enum Opening<B> {
 struct Refusal {
     /// The key was rejected: refuse until the runtime is rebuilt from a changed key file.
     key_rejected: bool,
-    /// Rate limited until this instant.
-    until: Option<Instant>,
-    /// The service refused the live session: use the pipeline until the runtime is rebuilt.
-    live_rejected: bool,
+    /// The service refused the live session: use the pipeline until then, or until the runtime is
+    /// rebuilt.
+    live_until: Option<Instant>,
 }
 
 /// Holds what the assistant needs for the life of the process: the key-bearing client.
@@ -329,18 +328,19 @@ impl Runtime {
         tokio::spawn(async move { openai.prewarm().await });
     }
 
-    /// Runs one voice session. Returns when the conversation has ended.
+    /// Runs one voice session. Returns when the conversation has ended and the media it asked for
+    /// has been started, with the press that came meanwhile and asks for something new.
     pub async fn run_session(
         &self,
         triggers: &mut mpsc::Receiver<VoiceTrigger>,
         shutdown: &mut Shutdown,
-    ) {
+    ) -> Option<VoiceTrigger> {
         let mut ui = Ui::new(self.deps.events.clone());
         ui.phase(AssistantPhase::Opening);
 
         if let Some(reason) = self.blocked().await {
             ui.fail(reason);
-            return;
+            return None;
         }
 
         let tools = Arc::new(CarTools::new(self.cfg.clone(), self.tool_deps()));
@@ -366,10 +366,12 @@ impl Runtime {
         tools.cancel_running();
         tools.clear_pending();
         self.deps.events.publish(CoreEvent::MediaInterrupted(false));
-        tokio::join!(
+        let completed = end == Some(SessionEnd::Completed);
+        let ((), pressed) = tokio::join!(
             self.openai.meter().save(),
-            self.finish_media(&tools, end == Some(SessionEnd::Completed), shutdown),
+            self.finish_media(&tools, completed, triggers, shutdown),
         );
+        pressed
     }
 
     /// Why nothing can be heard right now, in the user's words.
@@ -437,17 +439,13 @@ impl Runtime {
         let a = &self.cfg.assistant;
         let mut watch = Watch::new(self.deps.telephony.watch_calls());
         let connect = Pipeline::connect_private(self);
-        let (stream, mut pipeline) =
-            match self.open(connect, triggers, shutdown, &mut watch).await? {
-                Opening::Ready(stream, pipeline) => (stream, pipeline),
-                Opening::Ended(end) => {
-                    return Ok(Heard::Stop(match end {
-                        SessionEnd::Shutdown => Stop::Shutdown,
-                        SessionEnd::Preempted => Stop::Preempted,
-                        _ => Stop::Cancelled,
-                    }));
-                }
-            };
+        let (stream, mut pipeline) = match self
+            .open(connect, true, triggers, shutdown, &mut watch)
+            .await?
+        {
+            Opening::Ready(stream, pipeline) => (stream, pipeline),
+            Opening::Ended(reason) => return Ok(Heard::Stop(reason)),
+        };
         watch.closed = Some(stream.control.closed());
         let mut session = Session {
             ui,
@@ -473,12 +471,19 @@ impl Runtime {
     }
 
     /// Media actions the model asked for start only now, with the speech stream closed, and only
-    /// when the conversation ran to its end and no call has started meanwhile. A call or a shutdown
-    /// that comes while they start drops the rest.
-    async fn finish_media(&self, tools: &CarTools, completed: bool, shutdown: &mut Shutdown) {
+    /// when the conversation ran to its end and no call has started meanwhile. A call, a shutdown or
+    /// a press that comes while they start drops the rest. A press that asks for the assistant or a
+    /// dictation is returned.
+    async fn finish_media(
+        &self,
+        tools: &CarTools,
+        completed: bool,
+        triggers: &mut mpsc::Receiver<VoiceTrigger>,
+        shutdown: &mut Shutdown,
+    ) -> Option<VoiceTrigger> {
         if !completed || !tools.has_deferred() {
             tools.clear_deferred();
-            return;
+            return None;
         }
         let telephony = &self.deps.telephony;
         let in_call = match telephony.call_state().await {
@@ -488,48 +493,50 @@ impl Runtime {
         if in_call {
             tracing::info!("a call is in progress; deferred media actions are not started");
             tools.clear_deferred();
-        } else {
-            let mut watch = Watch::new(telephony.watch_calls());
+            return None;
+        }
+        let mut watch = Watch::new(telephony.watch_calls());
+        let starting = tools.run_deferred();
+        tokio::pin!(starting);
+        loop {
             tokio::select! {
                 biased;
-                _ = shutdown.wait() => {}
+                _ = shutdown.wait() => return None,
                 () = watch.preempted() => {
                     tracing::info!("a call started; the remaining media actions are dropped");
+                    return None;
                 }
-                () = tools.run_deferred() => {}
+                Some(trigger) = triggers.recv() => match trigger {
+                    VoiceTrigger::Cancel => return None,
+                    VoiceTrigger::Activate | VoiceTrigger::Dictate => return Some(trigger),
+                    _ => {}
+                },
+                () = &mut starting => return None,
             }
         }
     }
 
     /// The reason new sessions are refused right now, if any.
     fn refusal(&self) -> Option<AssistantError> {
-        let mut state = lock(&self.refusal);
-        if state.key_rejected {
+        if lock(&self.refusal).key_rejected {
             return Some(AssistantError::Unauthorized);
         }
         if self.openai.meter().spend().is_exhausted() {
             return Some(AssistantError::BudgetReached);
         }
-        match state.until {
-            Some(until) if Instant::now() < until => Some(AssistantError::RateLimited),
-            Some(_) => {
-                state.until = None;
-                None
-            }
-            None => None,
+        None
+    }
+
+    /// Remembers a rejected key. After any other failure the next press simply tries again.
+    fn note_failure(&self, error: &AssistantError) {
+        if matches!(error, AssistantError::Unauthorized) {
+            lock(&self.refusal).key_rejected = true;
         }
     }
 
-    /// Remembers a failure that should stop the next sessions for a while.
-    fn note_failure(&self, error: &AssistantError) {
-        let mut state = lock(&self.refusal);
-        match error {
-            AssistantError::Unauthorized => state.key_rejected = true,
-            AssistantError::RateLimited => {
-                state.until = Some(Instant::now() + RATE_LIMIT_BACKOFF);
-            }
-            _ => {}
-        }
+    fn live_refused(&self) -> bool {
+        let until = lock(&self.refusal).live_until;
+        until.is_some_and(|until| Instant::now() < until)
     }
 
     /// Opens the car audio and the backend, runs the conversation, and closes both again.
@@ -545,7 +552,7 @@ impl Runtime {
         let mut watch = Watch::new(self.deps.telephony.watch_calls());
         let a = &self.cfg.assistant;
         // The live session starts at once, but a slow or failed start must not end the opening.
-        let starting = (a.backend == AssistantBackend::Live && !lock(&self.refusal).live_rejected)
+        let starting = (a.backend == AssistantBackend::Live && !self.live_refused())
             .then(|| LiveStart::spawn(self, tools));
         let connect = async {
             match &starting {
@@ -553,7 +560,9 @@ impl Runtime {
                 None => Pipeline::connect(self).await.map(Some),
             }
         };
-        let opening = self.open(connect, triggers, shutdown, &mut watch).await;
+        let opening = self
+            .open(connect, false, triggers, shutdown, &mut watch)
+            .await;
         let (stream, mut pipeline) = match opening {
             Ok(Opening::Ready(stream, pipeline)) => (stream, pipeline),
             unopened => {
@@ -561,8 +570,9 @@ impl Runtime {
                     starting.close().await;
                 }
                 return unopened.map(|o| match o {
-                    Opening::Ended(end) => end,
-                    Opening::Ready(..) => SessionEnd::Cancelled,
+                    Opening::Ended(Stop::Shutdown) => SessionEnd::Shutdown,
+                    Opening::Ended(Stop::Preempted) => SessionEnd::Preempted,
+                    Opening::Ended(_) | Opening::Ready(..) => SessionEnd::Cancelled,
                 });
             }
         };
@@ -631,8 +641,8 @@ impl Runtime {
                 }
             };
             tracing::warn!(error = %failure.error, rejected = failure.rejected, "live session failed");
-            if failure.rejected {
-                lock(&self.refusal).live_rejected = a.live.fallback_to_pipeline;
+            if failure.rejected && a.live.fallback_to_pipeline {
+                lock(&self.refusal).live_until = Some(Instant::now() + LIVE_RETRY);
             }
             let untouched = live.as_ref().is_none_or(Live::nothing_said_or_done);
             if !a.live.fallback_to_pipeline
@@ -670,9 +680,11 @@ impl Runtime {
 
     /// Opens the car audio while `connect` connects the backend. Ends early, with whatever was
     /// opened closed again, on the first failure and on a shutdown, a call, cancel or a new press.
+    /// With `dictation` its own button counts too, and a press asks for the assistant.
     async fn open<B>(
         &self,
         connect: impl Future<Output = Result<B, AssistantError>>,
+        dictation: bool,
         triggers: &mut mpsc::Receiver<VoiceTrigger>,
         shutdown: &mut Shutdown,
         watch: &mut Watch,
@@ -694,11 +706,13 @@ impl Runtime {
             };
             tokio::select! {
                 biased;
-                _ = shutdown.wait() => break Ok(SessionEnd::Shutdown),
-                () = watch.preempted() => break Ok(SessionEnd::Preempted),
+                _ = shutdown.wait() => break Ok(Stop::Shutdown),
+                () = watch.preempted() => break Ok(Stop::Preempted),
                 trigger = triggers.recv() => match trigger {
+                    Some(VoiceTrigger::Activate) if dictation => break Ok(Stop::Assistant),
+                    Some(VoiceTrigger::DictateStop) if dictation => break Ok(Stop::Cancelled),
                     None | Some(VoiceTrigger::Cancel) | Some(VoiceTrigger::Activate) => {
-                        break Ok(SessionEnd::Cancelled);
+                        break Ok(Stop::Cancelled);
                     }
                     Some(_) => {}
                 },

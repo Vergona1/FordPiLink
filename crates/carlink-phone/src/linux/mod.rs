@@ -73,7 +73,22 @@ pub(crate) trait Session: Send + Sync {
 struct Download {
     address: String,
     started: Instant,
+    /// Downloads before this one that brought nothing, in a row.
+    failed_before: u32,
+    /// This one brought a phone book.
+    read: Arc<AtomicBool>,
     task: JoinHandle<()>,
+}
+
+impl Download {
+    /// Downloads in a row that brought nothing; this one counts once it ended.
+    fn failures(&self) -> u32 {
+        if self.read.load(Ordering::SeqCst) {
+            0
+        } else {
+            self.failed_before.saturating_add(1)
+        }
+    }
 }
 
 impl Drop for Download {
@@ -82,22 +97,30 @@ impl Drop for Download {
     }
 }
 
+/// The hands-free link, as the call backend sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HfpLink {
+    /// A phone is connected for calls.
+    pub up: bool,
+    /// Its address, when known.
+    pub address: Option<String>,
+}
+
 /// The Linux call backend: picks a telephony service, keeps the session up
 /// and forwards the diffs of its state.
 pub(crate) struct DbusBackend {
     cfg: Arc<Config>,
     current: Mutex<Option<Arc<dyn Session>>>,
-    /// `true` while the hands-free link to the phone is up. Read by the
-    /// pairing actor, which reconnects the phone when it is down.
-    hfp_up: Arc<AtomicBool>,
+    /// Read by the pairing actor, which reconnects a phone when it is down.
+    link: watch::Sender<HfpLink>,
 }
 
 /// The backend the phone service runs on Linux.
-pub(crate) fn backend(cfg: Arc<Config>, hfp_up: Arc<AtomicBool>) -> Arc<dyn CallBackend> {
+pub(crate) fn backend(cfg: Arc<Config>, link: watch::Sender<HfpLink>) -> Arc<dyn CallBackend> {
     Arc::new(DbusBackend {
         cfg,
         current: Mutex::new(None),
-        hfp_up,
+        link,
     })
 }
 
@@ -119,7 +142,7 @@ impl DbusBackend {
     /// The telephony service is gone or stopped: no session, no hands-free link.
     fn go_down(&self) {
         self.set_session(None);
-        self.hfp_up.store(false, Ordering::SeqCst);
+        self.link.send_replace(HfpLink::default());
     }
 
     /// Finds the telephony service the configuration asks for.
@@ -145,6 +168,8 @@ impl DbusBackend {
     }
 
     async fn run_loop(&self, events: mpsc::Sender<HfpEvent>, mut shutdown: Shutdown) {
+        // A run before this one may have ended in a panic.
+        self.go_down();
         let mut last = HfpSnapshot::default();
         let mut download: Option<Download> = None;
         // The last reason no telephony service was reached, so the same reason
@@ -210,32 +235,44 @@ impl DbusBackend {
                         return;
                     }
                 }
-                self.hfp_up.store(snap.phone.is_some(), Ordering::SeqCst);
+                let phone = snap.phone.as_ref();
+                self.link.send_replace(HfpLink {
+                    up: phone.is_some(),
+                    address: phone.and_then(|p| p.address.clone()),
+                });
                 match snap.phone.as_ref().and_then(|p| p.address.clone()) {
                     Some(addr) => {
                         // Downloaded when the phone connects and again every
-                        // `contacts_refresh_min`, and only while no call is up:
+                        // `contacts_refresh_min` (sooner a few times when it
+                        // brought nothing), and only while no call is up:
                         // a poll that sees a call leaves the download for later.
-                        let due = match download.as_ref().filter(|d| d.address == addr) {
+                        let earlier = download.as_ref().filter(|d| d.address == addr);
+                        let failures = earlier.map_or(0, Download::failures);
+                        let due = match earlier {
                             Some(d) => refresh_due(
                                 d.started.elapsed(),
                                 d.task.is_finished(),
+                                failures,
                                 self.cfg.phone.contacts_refresh_min,
                             ),
                             None => true,
                         };
                         if due && self.cfg.phone.pbap_enabled && snap.calls.is_empty() {
+                            let read = Arc::new(AtomicBool::new(false));
                             let task = tokio::spawn(obex::sync_phonebook(
                                 addr.clone(),
                                 self.cfg.general.runtime_dir.clone(),
                                 events.clone(),
                                 PBAP_DELAY,
                                 busy_rx.clone(),
+                                Arc::clone(&read),
                                 shutdown.clone(),
                             ));
                             download = Some(Download {
                                 address: addr,
                                 started: Instant::now(),
+                                failed_before: failures,
+                                read,
                                 task,
                             });
                         }

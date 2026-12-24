@@ -8,6 +8,7 @@ usage() {
 usage: sudo fordpilink <command>
   status             what runs, what is installed, supply voltage
   boot               how long the last start took, step by step
+  pair               pair a phone over Bluetooth from this terminal
   probe [--switch]   run the truck probe at the next boots instead of the daemon
                      (--switch also turns the USB port into a host)
   probe-log          show the probe log
@@ -74,7 +75,7 @@ boot() {
     echo
     echo "FordPiLink since the kernel started:"
     journalctl -b --no-pager -o short-monotonic -u carlinkd -u carlink-compositor -u carlink-shell |
-        grep -E 'Started|Starting|gadget presented|configured by the car|virtual audio nodes are ready|uinput touch device created|first frame' |
+        grep -E 'Started|Starting|gadget presented|configured by the car|virtual audio nodes are ready|uinput touch device created|CarPlay session streaming' |
         head -n 30 || true
     echo
     echo "What held up the daemon:"
@@ -106,6 +107,7 @@ probe() {
 case ${1:-} in
     status) status ;;
     boot) boot ;;
+    pair) exec /usr/local/bin/carlinkd --config /etc/carlink/carlink.toml --pair-phone ;;
     probe) probe "${2:-}" ;;
     probe-log)
         cat /var/lib/carlink/probe.log 2>/dev/null || echo "no probe log yet"

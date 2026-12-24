@@ -84,11 +84,10 @@ impl Snapshot {
             now: self.now.clone(),
         });
         out.push(ShellEvent::Video(self.video.clone()));
-        if let Some(field) = &self.sign_in_field {
-            out.push(ShellEvent::SignInField {
-                field: Some(field.clone()),
-            });
-        }
+        // Also when there is none: the shell may still show an old one.
+        out.push(ShellEvent::SignInField {
+            field: self.sign_in_field.clone(),
+        });
         out.push(ShellEvent::Call(self.call.clone()));
         out.push(ShellEvent::Assistant(self.assistant.clone()));
         out.push(ShellEvent::Spotify(self.spotify.clone()));
@@ -114,6 +113,9 @@ struct Inner {
     /// Screens the shell opened itself: their events are not echoed, because
     /// an echo that arrives late would pull the shell back to an older screen.
     own_screens: VecDeque<AppId>,
+    /// Counts how often the sign-in field was left from here: a look at the
+    /// page that began before that may still report the field.
+    fields_left: u64,
 }
 
 /// See the module documentation.
@@ -139,6 +141,7 @@ impl Hub {
             inner: Mutex::new(Inner {
                 now: Snapshot::default(),
                 own_screens: VecDeque::new(),
+                fields_left: 0,
             }),
             out: broadcast::channel(DEPTH).0,
             banner_s,
@@ -161,6 +164,11 @@ impl Hub {
         (inner.now.replay(banner), self.out.subscribe())
     }
 
+    /// Whether a shell is connected.
+    pub fn has_screen(&self) -> bool {
+        self.out.receiver_count() > 0
+    }
+
     /// The shell switched to one of its own screens.
     pub fn own_screen(&self, app: AppId, events: &EventBus) {
         // Under the lock, so the bus carries the events in the order noted here.
@@ -177,6 +185,27 @@ impl Hub {
     /// Events were lost: what was still expected may never come.
     pub fn lagged(&self) {
         self.lock().own_screens.clear();
+    }
+
+    /// Before a look at the sign-in page; for [`Hub::sign_in_field`].
+    pub fn sign_in_look(&self) -> u64 {
+        self.lock().fields_left
+    }
+
+    /// Takes over what a look at the sign-in page found, unless the field was
+    /// left since `look`.
+    pub fn sign_in_field(&self, look: u64, field: Option<TextField>) {
+        let mut inner = self.lock();
+        if inner.fields_left == look {
+            self.show_locked(&mut inner, ShellEvent::SignInField { field });
+        }
+    }
+
+    /// The focus was taken off the sign-in field: the next tap on it is new.
+    pub fn sign_in_field_left(&self) {
+        let mut inner = self.lock();
+        inner.fields_left += 1;
+        self.show_locked(&mut inner, ShellEvent::SignInField { field: None });
     }
 
     /// Takes over a state and sends it to the shell when it changed.
@@ -297,6 +326,25 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ShellEvent::Arrival { .. }))
         );
+    }
+
+    #[test]
+    fn a_new_connection_is_told_that_no_field_has_the_focus() {
+        let (replay, _rx) = Hub::new(20).attach();
+        assert!(replay.contains(&ShellEvent::SignInField { field: None }));
+    }
+
+    #[test]
+    fn a_look_from_before_the_field_was_left_is_dropped() {
+        let hub = Hub::new(20);
+        let field = || Some(TextField::default());
+        hub.sign_in_field(hub.sign_in_look(), field());
+        let old = hub.sign_in_look();
+        hub.sign_in_field_left();
+        hub.sign_in_field(old, field());
+        assert_eq!(hub.read(|s| s.sign_in_field.clone()), None);
+        hub.sign_in_field(hub.sign_in_look(), field());
+        assert_eq!(hub.read(|s| s.sign_in_field.clone()), field());
     }
 
     #[test]

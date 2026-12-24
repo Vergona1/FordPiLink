@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use carlink_airplay::CarPlayHandle;
 use carlink_core::{
-    CallState, CallStatus, CarCallCommand, CoreEvent, EventBus, ServiceError, ServiceResult,
-    Shutdown, SpeechAudio, SpeechKind, Telephony, ToastLevel,
+    CallState, CallStatus, CarCallCommand, EventBus, ServiceError, ServiceResult, Shutdown,
+    Telephony, ToastLevel,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -114,31 +114,20 @@ async fn car_command(
     }
 }
 
-/// Tells the car about the start and the end of every call, and pauses the
-/// players when the call's sound does not go through the car (then nothing
-/// else would).
+/// Tells the car about the start and the end of every call. The players follow
+/// the calls by themselves (`media_guard` in `carlink-apps`).
 pub async fn follow(
     mut calls: watch::Receiver<CallState>,
     carplay: CarPlayHandle,
-    events: EventBus,
-    bridge_audio: bool,
     mut shutdown: Shutdown,
 ) {
     let mut in_call = false;
-    let mut paused = false;
     loop {
         let now = calls.borrow_and_update().status.is_in_call();
         if now != in_call {
             in_call = now;
             if let Err(e) = carplay.set_phone_call_active(now).await {
                 tracing::debug!(error = %e, "the car was not told about the call");
-            }
-            let through_car = bridge_audio && carplay.is_available(SpeechKind::Telephony);
-            if now && !through_car {
-                paused = true;
-                events.publish(CoreEvent::MediaInterrupted(true));
-            } else if !now && std::mem::take(&mut paused) {
-                events.publish(CoreEvent::MediaInterrupted(false));
             }
         }
         tokio::select! {

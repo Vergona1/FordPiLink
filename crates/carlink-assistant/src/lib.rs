@@ -54,9 +54,13 @@ pub enum AssistantError {
     /// No usable API key file.
     #[error("the assistant key is not configured")]
     KeyMissing,
-    /// OpenAI rejected the key (401 or 403).
+    /// OpenAI rejected the key (401).
     #[error("OpenAI rejected the key")]
     Unauthorized,
+    /// The key may not do this (403): a model the project has no access to, or the region. Says
+    /// nothing about other requests.
+    #[error("OpenAI does not allow this request")]
+    Forbidden,
     /// Rate limit or quota (429).
     #[error("OpenAI rate limit or quota reached")]
     RateLimited,
@@ -86,7 +90,8 @@ impl AssistantError {
         match self {
             Self::Config(_) | Self::KeyMissing => "The assistant key is not set up.",
             Self::Unauthorized => "The assistant key is not valid.",
-            Self::RateLimited => "The assistant limit has been reached. Try again in a minute.",
+            Self::Forbidden => "OpenAI refused the request.",
+            Self::RateLimited => "The assistant limit has been reached. Try again later.",
             Self::BudgetReached => "The assistant budget for today is used up.",
             Self::Network(_) => "I lost the connection. Please try again.",
             Self::Timeout(_) => "The connection is slow. Please try again.",
@@ -125,9 +130,9 @@ impl std::fmt::Debug for AssistantDeps {
     }
 }
 
-/// What identifies one version of the key file: its modification time and its length. The
-/// length is included so that a rewrite within the same clock tick is noticed too.
-type KeyStamp = (SystemTime, u64);
+/// What identifies one version of the key file: its modification time, its length and, where
+/// there is one, its inode number. The last two notice a replacement that keeps the time.
+type KeyStamp = (SystemTime, u64, u64);
 
 /// The voice assistant service.
 #[derive(Debug)]
@@ -169,7 +174,7 @@ impl Assistant {
         key_stamp: &mut Option<KeyStamp>,
     ) -> Result<(), AssistantError> {
         let stamp = key_stamp_of(&self.cfg);
-        if runtime.is_some() && stamp == *key_stamp {
+        if runtime.is_some() && stamp.is_some() && stamp == *key_stamp {
             return Ok(());
         }
         if runtime.is_some() {
@@ -212,11 +217,11 @@ impl Assistant {
         }
         let mut runtime: Option<session::Runtime> = None;
         let mut key_stamp: Option<KeyStamp> = None;
-        // A press that ended a dictation and asks for the assistant.
-        let mut pressed = false;
+        // A press that ended a session or a dictation and asks for the next one.
+        let mut pressed: Option<VoiceTrigger> = None;
         loop {
-            let trigger = if std::mem::take(&mut pressed) {
-                Some(VoiceTrigger::Activate)
+            let trigger = if pressed.is_some() {
+                pressed.take()
             } else {
                 tokio::select! {
                     _ = shutdown.wait() => break,
@@ -238,7 +243,7 @@ impl Assistant {
                         continue;
                     }
                     if let Some(rt) = &runtime {
-                        rt.run_session(&mut triggers, &mut shutdown).await;
+                        pressed = rt.run_session(&mut triggers, &mut shutdown).await;
                     }
                 }
                 VoiceTrigger::Prewarm => {
@@ -268,7 +273,10 @@ impl Assistant {
                         continue;
                     }
                     if let Some(rt) = &runtime {
-                        pressed = rt.run_dictation(&mut triggers, &mut shutdown).await;
+                        pressed = rt
+                            .run_dictation(&mut triggers, &mut shutdown)
+                            .await
+                            .then_some(VoiceTrigger::Activate);
                     }
                 }
                 VoiceTrigger::DictateStop
@@ -287,7 +295,11 @@ impl Assistant {
 fn key_stamp_of(cfg: &Config) -> Option<KeyStamp> {
     let path = cfg.resolve_secret_path(&cfg.assistant.api_key_file);
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.modified().ok()?, meta.len(), inode))
 }
 
 /// `"configured (...)"` with the last four characters of the key, or `None` when the key

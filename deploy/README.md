@@ -94,7 +94,11 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
   Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
 * **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
   `http://fordpilink.local:8787`. It is answered on Wi-Fi only.
-* **Spotify:** set `client_id` under `[apps.spotify]`, then sign in from Settings on the screen.
+* **Setup page:** in Settings on the car screen, scan the QR code with the phone (same Wi-Fi). Keys
+  can be added or replaced there, and it shows the state of the car.
+* **Spotify:** with the phone on the same Wi-Fi, play something in the Spotify app and pick the car in
+  its device list (needs Premium). That is all for listening. For search, playlists and likes from the
+  car, add a client ID on the setup page and sign in there.
 
 If the SD card was made with `wifi/prepare-sdcard.ps1`, your Wi-Fi passwords are still on its
 boot partition. After the first good boot, delete the folder `/boot/firmware/fordpilink` (it can
@@ -151,7 +155,7 @@ u-blox receivers with their own USB port are fine.
 
 | Where | What |
 |---|---|
-| `/boot/firmware/config.txt`, `cmdline.txt` | A marked block with the USB overlay and faster start; `quiet`, no serial console. The originals stay beside them as `*.fordpilink-orig` |
+| `/boot/firmware/config.txt`, `cmdline.txt` | A marked block with the USB overlay and faster start; `quiet`, no splash screen, no serial console. The originals stay beside them as `*.fordpilink-orig` |
 | Services | `carlinkd`, `carlink-compositor` (labwc without a display), `carlink-shell`, and `carlink-probe` (off) |
 | User | `carlink`, without login; owns `/var/lib/carlink` and `/etc/carlink/secrets` |
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
@@ -191,6 +195,7 @@ writable partition.
 ```sh
 sudo fordpilink status      # services, USB, voltage, which keys are stored
 sudo fordpilink boot        # how long the last start took, and what was slow
+sudo fordpilink pair        # pair a phone without the truck's screen; it reconnects by itself later
 sudo fordpilink logs        # live log
 ```
 
@@ -204,6 +209,18 @@ sudo fordpilink logs        # live log
   `/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf` and reboot. The next
   `install.sh` run puts the file back, so change `deploy/audio/` too.
 * **No picture from the screen session:** `journalctl -u carlink-compositor`.
+
+## What happens when something fails
+
+| Failure | What follows |
+| --- | --- |
+| `carlinkd` crashes, or one of its main tasks is lost | the USB port is given back, systemd starts it again after 20 s |
+| `carlinkd` hangs | it stops its signs of life, systemd kills it (`WatchdogSec=30`) and starts it again |
+| a panic in a task that can stand alone (assistant, vehicle data, sound capture, phone page) | only that task starts again |
+| `carlink.toml` or a file below `/var/lib/carlink` is damaged | the broken parts get default values; the log names them and the screen says so for the settings. `carlinkd --check-config` stays strict |
+| the disk is full or read-only | everything runs, new settings last until the next start |
+| Bluetooth, Avahi, PipeWire or WirePlumber crash | restarted without a limit (`50-carlink.conf` drop-ins) |
+| no GPU for the screen session | drawn in software, slowly |
 
 ## Uninstall
 

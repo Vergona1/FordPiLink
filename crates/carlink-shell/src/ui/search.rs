@@ -333,7 +333,7 @@ impl ShellApp {
         let header = Rect::from_min_size(content.left_top(), vec2(content.width(), l.touch_px));
         let refresh = Rect::from_min_size(
             pos2(header.right() - l.touch_px * 2.6, header.top()),
-            vec2(l.touch_px * 2.6, l.touch_px * 0.9),
+            vec2(l.touch_px * 2.6, l.touch_px),
         );
         widgets::text(
             &painter,
@@ -406,9 +406,9 @@ impl ShellApp {
         let pager_rect = Rect::from_min_size(
             pos2(
                 content.right() - l.touch_px * 3.0,
-                content.bottom() - l.touch_px * 0.9,
+                content.bottom() - l.touch_px,
             ),
-            vec2(l.touch_px * 3.0, l.touch_px * 0.9),
+            vec2(l.touch_px * 3.0, l.touch_px),
         );
         widgets::pager(
             ui,
@@ -434,7 +434,9 @@ pub(crate) fn row(
     detail: Option<&str>,
     index: usize,
 ) -> bool {
-    let response = widgets::hit(ui, rect, ("row", index, title));
+    // The gap to the next row belongs to the target.
+    let target = rect.expand2(vec2(0.0, l.gap / 2.0));
+    let response = widgets::hit(ui, target, ("row", index, title));
     let fill = if response.is_pointer_button_down_on() {
         p.surface_hi
     } else {
@@ -446,15 +448,14 @@ pub(crate) fn row(
         fill,
     );
     let x = rect.left() + l.gap * 1.5;
-    // As much text as the row is wide.
-    let chars = |size: f32| ((rect.right() - l.gap - x) / (size * 0.52)).max(6.0) as usize;
+    let room = rect.right() - l.gap - x;
     match detail {
         Some(d) => {
             widgets::text(
                 painter,
                 pos2(x, rect.top() + rect.height() * 0.35),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(title, chars(l.body_text)),
+                &widgets::fit_text(painter, title, l.body_text, room),
                 l.body_text,
                 p.text,
             );
@@ -462,7 +463,7 @@ pub(crate) fn row(
                 painter,
                 pos2(x, rect.top() + rect.height() * 0.75),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(d, chars(l.body_text * 0.8)),
+                &widgets::fit_text(painter, d, l.body_text * 0.8, room),
                 l.body_text * 0.8,
                 p.text_dim,
             );
@@ -472,7 +473,7 @@ pub(crate) fn row(
                 painter,
                 pos2(x, rect.center().y),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(title, chars(l.body_text)),
+                &widgets::fit_text(painter, title, l.body_text, room),
                 l.body_text,
                 p.text,
             );

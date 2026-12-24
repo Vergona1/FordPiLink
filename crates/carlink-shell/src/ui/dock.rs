@@ -120,7 +120,7 @@ impl ShellApp {
         // The buttons, stacked from the bottom; the readouts above them are only
         // drawn where they do not run into the top button.
         let size = l.dock_button();
-        let live = if self.state.nav.navigating { 1.3 } else { 0.0 };
+        let live = if self.state.nav.navigating { 1.5 } else { 0.0 };
         let room = area.bottom() - (y - l.touch_px * 0.25) - l.touch_px * live;
         let slots = (room / (size.y + gap)).floor().max(1.0) as usize;
         let items = self.dock_items(slots);
@@ -183,7 +183,7 @@ impl ShellApp {
 
         // Live bar: navigation or video, when there is room above the buttons.
         let mut bar_y = y;
-        if self.state.nav.navigating && bar_y + l.touch_px < button_top {
+        if self.state.nav.navigating && bar_y + l.touch_px + gap < button_top {
             let app = self
                 .state
                 .nav
@@ -199,10 +199,8 @@ impl ShellApp {
                 p.accent,
             );
             bar_y += l.body_text;
-            let cancel = Rect::from_min_size(
-                pos2(area.left() + gap, bar_y),
-                vec2(size.x, l.touch_px * 0.8),
-            );
+            let cancel =
+                Rect::from_min_size(pos2(area.left() + gap, bar_y), vec2(size.x, l.touch_px));
             if widgets::button(
                 ui,
                 cancel,
@@ -215,17 +213,15 @@ impl ShellApp {
             ) {
                 a.push(UiAction::Send(carlink_core::ShellCommand::CancelNavigation));
             }
-            bar_y += l.touch_px;
+            bar_y += l.touch_px + gap;
         }
         if self.state.external_foreground()
             && self.state.video.open
-            && bar_y + l.touch_px < button_top
+            && bar_y + l.touch_px + gap < button_top
         {
             let playing = self.state.video.playing;
-            let play_rect = Rect::from_min_size(
-                pos2(area.left() + gap, bar_y),
-                vec2(size.x, l.touch_px * 0.8),
-            );
+            let play_rect =
+                Rect::from_min_size(pos2(area.left() + gap, bar_y), vec2(size.x, l.touch_px));
             let play_icon = if playing {
                 IconKind::Pause
             } else {
@@ -248,12 +244,10 @@ impl ShellApp {
                 };
                 a.push(UiAction::Send(carlink_core::ShellCommand::Video(command)));
             }
-            bar_y += l.touch_px;
+            bar_y += l.touch_px + gap;
             let muted = self.state.video.muted;
-            let mute_rect = Rect::from_min_size(
-                pos2(area.left() + gap, bar_y),
-                vec2(size.x, l.touch_px * 0.8),
-            );
+            let mute_rect =
+                Rect::from_min_size(pos2(area.left() + gap, bar_y), vec2(size.x, l.touch_px));
             let mute_icon = if muted {
                 IconKind::Mute
             } else {
@@ -295,7 +289,7 @@ impl ShellApp {
                 .clone()
                 .or_else(|| self.state.call.number.clone());
             if let Some(text) = number {
-                let short = widgets::truncate(&text, 10);
+                let short = widgets::fit_text(&painter, &text, l.body_text * 0.8, size.x);
                 let y = button_top - l.body_text;
                 if y > area.top() {
                     widgets::text(

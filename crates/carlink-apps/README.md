@@ -20,13 +20,17 @@ phone-facing destination API with its web page.
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
 | `signin.rs` | The browser window of a sign-in page: own Chromium process and profile, kept on the sign-in sites |
+| `spotify_local.rs` | `LocalPlayer`: what the player in this process can do without the Web API, and its play state |
+| `discovery.rs` | The car in the device list of the Spotify app (mDNS through avahi). Only with `librespot` |
 | `connect.rs` | The in-process Spotify Connect device on librespot. **Only with the cargo feature `librespot`** |
 | `launcher.rs` | `AppLauncher`; follows `CoreEvent::Foreground` from every service and raises the window that belongs in front |
 | `windows.rs` | Raises Chromium, Waydroid and the shell through `wlr-foreign-toplevel-management` |
 | `location.rs` | Mock GPS for Android: picks the route (helper app or shell) once a second |
 | `location_feed.rs` | gpsd-compatible position server for `android/location-helper` on the `waydroid0` address |
-| `pairing.rs` | Six-digit pairing, lockout, bearer tokens (only SHA-256 stored) |
-| `http.rs` | Axum API and static web page; Host check; rate limits; body cap |
+| `pairing.rs` | Pairing by QR code or six digits, lockout, bearer tokens (only SHA-256 stored), the key and counter of each browser |
+| `seal.rs` | The sealed messages of the setup page (HKDF-SHA256, ChaCha20-Poly1305) |
+| `setup.rs` | What the setup page sees and changes: keys, Spotify, paired browsers; `SetupHost` is what `carlinkd` adds |
+| `http.rs` | Axum API and static web page; Host and Origin check; rate limits; body cap; security headers |
 | `store.rs` | Recent destinations (atomic, private file) |
 | `process.rs` | Argv-only subprocess runner with timeouts and a bounded output capture; no shell. `ChildEnv` carries `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` from `[media]`, and the D-Bus session address when the daemon has none, to Chromium and `waydroid` (never to the root helper) |
 | `encode.rs` | Base64url, SHA-256, random tokens and codes |
@@ -69,6 +73,32 @@ The API binds to the IPv4 address of `http.interface` (Wi-Fi), or to
 `http.bind_addr` when set. It never binds `0.0.0.0`. Accepted `Host` headers
 are `<hostname>.local`, `<hostname>`, and the bind IP.
 
+## Setup page
+
+Settings on the car screen shows a QR code (`PairingState.setup_link`:
+`http://<address>:<port>/#<secret>`). Scanning it opens the page and pairs the
+phone; nothing is typed. The page can store, remove and test keys, sign in to
+Spotify, show the state of the car, start Bluetooth pairing and remove paired
+browsers. A new key works at once, without a restart.
+
+| Request | Does |
+| --- | --- |
+| `POST /api/v1/pair` | `{proof, device}` from the QR code, or `{code, device}` with the six digits; answers `{token, device_id}` |
+| `GET /api/v1/setup` | Everything the page shows; of a key only "configured (ends in abcd)" |
+| `POST /api/v1/setup/key` | `{name: "openai" \| "google" \| "mapbox", value}`; `null` removes it |
+| `POST /api/v1/setup/key-test` | One free request to OpenAI with the stored key: `ok`, `rejected`, `limited`, `offline`, `missing` or `unknown` |
+| `POST /api/v1/setup/client-id` | `{value}`: the Spotify client ID; kept in `<data_dir>/spotify/web_client_id`, which wins over the config file |
+| `POST /api/v1/setup/spotify-start` | Answers `{url}`, the Spotify page to open on the phone |
+| `POST /api/v1/setup/spotify-finish` | `{address}`: the address where the phone stopped |
+| `POST /api/v1/setup/forget` | `{device_id}` |
+| `POST /api/v1/setup/pair-phone` | Bluetooth pairing, as in Settings |
+
+All of them except `pair` need the bearer token. The `POST /setup/...` bodies
+are sealed: `{counter, nonce, box}`, and the text above is inside the box.
+
+The browser keeps its pairing for the address in the QR code. When the Pi gets
+another address, scan the code again.
+
 ## Security model
 
 - Every intent URI passes `uri::check_fire` before it reaches a process. The
@@ -82,8 +112,25 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
 - `companion <ipv4>` grants the mock-location right to `org.fordpilink.location`
   only. The package is a constant in the helper, not an argument.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
-- Pairing: six-digit code, 5 wrong tries then a 300 s lockout, 43-character
-  base64url bearer token, SHA-256 stored, constant-time compare.
+- Pairing: open for 5 minutes and for one phone. The QR code holds a 256-bit secret in
+  the fragment of the link, which a browser never sends. The page takes it out of
+  the address bar first and proves that it has it. The six digits are the
+  fallback: 5 wrong tries, then a 300 s lockout. Both give a 43-character
+  base64url bearer token; SHA-256 stored, constant-time compare. Link, secret,
+  code and token are never logged.
+- The page is plain http, because no phone would trust a certificate of the Pi.
+  So what the setup page changes is sealed with a key that both sides derive from
+  the QR secret and that never crosses the air. The action, the device id and a
+  counter that only goes up are authenticated, so a message cannot be repeated or
+  used for something else. The key of a browser is in `tokens_path` (mode 0600).
+  A browser paired with six digits has no such key and can only look.
+- **What this does and does not stop.** Somebody who listens on the Wi-Fi cannot
+  read or repeat a key. Somebody who can alter the traffic can serve a changed
+  page and take whatever is typed there. A listener can also copy the bearer
+  token, and with it see the status and send destinations, but not change
+  anything on the setup page. Use a Wi-Fi with a password of its own.
+- Setup requests have their own limits per device: 60 looks and 12 changes a
+  minute. A request with an `Origin` other than this page is refused.
 - The sign-in window opens only https pages on Spotify's accounts host (or the
   host of `accounts_base`). The address goes to the browser through DevTools, so
   it is in no process list and no log. The window cannot open other windows and
@@ -121,8 +168,10 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
 1. Install the helper as `/usr/libexec/carlink-intent`, owner root, mode 0755.
 2. Add a sudoers drop-in: `carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent`.
 3. Waydroid must be at `/usr/bin/waydroid` (the helper uses that absolute path).
-4. Advertise `car.local` with avahi (mDNS) so the phone can reach the API.
-5. Firewall: allow the API port on the Wi-Fi interface only.
+4. Advertise `car.local` with avahi (mDNS) so the phone can reach the API. The
+   Spotify app finds the car through the same avahi.
+5. Firewall, if there is one: allow the API port on the Wi-Fi interface only, and
+   there also the random TCP port of the Spotify discovery.
 6. Create `/var/lib/carlink/` for recents, tokens and the two Chromium profiles
    (`profile_dir` and `<profile_dir>-signin`).
 7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 in from
@@ -136,7 +185,11 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
 cargo test -p carlink-apps
 cargo clippy -p carlink-apps --all-targets
 cargo check -p carlink-apps --target aarch64-unknown-linux-gnu
+node --test crates/carlink-apps/tests/web/seal.test.mjs
 ```
+
+The last one checks the page's own cryptography against the RFC vectors and
+`tests/web/vector.json`, which the Rust tests use as well.
 
 With the Connect device (needs a C compiler for the target, so on the Pi or
 with a cross toolchain):
@@ -159,7 +212,8 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 
 ## Truck test list (on the vehicle, before relying on it)
 
-1. Pair a phone: open pairing on the car screen, enter the code on the phone.
+1. Scan the QR code in Settings: the setup page opens and can change things.
+   Also pair a phone with the digits: open pairing on the car screen, enter the code.
    Confirm a wrong code is refused and the 6th wrong attempt locks pairing.
 2. Send a Waze link and a Google Maps link from the phone. Confirm the right
    app opens with the destination set (route starts, not just a results list).
@@ -185,10 +239,19 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 ## Spotify login and device
 
 There are two sign-ins, because Spotify has two services with different
-client ids. `Apps::spotify` (`SpotifyAccounts`) offers both:
+client ids. **The Connect device is enough to listen to music**, and it needs no
+typing: on the same Wi-Fi, open the Spotify app on the phone, play something and
+pick the car in the device list. Play, pause, next, previous, seek,
+volume, the title and the cover then work on the car screen through the local
+player. Likes, playlists and search need the Web API as well.
 
-- `sign_in(account)` opens the page in its own browser window on the Pi (the
-  redirect goes to 127.0.0.1, so a phone cannot complete it) and returns.
+`Apps::spotify` (`SpotifyAccounts`) offers both sign-ins:
+
+- `sign_in(account)` opens the page in its own browser window on the Pi and returns.
+- `sign_in_on_phone()` is the Web API sign-in on the setup page. Spotify sends the
+  phone to 127.0.0.1, which is the phone itself, so that page does not open. The
+  owner pastes its address into the setup page and `finish_on_phone` does the
+  rest. It must be done within 10 minutes.
 - `CoreEvent::Spotify` reports `InProgress`, then `SignedIn`, or the reason in
   `detail` when it was refused, closed, or not finished within 5 minutes. An
   older sign-in that is still stored then stays `SignedIn`.
@@ -199,7 +262,8 @@ client ids. `Apps::spotify` (`SpotifyAccounts`) offers both:
 - `status()` gives the present state. An account that cannot be used is
   `Unavailable`, with the reason in `detail`.
 
-**Web API (library, search, transport commands).** Needs `client_id` and a
+**Web API (library, search, transport commands).** Needs a client ID (from the
+setup page or `client_id`) and a
 `redirect_uri` of the form `http://127.0.0.1:<port>/<path>`. When Spotify refuses
 the stored token the account becomes `SignedOut`, and the token is not tried
 again before the next sign-in or start. At start, when nobody is signed
@@ -215,9 +279,11 @@ daemon. It plays at `bitrate_kbps` (96, 160 or 320; other values pick the
 next one below) and writes 44.1 kHz s16 stereo into
 `<media.pw_cat_path> --playback --raw --target <media.media_sink>`.
 It signs in with librespot's reusable credentials in
-`<general.data_dir>/spotify/credentials.json`. The first time the owner signs
-in with `sign_in(ConnectDevice)` (redirect `http://127.0.0.1:5588/login`,
-librespot's own client id). When the session ends the device reconnects after 1, 2, 5, 10,
+`<general.data_dir>/spotify/credentials.json` (mode 0600). They come from a tap in
+the Spotify app, or from `sign_in(ConnectDevice)` (redirect
+`http://127.0.0.1:5588/login`, librespot's own client id). The car stays in the
+device list after a sign-in: another account that picks it takes over. **Anybody
+on the same Wi-Fi can do that.** When the session ends the device reconnects after 1, 2, 5, 10,
 30, then 60 s. Credentials and tokens are never logged.
 
 The `librespot` feature is **off by default**. Its TLS stack (`ring`) needs a
@@ -228,8 +294,7 @@ aarch64. State of verification:
   host, so it links there. The tests do not start the device.
 - `cargo check --target aarch64-unknown-linux-gnu --features librespot` fails
   in the `ring` build script (`aarch64-linux-gnu-gcc` not found).
-- The device has **never been built for the Pi or run**. Everything in `connect.rs` is
-  untested against Spotify.
+- `connect.rs` and `discovery.rs` were **never run against Spotify** by the tests.
 - `Cargo.lock` pins `vergen` to 9.0.6; with 9.1.0 the build script of
   `librespot-core` 0.8.0 does not compile.
 
@@ -239,8 +304,13 @@ Connect device with the name `device_name` is online.
 
 Hazard: librespot 0.8.0 calls `std::process::exit(1)` in a few places (an
 account that is not Premium, internal player state errors). Inside the daemon
-that ends the whole process, and systemd restarts it. If that is not
-acceptable, run the device as its own process.
+that ends the whole process, and systemd restarts it. New credentials are
+therefore stored only after Spotify has said that the account is Premium: one
+without Premium costs one restart, not an endless row of them, and the next start
+says so on the screen.
+
+The discovery's own HTTP server listens on a random port on every interface;
+librespot offers no choice. avahi announces it only where it is allowed to.
 
 ## Mock GPS
 
@@ -278,8 +348,8 @@ less than 5 s remain); the daemon waits 20 s for it.
 
 ## Known gaps
 
-- The in-process librespot Connect device is behind the off-by-default feature
-  `librespot` and was never built for the Pi or run (see above).
+- The in-process librespot Connect device and the tap in the Spotify app were never
+  tested with a real account (see above).
 - `find_fuel` with a destination samples the straight line between the car and
   the destination (up to 4 search centres within the driving range), not the
   real route geometry.

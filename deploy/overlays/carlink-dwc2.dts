@@ -19,7 +19,7 @@
  * against the Pi's own device tree and adds dtoverlay=carlink-dwc2 to config.txt.
  *
  * After a reboot: ls /sys/class/usb_role/ (expect <udc>-role-switch) and
- *             cat /sys/class/udc/*/state.
+ *             the file "state" of the UDC in /sys/class/udc.
  *
  * UNCONFIRMED on hardware: the UDC name (expected 1000480000.usb) and whether
  * the role knob accepts "host" with car-supplied VBUS. Do not use

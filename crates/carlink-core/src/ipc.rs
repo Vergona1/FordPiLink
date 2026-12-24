@@ -390,6 +390,11 @@ pub struct PairingState {
     pub http_code_expires_s: Option<u32>,
     /// URL to show next to the code (`http://car.local:8787/`).
     pub http_url: Option<String>,
+    /// Link for the QR code while pairing is open: the setup page by IP
+    /// address, with the one-time secret in the fragment, so a phone camera
+    /// pairs in one step. Never logged. `None` while pairing is closed or the
+    /// Pi is on no network.
+    pub setup_link: Option<String>,
     /// Paired HTTP devices.
     pub http_devices: Vec<PairedDevice>,
     /// Bluetooth pairing mode is on.

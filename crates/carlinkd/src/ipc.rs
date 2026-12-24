@@ -336,16 +336,20 @@ fn name(command: &ShellCommand) -> &'static str {
     }
 }
 
+/// A command and the app that was in front when it came: typed text is meant for
+/// that one, whatever a slow launch brings to the front meanwhile.
+type Queued = (ShellCommand, AppId);
+
 /// The queues of one connection. They end with it, after their last command.
 struct Lanes {
     to: Arc<Services>,
     reply: mpsc::Sender<ShellEvent>,
     free: Arc<Semaphore>,
-    music: mpsc::Sender<ShellCommand>,
-    video: mpsc::Sender<ShellCommand>,
-    phone: mpsc::Sender<ShellCommand>,
-    screen: mpsc::Sender<ShellCommand>,
-    setup: mpsc::Sender<ShellCommand>,
+    music: mpsc::Sender<Queued>,
+    video: mpsc::Sender<Queued>,
+    phone: mpsc::Sender<Queued>,
+    screen: mpsc::Sender<Queued>,
+    setup: mpsc::Sender<Queued>,
 }
 
 impl Lanes {
@@ -354,8 +358,8 @@ impl Lanes {
             let (tx, mut rx) = mpsc::channel(QUEUE);
             let (to, reply) = (to.clone(), reply.clone());
             tokio::spawn(async move {
-                while let Some(command) = rx.recv().await {
-                    run(&to, command, &reply).await;
+                while let Some((command, front)) = rx.recv().await {
+                    run(&to, command, &front, &reply).await;
                 }
             });
             tx
@@ -373,6 +377,7 @@ impl Lanes {
     }
 
     async fn dispatch(&self, command: ShellCommand) {
+        let front = self.to.hub.read(Snapshot::front);
         let queue = match lane(&command) {
             Lane::Now => return at_once(&self.to, command, &self.reply).await,
             Lane::Free => {
@@ -382,7 +387,7 @@ impl Lanes {
                 };
                 let (to, reply) = (self.to.clone(), self.reply.clone());
                 tokio::spawn(async move {
-                    run(&to, command, &reply).await;
+                    run(&to, command, &front, &reply).await;
                     drop(permit);
                 });
                 return;
@@ -393,8 +398,8 @@ impl Lanes {
             Lane::Screen => &self.screen,
             Lane::Setup => &self.setup,
         };
-        if let Err(e) = queue.try_send(command) {
-            self.busy(name(&e.into_inner())).await;
+        if let Err(e) = queue.try_send((command, front)) {
+            self.busy(name(&e.into_inner().0)).await;
         }
     }
 
@@ -447,7 +452,12 @@ async fn at_once(to: &Services, command: ShellCommand, reply: &mpsc::Sender<Shel
 }
 
 /// Runs one command and reports a failure that has no answer of its own.
-async fn run(to: &Services, command: ShellCommand, reply: &mpsc::Sender<ShellEvent>) {
+async fn run(
+    to: &Services,
+    command: ShellCommand,
+    front: &AppId,
+    reply: &mpsc::Sender<ShellEvent>,
+) {
     let what = name(&command);
     let result = match command {
         // The answers of these carry the failure themselves.
@@ -473,7 +483,7 @@ async fn run(to: &Services, command: ShellCommand, reply: &mpsc::Sender<ShellEve
             }
             Ok(())
         }
-        command => perform(to, command, reply).await,
+        command => perform(to, command, front, reply).await,
     };
     if let Err(error) = result {
         tracing::warn!(command = what, error = %error, "command failed");
@@ -488,6 +498,7 @@ async fn run(to: &Services, command: ShellCommand, reply: &mpsc::Sender<ShellEve
 async fn perform(
     to: &Services,
     command: ShellCommand,
+    front: &AppId,
     reply: &mpsc::Sender<ShellEvent>,
 ) -> ServiceResult<()> {
     let answer = match command {
@@ -524,7 +535,7 @@ async fn perform(
                 _ => recents(to, reply).await,
             };
         }
-        ShellCommand::TypeText { text } => return type_text(to, &text).await,
+        ShellCommand::TypeText { text } => return type_text(to, &text, front).await,
         ShellCommand::Music(command) => return music(to, command, reply).await,
         ShellCommand::Video(command) => return video(to, command, reply).await,
         ShellCommand::Call(command) => return call(to, command, reply).await,
@@ -594,12 +605,21 @@ async fn navigate(
         .await
 }
 
-async fn type_text(to: &Services, text: &str) -> ServiceResult<()> {
+/// Types into the app in front, which must still be `meant`.
+async fn type_text(to: &Services, text: &str, meant: &AppId) -> ServiceResult<()> {
     gate(&to.hub, |g| g.0, "The keyboard")?;
-    match to.hub.read(Snapshot::front) {
+    let front = to.hub.read(Snapshot::front);
+    if front != *meant {
+        return Err(ServiceError::denied("another app is in front now"));
+    }
+    match front {
         AppId::YouTube => to.video.type_text(text).await,
         AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => to.router.type_text(text).await,
-        AppId::Browser => to.launcher.type_into_sign_in(text).await,
+        AppId::Browser => {
+            to.launcher.type_into_sign_in(text).await?;
+            to.hub.sign_in_field_left();
+            Ok(())
+        }
         _ => Err(ServiceError::invalid("no app with a text field is open")),
     }
 }
@@ -672,7 +692,9 @@ async fn video(
             }
         }
         VideoCommand::LeaveField if to.hub.read(Snapshot::front) == AppId::Browser => {
-            to.launcher.leave_sign_in_field().await
+            to.launcher.leave_sign_in_field().await?;
+            to.hub.sign_in_field_left();
+            Ok(())
         }
         VideoCommand::LeaveField => video.leave_field().await,
         VideoCommand::SetFullscreen { fullscreen } => video.set_fullscreen(fullscreen).await,
@@ -738,6 +760,144 @@ mod tests {
         );
         assert_eq!(lane(&ShellCommand::Ping), Lane::Now);
         assert_eq!(lane(&ShellCommand::Music(MusicCommand::Next)), Lane::Music);
+    }
+
+    /// A launcher with an open sign-in page.
+    struct SignInPage;
+
+    #[async_trait::async_trait]
+    impl AppLauncher for SignInPage {
+        async fn launch(&self, _: AppId) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn close(&self, _: AppId) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn go_home(&self) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn foreground(&self) -> ServiceResult<AppId> {
+            Ok(AppId::Browser)
+        }
+        async fn list(&self) -> ServiceResult<Vec<carlink_core::AppInfo>> {
+            Ok(Vec::new())
+        }
+        async fn type_into_sign_in(&self, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn leave_sign_in_field(&self) -> ServiceResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Everything as in the daemon, with the sign-in page in front.
+    async fn services(dir: &std::path::Path) -> (Arc<Services>, carlink_core::ShutdownHandle) {
+        crate::tls::install();
+        let mut cfg = carlink_core::Config::default();
+        cfg.general.log_dir = dir.join("log");
+        cfg.general.data_dir = dir.to_path_buf();
+        cfg.nav.recents_path = dir.join("recents.json");
+        cfg.phone.contacts_cache_path = dir.join("contacts.json");
+        cfg.phone.enabled = false;
+        cfg.http.enabled = false;
+        cfg.apps.waydroid.enabled = false;
+        cfg.apps.spotify.enabled = false;
+        let cfg = Arc::new(cfg);
+        let (stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let events = EventBus::default();
+        let vehicle = carlink_core::VehicleBus::new(5_000);
+        let apps = carlink_apps::start(
+            cfg.clone(),
+            carlink_apps::AppsDeps {
+                vehicle: vehicle.clone(),
+                events: events.clone(),
+            },
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let io = carlink_airplay::SessionIo {
+            video: mpsc::channel(1).1,
+            video_requests: mpsc::channel(1).0,
+            media_audio: mpsc::channel(1).1,
+            nav_audio: mpsc::channel(1).1,
+            alert_audio: mpsc::channel(1).1,
+            input: mpsc::channel(1).0,
+            events: events.clone(),
+            vehicle,
+        };
+        let (_, carplay) = carlink_airplay::CarPlayService::new(cfg.clone(), io);
+        let phone = carlink_phone::start(
+            cfg.clone(),
+            carlink_phone::PhoneDeps {
+                events: events.clone(),
+                speech: Arc::new(carplay),
+                audio: Arc::new(crate::audio::NoAudio),
+            },
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let hub = Hub::new(20);
+        hub.show(ShellEvent::Foreground {
+            app: AppId::Browser,
+        });
+        let services = Services {
+            hub,
+            events,
+            settings: Arc::new(Settings::new(cfg, std::collections::BTreeMap::new())),
+            refresh: Arc::new(Notify::new()),
+            triggers: mpsc::channel(1).0,
+            navigator: apps.navigator,
+            music: apps.music,
+            video: apps.video,
+            launcher: Arc::new(SignInPage),
+            telephony: phone.telephony,
+            router: apps.router,
+            pairing: apps.pairing,
+            bluetooth: phone.bluetooth,
+            spotify: apps.spotify,
+        };
+        (Arc::new(services), stop)
+    }
+
+    #[tokio::test]
+    async fn typed_text_never_reaches_an_app_that_came_to_the_front_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, mut replies) = mpsc::channel(8);
+        let lanes = Lanes::start(&to, &reply);
+        let text = "words".to_owned();
+        lanes.dispatch(ShellCommand::TypeText { text }).await;
+        // The queue has not run yet: a launch before it brings up another app.
+        to.hub.show(ShellEvent::Foreground { app: AppId::Waze });
+        let answer = tokio::time::timeout(Duration::from_secs(5), replies.recv()).await;
+        assert!(
+            matches!(
+                &answer,
+                Ok(Some(ShellEvent::CommandFailed { error, .. })) if error.kind() == "denied"
+            ),
+            "{answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_field_is_gone_once_it_was_left_or_typed_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, _replies) = mpsc::channel(8);
+        for command in [
+            ShellCommand::Video(VideoCommand::LeaveField),
+            ShellCommand::TypeText {
+                text: "words".into(),
+            },
+        ] {
+            let field = Some(carlink_core::TextField::default());
+            to.hub.sign_in_field(to.hub.sign_in_look(), field);
+            let what = name(&command);
+            run(&to, command, &AppId::Browser, &reply).await;
+            assert_eq!(to.hub.read(|s| s.sign_in_field.clone()), None, "{what}");
+        }
     }
 
     #[tokio::test]

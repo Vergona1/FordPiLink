@@ -77,8 +77,8 @@ Section `[phone]` of the carlink configuration:
 | `alias` | `"FordPiLink"` | Name the Pi shows to the phone while pairing. |
 | `pairing_timeout_s` | `180` | How long the pairing window stays open. |
 | `auto_accept_pairing` | `false` | Accepts the passkey without a press on the screen. Use only for bench tests. |
-| `auto_connect` | `true` | Reconnects a known phone every `reconnect_interval_s`. |
-| `reconnect_interval_s` | `15` | Interval between reconnect attempts. |
+| `auto_connect` | `true` | Reconnects the paired phones, the last one connected first. |
+| `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
 | `pbap_enabled` | `true` | Downloads the phone book when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |
 | `contacts_refresh_min` | `720` | Downloads the phone book again after this many minutes while the phone stays connected, never during a call. `0`: only on connect. |
@@ -90,10 +90,20 @@ Section `[phone]` of the carlink configuration:
 Pairing authorises the phone as trusted, so reconnects need no prompt.
 
 Reconnects are driven by the hands-free link, not by BlueZ's "Connected" flag.
-While the link is down the Pi asks BlueZ to connect the phone's HFP profile on
-a schedule of 0, 2, 5, 10 and 20 s after the link went down, then every
-`reconnect_interval_s`. Each request is bounded to 20 s and only one is in
-flight at a time, so an attempt that is still waiting on BlueZ delays the next.
+While the link is down the Pi asks BlueZ to connect the HFP profile of one
+phone at a time: at once, every 3 s for two minutes, then every
+`reconnect_interval_s` for ever. The phone that was connected last comes first
+(its address is kept in `last-phone` next to the phone book, mode 0600), then
+the others in turn. A phone that is away costs about 6 s, one that is
+connecting gets 20 s; only one request is in flight, with a pause of at least
+1 s after it, because paging shares the antenna with Wi-Fi. Nothing is
+attempted while pairing is open or another phone has hands-free. A phone that
+refuses our key twice (its owner deleted the pairing) gives one toast and is
+asked only every 5 minutes. Only hands-free is connected; the phone book has its
+own link through obexd, and no A2DP role is offered (`deploy/audio`), so the
+music of the phone stays on the phone.
+
+An adapter that is missing is waited for, and one that is off is powered on.
 
 The pairing agent checks every 5 s that the bluetoothd it registered with is
 still the one on the bus and sets everything up again when it was restarted.
@@ -195,7 +205,8 @@ Covered by `cargo test -p carlink-phone` on any platform (118 tests):
   ringtone timing, and the bridge loop, including the stereo mix-down and a
   full or closed queue on either side.
 - The pairing window, passkey timeout, single pending confirmation, and the
-  reconnect schedule.
+  reconnect schedule: density, order, rests, deleted pairings, the remembered
+  phone (`reconnect`).
 - The phone-book transfer decision (`pbap`): complete, error, still running,
   transfer object gone, which file names are download leftovers, and when the
   periodic refresh is due.
@@ -224,8 +235,8 @@ Run these on the Pi with the iPhone, in this order.
 1. Pairing: `start_pairing`, pair from the iPhone, confirm the 6-digit
    passkey on the screen, and check `watch()` reports the passkey and then
    the device in `devices`.
-2. Reconnect: power-cycle the car. The phone reconnects within
-   `reconnect_interval_s` plus a few seconds.
+2. Reconnect: power-cycle the car. The phone reconnects a few seconds after
+   Bluetooth and PipeWire are up.
 3. Incoming call: the ringtone plays on the car speakers, the screen shows
    the caller, and answer from the screen connects the audio.
 4. Audio: the car microphone reaches the caller and the caller is heard in the

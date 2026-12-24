@@ -7,24 +7,27 @@
 //! only accepted while the window is open, except for devices already trusted.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use carlink_core::config::PhoneConfig;
 use carlink_core::ipc::PairingState;
+use carlink_core::task::keep_running;
 use carlink_core::time::mono_ms;
-use carlink_core::{ServiceError, ServiceResult, Shutdown};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
+use carlink_core::{EventBus, ServiceError, ServiceResult, Shutdown, ToastLevel};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval};
 use zbus::wire::{ObjectPath, OwnedObjectPath, OwnedVariant, Str};
 use zbus::{Connection, Proxy, interface};
 
 use super::pipewire::prop_str;
-use super::{HFP_AG_UUID, bounded, bus_error, name_owner};
+use super::{HFP_AG_UUID, HfpLink, bounded, bus_error, name_owner};
 use crate::PairingCommand;
 use crate::once::Outage;
-use crate::pairing::{PairingMachine, reconnect_delay};
+use crate::pairing::PairingMachine;
+use crate::reconnect::{self, KnownPhone, Outcome, Reconnect, outcome_of};
 use crate::service::COMMAND_TIMEOUT;
 
 const BLUEZ: &str = "org.bluez";
@@ -44,13 +47,15 @@ const TICK: Duration = Duration::from_secs(1);
 /// How often the phone list is read from BlueZ.
 const DEVICES_EVERY: Duration = Duration::from_secs(5);
 /// Pause before trying to reach BlueZ again.
-const RETRY: Duration = Duration::from_secs(5);
+const RETRY: Duration = Duration::from_secs(2);
 /// Longest the whole set-up (agent registration, adapter properties) may take.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The service in the text of a timeout.
 const WHAT: &str = "BlueZ";
-/// Longest one hands-free connect request may take. BlueZ answers only after
-/// its page timeout, so an absent phone can take several seconds.
+/// A phone that shows no sign of life for this long is away. A little more
+/// than the page timeout of the kernel (5.12 s), after which BlueZ answers.
+const PAGE_LIMIT: Duration = Duration::from_secs(6);
+/// Longest one hands-free connect request may take once the phone is there.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Requests from BlueZ to the actor.
@@ -155,27 +160,47 @@ impl Agent {
     }
 }
 
-/// Starts the pairing actor. It reconnects to BlueZ by itself. `hfp_up` is set
-/// by the call backend while the hands-free link is up; while it is down the
-/// actor asks BlueZ to connect the phone.
+/// Starts the pairing actor. It reconnects to BlueZ by itself. `link` comes
+/// from the call backend; while hands-free is down the actor asks BlueZ to
+/// connect a phone. After a panic it starts from nothing.
 pub(crate) fn spawn(
     cfg: PhoneConfig,
     commands: mpsc::Receiver<PairingCommand>,
     state: watch::Sender<PairingState>,
-    hfp_up: Arc<AtomicBool>,
+    link: watch::Receiver<HfpLink>,
+    events: EventBus,
     shutdown: Shutdown,
 ) {
-    tokio::spawn(run(cfg, commands, state, hfp_up, shutdown));
+    // There is one receiver, so it stays outside of what is started again.
+    let commands = Arc::new(Mutex::new(commands));
+    let stop = shutdown.clone();
+    tokio::spawn(keep_running("Bluetooth", shutdown, move || {
+        let (cfg, commands) = (cfg.clone(), Arc::clone(&commands));
+        let (state, link) = (state.clone(), link.clone());
+        let (events, stop) = (events.clone(), stop.clone());
+        async move {
+            let mut commands = commands.lock().await;
+            run(cfg, &mut commands, state, link, events, stop).await;
+        }
+    }));
 }
 
 async fn run(
     cfg: PhoneConfig,
-    mut commands: mpsc::Receiver<PairingCommand>,
+    commands: &mut mpsc::Receiver<PairingCommand>,
     state: watch::Sender<PairingState>,
-    hfp_up: Arc<AtomicBool>,
+    link: watch::Receiver<HfpLink>,
+    events: EventBus,
     mut shutdown: Shutdown,
 ) {
     let mut outage = Outage::default();
+    let last_phone = reconnect::last_phone_path(&cfg.contacts_cache_path);
+    let path = last_phone.clone();
+    let last = tokio::task::spawn_blocking(move || reconnect::load_last(&path))
+        .await
+        .ok()
+        .flatten();
+    let mut reconnect = Reconnect::new(cfg.reconnect_interval_s, last);
     loop {
         if shutdown.is_triggered() {
             return;
@@ -197,13 +222,16 @@ async fn run(
                     responder: None,
                     adapter: format!("{BLUEZ_ROOT}/{}", cfg.adapter),
                     next_devices: Instant::now(),
-                    next_connect: Instant::now(),
-                    hfp_up: Arc::clone(&hfp_up),
-                    connect_busy: Arc::new(AtomicBool::new(false)),
-                    connect_step: 0,
+                    link: link.clone(),
+                    events: events.clone(),
+                    last_phone: last_phone.clone(),
+                    reconnect: &mut reconnect,
+                    attempts: JoinSet::new(),
                 };
+                // The adapter is there (again): the phone may be called at once.
+                actor.reconnect.restart();
                 tracing::info!("BlueZ pairing agent registered");
-                if actor.serve(&mut commands, &mut shutdown).await == Exit::Shutdown {
+                if actor.serve(commands, &mut shutdown).await == Exit::Shutdown {
                     return;
                 }
                 tracing::warn!("BlueZ connection lost; reconnecting");
@@ -220,7 +248,7 @@ async fn run(
         }
         let _ = state.send_replace(PairingState::default());
         // Commands that arrive while BlueZ is away are answered, not queued.
-        if !pause_and_refuse(RETRY, &mut commands, &mut shutdown).await {
+        if !pause_and_refuse(RETRY, commands, &mut shutdown).await {
             return;
         }
     }
@@ -288,6 +316,7 @@ async fn setup(
         .map_err(bus_error)?;
 
     let adapter = format!("{BLUEZ_ROOT}/{}", cfg.adapter);
+    power_on(&conn, &adapter).await?;
     set_prop(
         &conn,
         &adapter,
@@ -315,13 +344,18 @@ async fn setup(
     Ok((conn, owner, agent_rx))
 }
 
+async fn power_on(conn: &Connection, adapter: &str) -> ServiceResult<()> {
+    let on = OwnedVariant::from(true);
+    set_prop(conn, adapter, ADAPTER_IFACE, "Powered", on).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Shutdown,
     Lost,
 }
 
-struct Actor {
+struct Actor<'a> {
     cfg: PhoneConfig,
     conn: Connection,
     /// Unique bus name of the bluetoothd our agent is registered with.
@@ -334,17 +368,17 @@ struct Actor {
     /// `/org/bluez/<adapter>`.
     adapter: String,
     next_devices: Instant,
-    next_connect: Instant,
-    /// The hands-free link is up (written by the call backend).
-    hfp_up: Arc<AtomicBool>,
-    /// A hands-free connect request is in flight; one at a time.
-    connect_busy: Arc<AtomicBool>,
-    /// Number of the next attempt of this outage, an index into
-    /// [`crate::pairing::RECONNECT_STEPS_S`]; reset when HFP is up.
-    connect_step: usize,
+    /// The hands-free link (written by the call backend).
+    link: watch::Receiver<HfpLink>,
+    events: EventBus,
+    /// File with the address of the phone that was connected last.
+    last_phone: PathBuf,
+    reconnect: &'a mut Reconnect,
+    /// The connect request in flight; one at a time.
+    attempts: JoinSet<(DeviceInfo, Outcome)>,
 }
 
-impl Actor {
+impl Actor<'_> {
     async fn serve(
         &mut self,
         commands: &mut mpsc::Receiver<PairingCommand>,
@@ -427,6 +461,9 @@ impl Actor {
             }
             PairingCommand::Forget { address, reply } => {
                 let result = self.forget(&address).await;
+                if result.is_ok() && self.reconnect.forget(&address) {
+                    self.remember(None).await;
+                }
                 let _ = self.refresh_devices().await;
                 let _ = reply.send(result);
             }
@@ -541,7 +578,7 @@ impl Actor {
                 self.publish();
             }
             AgentRequest::Authorize { device, reply } => {
-                let trusted = self.device_flag(&device, "Trusted").await;
+                let trusted = device_flag(&self.conn, &device, "Trusted").await;
                 let _ = reply.send(trusted || self.machine.is_open(now));
             }
             AgentRequest::Cancelled => {
@@ -564,13 +601,6 @@ impl Actor {
         alias
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| address_of_path(device_path).unwrap_or_default())
-    }
-
-    async fn device_flag(&self, device_path: &str, name: &str) -> bool {
-        get_prop(&self.conn, device_path, DEVICE_IFACE, name)
-            .await
-            .and_then(|v| bool::try_from(&v).ok())
-            .unwrap_or(false)
     }
 
     async fn on_tick(&mut self) -> ServiceResult<()> {
@@ -596,41 +626,89 @@ impl Actor {
         if now >= self.next_devices {
             self.next_devices = now + DEVICES_EVERY;
             self.check_owner().await?;
+            self.keep_powered().await?;
             self.refresh_devices().await?;
+        }
+        while let Some(ended) = self.attempts.try_join_next() {
+            let Ok((phone, outcome)) = ended else {
+                continue;
+            };
+            if self.reconnect.ended(&phone.address, outcome, now) {
+                tracing::warn!("a phone no longer accepts the pairing; it has to be paired again");
+                self.events.toast(
+                    ToastLevel::Warning,
+                    format!(
+                        "{} no longer knows this car. Remove it here and on the phone, and pair again.",
+                        phone.name
+                    ),
+                );
+            }
         }
         // Reconnects are driven by the hands-free link, not by BlueZ's
         // "Connected" flag: a phone connected only for PBAP never gets HFP.
-        if self.hfp_up.load(Ordering::SeqCst) {
-            // Up: the next outage starts the schedule again, right away.
-            self.connect_step = 0;
-            self.next_connect = now;
-        } else if now >= self.next_connect
-            && self.cfg.auto_connect
+        let link = self.link.borrow_and_update().clone();
+        if link.up {
+            // The next outage starts the schedule again, right away.
+            if self.reconnect.link_up(link.address.as_deref()) {
+                self.remember(link.address).await;
+            }
+        } else if self.cfg.auto_connect
+            && self.attempts.is_empty()
             && !self.machine.is_open(now_ms)
-            && self.start_reconnect()
+            && self.reconnect.due(now)
         {
-            // Attempt `connect_step` has just started: wait the gap to the next.
-            let delay = reconnect_delay(self.connect_step, self.cfg.reconnect_interval_s);
-            self.connect_step = self.connect_step.saturating_add(1);
-            self.next_connect = now + delay;
+            self.call_a_phone(now).await?;
         }
         Ok(())
     }
 
-    /// Starts one hands-free connect attempt in its own task, unless one is
-    /// already in flight. Returns `true` when an attempt was started.
-    fn start_reconnect(&self) -> bool {
-        if self.connect_busy.swap(true, Ordering::SeqCst) {
-            return false;
+    /// Starts one hands-free connect attempt in its own task. It ends with the
+    /// actor.
+    async fn call_a_phone(&mut self, now: Instant) -> ServiceResult<()> {
+        let mut devices = managed_devices(&self.conn, &self.adapter_prefix()).await?;
+        // Other paired devices, such as an OBD-II adapter, have no hands-free.
+        // An empty list only means that BlueZ has not asked the phone yet.
+        devices.retain(|d| d.paired && (d.uuids.is_empty() || d.is_phone()));
+        let phones: Vec<KnownPhone> = devices
+            .iter()
+            .map(|d| KnownPhone {
+                address: d.address.clone(),
+                connected: d.connected,
+            })
+            .collect();
+        let Some(address) = self.reconnect.pick(now, &phones) else {
+            return Ok(());
+        };
+        if let Some(phone) = devices.into_iter().find(|d| d.address == address) {
+            let conn = self.conn.clone();
+            let link = self.link.clone();
+            self.attempts.spawn(async move {
+                let outcome = attempt(&conn, &phone, link).await;
+                (phone, outcome)
+            });
         }
-        let conn = self.conn.clone();
-        let busy = Arc::clone(&self.connect_busy);
-        let adapter = self.adapter_prefix();
-        tokio::spawn(async move {
-            reconnect_once(&conn, &adapter).await;
-            busy.store(false, Ordering::SeqCst);
-        });
-        true
+        Ok(())
+    }
+
+    async fn remember(&self, address: Option<String>) {
+        let path = self.last_phone.clone();
+        let save = move || reconnect::save_last(&path, address.as_deref());
+        let _ = tokio::task::spawn_blocking(save).await;
+    }
+
+    /// Powers the adapter on again when something switched it off. Errors when
+    /// it is gone; the set-up then waits for it.
+    async fn keep_powered(&mut self) -> ServiceResult<()> {
+        let powered = get_prop(&self.conn, &self.adapter, ADAPTER_IFACE, "Powered")
+            .await
+            .and_then(|v| bool::try_from(v).ok())
+            .ok_or_else(|| ServiceError::unavailable("the Bluetooth adapter is gone"))?;
+        if !powered {
+            power_on(&self.conn, &self.adapter).await?;
+            tracing::info!("Bluetooth was off; switched on");
+            self.reconnect.restart();
+        }
+        Ok(())
     }
 
     /// Reads the phone list, trusts paired phones and publishes the list. A
@@ -664,6 +742,9 @@ impl Actor {
                 .any(|(known, _)| known == address)
         });
         self.machine.set_devices(paired);
+        if newly_paired {
+            self.reconnect.restart();
+        }
         if newly_paired && self.machine.is_open(mono_ms()) {
             tracing::info!("phone paired; closing the pairing window");
             self.close_window().await;
@@ -673,51 +754,67 @@ impl Actor {
     }
 }
 
-/// One hands-free connect round: asks BlueZ to connect the HFP profile of the
-/// paired phones, in address order, stopping at the first success. Each request
-/// is bounded by [`CONNECT_TIMEOUT`]. Errors are logged at debug by name only.
-async fn reconnect_once(conn: &Connection, adapter_prefix: &str) {
-    let Ok(devices) = managed_devices(conn, adapter_prefix).await else {
-        return;
+/// Asks BlueZ to connect the HFP profile of one phone. A phone that is away
+/// costs [`PAGE_LIMIT`]; one that is connecting gets [`CONNECT_TIMEOUT`]. Ends
+/// early when another phone has hands-free. Errors are logged at debug by name
+/// only.
+async fn attempt(conn: &Connection, phone: &DeviceInfo, link: watch::Receiver<HfpLink>) -> Outcome {
+    let Ok(device) = Proxy::new(conn, BLUEZ, phone.path.clone(), DEVICE_IFACE).await else {
+        return Outcome::Away;
     };
-    let mut paired: Vec<DeviceInfo> = devices.into_iter().filter(|d| d.paired).collect();
-    paired.sort_by(|a, b| a.address.cmp(&b.address));
-    for d in paired {
-        let Ok(device) = Proxy::new(conn, BLUEZ, d.path.clone(), DEVICE_IFACE).await else {
-            continue;
-        };
-        match timeout(
-            CONNECT_TIMEOUT,
-            device.call_method("ConnectProfile", &(HFP_AG_UUID,)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
-                tracing::info!("hands-free connect requested");
-                return;
-            }
-            Ok(Err(zbus::Error::MethodError(name, _, _)))
-                if matches!(
-                    name.as_str(),
-                    "org.bluez.Error.InProgress" | "org.bluez.Error.AlreadyConnected"
-                ) =>
-            {
-                return;
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(error = %dbus_error_name(&e), "hands-free connect failed");
-            }
-            Err(_) => tracing::debug!("hands-free connect timed out"),
+    let args = (HFP_AG_UUID,);
+    let request = device.call_method("ConnectProfile", &args);
+    let paged = async {
+        tokio::time::sleep(PAGE_LIMIT).await;
+        if device_flag(conn, &phone.path, "Connected").await {
+            tokio::time::sleep(CONNECT_TIMEOUT.saturating_sub(PAGE_LIMIT)).await;
         }
+    };
+    tokio::select! {
+        answer = request => match answer {
+            Ok(_) => {
+                tracing::info!("hands-free connect requested");
+                return Outcome::Reached;
+            }
+            Err(zbus::Error::MethodError(name, message, _)) => {
+                tracing::debug!(error = %name.as_str(), "hands-free connect failed");
+                return outcome_of(name.as_str(), message.as_deref().unwrap_or_default());
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "hands-free connect failed");
+                return Outcome::Away;
+            }
+        },
+        () = paged => tracing::debug!("hands-free connect timed out"),
+        () = other_phone_up(link, &phone.address) => {}
+    }
+    // BlueZ goes on with the request unless it is told to stop, and the next
+    // phone would have to wait for it.
+    if !device_flag(conn, &phone.path, "Connected").await {
+        let _ = bounded(COMMAND_TIMEOUT, WHAT, async {
+            device
+                .call_method("Disconnect", &())
+                .await
+                .map_err(bus_error)
+        })
+        .await;
+    }
+    Outcome::Away
+}
+
+/// Resolves once a phone other than `address` has hands-free.
+async fn other_phone_up(mut link: watch::Receiver<HfpLink>, address: &str) {
+    let other = |l: &HfpLink| l.up && l.address.as_deref().is_some_and(|a| a != address);
+    if link.wait_for(other).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
-/// The D-Bus error name of a failed call, or the error text for other failures.
-fn dbus_error_name(e: &zbus::Error) -> String {
-    match e {
-        zbus::Error::MethodError(name, _, _) => name.as_str().to_owned(),
-        other => other.to_string(),
-    }
+async fn device_flag(conn: &Connection, device_path: &str, name: &str) -> bool {
+    get_prop(conn, device_path, DEVICE_IFACE, name)
+        .await
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false)
 }
 
 /// `/org/bluez/<adapter>/dev_AA_BB_CC_DD_EE_FF`.
@@ -745,6 +842,15 @@ pub(crate) struct DeviceInfo {
     pub uuids: Vec<String>,
     /// Battery charge in percent (`org.bluez.Battery1`), when BlueZ knows it.
     pub battery: Option<u8>,
+}
+
+impl DeviceInfo {
+    /// Offers the Hands-Free Audio Gateway service.
+    fn is_phone(&self) -> bool {
+        self.uuids
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(HFP_AG_UUID))
+    }
 }
 
 /// Every BlueZ device object below `prefix` (an adapter path such as
@@ -808,7 +914,7 @@ pub(crate) async fn connected_phone(
     let devices = managed_devices(system, adapter_prefix).await?;
     Ok(devices
         .into_iter()
-        .filter(|d| d.connected && d.uuids.iter().any(|u| u.eq_ignore_ascii_case(HFP_AG_UUID)))
+        .filter(|d| d.connected && d.is_phone())
         .min_by(|a, b| a.address.cmp(&b.address)))
 }
 

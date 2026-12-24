@@ -30,6 +30,8 @@ pub enum Layer {
     Letters,
     /// Digits and punctuation.
     Symbols,
+    /// The rest of what a password can hold.
+    More,
 }
 
 /// One key.
@@ -37,7 +39,7 @@ pub enum Layer {
 pub enum Key {
     /// A character key; the shifted form is used when shift is on.
     Char(char),
-    /// Shift (one-shot capitals).
+    /// Shift (one-shot capitals); on the symbols, the other half of them.
     Shift,
     /// Delete the character before the cursor (repeats while held).
     Backspace,
@@ -57,13 +59,17 @@ impl Key {
                 c.to_ascii_uppercase().to_string()
             }
             Self::Char(c) => c.to_string(),
-            Self::Shift => "shift".to_owned(),
+            Self::Shift => match layer {
+                Layer::Letters => "shift".to_owned(),
+                Layer::Symbols => "=\\<".to_owned(),
+                Layer::More => "123".to_owned(),
+            },
             Self::Backspace => "del".to_owned(),
             Self::Space => "space".to_owned(),
             Self::Go => "Go".to_owned(),
             Self::Layer => match layer {
                 Layer::Letters => "123".to_owned(),
-                Layer::Symbols => "ABC".to_owned(),
+                Layer::Symbols | Layer::More => "ABC".to_owned(),
             },
         }
     }
@@ -100,6 +106,8 @@ pub enum KeyOutcome {
 pub struct Keyboard {
     layer: Layer,
     shift: bool,
+    /// Every space counts, as in a password.
+    pub verbatim: bool,
 }
 
 const LETTER_ROW_0: &str = "qwertyuiop";
@@ -108,6 +116,8 @@ const LETTER_ROW_2: &str = "zxcvbnm";
 const SYMBOL_ROW_0: &str = "1234567890";
 const SYMBOL_ROW_1: &str = "@#$_&-+()/";
 const SYMBOL_ROW_2: &str = "*\"':;!?";
+const MORE_ROW_0: &str = "[]{}<>%^=~";
+const MORE_ROW_1: &str = "\\|`€£¥§°¿¡";
 
 fn push_chars(row: &mut Vec<KeyCell>, index: usize, chars: &str, x: &mut f32) {
     for c in chars.chars() {
@@ -141,7 +151,8 @@ impl Keyboard {
     pub fn rows(&self) -> Vec<Vec<KeyCell>> {
         match self.layer {
             Layer::Letters => self.letter_rows(),
-            Layer::Symbols => self.symbol_rows(),
+            Layer::Symbols => self.symbol_rows(SYMBOL_ROW_0, SYMBOL_ROW_1),
+            Layer::More => self.symbol_rows(MORE_ROW_0, MORE_ROW_1),
         }
     }
 
@@ -179,28 +190,33 @@ impl Keyboard {
         rows
     }
 
-    fn symbol_rows(&self) -> Vec<Vec<KeyCell>> {
+    fn symbol_rows(&self, first: &str, second: &str) -> Vec<Vec<KeyCell>> {
         let mut rows = Vec::with_capacity(ROWS);
 
         let mut r0 = Vec::new();
         let mut x = 0.0;
-        push_chars(&mut r0, 0, SYMBOL_ROW_0, &mut x);
+        push_chars(&mut r0, 0, first, &mut x);
         rows.push(r0);
 
         let mut r1 = Vec::new();
         let mut x = 0.0;
-        push_chars(&mut r1, 1, SYMBOL_ROW_1, &mut x);
+        push_chars(&mut r1, 1, second, &mut x);
         rows.push(r1);
 
-        // Seven symbols plus a wide backspace.
-        let mut r2 = Vec::new();
-        let mut x = 0.0;
+        // Like the letters: the switch, seven symbols, backspace.
+        let mut r2 = vec![KeyCell {
+            key: Key::Shift,
+            row: 2,
+            x: 0.0,
+            width: 1.5,
+        }];
+        let mut x = 1.5;
         push_chars(&mut r2, 2, SYMBOL_ROW_2, &mut x);
         r2.push(KeyCell {
             key: Key::Backspace,
             row: 2,
-            x: 7.0,
-            width: 3.0,
+            x: 8.5,
+            width: 1.5,
         });
         rows.push(r2);
 
@@ -261,7 +277,7 @@ impl Keyboard {
                 KeyOutcome::Edited
             }
             Key::Space => {
-                if text.is_empty() || text.ends_with(' ') {
+                if !self.verbatim && (text.is_empty() || text.ends_with(' ')) {
                     KeyOutcome::Nothing
                 } else {
                     text.push(' ');
@@ -269,20 +285,24 @@ impl Keyboard {
                 }
             }
             Key::Backspace => {
-                if text.pop().is_some() {
+                if delete_last(text) {
                     KeyOutcome::Edited
                 } else {
                     KeyOutcome::Nothing
                 }
             }
             Key::Shift => {
-                self.shift = !self.shift;
+                match self.layer {
+                    Layer::Letters => self.shift = !self.shift,
+                    Layer::Symbols => self.layer = Layer::More,
+                    Layer::More => self.layer = Layer::Symbols,
+                }
                 KeyOutcome::Layout
             }
             Key::Layer => {
                 self.layer = match self.layer {
                     Layer::Letters => Layer::Symbols,
-                    Layer::Symbols => Layer::Letters,
+                    Layer::Symbols | Layer::More => Layer::Letters,
                 };
                 self.shift = false;
                 KeyOutcome::Layout
@@ -290,6 +310,35 @@ impl Keyboard {
             Key::Go => KeyOutcome::Submit,
         }
     }
+}
+
+/// Deletes what is seen as the last character. An emoji can be several `char`s: a
+/// flag is two, a family is people joined by U+200D, and a colour or an accent
+/// follows what it belongs to.
+fn delete_last(text: &mut String) -> bool {
+    let follows = |c: char| {
+        matches!(
+            c,
+            '\u{300}'..='\u{36F}' | '\u{20E3}' | '\u{FE0E}' | '\u{FE0F}'
+        ) || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+    };
+    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let mut any = false;
+    while let Some(c) = text.pop() {
+        any = true;
+        if follows(c) {
+            continue;
+        }
+        let flags = text.chars().rev().take_while(|c| flag(*c)).count();
+        if flag(c) && flags % 2 == 1 {
+            text.pop();
+        }
+        if !text.ends_with('\u{200D}') {
+            break;
+        }
+        text.pop();
+    }
+    any
 }
 
 /// Auto-repeat for backspace: fires once on press, then after [`REPEAT_DELAY_MS`]
@@ -359,11 +408,15 @@ mod tests {
 
     #[test]
     fn every_row_fits_in_ten_units_and_is_centred_on_both_layers() {
-        for layer in [Layer::Letters, Layer::Symbols] {
+        for layer in [Layer::Letters, Layer::Symbols, Layer::More] {
             let mut kb = Keyboard::new();
-            if layer == Layer::Symbols {
+            if layer != Layer::Letters {
                 kb.press(Key::Layer, &mut String::new());
             }
+            if layer == Layer::More {
+                kb.press(Key::Shift, &mut String::new());
+            }
+            assert_eq!(kb.layer(), layer);
             let rows = kb.rows();
             assert_eq!(rows.len(), ROWS);
             for (i, row) in rows.iter().enumerate() {
@@ -436,6 +489,49 @@ mod tests {
         kb.press(Key::Space, &mut text);
         assert_eq!(kb.press(Key::Space, &mut text), KeyOutcome::Nothing);
         assert_eq!(text, "a ");
+    }
+
+    #[test]
+    fn every_ascii_character_can_be_typed() {
+        let mut kb = Keyboard::new();
+        let mut keys = kb.rows().concat();
+        for key in [Key::Layer, Key::Shift] {
+            kb.press(key, &mut String::new());
+            keys.extend(kb.rows().concat());
+        }
+        for c in '!'..='~' {
+            let key = Key::Char(c.to_ascii_lowercase());
+            assert!(keys.iter().any(|k| k.key == key), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_password_keeps_its_spaces() {
+        let mut kb = Keyboard::new();
+        kb.verbatim = true;
+        let mut text = String::new();
+        for key in [Key::Space, Key::Char('a'), Key::Space, Key::Space] {
+            assert_eq!(kb.press(key, &mut text), KeyOutcome::Edited);
+        }
+        assert_eq!(text, " a  ");
+    }
+
+    #[test]
+    fn backspace_deletes_what_is_seen_as_one_character() {
+        for (text, left) in [
+            ("ab", "a"),
+            ("a👍🏽", "a"),
+            ("a❤\u{FE0F}", "a"),
+            ("a👨\u{200D}👩\u{200D}👧", "a"),
+            ("a🇺🇸🇩🇪", "a🇺🇸"),
+            ("e\u{301}", ""),
+            ("1\u{FE0F}\u{20E3}", ""),
+            ("\u{200D}", ""),
+        ] {
+            let mut typed = text.to_owned();
+            Keyboard::new().press(Key::Backspace, &mut typed);
+            assert_eq!(typed, left, "{text:?}");
+        }
     }
 
     #[test]

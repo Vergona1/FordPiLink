@@ -17,12 +17,14 @@ fn io_err(path: &Path, source: std::io::Error) -> CoreError {
     }
 }
 
+/// One fixed name per file, so that a temp file left by a power cut is used up
+/// by the next write and they do not pile up.
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".tmp{}", std::process::id()));
+    name.push(".tmp");
     path.with_file_name(name)
 }
 
@@ -45,6 +47,8 @@ fn write_atomic_impl(path: &Path, data: &[u8], private: bool) -> Result<(), Core
     }
     let tmp = temp_path(path);
     let result = (|| -> std::io::Result<()> {
+        // A leftover keeps its old mode when it is opened again.
+        let _ = fs::remove_file(&tmp);
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -59,6 +63,11 @@ fn write_atomic_impl(path: &Path, data: &[u8], private: bool) -> Result<(), Core
         file.flush()?;
         file.sync_all()?;
         drop(file);
+        // An empty directory in the file's place would block it for ever. One
+        // with content is somebody's data (or a wrong path) and stays.
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir(path);
+        }
         fs::rename(&tmp, path)?;
         // Persist the rename itself. Directory fsync is not available on Windows.
         #[cfg(unix)]
@@ -127,6 +136,39 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, vec!["state.json".to_string()]);
+    }
+
+    #[test]
+    fn a_leftover_temp_file_is_used_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(temp_path(&path), b"cut off").unwrap();
+        write_atomic_private(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn an_empty_directory_in_place_of_the_file_goes_a_full_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::create_dir(&path).unwrap();
+        assert!(read_optional(&path).is_err());
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        let full = dir.path().join("full");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join("keep"), b"x").unwrap();
+        assert!(write_atomic(&full, b"new").is_err());
+        assert!(full.join("keep").exists());
+        assert!(!temp_path(&full).exists());
     }
 
     #[test]

@@ -192,6 +192,41 @@ fn a_simulated_drive_streams_and_answers_the_shell() {
 }
 
 #[test]
+fn a_taken_shell_address_is_found_before_the_phone_appears_on_the_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let config = dir.path().join("carlink.toml");
+    let state = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config,
+        format!(
+            "[general]\ndata_dir = \"{state}\"\n\
+             [shell]\nipc_addr = \"127.0.0.1:{port}\"\nspawn = false\n\
+             [http]\nenabled = false\n\
+             [phone]\nenabled = false\n\
+             [apps.waydroid]\nenabled = false\n"
+        ),
+    )
+    .unwrap();
+    let ended = Command::new(env!("CARGO_BIN_EXE_carlinkd"))
+        .args(["--simulate", "--config"])
+        .arg(&config)
+        .env("TMP", dir.path())
+        .env("TEMP", dir.path())
+        .env("TMPDIR", dir.path())
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success());
+    assert!(log.contains("listening on"), "{log}");
+    // The other services start after the USB side.
+    assert!(!log.contains("phone subsystem starting"), "{log}");
+}
+
+#[test]
 fn the_configuration_can_be_printed_and_checked() {
     let run = |args: &[&std::ffi::OsStr]| {
         Command::new(env!("CARGO_BIN_EXE_carlinkd"))

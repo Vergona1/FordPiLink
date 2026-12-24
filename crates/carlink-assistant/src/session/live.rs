@@ -10,7 +10,8 @@
 //!   What arrived before the user went on speaking is outdated when he is done: its audio is
 //!   dropped and its calls with an effect are answered as cancelled instead of being run.
 //! * Half duplex. While a reply plays the service's input is muted, unless
-//!   `assistant.half_duplex` is off; then speaking up stops the reply.
+//!   `assistant.half_duplex` is off; then speaking up stops the reply. The microphone is back as
+//!   soon as the speaker is empty, so that a quick answer is heard; more audio mutes it again.
 //! * The end. Reply audio has no end marker, so a reply is over when the speaker is empty and
 //!   nothing audible has arrived for [`REPLY_GAP`].
 //!
@@ -258,6 +259,10 @@ struct Talk<'c, 's> {
     vad_turn: bool,
     /// The service has transcribed words in the current turn.
     worded: bool,
+    /// The service has transcribed something since the user took the floor.
+    words: bool,
+    /// The voice total when the user took the floor.
+    voice_before: f32,
     /// The user pressed the button to interrupt and has said nothing since: whatever still comes
     /// belongs to the request he gave up.
     interrupted: bool,
@@ -285,6 +290,10 @@ struct Talk<'c, 's> {
     playing: bool,
     muted: bool,
     unmute_at: Instant,
+    /// Since when the speaker has been empty while the reply may still go on.
+    drained: Option<Instant>,
+    /// Reply audio has been played since the last phone call was asked for.
+    read_back: bool,
     /// The user's last turn waits for an answer, or for the rest of it.
     awaiting: bool,
     /// Something was said in this turn.
@@ -345,6 +354,8 @@ impl<'c, 's> Talk<'c, 's> {
             heard: false,
             vad_turn: false,
             worded: false,
+            words: false,
+            voice_before: 0.0,
             interrupted: false,
             noise_retried: false,
             floor_at: Some(open_at + ms(a.vad.end_silence_ms)),
@@ -365,6 +376,8 @@ impl<'c, 's> Talk<'c, 's> {
             playing: false,
             muted: false,
             unmute_at: now,
+            drained: None,
+            read_back: false,
             awaiting: false,
             spoke: false,
             answered_early: false,
@@ -529,6 +542,7 @@ impl<'c, 's> Talk<'c, 's> {
         }
         let now = Instant::now();
         self.ignore_text_until = Some(now + OLD_TEXT);
+        self.vad.reset();
         self.listen_again(now);
         self.has_floor = false;
         self.floor_at = Some(now + ms(self.a.vad.end_silence_ms));
@@ -579,8 +593,15 @@ impl<'c, 's> Talk<'c, 's> {
         }
         match self.vad.push(&samples) {
             Some(VadEvent::SpeechStart) => {
+                if self.mic_back() {
+                    self.reply_ended(Instant::now()).await;
+                }
                 self.has_floor = false;
                 self.floor_at = None;
+                if !self.heard {
+                    self.words = false;
+                    self.voice_before = self.vad.voiced_before_ms() + self.extra_voice;
+                }
                 self.worded = self.heard;
                 self.heard = true;
                 self.interrupted = false;
@@ -591,6 +612,8 @@ impl<'c, 's> Talk<'c, 's> {
                     // Only without half duplex: the user talks over the reply.
                     self.stop_reply().await;
                     self.s.tools.clear_pending();
+                    // It has had an effect, so it counts even without a transcript.
+                    self.words = true;
                 }
                 self.s.ui.phase(AssistantPhase::Listening);
             }
@@ -628,10 +651,10 @@ impl<'c, 's> Talk<'c, 's> {
     }
 
     fn listen_again(&mut self, now: Instant) {
-        self.vad.reset();
         self.vad_off = false;
         self.vad_turn = false;
         self.worded = false;
+        self.words = false;
         self.noise_retried = false;
         self.heard = false;
         self.talking_since = None;
@@ -639,10 +662,13 @@ impl<'c, 's> Talk<'c, 's> {
         self.s.ui.phase(AssistantPhase::Listening);
     }
 
-    fn on_user_text(&mut self, delta: &str) {
+    async fn on_user_text(&mut self, delta: &str) {
         let now = Instant::now();
         if self.ignore_text_until.is_some_and(|until| now < until) || delta.trim().is_empty() {
             return;
+        }
+        if self.mic_back() && !self.vad_turn {
+            self.reply_ended(now).await;
         }
         if std::mem::take(&mut self.user_text_old) {
             self.user_text.clear();
@@ -650,6 +676,7 @@ impl<'c, 's> Talk<'c, 's> {
         append(&mut self.user_text, delta);
         self.transcribed = true;
         self.worded = true;
+        self.words = true;
         let text = self.user_text.clone();
         self.s.ui.update(|u| u.user_text = text);
         if !self.vad_turn && !self.playing {
@@ -658,12 +685,24 @@ impl<'c, 's> Talk<'c, 's> {
             self.interrupted = false;
             self.has_floor = false;
             self.floor_at = Some(now + ms(self.a.vad.end_silence_ms));
+        } else if self.has_floor && self.awaiting && !self.playing {
+            // The rest of a turn that has been taken.
+            self.s.tools.user_said(&self.user_text);
         }
     }
 
     /// The user is done (or has said nothing for as long): what was held back can go ahead.
     async fn take_floor(&mut self) -> Result<(), AssistantError> {
         self.has_floor = true;
+        if self.heard && self.awaiting && !self.words {
+            // A horn or a cough while the assistant was busy: the service heard no words. What
+            // the user asked for goes on. Words that come late start a turn after all.
+            tracing::info!("a sound without words was ignored");
+            self.heard = false;
+            self.vad_turn = false;
+            self.forget_voice();
+            self.progress_at = Instant::now();
+        }
         if self.heard {
             self.heard = false;
             // Media asked for in a turn the user has added to, and a read-back he never heard.
@@ -673,7 +712,9 @@ impl<'c, 's> Talk<'c, 's> {
             if self.awaiting && !self.spoke {
                 self.s.tools.clear_pending();
             }
-            self.s.tools.begin_user_turn();
+            let known = self.words && !self.user_text_old;
+            let said = if known { self.user_text.as_str() } else { "" };
+            self.s.tools.begin_user_turn(said);
             self.turns += 1;
             self.rounds = 0;
             self.awaiting = true;
@@ -726,6 +767,19 @@ impl<'c, 's> Talk<'c, 's> {
         self.vad.voiced_ms() + self.extra_voice
     }
 
+    /// What was heard since the user took the floor was no voice.
+    fn forget_voice(&mut self) {
+        self.extra_voice -= self.voice() - self.voice_before;
+        let most = self.voice();
+        let delegations = self.delegations.iter_mut().map(|(_, mark)| mark);
+        let calls = self.waiting.iter_mut().map(|w| &mut w.mark);
+        let held = self.held.iter_mut().map(|h| &mut h.mark);
+        let burst = self.burst.iter_mut().map(|b| &mut b.mark);
+        for mark in delegations.chain(calls).chain(held).chain(burst) {
+            *mark = mark.min(most);
+        }
+    }
+
     /// `true` when the user has gone on speaking since `mark`.
     fn outdated(&self, mark: f32) -> bool {
         self.voice() - mark + 0.5 >= self.outdated_ms()
@@ -736,7 +790,7 @@ impl<'c, 's> Talk<'c, 's> {
     async fn on_event(&mut self, event: LiveEvent) -> Result<Option<SessionEnd>, LiveFailure> {
         match event {
             LiveEvent::Audio(samples) => self.on_audio(samples).await?,
-            LiveEvent::UserText(delta) => self.on_user_text(&delta),
+            LiveEvent::UserText(delta) => self.on_user_text(&delta).await,
             LiveEvent::ReplyText(delta) => {
                 // The text belongs to the audio arriving now; without any, to the reply to come.
                 let unwanted = |b: &Burst| {
@@ -895,15 +949,17 @@ impl<'c, 's> Talk<'c, 's> {
         if queued + car.len() > MAX_REPLY_S * format.sample_rate as usize {
             return Err(reply_too_long());
         }
+        self.drained = None;
+        self.read_back |= rms(samples) > AUDIBLE;
+        if self.a.half_duplex && !self.muted {
+            self.muted = true;
+            self.link.mute(true)?;
+        }
         if !self.playing {
             self.playing = true;
             self.spoke = true;
             self.touch();
             self.user_text_old = true;
-            if self.a.half_duplex && !self.muted {
-                self.muted = true;
-                self.link.mute(true)?;
-            }
             // Told before the first audio (spec 07 section 7.3).
             let control = &self.s.stream.control;
             let _ = control.set_direction(SpeechDirection::Speaking).await;
@@ -933,6 +989,34 @@ impl<'c, 's> Talk<'c, 's> {
         self.unmute_at = Instant::now() + MIC_GUARD;
         let control = &self.s.stream.control;
         let _ = control.set_direction(SpeechDirection::Listening).await;
+    }
+
+    /// The reply still counts as playing, but the microphone is already back.
+    fn mic_back(&self) -> bool {
+        self.playing && self.a.half_duplex && !self.muted
+    }
+
+    /// The reply has been heard to its end: listens for the answer.
+    async fn reply_ended(&mut self, now: Instant) {
+        if !self.mic_back() {
+            self.vad.reset();
+        }
+        self.reply_over().await;
+        if std::mem::take(&mut self.read_back) {
+            self.s.tools.reply_heard();
+        }
+        if self.has_floor {
+            self.user_text_old = true;
+            self.listen_again(now);
+            if self.awaiting && self.busy() {
+                self.s.ui.phase(AssistantPhase::Thinking);
+            }
+        } else {
+            // Played without waiting for the user (hold_reply_until_quiet is off).
+            self.answered_early = true;
+            self.talking_since = None;
+            self.floor_at = Some(now + ms(self.a.vad.end_silence_ms));
+        }
     }
 
     // ---- tools ----------------------------------------------------------------------------
@@ -1017,6 +1101,10 @@ impl<'c, 's> Talk<'c, 's> {
 
     async fn on_tool_done(&mut self, id: &str, output: &str) -> Result<(), AssistantError> {
         self.progress_at = Instant::now();
+        let call = |(running, name): &(String, String)| running == id && name == "phone_call";
+        if self.running_ids.iter().any(call) {
+            self.read_back = false;
+        }
         self.running_ids.retain(|(running, _)| running != id);
         if self.running_ids.is_empty() {
             self.effect_running = false;
@@ -1065,24 +1153,18 @@ impl<'c, 's> Talk<'c, 's> {
 
         let quiet = self.burst.as_ref().is_none_or(|b| now >= b.at + REPLY_GAP);
         let stream = &self.s.stream;
-        if self.playing
-            && quiet
-            && self.out.is_empty()
-            && speaker_empty(&stream.speaker, &*stream.control)
-        {
-            self.reply_over().await;
-            if self.has_floor {
-                self.listen_again(now);
-                if self.awaiting && self.busy() {
-                    self.s.ui.phase(AssistantPhase::Thinking);
-                }
-            } else {
-                // Played without waiting for the user (hold_reply_until_quiet is off).
-                self.answered_early = true;
+        if self.playing && self.out.is_empty() && speaker_empty(&stream.speaker, &*stream.control) {
+            let since = *self.drained.get_or_insert(now);
+            if quiet {
+                self.reply_ended(now).await;
+            } else if self.muted && now >= since + MIC_GUARD {
+                // The answer to a question may come before the reply counts as over.
                 self.vad.reset();
-                self.talking_since = None;
-                self.floor_at = Some(now + ms(self.a.vad.end_silence_ms));
+                self.muted = false;
+                self.link.mute(false)?;
             }
+        } else {
+            self.drained = None;
         }
         if self.muted && !self.playing && now >= self.unmute_at {
             self.muted = false;
@@ -1154,8 +1236,7 @@ impl<'c, 's> Talk<'c, 's> {
         if self.s.tools.has_deferred() || self.turns > u32::from(self.a.max_followups) {
             return Ok(Some(SessionEnd::Completed));
         }
-        self.listen_until = now + self.listen_time();
-        self.s.ui.phase(AssistantPhase::Listening);
+        self.listen_again(now);
         let instructions = backend_instructions(self.rt);
         self.link.update_backend(&instructions)?;
         Ok(None)

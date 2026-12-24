@@ -75,6 +75,9 @@ fn publish(events: &EventBus, phase: LinkPhase, detail: Option<String>, attempt:
 /// How long the start of the daemon waits for the kernel's USB controller.
 const CONTROLLER_BUDGET: Duration = Duration::from_secs(10);
 
+/// Pause before the next try after `brownout_loop_limit` power cuts in a row.
+const BROWNOUT_PAUSE: Duration = Duration::from_secs(120);
+
 /// Waits `ms` or until shutdown. Returns `true` when shutdown fired.
 async fn pause(shutdown: &mut Shutdown, ms: u64) -> bool {
     tokio::select! {
@@ -264,8 +267,8 @@ pub async fn run(
         ) {
             StartupCheck::LoopDetected { count } if usb.power.supply == PowerSupply::CarVbus => {
                 let text = format!(
-                    "the car cut power at the role switch {count} times in a row; hold-up hardware or a separate 5 V feed is needed (usb.power.supply). To retry without it, delete {} or change usb.power.supply",
-                    marker_path.display()
+                    "the car cut power at the role switch {count} times in a row; hold-up hardware or a separate 5 V feed is needed (usb.power.supply). Trying again in {} s",
+                    BROWNOUT_PAUSE.as_secs()
                 );
                 tracing::error!("usb: brown-out loop: {text}");
                 publish(&events, LinkPhase::Backoff, Some(text), attempt);
@@ -273,9 +276,13 @@ pub async fn run(
                     ToastLevel::Error,
                     "Car cut USB power at the role switch: hold-up hardware or a separate 5 V feed is needed",
                 );
-                // Stop presenting; keep the marker so the next start also refuses.
-                shutdown.wait().await;
-                break;
+                // Never give up, nobody is there to press a button. The pause
+                // keeps the Pi from doing nothing but losing power, and leaves
+                // time to log in.
+                if pause(&mut shutdown, BROWNOUT_PAUSE.as_millis() as u64).await {
+                    break;
+                }
+                count
             }
             StartupCheck::LoopDetected { count } => {
                 tracing::warn!(
@@ -529,6 +536,7 @@ async fn device_phase(
         tokio::select! {
             Some(state) = state_rx.recv() => {
                 if state == "configured" {
+                    tracing::info!("usb: gadget configured by the car");
                     publish(
                         events,
                         LinkPhase::GadgetConfigured,

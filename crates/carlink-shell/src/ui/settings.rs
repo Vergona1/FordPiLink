@@ -18,7 +18,7 @@ use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
 
 /// Smallest distance between two status lines, px.
-const MIN_STATUS_PITCH: f32 = 14.0;
+const MIN_STATUS_PITCH: f32 = 19.0;
 
 impl ShellApp {
     /// Settings: toggles, the two Spotify sign-ins, and read-only status.
@@ -41,8 +41,14 @@ impl ShellApp {
         );
         let s = self.state.settings.clone().unwrap_or_default();
 
-        let row_h = l.touch_px * 0.95;
-        let top = content.top() + l.touch_px * 1.0;
+        // The way to everything that is tedious to type in a car comes first.
+        let entry = "Set up with your phone";
+        let icon = Some(IconKind::Phone);
+        let look = Look::Primary;
+        if widgets::button(ui, row_rect(l, 0), entry, icon, look, true, p, l.body_text) {
+            a.push(UiAction::PhoneSetup(true));
+        }
+
         let col_w = (content.width() - l.gap) / 2.0;
         let toggles: [(&str, bool, &str, serde_json::Value); 4] = [
             (
@@ -80,13 +86,10 @@ impl ShellApp {
         ];
         for (i, (label, on, key, value)) in toggles.iter().enumerate() {
             let col = (i % 2) as f32;
-            let r = (i / 2) as f32;
+            let row = row_rect(l, 1 + i / 2);
             let rect = Rect::from_min_size(
-                pos2(
-                    content.left() + (col_w + l.gap) * col,
-                    top + (row_h + l.gap) * r,
-                ),
-                vec2(col_w, row_h),
+                row.min + vec2((col_w + l.gap) * col, 0.0),
+                vec2(col_w, row.height()),
             );
             let text = if i == 3 {
                 "Default navigation".to_owned()
@@ -105,7 +108,7 @@ impl ShellApp {
                 "Off"
             };
             let shown = format!("{text}: {value_label}");
-            let look = if *on { Look::Selected } else { Look::Normal };
+            let look = toggle_look(*on);
             if widgets::button(ui, rect, &shown, None, look, true, p, l.body_text) {
                 a.push(UiAction::Send(ShellCommand::SetSetting {
                     key: (*key).to_owned(),
@@ -130,9 +133,24 @@ impl ShellApp {
             }
         }
 
+        let mut status_top = row_rect(l, 3).bottom() + l.gap;
+        if spotify.connect_device != SignInState::SignedIn {
+            let size =
+                widgets::fit_size(&painter, SPOTIFY_HINT, l.body_text * 0.9, content.width());
+            widgets::text(
+                &painter,
+                pos2(content.left(), status_top),
+                Align2::LEFT_TOP,
+                SPOTIFY_HINT,
+                size.max(MIN_TEXT),
+                p.text_dim,
+            );
+            status_top += l.body_text * 1.4;
+        }
+        status_top += l.gap;
+
         // Read-only status. The lines get closer (and smaller) on a short screen; the
         // last ones are left out rather than drawn too small to read.
-        let status_top = top + (row_h + l.gap) * 3.0 + l.gap * 2.0;
         let exhausted = s.assistant_spend.is_some_and(|c| c.is_exhausted());
         let lines = [
             (
@@ -170,9 +188,8 @@ impl ShellApp {
         let room = content.bottom() - status_top;
         let pitch = (room / lines.len() as f32).clamp(MIN_STATUS_PITCH, l.body_text * 1.8);
         let shown = (room / pitch).floor().max(0.0) as usize;
-        let size = (pitch / 1.25).min(l.body_text);
+        let size = (pitch / 1.25).clamp(MIN_TEXT, l.body_text.max(MIN_TEXT));
         let value_x = content.left() + col_w * 0.5;
-        let chars = ((content.right() - value_x) / (size * 0.52)).max(8.0) as usize;
         for (i, (label, value)) in lines.iter().take(shown).enumerate() {
             let y = status_top + pitch * i as f32;
             let warn = match label.as_str() {
@@ -192,15 +209,15 @@ impl ShellApp {
                 &painter,
                 pos2(value_x, y),
                 Align2::LEFT_TOP,
-                &widgets::truncate(value, chars),
+                &widgets::fit_text(&painter, value, size, content.right() - value_x),
                 size,
                 if warn { p.warning } else { p.text },
             );
         }
 
         let pairing = Rect::from_min_size(
-            pos2(content.right() - l.touch_px * 4.0, content.top()),
-            vec2(l.touch_px * 4.0, l.touch_px * 0.8),
+            pos2(content.right() - l.touch_px * 3.6, content.top()),
+            vec2(l.touch_px * 3.6, l.touch_px),
         );
         if widgets::button(
             ui,
@@ -379,7 +396,7 @@ impl ShellApp {
                 }
                 let cancel = Rect::from_min_size(
                     pos2(x, left.bottom() - l.touch_px * 1.1),
-                    vec2(half - l.gap * 4.0, l.touch_px * 0.9),
+                    vec2(half - l.gap * 4.0, l.touch_px),
                 );
                 if widgets::button(
                     ui,
@@ -399,7 +416,7 @@ impl ShellApp {
             None => {
                 let start = Rect::from_min_size(
                     pos2(x, left.bottom() - l.touch_px * 1.1),
-                    vec2(half - l.gap * 4.0, l.touch_px * 0.9),
+                    vec2(half - l.gap * 4.0, l.touch_px),
                 );
                 if widgets::button(
                     ui,
@@ -417,9 +434,12 @@ impl ShellApp {
                 }
             }
         }
-        let mut y = left.top() + l.touch_px * 3.2;
+        let mut y = left.top() + l.touch_px * 3.0;
         for device in pairing.http_devices.iter().take(3) {
-            let rect = Rect::from_min_size(pos2(x, y), vec2(half - l.gap * 4.0, l.touch_px * 0.8));
+            let rect = Rect::from_min_size(pos2(x, y), vec2(half - l.gap * 4.0, l.touch_px));
+            if rect.bottom() > left.bottom() - l.touch_px * 1.1 {
+                break;
+            }
             let name = widgets::truncate(&device.name, 20);
             let id = device.device_id.clone();
             if widgets::button(
@@ -436,7 +456,7 @@ impl ShellApp {
                     PairingCommand::RevokeHttpDevice { device_id: id },
                 )));
             }
-            y += l.touch_px * 0.9;
+            y += l.touch_px + l.gap;
         }
 
         // Bluetooth: discoverable toggle, passkey confirmation, paired phones.
@@ -476,8 +496,8 @@ impl ShellApp {
             );
             y += l.touch_px * 0.9;
             let w = (bt_w - l.gap) / 2.0;
-            let yes = Rect::from_min_size(pos2(x, y), vec2(w, l.touch_px * 0.9));
-            let no = Rect::from_min_size(pos2(x + w + l.gap, y), vec2(w, l.touch_px * 0.9));
+            let yes = Rect::from_min_size(pos2(x, y), vec2(w, l.touch_px));
+            let no = Rect::from_min_size(pos2(x + w + l.gap, y), vec2(w, l.touch_px));
             if widgets::button(ui, yes, "Matches", None, Look::Ok, true, p, l.body_text) {
                 a.push(UiAction::Send(ShellCommand::Pairing(
                     PairingCommand::ConfirmBluetoothPasskey { accept: true },
@@ -488,14 +508,14 @@ impl ShellApp {
                     PairingCommand::ConfirmBluetoothPasskey { accept: false },
                 )));
             }
-            y += l.touch_px * 1.1;
+            y += l.touch_px + l.gap;
         }
         let toggle_label = if pairing.bluetooth_discoverable {
             "Stop discoverable"
         } else {
             "Make discoverable"
         };
-        let toggle = Rect::from_min_size(pos2(x, y), vec2(bt_w, l.touch_px * 0.9));
+        let toggle = Rect::from_min_size(pos2(x, y), vec2(bt_w, l.touch_px));
         if widgets::button(
             ui,
             toggle,
@@ -513,9 +533,12 @@ impl ShellApp {
             };
             a.push(UiAction::Send(ShellCommand::Pairing(command)));
         }
-        y += l.touch_px * 1.0;
+        y += l.touch_px + l.gap;
         for (address, name) in pairing.bluetooth_devices.iter().take(3) {
-            let rect = Rect::from_min_size(pos2(x, y), vec2(bt_w, l.touch_px * 0.8));
+            let rect = Rect::from_min_size(pos2(x, y), vec2(bt_w, l.touch_px));
+            if rect.bottom() > right.bottom() {
+                break;
+            }
             let label = widgets::truncate(&format!("Forget {name}"), 28);
             if widgets::button(
                 ui,
@@ -533,18 +556,36 @@ impl ShellApp {
                     },
                 )));
             }
-            y += l.touch_px * 0.9;
+            y += l.touch_px + l.gap;
         }
     }
 }
 
-/// Where the two Spotify buttons sit: the third row of the settings grid.
-fn spotify_buttons(l: &Layout) -> [(SpotifyAccount, Rect); 2] {
+/// Smallest text, px.
+const MIN_TEXT: f32 = 15.0;
+
+/// The way to play without signing in on the car's screen.
+const SPOTIFY_HINT: &str =
+    "Or open Spotify on your phone, tap the devices icon and choose this car";
+
+/// Row `n` of the settings, below the title: the phone setup, two rows of
+/// switches, Spotify.
+pub(crate) fn row_rect(l: &Layout, n: usize) -> Rect {
     let content = l.content_rect();
-    let row_h = l.touch_px * 0.95;
-    let col_w = (content.width() - l.gap) / 2.0;
-    let y = content.top() + l.touch_px + (row_h + l.gap) * 2.0;
-    let left = Rect::from_min_size(pos2(content.left(), y), vec2(col_w, row_h));
+    let y = content.top() + (l.touch_px + l.gap) * (n as f32 + 1.0);
+    Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), l.touch_px))
+}
+
+/// A switch: filled with the accent while it is on, like a chosen value.
+const fn toggle_look(on: bool) -> Look {
+    if on { Look::Primary } else { Look::Normal }
+}
+
+/// Where the two Spotify buttons sit.
+fn spotify_buttons(l: &Layout) -> [(SpotifyAccount, Rect); 2] {
+    let row = row_rect(l, 3);
+    let col_w = (row.width() - l.gap) / 2.0;
+    let left = Rect::from_min_size(row.min, vec2(col_w, row.height()));
     [
         (SpotifyAccount::WebApi, left),
         (
@@ -564,9 +605,9 @@ fn spotify_label(account: SpotifyAccount, state: SignInState) -> (String, Look, 
     };
     let (text, look, enabled) = match state {
         SignInState::Unavailable => ("not available", Look::Normal, false),
-        SignInState::SignedOut => ("sign in", Look::Primary, true),
+        SignInState::SignedOut => ("sign in", Look::Normal, true),
         SignInState::InProgress => ("waiting, tap to retry", Look::Normal, true),
-        SignInState::SignedIn => ("signed in", Look::Selected, true),
+        SignInState::SignedIn => ("signed in", toggle_look(true), true),
     };
     (format!("{name}: {text}"), look, enabled)
 }
@@ -608,6 +649,17 @@ fn format_code(code: &str) -> String {
 mod tests {
     use super::*;
     use crate::ui::testing::{demo, tap};
+
+    #[test]
+    fn switches_are_readable_on_and_off() {
+        let (_, signed_in, _) = spotify_label(SpotifyAccount::WebApi, SignInState::SignedIn);
+        for p in [Palette::DARK, Palette::LIGHT] {
+            for look in [toggle_look(true), toggle_look(false), signed_in] {
+                let (fill, text) = widgets::colours(look, &p);
+                assert!(crate::theme::contrast(text, fill) >= 4.5, "{look:?}");
+            }
+        }
+    }
 
     #[test]
     fn both_spotify_sign_ins_start_from_settings() {

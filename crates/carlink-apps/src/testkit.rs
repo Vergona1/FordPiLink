@@ -25,6 +25,32 @@ use crate::navigation::NavigationService;
 use crate::router::DestinationRouter;
 use crate::waydroid::{AndroidHost, AndroidKey};
 
+/// A launcher without a screen.
+pub struct NoLauncher;
+
+#[async_trait]
+impl carlink_core::services::AppLauncher for NoLauncher {
+    async fn launch(&self, _: carlink_core::apps::AppId) -> carlink_core::ServiceResult<()> {
+        Ok(())
+    }
+
+    async fn close(&self, _: carlink_core::apps::AppId) -> carlink_core::ServiceResult<()> {
+        Ok(())
+    }
+
+    async fn go_home(&self) -> carlink_core::ServiceResult<()> {
+        Ok(())
+    }
+
+    async fn foreground(&self) -> carlink_core::ServiceResult<carlink_core::apps::AppId> {
+        Ok(carlink_core::apps::AppId::Home)
+    }
+
+    async fn list(&self) -> carlink_core::ServiceResult<Vec<carlink_core::apps::AppInfo>> {
+        Ok(Vec::new())
+    }
+}
+
 /// Records what the container was asked to do; answers with a set result.
 #[derive(Debug, Default)]
 pub struct RecordingHost {

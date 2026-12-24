@@ -31,7 +31,13 @@ pub const DEVICE_LOGIN_PATH: &str = "/login";
 pub const DEVICE_SCOPES: &str = "streaming user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-private playlist-read-private playlist-read-collaborative user-library-read user-top-read user-read-recently-played";
 
 /// Toast shown when the device has no usable sign-in.
-pub const DEVICE_NOT_SIGNED_IN_TOAST: &str = "Spotify player is not signed in: open Settings";
+pub fn not_signed_in_toast(device_name: &str) -> String {
+    format!("Spotify: open the Spotify app on your phone and pick \"{device_name}\" as the device")
+}
+
+/// Toast shown after a sign-in that ended the daemon.
+pub const NOT_PREMIUM_TOAST: &str =
+    "The last Spotify sign-in was not kept: the player needs Spotify Premium";
 
 /// A session that stayed up this long resets the reconnect schedule.
 pub const STABLE_SESSION: Duration = Duration::from_secs(60);
@@ -56,6 +62,19 @@ pub fn credentials_file(dir: &Path) -> PathBuf {
 /// The refresh token of the device sign-in inside [`state_dir`].
 pub fn refresh_token_file(dir: &Path) -> PathBuf {
     dir.join("oauth_refresh_token")
+}
+
+/// The Web API client ID given on the setup page, inside [`state_dir`]. Not a
+/// secret; it wins over `apps.spotify.client_id`.
+pub fn web_client_id_file(cfg: &Config) -> PathBuf {
+    state_dir(cfg).join("web_client_id")
+}
+
+/// There while a new sign-in is tried and not known to work, inside
+/// [`state_dir`]. librespot ends the process for an account without Premium;
+/// the next start finds this file and can say what happened.
+pub fn trying_file(dir: &Path) -> PathBuf {
+    dir.join("trying_sign_in")
 }
 
 /// The bitrate librespot is asked for: one of 96, 160 or 320 kbit/s. Other
@@ -179,6 +198,8 @@ mod tests {
             "credentials.json"
         );
         assert_ne!(credentials_file(&dir), refresh_token_file(&dir));
+        assert!(web_client_id_file(&cfg).starts_with(&dir));
+        assert!(not_signed_in_toast("Bronco").contains("\"Bronco\""));
         assert_eq!(device_redirect_uri(), "http://127.0.0.1:5588/login");
     }
 }

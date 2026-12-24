@@ -35,6 +35,7 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let screen = l.screen();
+        self.draw_setup(ui, l, p, a, now_ms);
         if self.type_sheet.is_some() {
             self.draw_type_sheet(ui, l, p, screen, now_ms);
         }
@@ -220,6 +221,13 @@ impl ShellApp {
             l.title_text * 0.8,
             p.text,
         );
+        let close = Rect::from_min_size(
+            pos2(
+                panel.right() - l.touch_px * 1.4 - l.gap,
+                panel.top() + l.gap,
+            ),
+            vec2(l.touch_px * 1.4, l.touch_px),
+        );
         // What is happening now: the tool in use and the daemon's detail line.
         let mut status: Vec<String> = Vec::new();
         if let Some(tool) = assistant.active_tool.as_deref() {
@@ -233,20 +241,18 @@ impl ShellApp {
                 &painter,
                 pos2(left, panel.top() + l.gap * 2.0 + l.title_text * 0.95),
                 Align2::LEFT_TOP,
-                &widgets::truncate(&status.join(" · "), 60),
+                &widgets::fit_text(
+                    &painter,
+                    &status.join(" · "),
+                    l.body_text * 0.85,
+                    close.left() - left - l.gap,
+                ),
                 l.body_text * 0.85,
                 p.text_dim,
             );
         }
 
-        let close = Rect::from_min_size(
-            pos2(
-                panel.right() - l.touch_px * 1.2 - l.gap,
-                panel.top() + l.gap,
-            ),
-            vec2(l.touch_px * 1.2, l.touch_px * 0.9),
-        );
-        let transcript_top = panel.top() + l.touch_px * 1.1;
+        let transcript_top = close.bottom() + l.gap * 1.5;
         let controls_top = panel.bottom() - l.touch_px * 1.4;
 
         // Listening level: a bar that follows the microphone.
@@ -327,7 +333,7 @@ impl ShellApp {
             AssistantPhase::Opening | AssistantPhase::Thinking | AssistantPhase::Speaking
         );
         let mic_w = l.touch_px * 2.4;
-        let mic = Rect::from_min_size(pos2(left, controls_top), vec2(mic_w, l.touch_px * 0.9));
+        let mic = Rect::from_min_size(pos2(left, controls_top), vec2(mic_w, l.touch_px));
         let (mic_label, mic_icon, mic_look) = if listening || busy {
             ("Stop", IconKind::Close, Look::Danger)
         } else {
@@ -367,7 +373,7 @@ impl ShellApp {
         };
         let banner = Rect::from_min_size(
             pos2(screen.left() + l.dock_w + l.gap, screen.top() + l.gap),
-            vec2(screen.width() - l.dock_w - l.gap * 2.0, l.touch_px * 0.9),
+            vec2(screen.width() - l.dock_w - l.gap * 2.0, banner_height(l)),
         );
         let painter = ui.painter().clone();
         let _ = widgets::hit(ui, banner, "arrival-backdrop");
@@ -397,7 +403,12 @@ impl ShellApp {
             &painter,
             pos2(banner.left() + l.gap * 2.0, banner.center().y),
             Align2::LEFT_CENTER,
-            &widgets::truncate(&text, 48),
+            &widgets::fit_text(
+                &painter,
+                &text,
+                l.body_text,
+                go.left() - banner.left() - l.gap * 3.0,
+            ),
             l.body_text,
             p.on_accent,
         );
@@ -450,7 +461,12 @@ impl ShellApp {
             &painter,
             pos2(card.center().x, card.top() + l.gap * 2.0),
             Align2::CENTER_TOP,
-            &widgets::truncate(&who, 28),
+            &widgets::fit_text(
+                &painter,
+                &who,
+                l.title_text * 0.8,
+                card.width() - l.gap * 2.0,
+            ),
             l.title_text * 0.8,
             p.text,
         );
@@ -514,6 +530,8 @@ impl ShellApp {
             pos2(screen.right() - l.gap, screen.bottom() - l.gap),
         );
         let geometry = l.search(area);
+        // A password may begin with a space or hold two in a row.
+        self.keyboard.verbatim = self.sheet_field == Some(true);
         let painter = ui.painter().clone();
         let _ = widgets::hit(ui, area, "type-backdrop");
         widgets::card(&painter, area, p.surface);
@@ -528,7 +546,7 @@ impl ShellApp {
         );
         // A password is shown as dots and is never dictated.
         let secret = self.sheet_field == Some(true);
-        if !secret {
+        if self.sheet_takes_speech() {
             self.draw_mic(ui, l, p, &mut field, Target::Sheet, &text, now_ms);
         }
         let shown = if secret {
@@ -569,6 +587,7 @@ impl ShellApp {
             &mut text,
             now_ms,
         );
+        self.keyboard.verbatim = false;
         if closed {
             self.close_type_sheet();
             return;
@@ -627,7 +646,8 @@ impl ShellApp {
             // A tap dismisses the toast and does not reach what is underneath. The id
             // counts from the oldest toast, so it stays with its toast when a newer
             // one arrives.
-            if widgets::hit(ui, rect, ("toast", count - index, toast.at_ms)).clicked() {
+            let target = rect.expand2(vec2(0.0, l.gap / 2.0));
+            if widgets::hit(ui, target, ("toast", count - index, toast.at_ms)).clicked() {
                 dismissed = Some(*index);
             }
             widgets::card(&painter, rect, colour);
@@ -640,7 +660,12 @@ impl ShellApp {
                 &painter,
                 pos2(rect.left() + l.gap * 2.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(&toast.text, 80),
+                &widgets::fit_text(
+                    &painter,
+                    &toast.text,
+                    l.body_text,
+                    rect.width() - l.gap * 4.0,
+                ),
                 l.body_text,
                 fg,
             );
@@ -663,7 +688,7 @@ fn call_card_rect(l: &Layout, screen: Rect) -> Rect {
 
 /// Answer and Decline on the incoming-call card.
 fn call_card_buttons(l: &Layout, card: Rect) -> (Rect, Rect) {
-    let button_h = l.touch_px * 0.9;
+    let button_h = l.touch_px;
     let w = (card.width() - l.gap * 3.0) / 2.0;
     let y = card.bottom() - l.gap - button_h;
     let answer = Rect::from_min_size(pos2(card.left() + l.gap, y), vec2(w, button_h));
@@ -716,13 +741,19 @@ pub fn assistant_bar_rect(l: &Layout) -> Rect {
     )
 }
 
+/// Height of the arrival banner: its buttons and half a gap around them.
+fn banner_height(l: &Layout) -> f32 {
+    l.touch_px + l.gap
+}
+
 /// The rectangle of toast `slot` (0 is the newest, at the top). With the arrival
 /// banner showing, the toasts start below it.
 pub fn toast_rect(l: &Layout, screen: Rect, banner: bool, slot: usize) -> Rect {
-    let height = l.touch_px * 0.8;
+    // With the gap around it, which a tap may hit too, a full touch target.
+    let height = l.touch_px - l.gap;
     let mut top = screen.top() + l.gap;
     if banner {
-        top += l.touch_px * 0.9 + l.gap;
+        top += banner_height(l) + l.gap;
     }
     top += (height + l.gap) * slot as f32;
     Rect::from_min_max(
@@ -766,6 +797,79 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_on_an_overlay_never_reaches_the_icons_below() {
+        /// Puts something over the launcher and says where to tap it.
+        type Cover = fn(&mut ShellApp, &Layout) -> egui::Pos2;
+        let icon: Cover = |_, l| l.home(l.content_rect(), false, 1).icon_rect(1).center();
+        let answer: Cover = |app, l| {
+            app.state.call.status = CallStatus::Incoming;
+            let (answer, _) = call_card_buttons(l, call_card_rect(l, l.screen()));
+            answer.center()
+        };
+        let decline: Cover = |app, l| {
+            app.state.call.status = CallStatus::Incoming;
+            let (_, decline) = call_card_buttons(l, call_card_rect(l, l.screen()));
+            decline.center()
+        };
+        let speak: Cover = |app, l| {
+            app.assistant_open = true;
+            l.content_rect().left_bottom() + vec2(l.touch_px, -l.touch_px)
+        };
+        let toast: Cover = |app, l| {
+            app.state.push_toast(ToastLevel::Info, "x".into(), 0);
+            toast_rect(l, l.screen(), false, 0).center()
+        };
+        let arrival: Cover = |app, l| {
+            app.state.arrival = Some(crate::state::Arrival {
+                destination: carlink_core::Destination::from_query(
+                    "coffee",
+                    carlink_core::DestinationSource::Shortcut,
+                ),
+                timeout_s: 20,
+                at_ms: 0,
+            });
+            toast_rect(l, l.screen(), false, 0).center()
+        };
+        let opening: Cover = |app, l| {
+            app.opening = Some(crate::ui::home::Opening {
+                app: carlink_core::AppId::Waze,
+                from: None,
+                since: 0,
+                screen: crate::screen::Screen::Home,
+                failures: 0,
+            });
+            l.home(l.content_rect(), false, 1).icon_rect(1).center()
+        };
+        for (w, h) in [(1920, 720), (800, 480)] {
+            for (name, cover, opens) in [
+                ("nothing", icon, true),
+                ("answer", answer, false),
+                ("decline", decline, false),
+                ("speak", speak, false),
+                ("toast", toast, false),
+                ("arrival", arrival, false),
+                ("opening", opening, false),
+            ] {
+                let mut app = demo();
+                let l = app.layout(w, h);
+                let palette = app.palette();
+                let at = cover(&mut app, &l);
+                let grid = l.home(l.content_rect(), false, 1).grid;
+                assert!(grid.contains(at), "{name} {w}x{h} is over the icons");
+                let actions = tap(&l, at, |ui, a| {
+                    app.draw_screen(ui, &l, &palette, a, 0);
+                    app.draw_opening(ui, &l, &palette, a, 0);
+                    app.draw_overlays(ui, &l, &palette, a, 0);
+                });
+                let opened = actions
+                    .iter()
+                    .any(|a| matches!(a, UiAction::OpenApp { .. }));
+                assert_eq!(opened, opens, "{name} {w}x{h}: {actions:?}");
+            }
+        }
+    }
+
+    #[test]
     fn toasts_stack_down_from_the_top_and_stay_off_the_keyboard() {
         for (w, h, mm) in [(800, 480, 0), (1920, 720, 288)] {
             let l = Layout::new(w, h, mm, 12.0, None);
@@ -787,7 +891,7 @@ mod tests {
                 last_bottom = rect.bottom();
             }
             // Below the arrival banner when one shows.
-            let banner_bottom = screen.top() + l.gap + l.touch_px * 0.9;
+            let banner_bottom = screen.top() + l.gap + banner_height(&l);
             assert!(toast_rect(&l, screen, true, 0).top() > banner_bottom);
         }
     }

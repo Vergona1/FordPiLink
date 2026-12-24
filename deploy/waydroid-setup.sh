@@ -97,12 +97,24 @@ case $cmd in
         echo "deb [signed-by=/usr/share/keyrings/waydroid.gpg] https://repo.waydro.id/ trixie main" >"$tmp"
         put_ready 0644 root:root "$tmp" /etc/apt/sources.list.d/waydroid.list
         # Android may wait; the car may not.
-        printf '[Unit]\nAfter=carlinkd.service\n' >"$tmp"
+        # waydroid-net.sh prefers iptables-legacy, whose ip_tables module the Pi
+        # kernels from 6.18 on do not have. These two stand in front of it.
+        for f in iptables ip6tables; do
+            printf '#!/bin/sh\nexec /usr/sbin/%s-nft "$@"\n' "$f" >"$tmp"
+            put_ready 0755 root:root "$tmp" "/usr/libexec/carlink/waydroid-bin/$f-legacy"
+        done
+        cat >"$tmp" <<'EOF'
+[Unit]
+After=carlinkd.service
+[Service]
+Environment=PATH=/usr/libexec/carlink/waydroid-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EOF
         put_ready 0644 root:root "$tmp" /etc/systemd/system/waydroid-container.service.d/10-carlink.conf
         rm -f "$tmp"
         run apt-get update
-        run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove curl sqlite3 waydroid
+        run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove curl sqlite3 iptables waydroid
         run systemctl daemon-reload
+        run systemctl try-restart waydroid-container.service
         say "Next: sudo deploy/waydroid-setup.sh init gapps"
         ;;
     init)

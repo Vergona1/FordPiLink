@@ -9,10 +9,13 @@ pub mod overlay;
 pub mod phone;
 pub mod search;
 pub mod settings;
+pub(crate) mod setup;
 pub mod widgets;
 
 #[cfg(test)]
 pub(crate) mod testing;
+#[cfg(test)]
+mod touch_tests;
 
 use carlink_core::config::ShellLook;
 use egui::Ui;

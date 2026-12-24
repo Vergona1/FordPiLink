@@ -7,7 +7,7 @@
 
 use carlink_core::ShellCommand;
 use carlink_core::ipc::DictationCommand;
-use carlink_core::{DictationPhase, DictationState, ToastLevel};
+use carlink_core::{AppId, DictationPhase, DictationState, ToastLevel};
 use egui::{Rect, Stroke, Ui, pos2};
 
 use crate::app::ShellApp;
@@ -75,7 +75,7 @@ impl ShellApp {
             Target::Sheet => self
                 .type_sheet
                 .clone()
-                .filter(|_| self.sheet_field != Some(true)),
+                .filter(|_| self.sheet_takes_speech()),
             Target::Search => on(Screen::Search).then(|| self.search.text().to_owned()),
             Target::Music => {
                 (on(Screen::NowPlaying) && self.music_search).then(|| self.music_query.clone())
@@ -83,6 +83,15 @@ impl ShellApp {
             Target::Contacts => {
                 (on(Screen::Phone) && self.contact_filter_open).then(|| self.contact_filter.clone())
             }
+        }
+    }
+
+    /// The sheet may be dictated to: never for a password, nor on a sign-in page
+    /// whose field is not known.
+    pub(crate) fn sheet_takes_speech(&self) -> bool {
+        match self.sheet_field {
+            Some(secret) => !secret,
+            None => self.state.foreground != Some(AppId::Browser),
         }
     }
 

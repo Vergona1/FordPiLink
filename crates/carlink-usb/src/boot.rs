@@ -29,8 +29,8 @@ pub enum StartupCheck {
         /// Consecutive brown-outs including this one.
         count: u32,
     },
-    /// `count` reached `brownout_loop_limit`: stop presenting the gadget and
-    /// report hold-up hardware or a separate 5 V feed.
+    /// `count` reached `brownout_loop_limit`: report hold-up hardware or a
+    /// separate 5 V feed and pause before each further try.
     LoopDetected {
         /// Consecutive brown-outs including this one.
         count: u32,

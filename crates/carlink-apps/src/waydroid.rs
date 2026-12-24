@@ -53,6 +53,10 @@ pub fn helper_detail(stderr: &str) -> String {
         .collect()
 }
 
+/// A session that ended while it was awaited is started again this long after
+/// its last start: without a session bus or compositor it ends at once.
+const SESSION_RETRY: Duration = Duration::from_secs(3);
+
 /// Readiness seen this long ago is no longer trusted.
 pub const READY_FRESH: Duration = Duration::from_secs(30);
 
@@ -307,23 +311,8 @@ impl Waydroid {
             return self.show_ui();
         }
         self.mark_not_ready();
-        {
-            let command = self.command();
-            let mut st = self.lock();
-            let gone = match st.session.as_mut() {
-                Some(child) => child.try_wait().map(|s| s.is_some()).unwrap_or(true),
-                None => true,
-            };
-            if gone {
-                st.session = Some(process::spawn_detached(
-                    &command,
-                    &["session", "start"],
-                    &self.env,
-                )?);
-                // A new session may have different apps; forget the cached list.
-                st.apps = None;
-            }
-        }
+        self.start_session()?;
+        let mut started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -338,7 +327,31 @@ impl Waydroid {
             if Instant::now() >= deadline {
                 return Err(ServiceError::timeout("Waydroid did not become ready"));
             }
+            if started.elapsed() >= SESSION_RETRY {
+                self.start_session()?;
+                started = Instant::now();
+            }
         }
+    }
+
+    /// Starts the session process unless the one started before still runs.
+    fn start_session(&self) -> Result<(), ServiceError> {
+        let command = self.command();
+        let mut st = self.lock();
+        let gone = match st.session.as_mut() {
+            Some(child) => child.try_wait().map(|s| s.is_some()).unwrap_or(true),
+            None => true,
+        };
+        if gone {
+            st.session = Some(process::spawn_detached(
+                &command,
+                &["session", "start"],
+                &self.env,
+            )?);
+            // A new session may have different apps; forget the cached list.
+            st.apps = None;
+        }
+        Ok(())
     }
 
     /// Opens the single fullscreen window of the Android UI once per session.
@@ -807,6 +820,49 @@ mod tests {
         assert!(w.is_ready().await);
         w.mark_not_ready();
         assert!(!w.is_ready().await);
+    }
+
+    /// A `waydroid` whose first session ends at once, as without a session bus.
+    fn waydroid_that_needs_two_starts(dir: &std::path::Path) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let (name, script) = (
+            "waydroid.cmd",
+            "@echo off\r\n\
+             if \"%1\"==\"session\" if exist \"%~dp0one\" echo x>\"%~dp0two\"\r\n\
+             if \"%1\"==\"session\" echo x>\"%~dp0one\"\r\n\
+             if \"%1\"==\"status\" if exist \"%~dp0two\" echo Session: RUNNING\r\n\
+             if \"%1\"==\"status\" if exist \"%~dp0two\" echo Container: RUNNING\r\n",
+        );
+        #[cfg(not(windows))]
+        let (name, script) = (
+            "waydroid",
+            "#!/bin/sh\nd=$(dirname \"$0\")\n\
+             if [ \"$1\" = session ]; then [ -e \"$d/one\" ] && : >\"$d/two\"; : >\"$d/one\"; fi\n\
+             if [ \"$1\" = status ] && [ -e \"$d/two\" ]; then\n\
+             echo 'Session: RUNNING'; echo 'Container: RUNNING'; fi\n",
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WaydroidConfig {
+            enabled: true,
+            command: waydroid_that_needs_two_starts(dir.path()),
+            ready_timeout_s: 30,
+            ..WaydroidConfig::default()
+        };
+        let w = Waydroid::new(cfg, ChildEnv::inherit());
+        w.ensure_ready().await.unwrap();
+        assert!(w.is_ready().await);
     }
 
     #[tokio::test]

@@ -63,7 +63,7 @@ impl ShellApp {
         }
 
         // Right: contacts, with a refresh and a name filter.
-        let header = Rect::from_min_size(right.left_top(), vec2(right.width(), l.touch_px * 0.9));
+        let header = Rect::from_min_size(right.left_top(), vec2(right.width(), l.touch_px));
         widgets::text(
             &painter,
             pos2(header.left(), header.center().y),
@@ -91,7 +91,7 @@ impl ShellApp {
 
         let filter = Rect::from_min_size(
             pos2(right.left(), header.bottom() + l.gap),
-            vec2(right.width(), l.touch_px * 0.9),
+            vec2(right.width(), l.touch_px),
         );
         widgets::text_field(
             &painter,
@@ -111,7 +111,7 @@ impl ShellApp {
 
         let list_top = filter.bottom() + l.gap;
         let row_h = l.touch_px * 1.0;
-        let pager_h = l.touch_px * 0.9;
+        let pager_h = l.touch_px;
         let list_bottom = right.bottom() - pager_h - l.gap;
         let capacity = (((list_bottom - list_top) / row_h).floor().max(1.0)) as usize;
         let contacts = self.state.contacts.clone();
@@ -309,7 +309,7 @@ impl ShellApp {
             &painter,
             pos2(left.left(), left.top()),
             Align2::LEFT_TOP,
-            &widgets::truncate(&name, 22),
+            &widgets::fit_text(&painter, &name, l.title_text * 0.8, left.width()),
             l.title_text * 0.8,
             p.text,
         );
@@ -382,7 +382,7 @@ impl ShellApp {
             first,
             if muted { "Unmute" } else { "Mute" },
             Some(IconKind::Mic),
-            Look::Selected,
+            if muted { Look::Selected } else { Look::Normal },
             true,
             p,
             l.body_text,
@@ -423,7 +423,7 @@ impl ShellApp {
             pos2(left.left(), left.top() + l.title_text * 2.2),
             vec2(
                 (l.touch_px * 2.6).min((left.width() - l.gap) / 2.0),
-                l.touch_px * 0.8,
+                l.touch_px,
             ),
         );
         if let Some(label) = hold_label(call.status, self.second_call) {
@@ -478,7 +478,7 @@ impl ShellApp {
         area: Rect,
     ) {
         let painter = ui.painter().clone();
-        let display = Rect::from_min_size(area.left_top(), vec2(area.width(), l.touch_px * 0.95));
+        let display = Rect::from_min_size(area.left_top(), vec2(area.width(), l.touch_px));
         widgets::text_field(
             &painter,
             display,
@@ -489,7 +489,7 @@ impl ShellApp {
             true,
         );
         let key_top = display.bottom() + l.gap;
-        let action_h = l.touch_px * 0.95;
+        let action_h = l.touch_px;
         let grid_h = area.bottom() - action_h - l.gap - key_top;
         let key_w = (area.width() - l.gap * 2.0) / 3.0;
         let grid = Rect::from_min_size(pos2(area.left(), key_top), vec2(area.width(), grid_h));

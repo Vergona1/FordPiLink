@@ -28,6 +28,28 @@ pub fn base64url(bytes: &[u8]) -> String {
     out
 }
 
+/// The bytes of unpadded base64url; `None` for anything else, including text
+/// whose unused last bits are not zero.
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut bits = 0u32;
+    let mut held = 0u32;
+    for c in text.bytes() {
+        let value = B64URL.iter().position(|b| *b == c)? as u32;
+        bits = (bits << 6) | value;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+            bits &= (1 << held) - 1;
+        }
+    }
+    (bits == 0).then_some(out)
+}
+
 /// SHA-256 digest.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
@@ -77,6 +99,17 @@ mod tests {
         assert_eq!(base64url(b"foobar"), "Zm9vYmFy");
         // 0xfb 0xff maps to the URL-safe characters.
         assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn base64url_reads_back_only_its_own_form() {
+        for len in 0..40u8 {
+            let bytes: Vec<u8> = (0..len).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+            assert_eq!(base64url_decode(&base64url(&bytes)), Some(bytes));
+        }
+        for bad in ["A", "Zg==", "Zh", "Zm9+", "Zm 9"] {
+            assert_eq!(base64url_decode(bad), None, "{bad}");
+        }
     }
 
     #[test]

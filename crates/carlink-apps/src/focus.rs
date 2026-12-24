@@ -14,6 +14,9 @@ use carlink_core::apps::{
 };
 use carlink_core::services::{MusicPlayer, VideoPlayer};
 
+use carlink_core::shutdown::Shutdown;
+use tokio::sync::watch;
+
 use crate::spotify::SpotifyPlayer;
 use crate::youtube::YouTubePlayer;
 
@@ -93,6 +96,38 @@ impl MusicPlayer for FocusedMusic {
 
     async fn set_liked(&self, liked: bool) -> ServiceResult<()> {
         self.music.set_liked(liked).await
+    }
+}
+
+/// Pauses the video whenever the player in this process starts. The phone can
+/// start it without any command from the car.
+pub async fn yield_to_local(
+    mut playing: watch::Receiver<bool>,
+    video: Arc<dyn VideoPlayer>,
+    mut stop: Shutdown,
+) {
+    loop {
+        tokio::select! {
+            _ = stop.wait() => return,
+            started = playing.wait_for(|on| *on) => {
+                if started.is_err() {
+                    return;
+                }
+            }
+        }
+        if let Ok(status) = video.status().await
+            && status.playing
+        {
+            let _ = video.pause().await;
+        }
+        tokio::select! {
+            _ = stop.wait() => return,
+            stopped = playing.wait_for(|on| !*on) => {
+                if stopped.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 

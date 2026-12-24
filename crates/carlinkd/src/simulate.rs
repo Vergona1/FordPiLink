@@ -82,6 +82,17 @@ fn move_paths(value: &mut toml::Value, from: &[String], to: &str) {
     }
 }
 
+/// Reads `--simulate-size`, for example `1920x720`.
+pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let size = text
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    match size {
+        Some((w @ 320..=3840, h @ 240..=2160)) => Ok((w, h)),
+        _ => Err("write it like 1920x720".to_owned()),
+    }
+}
+
 /// The CarPlay half of the made-up car, on loopback.
 pub struct Car {
     carplay: FakeCarHandle,
@@ -89,8 +100,13 @@ pub struct Car {
 
 impl Car {
     /// Opens the car's loopback ports.
-    pub async fn start() -> anyhow::Result<Self> {
-        let carplay = CarPlayCar::start_with(FakeCarOptions::default())
+    pub async fn start((width_px, height_px): (u32, u32)) -> anyhow::Result<Self> {
+        let options = FakeCarOptions {
+            width_px,
+            height_px,
+            ..FakeCarOptions::default()
+        };
+        let carplay = CarPlayCar::start_with(options)
             .await
             .context("starting the simulated car")?;
         Ok(Self { carplay })

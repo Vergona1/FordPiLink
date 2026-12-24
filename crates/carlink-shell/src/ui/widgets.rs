@@ -33,15 +33,14 @@ pub enum Look {
     Ghost,
 }
 
-/// Hit-test rectangle with a stable id from `salt`.
-pub fn hit(ui: &Ui, rect: Rect, salt: impl Hash + std::fmt::Debug) -> Response {
-    ui.interact(rect, ui.scope_id().with(salt), Sense::click())
-}
-
-/// Hit-test rectangle for a keyboard key. It senses drags as well as clicks, so a
-/// press that wanders or lasts too long for a click is still followed to its
+/// Hit-test rectangle with a stable id from `salt`. It senses drags as well as
+/// clicks: a press on something that only senses clicks also goes to whatever
+/// senses drags underneath, such as the launcher's icons. The keyboard's keys need
+/// it too, to follow a press that wanders or lasts too long for a click to its
 /// release (see [`released_on`]).
-fn key_hit(ui: &Ui, rect: Rect, salt: impl Hash + std::fmt::Debug) -> Response {
+pub fn hit(ui: &Ui, rect: Rect, salt: impl Hash + std::fmt::Debug) -> Response {
+    #[cfg(test)]
+    crate::ui::testing::note_target(rect, &salt);
     ui.interact(rect, ui.scope_id().with(salt), Sense::click_and_drag())
 }
 
@@ -58,11 +57,11 @@ fn released_on(response: &Response, rect: Rect) -> bool {
             .is_some_and(|pos| rect.contains(pos))
 }
 
-fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
+pub(crate) fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
     match look {
         Look::Normal => (p.surface, p.text),
         Look::Primary => (p.accent, p.on_accent),
-        Look::Selected => (p.surface_hi, p.accent),
+        Look::Selected => (p.accent, p.on_accent),
         Look::Danger => (p.danger, p.on_accent),
         Look::Ok => (p.ok, p.on_accent),
         Look::Ghost => (p.dock, p.text),
@@ -89,7 +88,7 @@ pub fn paint_button(
 ) {
     let (mut fill, mut fg) = colours(look, p);
     if pressed && enabled {
-        fill = p.surface_hi;
+        (fill, fg) = (p.surface_hi, p.text);
     }
     if !enabled {
         fill = fill.gamma_multiply(0.5);
@@ -152,8 +151,24 @@ pub fn button(
     p: &Palette,
     text_size: f32,
 ) -> bool {
+    button_in(ui, rect, rect, label, icon, look, enabled, p, text_size)
+}
+
+/// A button that also takes the taps around it, inside `target`.
+#[allow(clippy::too_many_arguments)]
+pub fn button_in(
+    ui: &Ui,
+    rect: Rect,
+    target: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    look: Look,
+    enabled: bool,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
     let salt = ("btn", label, rect.min.x as i32, rect.min.y as i32);
-    let response = hit(ui, rect, salt);
+    let response = hit(ui, target, salt);
     let pressed = response.is_pointer_button_down_on();
     paint_button(
         ui.painter(),
@@ -179,20 +194,67 @@ pub fn text(painter: &Painter, pos: Pos2, align: Align2, value: &str, size: f32,
 /// `size`, or the smaller text size at which `value` is no wider than `max_w`. Never
 /// below 55 percent, where the text could no longer be read at arm's length.
 pub fn fit_size(painter: &Painter, value: &str, size: f32, max_w: f32) -> f32 {
-    let width = painter
-        .layout_no_wrap(
-            value.to_owned(),
-            FontId::proportional(size),
-            Color32::PLACEHOLDER,
-        )
-        .size()
-        .x;
+    let width = width_of(painter, value, size);
     if width <= max_w || width <= 0.0 {
         size
     } else {
         // Glyph widths are rounded, so leave a little room.
         (size * max_w / width * 0.98).max(size * 0.55)
     }
+}
+
+/// `value` on one line, cut with an ellipsis where it would be wider than `max_w`.
+pub fn fit_text(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
+    let line = one_line(value.chars());
+    if width_of(painter, &line, size) <= max_w {
+        return line;
+    }
+    let count = line.chars().count();
+    let cut = |keep: usize| {
+        let kept: String = line.chars().take(keep).collect();
+        format!("{}…", kept.trim_end_matches([' ', '\u{200D}']))
+    };
+    cut(most(count, |n| width_of(painter, &cut(n), size) <= max_w))
+}
+
+/// The end of `value` that is no wider than `max_w`.
+fn fit_tail(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
+    let count = value.chars().count().min(MAX_LINE);
+    let line = one_line(tail_chars(value, count).chars());
+    let tail = |keep: usize| tail_chars(&line, keep);
+    tail(most(count, |n| width_of(painter, tail(n), size) <= max_w)).to_owned()
+}
+
+/// Longest line that is measured, in characters: names come from a phone or the
+/// internet and can have any length.
+const MAX_LINE: usize = 300;
+
+/// A line without line breaks and other control characters.
+fn one_line(chars: impl Iterator<Item = char>) -> String {
+    let clean = |c: char| if c.is_control() { ' ' } else { c };
+    chars.take(MAX_LINE).map(clean).collect()
+}
+
+/// The largest number up to `count` for which `fits` holds, 0 if there is none.
+fn most(count: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
+}
+
+fn width_of(painter: &Painter, value: &str, size: f32) -> f32 {
+    let font = FontId::proportional(size.max(1.0));
+    painter
+        .layout_no_wrap(value.to_owned(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
 }
 
 /// Draws a card (a plain rounded rectangle).
@@ -219,9 +281,8 @@ pub fn text_field(
     } else {
         (value, p.text)
     };
-    let max_chars = ((rect.width() - rect.height() * 1.2) / (size * 0.6)).max(4.0) as usize;
-    let tail = tail_chars(shown, max_chars);
-    painter.text(
+    let tail = fit_tail(painter, shown, size, rect.width() - rect.height() * 1.2);
+    let drawn = painter.text(
         pos2(x, y),
         Align2::LEFT_CENTER,
         tail,
@@ -229,8 +290,7 @@ pub fn text_field(
         color,
     );
     if caret && !value.is_empty() {
-        let width = tail.chars().count() as f32 * size * 0.56;
-        let cx = x + width + 2.0;
+        let cx = drawn.right() + 2.0;
         painter.line_segment(
             [pos2(cx, y - size * 0.5), pos2(cx, y + size * 0.5)],
             Stroke::new(2.0, p.accent),
@@ -247,7 +307,7 @@ pub fn tail_chars(s: &str, max: usize) -> &str {
     let skip = count - max;
     match s.char_indices().nth(skip) {
         Some((idx, _)) => &s[idx..],
-        None => s,
+        None => "",
     }
 }
 
@@ -344,8 +404,22 @@ pub fn keyboard(
     // rarely still enough, or short enough, for a strict click.
     let mut pressed_key: Option<Key> = None;
     for (i, (key, key_rect)) in keys.iter().enumerate() {
-        let response = key_hit(ui, *key_rect, ("key", i));
-        let down = response.is_pointer_button_down_on();
+        // The gap around a key belongs to it, so no tap falls between two keys.
+        let target = key_rect.expand(layout.gap / 2.0);
+        let response = hit(ui, target, ("key", i));
+        let mut down = response.is_pointer_button_down_on();
+        if *key == Key::Backspace {
+            // egui gives a finger that rests for long to nobody; one that slid off
+            // the key must not go on deleting.
+            let held = down || repeat.held_key() == Some(Key::Backspace);
+            down = held
+                && ui.input(|i| {
+                    i.pointer.primary_down()
+                        && i.pointer
+                            .latest_pos()
+                            .is_some_and(|at| target.expand(layout.tap_slop()).contains(at))
+                });
+        }
         if down {
             pressed_key = Some(*key);
         }
@@ -360,8 +434,11 @@ pub fn keyboard(
                 ui.ctx().request_repaint_after(Duration::from_millis(40));
             } else if repeat.held_key() == Some(Key::Backspace) {
                 repeat.release();
+            } else if response.clicked() {
+                // The whole tap fell between two frames.
+                record(kb.press(Key::Backspace, text), &mut out);
             }
-        } else if released_on(&response, *key_rect) {
+        } else if released_on(&response, target) {
             record(kb.press(*key, text), &mut out);
             pressed_key = Some(*key);
         }
@@ -638,6 +715,51 @@ mod tests {
     }
 
     #[test]
+    fn every_look_is_readable_also_while_pressed() {
+        for p in [Palette::DARK, Palette::LIGHT] {
+            for look in [
+                Look::Normal,
+                Look::Primary,
+                Look::Selected,
+                Look::Danger,
+                Look::Ok,
+                Look::Ghost,
+            ] {
+                let (fill, text) = colours(look, &p);
+                assert!(crate::theme::contrast(text, fill) >= 4.5, "{look:?}");
+            }
+            assert!(crate::theme::contrast(p.text, p.surface_hi) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn a_line_is_cut_where_its_room_ends() {
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_ui(RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "W👨\u{200D}👩\u{200D}👧".repeat(2_000);
+            for value in [
+                "Sam",
+                "WWWWWWWWWWWW",
+                "iiiiiiiiiiiiiiiiiiiiii",
+                long.as_str(),
+            ] {
+                for room in [0.0, 30.0, 100.0] {
+                    let line = fit_text(painter, value, 20.0, room);
+                    let end = fit_tail(painter, value, 20.0, room);
+                    let width = |s: &str| width_of(painter, s, 20.0);
+                    assert!(line == "…" || width(&line) <= room, "{line:?}");
+                    assert!(width(&end) <= room, "{end:?}");
+                    assert!(value.ends_with(&end));
+                }
+            }
+            assert_eq!(fit_text(painter, "Sam", 20.0, 100.0), "Sam");
+            assert_eq!(fit_text(painter, "a\nb", 20.0, 100.0), "a b");
+        });
+        full.textures_delta.clear();
+    }
+
+    #[test]
     fn window_clamps_to_the_list() {
         assert_eq!(window(0, 10, 4), 0..4);
         assert_eq!(
@@ -665,6 +787,7 @@ mod tests {
         assert_eq!(truncate("a very long label", 6), "a ver…");
         assert_eq!(tail_chars("abcdef", 3), "def");
         assert_eq!(tail_chars("ab", 5), "ab");
+        assert_eq!(tail_chars("ab", 0), "");
         assert_eq!(tail_chars("héllo", 2), "lo");
     }
 }

@@ -43,6 +43,7 @@ impl LiveFailure {
         let rejected = matches!(
             error,
             AssistantError::Unauthorized
+                | AssistantError::Forbidden
                 | AssistantError::Protocol(_)
                 | AssistantError::Config(_)
                 | AssistantError::Blocked(_)

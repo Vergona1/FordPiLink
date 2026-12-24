@@ -43,24 +43,24 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
     Ok(())
 }
 
-/// Lays the saved settings over `cfg` and returns them. A file or a value that
-/// cannot be used is skipped with a warning.
-pub fn overlay(cfg: &mut Config) -> Saved {
+/// Lays the saved settings over `cfg` and returns them, and whether the file
+/// was damaged. A file or a value that cannot be used is skipped with a warning.
+pub fn overlay(cfg: &mut Config) -> (Saved, bool) {
     let saved: Saved = match carlink_core::fsutil::read_optional(&path_of(cfg)) {
-        Ok(None) => return Saved::new(),
+        Ok(None) => return (Saved::new(), false),
         Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
             Ok(saved) => saved,
             Err(e) => {
                 tracing::warn!(error = %e, "saved settings are damaged; using the configuration");
-                return Saved::new();
+                return (Saved::new(), true);
             }
         },
         Err(e) => {
             tracing::warn!(error = %e, "saved settings not readable; using the configuration");
-            return Saved::new();
+            return (Saved::new(), true);
         }
     };
-    saved
+    let saved = saved
         .into_iter()
         .filter(|(key, value)| match apply(cfg, key, value) {
             Ok(()) => true,
@@ -69,7 +69,8 @@ pub fn overlay(cfg: &mut Config) -> Saved {
                 false
             }
         })
-        .collect()
+        .collect();
+    (saved, false)
 }
 
 /// The settings as they are now.
@@ -160,7 +161,7 @@ mod tests {
         settings.set("shell.home", json!(home)).await.unwrap();
 
         let mut next = config(dir.path());
-        assert_eq!(overlay(&mut next).len(), 3);
+        assert_eq!(overlay(&mut next).0.len(), 3);
         assert_eq!(next.shell.home, home);
         assert_eq!(next.nav.default_app, NavApp::GoogleMaps);
         assert!(!next.safety.allow_video_in_motion);
@@ -186,15 +187,18 @@ mod tests {
     fn a_damaged_file_leaves_the_configuration_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
-        std::fs::write(path_of(&cfg), "{ not json").unwrap();
-        assert!(overlay(&mut cfg).is_empty());
+        assert_eq!(overlay(&mut cfg), (Saved::new(), false), "no file is fine");
+        for junk in ["", "{ not json", "[]", "\0\0\0\0"] {
+            std::fs::write(path_of(&cfg), junk).unwrap();
+            assert_eq!(overlay(&mut cfg), (Saved::new(), true));
+        }
         assert_eq!(cfg.general.units, Units::Imperial);
         std::fs::write(
             path_of(&cfg),
             r#"{"general.units":"metric","shell.command":"x"}"#,
         )
         .unwrap();
-        assert_eq!(overlay(&mut cfg).len(), 1);
+        assert_eq!(overlay(&mut cfg).0.len(), 1);
         assert_eq!(cfg.general.units, Units::Metric);
     }
 }

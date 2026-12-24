@@ -11,6 +11,16 @@ use tokio::sync::mpsc;
 /// First and longest pause before a capture that ended is opened again.
 const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
 
+/// The silence gate of the alert sink. The pause of the ringtone must not close
+/// it: the car's audio stream would be set up anew for every ring.
+pub fn alert_gate_ms(silence_gate_ms: u32) -> u32 {
+    const RING_PAUSE_MS: u32 = carlink_phone::audio::RING_OFF_MS as u32 + 500;
+    match silence_gate_ms {
+        0 => 0,
+        ms => ms.max(RING_PAUSE_MS),
+    }
+}
+
 /// Captures `sink` into `out` until shutdown. PipeWire may come later than the
 /// daemon and may restart, so an ended capture is opened again.
 pub async fn pump(
@@ -125,6 +135,18 @@ mod tests {
     /// 10 ms.
     fn chunk(sample: i16) -> PcmChunk {
         PcmChunk::new(AudioFormat::MEDIA, vec![sample; 960])
+    }
+
+    #[test]
+    fn the_pause_between_two_rings_is_sent() {
+        let mut ring = carlink_phone::audio::RingTone::new(48_000);
+        let mut gate = SilenceGate::new(alert_gate_ms(3_000));
+        // Two rings with their pauses, in blocks of 10 ms.
+        for block in 0..1_200 {
+            assert_eq!(gate.observe(&ring.next_chunk(480)), Gate::Open, "{block}");
+        }
+        assert_eq!(alert_gate_ms(0), 0, "0 means never");
+        assert_eq!(alert_gate_ms(9_000), 9_000);
     }
 
     #[tokio::test(start_paused = true)]

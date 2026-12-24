@@ -4,6 +4,9 @@
 //! the Pi and returns; how it goes on is published as [`CoreEvent::Spotify`].
 //! There is one window, so there is one sign-in at a time: starting another
 //! one, of either account, replaces it.
+//!
+//! The setup page starts the Web API sign-in on the phone instead: no window
+//! opens, and the owner gives the address back that the phone ends on.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -47,6 +50,25 @@ pub trait SignIn: Send + Sync {
     async fn cancel(&self);
     /// `true` when a usable sign-in is stored.
     async fn signed_in(&self) -> bool;
+    /// Why it cannot be used now, when that can change while the car runs.
+    fn unavailable(&self) -> Option<&'static str> {
+        None
+    }
+    /// Ends a waiting sign-in with the address the browser came back to.
+    async fn give_address(&self, _address: &str) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this sign-in works on the car screen only",
+        ))
+    }
+}
+
+/// Where the owner signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In the browser window on the car screen.
+    Screen,
+    /// In the browser of the phone that shows the setup page.
+    Phone,
 }
 
 /// An account, or why it cannot be used.
@@ -88,11 +110,9 @@ impl SpotifyAccounts {
         window: watch::Receiver<bool>,
         events: EventBus,
     ) -> Self {
-        let detail = web_api
-            .as_ref()
-            .err()
-            .or(connect_device.as_ref().err())
-            .map(|why| (*why).to_string());
+        let detail = why_not(&web_api)
+            .or(why_not(&connect_device))
+            .map(str::to_string);
         let accounts = Self {
             inner: Arc::new(Inner {
                 web_api,
@@ -125,18 +145,40 @@ impl SpotifyAccounts {
     /// waiting is replaced. The work runs on its own task: a caller that
     /// stops waiting does not leave a sign-in that nobody follows.
     pub async fn sign_in(&self, account: SpotifyAccount) -> ServiceResult<()> {
-        let service = self
-            .slot(account)
-            .as_ref()
-            .map_err(|why| ServiceError::unavailable(*why))?
-            .clone();
-        tokio::spawn(self.clone().start(account, service))
+        self.start_at(account, Place::Screen).await.map(drop)
+    }
+
+    /// Starts the Web API sign-in for the browser of the phone and returns the
+    /// page to open there. [`Self::finish_on_phone`] ends it.
+    pub async fn sign_in_on_phone(&self) -> ServiceResult<String> {
+        self.start_at(SpotifyAccount::WebApi, Place::Phone).await
+    }
+
+    /// Ends the sign-in with the address the phone's browser stopped at.
+    pub async fn finish_on_phone(&self, address: &str) -> ServiceResult<()> {
+        self.usable(SpotifyAccount::WebApi)?
+            .give_address(address)
+            .await
+    }
+
+    /// The service of an account that can be used now.
+    fn usable(&self, account: SpotifyAccount) -> ServiceResult<Arc<dyn SignIn>> {
+        let slot = self.slot(account);
+        match (slot, why_not(slot)) {
+            (Ok(service), None) => Ok(service.clone()),
+            (_, why) => Err(ServiceError::unavailable(why.unwrap_or_default())),
+        }
+    }
+
+    async fn start_at(&self, account: SpotifyAccount, place: Place) -> ServiceResult<String> {
+        let service = self.usable(account)?;
+        tokio::spawn(self.clone().start(account, service, place))
             .await
             .unwrap_or_else(|_| Err(ServiceError::backend("the sign-in was stopped")))
     }
 
-    async fn start(self, account: SpotifyAccount, service: Arc<dyn SignIn>) -> ServiceResult<()> {
-        let mut current = self.inner.current.lock().await;
+    /// Ends whatever sign-in still waits. `current` is the lock on it.
+    async fn stop_waiting(&self, current: &mut Option<JoinHandle<()>>) {
         if let Some(previous) = current.take() {
             previous.abort();
             let _ = previous.await;
@@ -146,19 +188,34 @@ impl SpotifyAccounts {
                 service.cancel().await;
             }
         }
+    }
+
+    async fn start(
+        self,
+        account: SpotifyAccount,
+        service: Arc<dyn SignIn>,
+        place: Place,
+    ) -> ServiceResult<String> {
+        let mut current = self.inner.current.lock().await;
+        self.stop_waiting(&mut current).await;
         // The replaced one falls back to what is stored.
         self.refresh().await;
         let opened: ServiceResult<_> = async {
             let started = service.begin().await?;
             self.set(account, SignInState::InProgress, None);
-            self.inner.launcher.open_sign_in_page(&started.url).await?;
-            Ok(started.done)
+            match place {
+                Place::Screen => self.inner.launcher.open_sign_in_page(&started.url).await?,
+                // The page of a replaced sign-in leads nowhere now.
+                Place::Phone => self.close_window().await,
+            }
+            Ok(started)
         }
         .await;
         match opened {
-            Ok(done) => {
-                *current = Some(tokio::spawn(self.clone().follow(account, done)));
-                Ok(())
+            Ok(started) => {
+                let follow = self.clone().follow(account, started.done, place);
+                *current = Some(tokio::spawn(follow));
+                Ok(started.url)
             }
             Err(e) => {
                 service.cancel().await;
@@ -172,8 +229,19 @@ impl SpotifyAccounts {
     }
 
     /// Waits for the end of a sign-in and shows it.
-    async fn follow(self, account: SpotifyAccount, done: oneshot::Receiver<LoginEnd>) {
+    async fn follow(
+        self,
+        account: SpotifyAccount,
+        done: oneshot::Receiver<LoginEnd>,
+        place: Place,
+    ) {
         let mut window = self.inner.window.clone();
+        let closed = async {
+            match place {
+                Place::Screen => drop(window.wait_for(|open| !*open).await),
+                Place::Phone => std::future::pending().await,
+            }
+        };
         let detail = tokio::select! {
             // A finished sign-in counts even when the window closed with it.
             biased;
@@ -188,7 +256,7 @@ impl SpotifyAccounts {
                 Ok(LoginEnd::Failed(why)) => why,
                 Err(_) => "The sign-in was stopped".to_string(),
             },
-            () = async { let _ = window.wait_for(|open| !*open).await; } => {
+            () = closed => {
                 if let Ok(service) = self.slot(account) {
                     service.cancel().await;
                 }
@@ -199,8 +267,12 @@ impl SpotifyAccounts {
         self.close_window().await;
     }
 
-    /// Closes the browser window; the launcher goes home when it was in front.
+    /// Closes the browser window when it is open; the launcher goes home when
+    /// it was in front.
     async fn close_window(&self) {
+        if !*self.inner.window.borrow() {
+            return;
+        }
         if let Err(e) = self.inner.launcher.close(AppId::Browser).await {
             tracing::warn!(kind = e.kind(), "the sign-in window did not close");
         }
@@ -217,6 +289,7 @@ impl SpotifyAccounts {
     async fn resting(&self, account: SpotifyAccount) -> SignInState {
         match self.slot(account) {
             Err(_) => SignInState::Unavailable,
+            Ok(service) if service.unavailable().is_some() => SignInState::Unavailable,
             Ok(service) if service.signed_in().await => SignInState::SignedIn,
             Ok(_) => SignInState::SignedOut,
         }
@@ -237,6 +310,38 @@ impl SpotifyAccounts {
     async fn settle(&self, account: SpotifyAccount, detail: Option<String>) {
         let state = self.resting(account).await;
         self.set(account, state, detail);
+    }
+
+    /// The client ID changed: what was signed in with the old one is over.
+    pub(crate) async fn web_client_changed(&self) {
+        let mut current = self.inner.current.lock().await;
+        self.stop_waiting(&mut current).await;
+        self.close_window().await;
+        self.refresh().await;
+        let detail = why_not(self.slot(SpotifyAccount::WebApi)).map(str::to_string);
+        self.change(|s| s.detail = detail);
+    }
+
+    /// The player on the Pi was signed in from a phone, or Spotify refused it.
+    #[cfg(any(test, feature = "librespot"))]
+    pub(crate) async fn device_changed(&self, signed_in: bool) {
+        let account = SpotifyAccount::ConnectDevice;
+        let mut current = self.inner.current.lock().await;
+        if self.status().connect_device == SignInState::InProgress {
+            if !signed_in {
+                // An old refusal says nothing about the sign-in that waits.
+                return;
+            }
+            // Done on the phone: the page on the car screen is not needed.
+            self.stop_waiting(&mut current).await;
+            self.close_window().await;
+        }
+        if signed_in {
+            self.set(account, SignInState::SignedIn, None);
+        } else {
+            let why = "Spotify did not accept the sign-in of the player";
+            self.settle(account, Some(why.into())).await;
+        }
     }
 
     /// The stored Web API sign-in was refused by Spotify.
@@ -271,6 +376,13 @@ impl SpotifyAccounts {
     }
 }
 
+fn why_not(slot: &Slot) -> Option<&'static str> {
+    match slot {
+        Ok(service) => service.unavailable(),
+        Err(why) => Some(why),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +399,8 @@ mod tests {
         stored: StdMutex<bool>,
         /// Refuses to start, as when the callback port is taken.
         busy: bool,
+        /// Lacks something the owner can add.
+        lacking: StdMutex<Option<&'static str>>,
     }
 
     impl FakeAccount {
@@ -321,6 +435,18 @@ mod tests {
 
         async fn signed_in(&self) -> bool {
             *self.stored.lock().unwrap()
+        }
+
+        fn unavailable(&self) -> Option<&'static str> {
+            *self.lacking.lock().unwrap()
+        }
+
+        async fn give_address(&self, address: &str) -> ServiceResult<()> {
+            if address != "good" {
+                return Err(ServiceError::invalid("not that one"));
+            }
+            self.end(LoginEnd::SignedIn);
+            Ok(())
         }
     }
 
@@ -464,6 +590,60 @@ mod tests {
             .until(|s| s.detail.as_deref() == Some("no network"))
             .await;
         assert_eq!(status.connect_device, SignInState::SignedIn);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_on_the_phone_opens_no_window() {
+        let mut rig = rig(false).await;
+        // One on the screen still waits; its page goes away.
+        rig.accounts
+            .sign_in(SpotifyAccount::ConnectDevice)
+            .await
+            .unwrap();
+        assert_eq!(rig.accounts.sign_in_on_phone().await.unwrap(), URL);
+        assert!(!*rig.launcher.window.borrow());
+        assert_eq!(rig.launcher.opened.lock().unwrap().len(), 1);
+        assert_eq!(rig.accounts.status().web_api, SignInState::InProgress);
+        // A wrong address does not end it.
+        assert!(rig.accounts.finish_on_phone("bad").await.is_err());
+        assert!(rig.web.is_waiting());
+        rig.accounts.finish_on_phone("good").await.unwrap();
+        rig.until(|s| s.web_api == SignInState::SignedIn).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_becomes_usable_when_the_owner_adds_what_it_lacks() {
+        let rig = rig(false).await;
+        *rig.web.lacking.lock().unwrap() = Some("no client ID");
+        rig.accounts.web_client_changed().await;
+        let status = rig.accounts.status();
+        assert_eq!(status.web_api, SignInState::Unavailable);
+        assert_eq!(status.detail.as_deref(), Some("no client ID"));
+        assert!(rig.accounts.sign_in_on_phone().await.is_err());
+        *rig.web.lacking.lock().unwrap() = None;
+        rig.accounts.web_client_changed().await;
+        assert_eq!(rig.accounts.status().web_api, SignInState::SignedOut);
+        assert_eq!(rig.accounts.status().detail, None);
+        rig.accounts.sign_in_on_phone().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tap_in_the_spotify_app_ends_the_sign_in_on_the_screen() {
+        let rig = rig(false).await;
+        let device = SpotifyAccount::ConnectDevice;
+        rig.accounts.sign_in(device).await.unwrap();
+        rig.accounts.device_changed(false).await;
+        assert!(rig.device.is_waiting(), "an old refusal changes nothing");
+        *rig.device.stored.lock().unwrap() = true;
+        rig.accounts.device_changed(true).await;
+        assert!(!rig.device.is_waiting());
+        assert!(!*rig.launcher.window.borrow());
+        assert_eq!(rig.accounts.status().connect_device, SignInState::SignedIn);
+        *rig.device.stored.lock().unwrap() = false;
+        rig.accounts.device_changed(false).await;
+        let status = rig.accounts.status();
+        assert_eq!(status.connect_device, SignInState::SignedOut);
+        assert!(status.detail.is_some());
     }
 
     #[tokio::test]

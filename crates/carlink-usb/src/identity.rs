@@ -2,7 +2,8 @@
 //! pinned value and persistence so the car sees one stable "phone" (spec 01
 //! section 1.2).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use carlink_core::config::SerialFormat;
 
@@ -10,6 +11,14 @@ use crate::UsbError;
 
 /// Hex digits of a generated serial.
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Serials that could not be written (read-only or full disk), by file. The
+/// gadget is presented anyway, and as the same phone for the whole run.
+static UNSAVED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn unsaved() -> MutexGuard<'static, Vec<(PathBuf, String)>> {
+    UNSAVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Serial shapes that can be produced. Lengths: `Hex40` 40 characters,
 /// `Modern24` 24 characters (`00008030` followed by 16 hex digits: the UDID of
@@ -85,7 +94,8 @@ pub fn load_or_create(
 }
 
 /// Returns the persisted serial, or generates and persists one. A pinned value
-/// wins over the file. An unreadable or invalid file is replaced.
+/// wins over the file. An unreadable or invalid file is replaced; when that
+/// fails too, the serial lasts until the process ends.
 pub fn load_or_create_with(
     pinned: Option<&str>,
     format: SerialFormat,
@@ -100,6 +110,13 @@ pub fn load_or_create_with(
             "pinned USB serial {p:?} is not valid"
         )));
     }
+    let kept = unsaved()
+        .iter()
+        .find(|(file, _)| file == path)
+        .map(|(_, serial)| serial.clone());
+    if let Some(serial) = kept {
+        return Ok(serial);
+    }
     let persisted = carlink_core::fsutil::read_optional(path)
         .ok()
         .flatten()
@@ -109,7 +126,7 @@ pub fn load_or_create_with(
         return Ok(text);
     }
     let fresh = generate_with(format, random)?;
-    write_serial(path, &fresh)?;
+    write_serial(path, &fresh);
     Ok(fresh)
 }
 
@@ -120,13 +137,20 @@ pub fn rotate_with(
     random: &mut impl FnMut(&mut [u8]) -> Result<(), UsbError>,
 ) -> Result<String, UsbError> {
     let fresh = generate_with(format, random)?;
-    write_serial(path, &fresh)?;
+    write_serial(path, &fresh);
     Ok(fresh)
 }
 
-fn write_serial(path: &Path, serial: &str) -> Result<(), UsbError> {
-    carlink_core::fsutil::write_atomic(path, format!("{serial}\n").as_bytes())
-        .map_err(|e| UsbError::Core(e.to_string()))
+fn write_serial(path: &Path, serial: &str) {
+    let written = carlink_core::fsutil::write_atomic(path, format!("{serial}\n").as_bytes());
+    let mut unsaved = unsaved();
+    unsaved.retain(|(file, _)| file != path);
+    if let Err(e) = written {
+        tracing::warn!(
+            "usb: the serial is not saved, the car sees a new phone after a restart: {e}"
+        );
+        unsaved.push((path.to_path_buf(), serial.to_owned()));
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +215,38 @@ mod tests {
             load_or_create(Some("bad pin"), SerialFormat::Hex40, &path),
             Err(UsbError::Config(_))
         ));
+    }
+
+    #[test]
+    fn a_disk_that_takes_no_file_still_gives_one_stable_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("usb_serial");
+        let mut rnd = counting_random();
+        let first = load_or_create_with(None, SerialFormat::Short17, &path, &mut rnd).unwrap();
+        let again = load_or_create_with(None, SerialFormat::Short17, &path, &mut rnd).unwrap();
+        assert_eq!(first, again);
+        let rotated = rotate_with(SerialFormat::Short17, &path, &mut rnd).unwrap();
+        assert_ne!(rotated, first);
+        let after = load_or_create_with(None, SerialFormat::Short17, &path, &mut rnd).unwrap();
+        assert_eq!(after, rotated);
+    }
+
+    #[test]
+    fn a_damaged_serial_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usb_serial");
+        let mut rnd = counting_random();
+        for junk in [&b""[..], &[0; 64], &[0xff, 0xfe]] {
+            std::fs::write(&path, junk).unwrap();
+            let made = load_or_create_with(None, SerialFormat::Short17, &path, &mut rnd).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), made);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let made = load_or_create_with(None, SerialFormat::Short17, &path, &mut rnd).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), made);
     }
 
     #[test]

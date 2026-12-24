@@ -182,6 +182,13 @@ write_config_txt() {
     edit_file /boot/firmware/config.txt config_txt_apply "$lines"
 }
 
+# cloud-init ends with status 2 after a harmless warning, so its text counts.
+cloud_init_done() {
+    local state
+    state=$(cloud-init status 2>/dev/null || true)
+    [[ $state == *'status: done'* ]]
+}
+
 # Runs a command as the carlink user inside its own login session.
 as_carlink() {
     local uid

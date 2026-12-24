@@ -19,7 +19,7 @@ use carlink_core::ipc::{
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
     AppId, AssistantPhase, CallState, CallStatus, DisplayInfo, NavAction, NavApp, NavDelivery,
-    NavOutcome, Place, ServiceError, ShellCommand, ToastLevel, WaitingCall,
+    NavOutcome, Place, ServiceError, ShellCommand, TextField, ToastLevel, WaitingCall,
 };
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
@@ -38,6 +38,14 @@ use crate::theme::{self, Palette};
 use crate::tiles::{self, TileAction};
 use crate::ui::home::{HomeView, Opening};
 
+/// Where a finger is lifted that must not tap anything.
+const NOWHERE: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
+/// How long and for how many frames the window may have another size than asked
+/// for before it is asked again, ms.
+const SIZE_GRACE_MS: u64 = 100;
+const SIZE_GRACE_FRAMES: u32 = 3;
+/// Interval of asking for the window size again, ms.
+const SIZE_RETRY_MS: u64 = 1_000;
 /// Interval of the demo daemon's clock.
 const DEMO_TICK: Duration = Duration::from_secs(1);
 /// How long the assistant panel stays after a turn the user did not open, ms.
@@ -133,6 +141,8 @@ pub enum UiAction {
     },
     /// The dock's microphone: speak into the app in front.
     Dictate,
+    /// Open (`true`) or close "Set up with your phone". Open again: a new code.
+    PhoneSetup(bool),
     /// Take an app out of the dock.
     Unpin(AppId),
 }
@@ -146,6 +156,15 @@ pub struct AssistantWatch {
     pub auto: bool,
     /// Since when the assistant has been idle (or failed), ms.
     pub idle_since: Option<u64>,
+}
+
+/// A window that does not have the size it should have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SizeMiss {
+    wanted: egui::Vec2,
+    since_ms: u64,
+    frames: u32,
+    asked_ms: Option<u64>,
 }
 
 /// The application.
@@ -167,6 +186,8 @@ pub struct ShellApp {
     pub(crate) music_query: String,
     pub(crate) video_query: String,
     pub(crate) music_search: bool,
+    /// "Set up with your phone", while it is open.
+    pub(crate) setup: Option<crate::ui::setup::SetupSheet>,
     /// Text for the type-into-app sheet, while it is open.
     pub(crate) type_sheet: Option<String>,
     /// The sheet belongs to a field tapped on the page: `Some(true)` for a password.
@@ -188,6 +209,8 @@ pub struct ShellApp {
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
+    /// The window has not got the size it was asked to take.
+    size_miss: Option<SizeMiss>,
     /// The fullscreen request of `--fullscreen`, sent once.
     fullscreen: bool,
     fullscreen_pending: bool,
@@ -195,6 +218,8 @@ pub struct ShellApp {
     last_display: Option<(u32, u32)>,
     seen_foreground: Option<AppId>,
     seen_call: CallStatus,
+    /// A call was ringing as of the last pump.
+    seen_ringing: bool,
     /// The last call that waited behind the connected one. Forgotten when no call is
     /// connected any more.
     seen_waiting: Option<WaitingCall>,
@@ -249,6 +274,7 @@ impl ShellApp {
             music_query: String::new(),
             video_query: String::new(),
             music_search: false,
+            setup: None,
             type_sheet: None,
             sheet_field: None,
             seen_field: None,
@@ -261,12 +287,14 @@ impl ShellApp {
             fade: (Palette::DARK, Palette::DARK, 0),
             external_mode: options.external_mode,
             window_external: false,
+            size_miss: None,
             fullscreen: options.fullscreen,
             fullscreen_pending: options.fullscreen,
             last_screen_sent: None,
             last_display: None,
             seen_foreground: None,
             seen_call: CallStatus::Idle,
+            seen_ringing: false,
             seen_waiting: None,
             seen_party: None,
             second_call: false,
@@ -390,10 +418,11 @@ impl ShellApp {
     /// The colours to draw with now: on a change they cross over once.
     fn faded_palette(&mut self, now_ms: u64) -> Palette {
         let to = self.palette();
-        if to != self.fade.1 {
+        if self.fade.2 == 0 {
             // The first colours are simply there.
-            let first = self.fade.2 == 0;
-            self.fade = (if first { to } else { self.fade.1 }, to, now_ms.max(1));
+            self.fade = (to, to, now_ms.max(1));
+        } else if to != self.fade.1 {
+            self.fade = (self.fade.1, to, now_ms.max(1));
         }
         let (from, _, since) = self.fade;
         let t = now_ms.saturating_sub(since) as f32 / theme::FADE_MS as f32;
@@ -449,13 +478,30 @@ impl ShellApp {
 
     /// Ends arranging when it was left alone or something else needs the screen.
     fn watch_arranging(&mut self, now_ms: u64) {
-        let Some(arranging) = &self.home.arranging else {
+        let ready = self.state.ready();
+        let ringing = ringing_call(&self.state.call).is_some();
+        // A finger on icons that are gone is not meant for them when they are back,
+        // nor is one that was there when a call began to ring.
+        if !ready
+            || (ringing && !self.seen_ringing)
+            || self.stack.current() != Screen::Home
+            || !self.centre_is_ours()
+        {
+            self.home.let_go();
+        }
+        self.seen_ringing = ringing;
+        let Some(arranging) = &mut self.home.arranging else {
             return;
         };
+        if !ready {
+            // Nobody is there to save it: wait for the daemon.
+            arranging.touched_ms = now_ms;
+            return;
+        }
         if now_ms.saturating_sub(arranging.touched_ms) >= arrange::IDLE_MS
             || self.stack.current() != Screen::Home
             || !self.centre_is_ours()
-            || ringing_call(&self.state.call).is_some()
+            || ringing
         {
             self.finish_arranging();
         }
@@ -466,6 +512,7 @@ impl ShellApp {
         let Some(arranging) = self.home.arranging.take() else {
             return;
         };
+        self.home.let_go();
         if let Some(home) = arranging.finish() {
             if let Some(settings) = &mut self.state.settings {
                 settings.look.home = home.clone();
@@ -584,6 +631,8 @@ impl ShellApp {
                 if self.assistant_open {
                     self.stop_assistant_turn();
                     self.close_assistant();
+                } else if self.setup.is_some() {
+                    self.close_setup();
                 } else if self.youtube_page_visible() {
                     // Back belongs to the site: from a video to the list. The
                     // daemon goes home when there is no page to go back to.
@@ -627,8 +676,10 @@ impl ShellApp {
             }
             UiAction::TypeSheet(open) => {
                 if open {
-                    self.sheet_field = None;
-                    self.type_sheet = Some(String::new());
+                    // It types into the page's field, so a known password stays one.
+                    let field = self.page_field();
+                    self.sheet_field = field.as_ref().map(|f| f.secret);
+                    self.type_sheet = Some(field.map(|f| f.text).unwrap_or_default());
                 } else {
                     self.close_type_sheet();
                 }
@@ -638,12 +689,17 @@ impl ShellApp {
                 if self.type_sheet.is_none() {
                     self.apply(UiAction::TypeSheet(true));
                 }
-                if self.sheet_field != Some(true) {
+                if self.sheet_takes_speech() {
                     let text = self.type_sheet.clone().unwrap_or_default();
                     let now_ms = self.now_ms();
                     self.press_mic(Target::Sheet, &text, now_ms);
                 }
             }
+            UiAction::PhoneSetup(true) => {
+                let now_ms = self.now_ms();
+                self.open_setup(now_ms);
+            }
+            UiAction::PhoneSetup(false) => self.close_setup(),
             UiAction::Unpin(app) => {
                 if let Some(arranging) = &mut self.home.arranging {
                     arranging.change(|l| l.pins.retain(|p| *p != app));
@@ -661,18 +717,22 @@ impl ShellApp {
         }
     }
 
-    /// Opens the sheet when the user taps a text field on the YouTube site or on
-    /// a sign-in page, and
-    /// closes it when the page no longer has one.
-    fn watch_page_field(&mut self) {
-        let field = if self.youtube_page_visible() {
+    /// The text field that has the focus on the YouTube site or on a sign-in page.
+    fn page_field(&self) -> Option<TextField> {
+        if self.youtube_page_visible() {
             self.state.video.text_field.clone()
         } else if self.state.foreground == Some(AppId::Browser) {
             self.state.sign_in_field.clone()
         } else {
             None
         }
-        .filter(|_| self.state.gates.keyboard_allowed);
+        .filter(|_| self.state.gates.keyboard_allowed)
+    }
+
+    /// Opens the sheet when the user taps a text field on the page, and closes it
+    /// when the page no longer has one.
+    fn watch_page_field(&mut self) {
+        let field = self.page_field();
         let secret = field.as_ref().map(|f| f.secret);
         if secret == self.seen_field {
             return;
@@ -799,6 +859,7 @@ impl ShellApp {
             self.state.arrival = None;
         }
         self.watch_state(now_ms);
+        self.watch_setup(now_ms);
         self.watch_opening();
         self.watch_arranging(now_ms);
         self.watch_page_field();
@@ -855,6 +916,10 @@ impl ShellApp {
                 self.seen_foreground = None;
                 let screen = self.stack.current();
                 self.entry_commands(screen);
+                if self.setup.is_some() {
+                    // Its code went with the old daemon.
+                    self.open_setup(now_ms);
+                }
             }
         }
 
@@ -1045,6 +1110,61 @@ impl ShellApp {
         }
     }
 
+    /// Asks for the window size again, for ever, while the window has another one:
+    /// the compositor may shrink a new window to its usable area, or change it with
+    /// the output. Returns when to look again, if the size is still wrong.
+    fn hold_window_size(&mut self, ctx: &egui::Context, now_ms: u64) -> Option<Duration> {
+        let (w, h) = self.full_size();
+        let mut wanted = egui::vec2(w as f32, h as f32);
+        if self.window_external {
+            wanted.x = self.layout(w, h).dock_w;
+        }
+        let actual = ctx.input(|i| i.raw.screen_rect.map(|r| r.size()))?;
+        // The dock's width is not always a whole number of pixels.
+        if (actual - wanted).abs().max_elem() < 1.0 {
+            self.size_miss = None;
+            return None;
+        }
+        let miss = self.size_miss.get_or_insert(SizeMiss {
+            wanted,
+            since_ms: now_ms,
+            frames: 0,
+            asked_ms: None,
+        });
+        if miss.wanted != wanted {
+            // It was asked for a moment ago.
+            *miss = SizeMiss {
+                wanted,
+                since_ms: now_ms,
+                frames: 0,
+                asked_ms: None,
+            };
+        }
+        miss.frames = miss.frames.saturating_add(1);
+        let (from, wait) = match miss.asked_ms {
+            None => (miss.since_ms, SIZE_GRACE_MS),
+            Some(asked) => (asked, SIZE_RETRY_MS),
+        };
+        let due = from + wait;
+        if now_ms < due || miss.frames <= SIZE_GRACE_FRAMES {
+            let left = due.saturating_sub(now_ms).max(SIZE_GRACE_MS / 4);
+            return Some(Duration::from_millis(left));
+        }
+        if miss.asked_ms.replace(now_ms).is_none() {
+            tracing::info!(
+                ?actual,
+                ?wanted,
+                "the window has another size; asking again"
+            );
+        }
+        ctx.send_viewport_cmd(if self.fullscreen && !self.window_external {
+            egui::ViewportCommand::Fullscreen(true)
+        } else {
+            egui::ViewportCommand::InnerSize(wanted)
+        });
+        Some(Duration::from_millis(SIZE_RETRY_MS))
+    }
+
     /// How long until the screen needs the next redraw.
     fn next_repaint(&self, now_ms: u64) -> Duration {
         let mut wait = IDLE_REPAINT_MS;
@@ -1136,6 +1256,37 @@ impl eframe::App for ShellApp {
         }
     }
 
+    /// A touch can end without being lifted: the screen or the compositor took it
+    /// away. egui then keeps the finger down for good, so it is lifted here, far
+    /// from everything: nothing is tapped.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let mut down = ctx.input(|i| i.pointer.primary_down());
+        let mut events = Vec::with_capacity(raw_input.events.len());
+        for event in raw_input.events.drain(..) {
+            match &event {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => down = *pressed,
+                egui::Event::PointerGone if down => {
+                    down = false;
+                    self.home.let_go();
+                    events.push(egui::Event::PointerMoved(NOWHERE));
+                    events.push(egui::Event::PointerButton {
+                        pos: NOWHERE,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                _ => {}
+            }
+            events.push(event);
+        }
+        raw_input.events = events;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // The layout is in window pixels: one point is one pixel.
@@ -1185,10 +1336,12 @@ impl eframe::App for ShellApp {
             // The cover needs the whole window, also when the link drops while the
             // window is shrunk to the dock.
             self.sync_window_mode(&ctx, false);
+            let size_wait = self.hold_window_size(&ctx, now);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(palette.background))
                 .show(ui, |ui| self.draw_connecting(ui, &layout, &palette));
-            ctx.request_repaint_after(Duration::from_millis(IDLE_REPAINT_MS));
+            let idle = Duration::from_millis(IDLE_REPAINT_MS);
+            ctx.request_repaint_after(size_wait.map_or(idle, |wait| wait.min(idle)));
             return;
         }
 
@@ -1198,6 +1351,7 @@ impl eframe::App for ShellApp {
         let ours = self.centre_is_ours();
         let strip = !self.window_needs_full();
         self.sync_window_mode(&ctx, strip);
+        let size_wait = self.hold_window_size(&ctx, now);
 
         // Everything sits inside the usable area (the car's safe area, or the window).
         let mut root = ui.new_child(egui::UiBuilder::new().max_rect(layout.screen()));
@@ -1233,7 +1387,12 @@ impl eframe::App for ShellApp {
         for action in actions {
             self.apply(action);
         }
-        ctx.request_repaint_after(self.next_repaint(now));
+        // A keyboard that went away under the finger does not see it lifted.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.repeat.release();
+        }
+        let next = self.next_repaint(now);
+        ctx.request_repaint_after(size_wait.map_or(next, |wait| wait.min(next)));
     }
 }
 
@@ -1416,6 +1575,120 @@ mod tests {
         let display = DisplayInfo::new(1920, 720, 30);
         inject(&mut app, ShellEvent::Display { display });
         assert_eq!(app.display_change(), Some((1920, 720)));
+    }
+
+    /// The sizes the window is asked to take in one frame at `now_ms`.
+    fn size_requests(app: &mut ShellApp, size: (f32, f32), now_ms: u64) -> Vec<egui::Vec2> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size.0, size.1),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.hold_window_size(ui.ctx(), now_ms);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .filter_map(|c| match c {
+                egui::ViewportCommand::InnerSize(size) => Some(*size),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_of_the_wrong_size_is_asked_for_the_right_one_until_it_has_it() {
+        let mut app = demo();
+        let full = egui::vec2(1280.0, 720.0);
+        let mut asked = Vec::new();
+        // 60 frames a second for ten seconds, in a window without the dock's margin.
+        for now in (0..10_000).step_by(16) {
+            for size in size_requests(&mut app, (1164.0, 720.0), now) {
+                assert_eq!(size, full);
+                asked.push(now);
+            }
+        }
+        assert!(asked[0] >= SIZE_GRACE_MS && asked[0] < 200, "{asked:?}");
+        assert_eq!(asked.len(), 10, "once a second: {asked:?}");
+        // Right again: silence, and a new grace the next time.
+        assert!(size_requests(&mut app, (1280.0, 720.0), 10_000).is_empty());
+        assert_eq!(app.size_miss, None);
+        assert!(size_requests(&mut app, (1000.0, 600.0), 20_000).is_empty());
+
+        // The car reports the size that is wanted already.
+        app.pump(0);
+        app.display_change();
+        let display = DisplayInfo::new(1280, 720, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), None);
+        let again = (20_016..20_300)
+            .step_by(16)
+            .flat_map(|now| size_requests(&mut app, (1164.0, 720.0), now))
+            .count();
+        assert_eq!(again, 1);
+
+        // Strip mode: the dock's width, whatever its fraction is rounded to.
+        app.window_external = true;
+        let dock = app.layout(1280, 720).dock_w;
+        for width in [dock.floor(), dock.ceil()] {
+            size_requests(&mut app, (width, 720.0), 30_000);
+            assert_eq!(app.size_miss, None);
+        }
+        let strip = (30_000..30_300)
+            .step_by(16)
+            .flat_map(|now| size_requests(&mut app, (1280.0, 720.0), now))
+            .collect::<Vec<_>>();
+        assert_eq!(strip, [egui::vec2(dock, 720.0)]);
+    }
+
+    #[test]
+    fn a_wrong_size_does_not_make_a_repaint_storm() {
+        for ready in [true, false] {
+            let mut app = demo();
+            app.pump(0);
+            if !ready {
+                app.state.hello = false;
+            }
+            let ctx = egui::Context::default();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut asked = 0;
+            let mut last_wait = Duration::ZERO;
+            for i in 0..12 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1164.0, 720.0),
+                    )),
+                    time: Some(f64::from(i) * 0.02),
+                    ..egui::RawInput::default()
+                };
+                app.home.drifting = false;
+                let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+                for v in out.viewport_output.values() {
+                    let resize = |c: &&egui::ViewportCommand| {
+                        matches!(c, egui::ViewportCommand::InnerSize(_))
+                    };
+                    // The first frame applies the display's size.
+                    asked += if i == 0 {
+                        0
+                    } else {
+                        v.commands.iter().filter(resize).count()
+                    };
+                    last_wait = v.repaint_delay;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(asked, 1, "ready: {ready}");
+            if !ready {
+                assert!(last_wait > Duration::from_millis(500), "{last_wait:?}");
+            }
+        }
     }
 
     #[test]
@@ -2385,6 +2658,57 @@ mod tests {
         };
         assert_eq!(app.sent.last(), Some(&typed));
         assert_eq!(app.type_sheet, None);
+    }
+
+    #[test]
+    fn the_keyboard_button_knows_a_password_field() {
+        use crate::dictation::Target;
+        let mut app = demo();
+        app.pump(0);
+        app.state.foreground = Some(AppId::Browser);
+        // No field is known: it can be a password, so there is no microphone.
+        app.apply(UiAction::TypeSheet(true));
+        assert_eq!(app.sheet_field, None);
+        assert!(!app.sheet_takes_speech());
+        app.apply(UiAction::Dictate);
+        assert!(!app.mic_on(Target::Sheet));
+        app.apply(UiAction::TypeSheet(false));
+
+        // The page still reports the password field after Close.
+        app.state.sign_in_field = Some(TextField {
+            secret: true,
+            text: String::new(),
+        });
+        app.watch_page_field();
+        app.apply(UiAction::TypeSheet(false));
+        app.watch_page_field();
+        assert_eq!(app.type_sheet, None, "nothing opens by itself");
+        app.apply(UiAction::TypeSheet(true));
+        assert_eq!(app.sheet_field, Some(true), "shown as dots");
+        app.apply(UiAction::Dictate);
+        assert!(!app.mic_on(Target::Sheet));
+
+        // Elsewhere speech is welcome.
+        app.apply(UiAction::TypeSheet(false));
+        app.state.foreground = Some(AppId::Waze);
+        app.apply(UiAction::Dictate);
+        assert!(app.mic_on(Target::Sheet));
+    }
+
+    #[test]
+    fn the_first_colours_are_there_at_once_and_the_next_ones_fade_in() {
+        for first in [true, false] {
+            let mut app = demo();
+            app.pump(0);
+            app.state.night = first;
+            let from = app.palette();
+            assert_eq!(app.faded_palette(0), from);
+            app.state.night = !first;
+            let to = app.palette();
+            assert_eq!(app.faded_palette(1_000), from);
+            assert_ne!(app.faded_palette(1_200), to);
+            assert_eq!(app.faded_palette(1_000 + theme::FADE_MS), to);
+        }
     }
 
     #[test]

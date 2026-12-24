@@ -196,6 +196,7 @@ pub async fn sign_in(src: Arc<Sources>, mut shutdown: Shutdown) {
             () = shutdown.wait() => return,
             () = tokio::time::sleep(PAGE_IN_FRONT) => {}
         }
+        let look = src.hub.sign_in_look();
         let field = if src.hub.read(|s| s.front() == AppId::Browser) {
             let asked =
                 tokio::time::timeout(Duration::from_secs(5), src.launcher.sign_in_field()).await;
@@ -204,7 +205,7 @@ pub async fn sign_in(src: Arc<Sources>, mut shutdown: Shutdown) {
         } else {
             None
         };
-        src.hub.show(ShellEvent::SignInField { field });
+        src.hub.sign_in_field(look, field);
     }
 }
 
@@ -233,6 +234,7 @@ fn join_pairing(http: &PairingState, bluetooth: &PairingState) -> PairingState {
         http_code: http.http_code.clone(),
         http_code_expires_s: http.http_code_expires_s,
         http_url: http.http_url.clone(),
+        setup_link: http.setup_link.clone(),
         http_devices: http.http_devices.clone(),
         ..bluetooth.clone()
     }
@@ -311,6 +313,7 @@ mod tests {
     fn pairing_takes_each_half_from_its_owner() {
         let http = PairingState {
             http_code: Some("123456".into()),
+            setup_link: Some("http://192.0.2.1/#x".into()),
             bluetooth_discoverable: true,
             ..PairingState::default()
         };
@@ -321,6 +324,7 @@ mod tests {
         };
         let joined = join_pairing(&http, &bluetooth);
         assert_eq!(joined.http_code.as_deref(), Some("123456"));
+        assert!(joined.setup_link.is_some());
         assert_eq!(joined.bluetooth_passkey.as_deref(), Some("42"));
         assert!(!joined.bluetooth_discoverable);
     }

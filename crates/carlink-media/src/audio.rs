@@ -14,6 +14,7 @@
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -324,67 +325,65 @@ pub fn pw_cat_args(
 #[derive(Debug)]
 pub struct AudioGraph {
     cfg: Arc<Config>,
+    /// Our nodes were there at the last look.
+    ready: AtomicBool,
 }
 
 impl AudioGraph {
-    /// Creates the null sinks and the car-mic source that do not exist yet. Existing nodes
-    /// are left alone, so this can run at every start. The nodes are created with
-    /// `object.linger`, so they outlive this process.
+    /// Returns at once; a background task creates the null sinks and the car-mic source
+    /// that do not exist yet, as soon as PipeWire is reachable, and re-checks them
+    /// periodically until `shutdown`. Existing nodes are left alone, so this can run at
+    /// every start. The nodes are created with `object.linger`, so they outlive this
+    /// process.
     ///
-    /// Only an invalid configuration (an unusable or duplicate node name) is an error. When
-    /// PipeWire is not reachable yet, the graph is returned anyway and a background task
-    /// creates the nodes as soon as it is; it also re-checks them periodically, until
-    /// `shutdown`.
+    /// Only an invalid configuration (an unusable or duplicate node name) is an error.
     pub async fn start(
         cfg: Arc<Config>,
         shutdown: Shutdown,
     ) -> Result<Arc<AudioGraph>, MediaError> {
         let specs = node_specs(&cfg);
         validate_node_names(&specs)?;
-        let graph = Arc::new(Self { cfg });
-        let ready = match graph.ensure_nodes(&specs).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(error = %e, "virtual audio nodes not ready; retrying in the background");
-                false
-            }
-        };
-        tokio::spawn(graph.clone().keep_nodes(specs, ready, shutdown));
+        let graph = Arc::new(Self {
+            cfg,
+            ready: AtomicBool::new(false),
+        });
+        // Not awaited: a PipeWire that is just starting answers late, and the link to the
+        // car must not wait for it.
+        tokio::spawn(graph.clone().keep_nodes(specs, shutdown));
         Ok(graph)
     }
 
     /// Background task: creates missing nodes with backoff until they exist, then checks
     /// them every [`NODE_RECHECK`].
-    async fn keep_nodes(
-        self: Arc<Self>,
-        specs: Vec<NodeSpec>,
-        mut ready: bool,
-        mut shutdown: Shutdown,
-    ) {
+    async fn keep_nodes(self: Arc<Self>, specs: Vec<NodeSpec>, mut shutdown: Shutdown) {
         let mut failures = 0usize;
         loop {
-            let wait = if ready {
-                NODE_RECHECK
-            } else {
-                NODE_RETRY_BACKOFF[failures.saturating_sub(1).min(NODE_RETRY_BACKOFF.len() - 1)]
+            let ensured = tokio::select! {
+                () = shutdown.wait() => break,
+                ensured = self.ensure_nodes(&specs) => ensured,
+            };
+            let was_ready = self.ready.swap(ensured.is_ok(), Ordering::Relaxed);
+            let wait = match ensured {
+                Ok(()) => {
+                    if !was_ready {
+                        tracing::info!("virtual audio nodes are ready");
+                    }
+                    failures = 0;
+                    NODE_RECHECK
+                }
+                Err(e) => {
+                    if failures == 0 {
+                        tracing::warn!(error = %e, "virtual audio nodes not ready; trying again");
+                    } else {
+                        tracing::debug!(error = %e, "virtual audio nodes still unavailable");
+                    }
+                    failures = failures.saturating_add(1);
+                    NODE_RETRY_BACKOFF[(failures - 1).min(NODE_RETRY_BACKOFF.len() - 1)]
+                }
             };
             tokio::select! {
                 () = shutdown.wait() => break,
                 () = tokio::time::sleep(wait) => {}
-            }
-            match self.ensure_nodes(&specs).await {
-                Ok(()) => {
-                    if !ready {
-                        tracing::info!("virtual audio nodes are ready");
-                    }
-                    ready = true;
-                    failures = 0;
-                }
-                Err(e) => {
-                    ready = false;
-                    failures = failures.saturating_add(1);
-                    tracing::debug!(error = %e, "virtual audio nodes still unavailable");
-                }
             }
         }
     }
@@ -564,6 +563,10 @@ impl LocalAudio for AudioGraph {
     ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
         if !format.is_valid() {
             return Err(ServiceError::invalid("unsupported PCM format"));
+        }
+        // Without its target `pw-cat` may record another node.
+        if self.is_sink_name(node) && !self.ready.load(Ordering::Relaxed) {
+            return Err(ServiceError::unavailable("the audio nodes are not ready"));
         }
         let block = block_frames(&self.cfg, format);
         let args = pw_cat_args(true, node, format, block, self.is_sink_name(node));
@@ -803,6 +806,22 @@ mod tests {
         let mut dup = Config::default();
         dup.media.nav_sink = dup.media.media_sink.clone();
         assert!(validate_node_names(&node_specs(&dup)).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_start_does_not_wait_for_pipewire() {
+        let mut cfg = Config::default();
+        // Any program that exists: its answer takes longer than one poll.
+        cfg.media.pw_cli_path = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let sink = cfg.media.media_sink.clone();
+        let (_handle, shutdown) = carlink_core::ShutdownHandle::new();
+        let start = AudioGraph::start(Arc::new(cfg), shutdown);
+        let graph = tokio::time::timeout(Duration::ZERO, start)
+            .await
+            .expect("returns at once")
+            .unwrap();
+        let early = graph.capture(&sink, AudioFormat::MEDIA).await;
+        assert_eq!(early.unwrap_err().kind(), "unavailable");
     }
 
     #[test]

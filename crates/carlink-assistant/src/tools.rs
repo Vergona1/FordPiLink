@@ -11,11 +11,11 @@
 //! * video tools are refused when `safety.allow_video_in_motion` is off and the
 //!   car is moving (default: allowed);
 //! * `phone_call` with `confirm_calls` on only dials after a second call with
-//!   `confirmed: true` for the same contact or number, within 30 seconds.
+//!   `confirmed: true` for the same contact or number, within 30 seconds, when a reply was
+//!   heard after the first call and the driver's very next words were a clear yes.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -581,8 +581,27 @@ struct PendingCall {
     name: Option<String>,
     contact: Option<String>,
     at: Instant,
-    /// The driver turn the read-back was made in.
-    turn: u64,
+    stage: Stage,
+}
+
+/// How far the confirmation of a call has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The model has been told to read it back.
+    Asked,
+    /// A reply was played since.
+    ReadBack,
+    /// The driver's next turn is under way, and whether the words so far are a clear yes.
+    Answered(bool),
+}
+
+impl PendingCall {
+    fn agrees(&self, text: &str) -> bool {
+        let known = |name: &Option<String>| name.as_deref().map(words).unwrap_or_default();
+        let mut names = known(&self.name);
+        names.extend(known(&self.contact));
+        is_clear_yes(text, &names)
+    }
 }
 
 /// The tool implementations. One instance per voice session, so that a pending call read-back
@@ -594,8 +613,6 @@ pub struct CarTools {
     /// The tool set for this configuration ([`definitions_for`]).
     defs: Vec<ToolDef>,
     pending: Mutex<Option<PendingCall>>,
-    /// Counts the driver's turns; a read-back can only be confirmed in a later one.
-    turn: AtomicU64,
     /// Media actions validated during this turn, run once the car stream is closed.
     deferred: Mutex<Vec<(&'static str, Value)>>,
     /// Part of a voice session: media waits for the end of the reply, and calls can be
@@ -632,17 +649,39 @@ impl CarTools {
             deps,
             defs,
             pending: Mutex::new(None),
-            turn: AtomicU64::new(0),
             deferred: Mutex::new(Vec::new()),
             in_session,
             stop: watch::Sender::new(()),
         }
     }
 
-    /// Marks the start of a new driver turn (a transcribed utterance). A phone read-back
-    /// made in an earlier turn may be confirmed from now on; one made in this turn may not.
-    pub fn begin_user_turn(&self) {
-        self.turn.fetch_add(1, Ordering::SeqCst);
+    /// Marks the start of a new driver turn with what was said, empty when that is not known. A
+    /// phone read-back the driver has heard can be confirmed in this turn if that is a clear yes; any
+    /// other one is dropped.
+    pub fn begin_user_turn(&self, text: &str) {
+        let mut pending = lock(&self.pending);
+        *pending = pending.take().filter(|p| p.stage == Stage::ReadBack);
+        if let Some(p) = pending.as_mut() {
+            p.stage = Stage::Answered(p.agrees(text));
+        }
+    }
+
+    /// The words of the current turn, when more of them become known after it has begun.
+    pub fn user_said(&self, text: &str) {
+        if let Some(p) = lock(&self.pending).as_mut()
+            && matches!(p.stage, Stage::Answered(_))
+        {
+            p.stage = Stage::Answered(p.agrees(text));
+        }
+    }
+
+    /// The driver has heard a reply that was made after the last call of `phone_call`.
+    pub fn reply_heard(&self) {
+        if let Some(p) = lock(&self.pending).as_mut()
+            && p.stage == Stage::Asked
+        {
+            p.stage = Stage::ReadBack;
+        }
     }
 
     /// Drops a pending phone read-back (barge-in, cancel, end of session).
@@ -683,6 +722,11 @@ impl CarTools {
     pub async fn run_deferred(&self) {
         let items = std::mem::take(&mut *lock(&self.deferred));
         for (name, args) in items {
+            // The car may have started to move since the action was accepted.
+            if self.video_blocked(name, &args) {
+                tracing::info!(tool = name, "deferred video not started: the car is moving");
+                continue;
+            }
             let limit = Duration::from_millis(self.cfg.assistant.tools.timeout_ms(name));
             match tokio::time::timeout(limit, self.dispatch(name, &args)).await {
                 Err(_) => {
@@ -712,7 +756,7 @@ impl CarTools {
         if !self.cfg.assistant.tools.is_enabled(name) {
             return fail(&ServiceError::denied("this tool is turned off"));
         }
-        if self.video_blocked(def, args) {
+        if self.video_blocked(def.name, args) {
             return fail(&ServiceError::denied(
                 "video is blocked while the car is moving",
             ));
@@ -749,12 +793,17 @@ impl CarTools {
         }
     }
 
-    fn video_blocked(&self, def: &ToolDef, args: &Value) -> bool {
-        let opens_video = def.name == "open_app"
+    fn video_blocked(&self, name: &str, args: &Value) -> bool {
+        let opens_video = name == "open_app"
             && opt_str(args, "app").and_then(|a| self.app_id(a)) == Some(AppId::YouTube);
         let shows_video = matches!(
-            def.name,
-            "youtube_search" | "youtube_play" | "youtube_resume" | "youtube_fullscreen"
+            name,
+            "youtube_search"
+                | "youtube_play"
+                | "youtube_resume"
+                | "youtube_next"
+                | "youtube_previous"
+                | "youtube_fullscreen"
         ) || opens_video;
         if !shows_video {
             return false;
@@ -789,7 +838,10 @@ impl CarTools {
             }
             "youtube_close" => self.video_op(self.deps.video.close().await).await,
             "youtube_status" => {
-                let status = self.deps.video.status().await?;
+                let mut status = self.deps.video.status().await?;
+                // What the owner typed, and pages such as the sign-in, are nobody's business.
+                status.text_field = None;
+                status.url = status.url.filter(|u| is_youtube_page(u));
                 Ok(ok_with(serde_json::to_value(status).unwrap_or(Value::Null)))
             }
             "spotify_search" => self.spotify_search(args).await,
@@ -875,7 +927,8 @@ impl CarTools {
     async fn youtube_play(&self, args: &Value) -> ServiceResult<Value> {
         let target = self.video_target(args)?;
         let started = self.deps.video.play(target).await?;
-        Ok(ok_with(json!({"title": started.title, "url": started.url})))
+        let url = Some(started.url).filter(|u| is_youtube_page(u));
+        Ok(ok_with(json!({"title": started.title, "url": url})))
     }
 
     /// Checks the arguments of a deferred media action now, so a bad target is reported to
@@ -1126,9 +1179,8 @@ impl CarTools {
             .get("confirmed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let turn = self.turn.load(Ordering::SeqCst);
 
-        if confirmed && let Some(pending) = self.take_matching_pending(contact, number_arg, turn) {
+        if confirmed && let Some(pending) = self.take_matching_pending(contact, number_arg) {
             self.deps.telephony.dial(&pending.number).await?;
             return Ok(ok_with(json!({
                 "dialed": true,
@@ -1171,7 +1223,7 @@ impl CarTools {
             name: name.clone(),
             contact: contact.map(str::to_string),
             at: Instant::now(),
-            turn,
+            stage: Stage::Asked,
         });
         Ok(ok_with(json!({
             "needs_confirmation": true,
@@ -1185,13 +1237,12 @@ impl CarTools {
     }
 
     /// Takes the pending read-back when `contact` or `number` matches it, it is still inside
-    /// the confirmation window, and it was made in an earlier driver turn than `turn`.
-    /// A read-back made in the current turn is kept, so the model cannot confirm its own call.
+    /// the confirmation window, and the driver has agreed to it in this turn. What the model
+    /// says about that does not count.
     fn take_matching_pending(
         &self,
         contact: Option<&str>,
         number: Option<&str>,
-        turn: u64,
     ) -> Option<PendingCall> {
         let mut guard = lock(&self.pending);
         let pending = guard.as_ref()?;
@@ -1199,7 +1250,7 @@ impl CarTools {
             *guard = None;
             return None;
         }
-        if pending.turn >= turn {
+        if pending.stage != Stage::Answered(true) {
             return None;
         }
         let same_contact = contact.is_some_and(|c| {
@@ -1525,6 +1576,77 @@ fn music_target(args: &Value) -> ServiceResult<Option<MusicTarget>> {
         }));
     }
     Ok(None)
+}
+
+/// `true` for a page of YouTube itself. Other Google pages, such as accounts.youtube.com, can
+/// carry personal data in the address.
+fn is_youtube_page(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        matches!(
+            u.host_str(),
+            Some(
+                "youtube.com"
+                    | "www.youtube.com"
+                    | "m.youtube.com"
+                    | "music.youtube.com"
+                    | "youtu.be"
+            )
+        )
+    })
+}
+
+/// Lower-case words without punctuation.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace(['\'', '\u{2019}'], "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !matches!(*w, "uh" | "um" | "oh"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `true` when `text` is nothing but a yes to "shall I call ...?": it opens with one of a few
+/// phrases, and what follows adds nothing but politeness or the name that was read back
+/// (`names`). Everything else, a question included, is not a yes: asking again costs little.
+fn is_clear_yes(text: &str, names: &[String]) -> bool {
+    const OPENINGS: &[&[&str]] = &[
+        &["yes"],
+        &["yeah"],
+        &["yep"],
+        &["yup"],
+        &["sure"],
+        &["ok"],
+        &["okay"],
+        &["correct"],
+        &["absolutely"],
+        &["definitely"],
+        &["thats", "right"],
+        &["thats", "correct"],
+        &["go", "ahead"],
+        &["do", "it"],
+        &["please", "do"],
+    ];
+    const MORE: &[&str] = &[
+        "yes", "please", "go", "ahead", "do", "it", "thats", "correct", "call", "dial", "him",
+        "her", "them", "now", "the", "number",
+    ];
+    if text.contains('?') {
+        return false;
+    }
+    let said = words(text);
+    let Some(opening) = OPENINGS
+        .iter()
+        .find(|o| said.len() >= o.len() && o.iter().zip(&said).all(|(a, b)| a == b))
+    else {
+        return false;
+    };
+    // "Yes, thank you" agrees; "okay, thank you" may as well end the conversation.
+    let thanks = opening[0].starts_with('y');
+    said[opening.len()..].iter().all(|w| {
+        MORE.contains(&w.as_str())
+            || names.contains(w)
+            || (thanks && matches!(w.as_str(), "thanks" | "thank" | "you"))
+    })
 }
 
 fn places_json(places: &[Place], max: usize) -> Vec<Value> {

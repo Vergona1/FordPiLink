@@ -272,6 +272,8 @@ step_network() {
     # carlinkd answers mDNS on the car link itself; a second responder there
     # confuses the car.
     edit_file /etc/avahi/avahi-daemon.conf ini_set server allow-interfaces wlan0,eth0
+    put 0644 root:root "$DEPLOY/systemd/keep-running/system.conf" /etc/systemd/system/avahi-daemon.service.d/50-carlink.conf
+    run systemctl daemon-reload
     # "reload" keeps the Wi-Fi connection, and with it your SSH session, up.
     run systemctl reload NetworkManager
     run systemctl restart avahi-daemon
@@ -283,14 +285,21 @@ bluetooth_conf() {
 }
 step_bluetooth() {
     edit_file /etc/bluetooth/main.conf bluetooth_conf
+    put 0644 root:root "$DEPLOY/systemd/keep-running/system.conf" /etc/systemd/system/bluetooth.service.d/50-carlink.conf
+    run systemctl daemon-reload
     run systemctl enable bluetooth
     run systemctl restart bluetooth
 }
 
 step_audio() {
-    local home=/var/lib/carlink/.config
+    local home=/var/lib/carlink/.config u
     put 0644 carlink:carlink "$DEPLOY/audio/50-carlink-wireplumber.conf" $home/wireplumber/wireplumber.conf.d/50-carlink.conf
     put 0644 carlink:carlink "$DEPLOY/audio/50-carlink-pipewire.conf" $home/pipewire/pipewire.conf.d/50-carlink.conf
+    for u in pipewire pipewire-pulse wireplumber; do
+        put 0644 root:root "$DEPLOY/systemd/keep-running/user.conf" "/etc/systemd/user/$u.service.d/50-carlink.conf"
+    done
+    # A session that already runs reads them now, the others when they start.
+    run systemctl --user -M carlink@ daemon-reload || true
     run systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service
 }
 
@@ -368,15 +377,18 @@ step_boot_tuning() {
     else
         warn "config.txt not changed: run the usb-overlay step first"
     fi
-    local edits=(-console=serial0,115200 +quiet)
+    # No splash: nobody sees it, and it runs before the services.
+    local edits=(-console=serial0,115200 -splash +quiet)
     [ -z "$WIFI_COUNTRY" ] || edits+=("+cfg80211.ieee80211_regdom=$WIFI_COUNTRY")
     edit_file /boot/firmware/cmdline.txt cmdline_edit "${edits[@]}"
+    # cups.service comes after its socket and path: disabling it takes them along,
+    # and then they would not be remembered for uninstall.sh.
     # SSH, Tailscale and Raspberry Pi Connect are deliberately not in this list.
     # fordpilink-diag (from wifi/firstrun.sh) writes to the FAT boot partition in the
     # first nine minutes of every start: a power cut in the truck could damage it.
     for u in NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer \
-        man-db.timer ModemManager.service cups.service cups-browsed.service triggerhappy.service \
-        fordpilink-diag.service; do
+        man-db.timer ModemManager.service cups.socket cups.path cups.service cups-browsed.service \
+        triggerhappy.service fordpilink-diag.service broncolink-diag.service; do
         disable_unit "$u"
     done
     if pretend; then
@@ -389,10 +401,14 @@ step_boot_tuning() {
             say "the desktop no longer starts at boot (it was $target)"
         fi
         # First-boot provisioning is over; it costs seconds on every boot.
-        if command -v cloud-init >/dev/null && [ ! -e /etc/cloud/cloud-init.disabled ] &&
-            cloud-init status 2>/dev/null | grep -q 'status: done'; then
-            touch /etc/cloud/cloud-init.disabled "$STATE/cloud-init-disabled"
-            say "disabled: cloud-init"
+        if command -v cloud-init >/dev/null && [ ! -e /etc/cloud/cloud-init.disabled ]; then
+            if cloud_init_done; then
+                mkdir -p "$STATE"
+                touch /etc/cloud/cloud-init.disabled "$STATE/cloud-init-disabled"
+                say "disabled: cloud-init"
+            else
+                warn "cloud-init has not finished and stays on; see: cloud-init status --long"
+            fi
         fi
     fi
 }

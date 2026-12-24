@@ -1,0 +1,13 @@
+{
+  "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "proof": "MyER7Ss4h4F7fWmhGo3I-kEaHWntGXKFz0AWnl0r0rw",
+  "key": "8HkBlVgnY91OWav2z3s69ZzNpVnKe3XV_rAHIZMQS3E",
+  "purpose": "key",
+  "device_id": "3f0e6c1a-0000-4000-8000-000000000001",
+  "text": "{\"name\":\"openai\",\"value\":\"sk-not-a-real-key\"}",
+  "envelope": {
+    "counter": 1766500000000,
+    "nonce": "AAECAwQFBgcICQoL",
+    "box": "u11arvmex41buWokHlBkfvYj3lRnl3YT0CdcxgYM3_y9nbJg9thfX5CIOSIvqAIreHDQuN0J7ZW4i0hd1A"
+  }
+}

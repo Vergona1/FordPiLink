@@ -15,6 +15,7 @@
 //! * [`ipc`]: daemon <-> shell messages (JSON lines on 127.0.0.1).
 //! * [`event`]: the daemon-internal event bus.
 //! * [`shutdown`]: cooperative shutdown signal.
+//! * [`task`]: long-running tasks that survive a panic.
 //! * [`transport`]: hand-off types between USB, iAP2 and the CarPlay session.
 //! * [`fsutil`]: power-cut-safe file writes.
 //!
@@ -36,6 +37,7 @@ pub mod nav;
 pub mod secret;
 pub mod services;
 pub mod shutdown;
+pub mod task;
 pub mod time;
 pub mod transport;
 pub mod vehicle;

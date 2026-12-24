@@ -572,7 +572,7 @@ impl Default for HttpConfig {
             bind_addr: None,
             port: 8787,
             hostname: "car".into(),
-            pairing_code_ttl_s: 120,
+            pairing_code_ttl_s: 300,
             pairing_max_attempts: 5,
             pairing_lockout_s: 300,
             tokens_path: PathBuf::from("/var/lib/carlink/phones.json"),
@@ -600,9 +600,10 @@ pub struct PhoneConfig {
     pub pairing_timeout_s: u32,
     /// Accept "just works" pairing without a tap while pairing is open.
     pub auto_accept_pairing: bool,
-    /// Reconnect to the last phone at boot.
+    /// Reconnect to the paired phones, the last one first.
     pub auto_connect: bool,
-    /// Reconnect interval while the phone is away, s.
+    /// Reconnect interval while the phone is away, s (the first two minutes are
+    /// denser).
     pub reconnect_interval_s: u32,
     /// Download the phone book over PBAP.
     pub pbap_enabled: bool,
@@ -635,7 +636,7 @@ impl Default for PhoneConfig {
             pairing_timeout_s: 180,
             auto_accept_pairing: false,
             auto_connect: true,
-            reconnect_interval_s: 15,
+            reconnect_interval_s: 10,
             pbap_enabled: true,
             contacts_cache_path: PathBuf::from("/var/lib/carlink/contacts.json"),
             contacts_refresh_min: 720,

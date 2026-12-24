@@ -109,7 +109,7 @@ pub struct ShellState {
     pub link: LinkStatus,
     /// The car's screen, once a session has negotiated one.
     pub display: Option<DisplayInfo>,
-    /// Night mode from the car.
+    /// Night mode from the car; night until it has sent one.
     pub night: bool,
     /// Vehicle data.
     pub vehicle: VehicleState,
@@ -177,7 +177,7 @@ impl Default for ShellState {
             last_disconnect: None,
             link: LinkStatus::default(),
             display: None,
-            night: false,
+            night: true,
             vehicle: VehicleState::default(),
             motion: MotionState::Unknown,
             gates: Gates::default(),
@@ -236,6 +236,8 @@ impl ShellState {
                 self.suggestions = None;
                 self.nav_answer = None;
                 self.dictation = DictationState::default();
+                // What had the focus on a page may have lost it meanwhile.
+                self.sign_in_field = None;
                 self.last_disconnect = Some(reason);
             }
             ShellInput::Event(event) => self.apply_event(*event, now_ms),
@@ -439,6 +441,7 @@ mod tests {
     fn connection_flags() {
         let mut s = ShellState::new();
         assert!(!s.connected);
+        assert!(s.night, "dark until the car says otherwise");
         s.apply(ShellInput::Connected, 0);
         assert!(s.connected);
         s.apply(event(ShellEvent::Hello { version: 1 }), 0);
@@ -515,10 +518,13 @@ mod tests {
         s.apply(ShellInput::Connected, 0);
         assert!(!s.foreground_known);
         s.apply(event(ShellEvent::Foreground { app: AppId::Waze }), 0);
+        let field = Some(TextField::default());
+        s.apply(event(ShellEvent::SignInField { field }), 0);
         assert!(s.foreground_known);
         s.apply(ShellInput::Disconnected("eof".into()), 0);
         assert!(!s.foreground_known);
         assert_eq!(s.foreground, None);
+        assert_eq!(s.sign_in_field, None, "a field of the old connection");
     }
 
     #[test]

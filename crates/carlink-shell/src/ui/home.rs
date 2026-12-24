@@ -35,9 +35,9 @@ pub struct HomeView {
     gestures: Gestures,
     /// Set while apps are being arranged.
     pub(crate) arranging: Option<Arranging>,
-    page: usize,
+    pub(super) page: usize,
     /// The page shown, with the part of a swipe.
-    scroll: f32,
+    pub(super) scroll: f32,
     last_ms: u64,
     ridge: Ridgeline,
     power: Power,
@@ -45,6 +45,13 @@ pub struct HomeView {
     pub(crate) pin_slots: Vec<Rect>,
     /// The landscape moved in the last frame.
     pub(crate) drifting: bool,
+}
+
+impl HomeView {
+    /// Forgets a finger on the icons: lifting it opens and drops nothing.
+    pub(crate) fn let_go(&mut self) {
+        self.gestures.cancel();
+    }
 }
 
 /// An external app that was started and is not in front yet.
@@ -170,8 +177,13 @@ impl ShellApp {
             ui.scope_id().with("home-grid"),
             Sense::click_and_drag(),
         );
-        let down = response.is_pointer_button_down_on();
-        let at = ui.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+        let (at, touching) = ui.input(|i| {
+            let touching = i.pointer.primary_down() && i.pointer.has_pointer();
+            (i.pointer.interact_pos().unwrap_or(Pos2::ZERO), touching)
+        });
+        // egui lets go of a finger that rests too long for a click; here it still
+        // holds the icon.
+        let down = response.is_pointer_button_down_on() || (home.gestures.active() && touching);
         let margin = l.touch_px * 0.5;
         let edge = if at.x >= g.grid.left() && at.x < g.grid.left() + margin {
             -1
@@ -185,10 +197,15 @@ impl ShellApp {
             page_w: g.grid.width(),
             edge,
         };
+        // What is seen under the finger, also while a page still slides in.
+        let scrolled = home.scroll * g.grid.width();
         let under = |at: Pos2| {
-            let index = g.cells.iter().position(|c| c.contains(at))?;
-            let app = shown.get(home.page * HOME_CELLS + index)?;
-            let icon = g.icon_rect(index);
+            let along = at.x - g.grid.left() + scrolled;
+            let page = (along / g.grid.width().max(1.0)).floor();
+            let shift = vec2(page * g.grid.width() - scrolled, 0.0);
+            let index = g.cells.iter().position(|c| c.contains(at - shift))?;
+            let app = shown.get(page.max(0.0) as usize * HOME_CELLS + index)?;
+            let icon = g.icon_rect(index).translate(shift);
             let corner = Rect::from_center_size(icon.left_top(), vec2(l.touch_px, l.touch_px));
             Some(Under {
                 app: app.clone(),
@@ -196,6 +213,14 @@ impl ShellApp {
                 centre: icon.center(),
             })
         };
+        if !down && !home.gestures.active() && response.clicked() {
+            // The whole tap fell between two frames.
+            let touch = Finger {
+                down: true,
+                ..finger
+            };
+            home.gestures.frame(touch, now_ms, editing, under);
+        }
         let outcome = home.gestures.frame(finger, now_ms, editing, under);
         if let Some(arranging) = &mut home.arranging
             && ui.input(|i| i.pointer.any_down())
@@ -215,6 +240,12 @@ impl ShellApp {
                         let text = format!("{} isn't available yet", tile.title);
                         self.state.push_toast(ToastLevel::Info, text, now_ms);
                     }
+                }
+            }
+            // A hidden app comes back wherever it is tapped.
+            Some(Outcome::Tap(app)) if layout.hidden.contains(&app) => {
+                if let Some(arranging) = &mut home.arranging {
+                    arranging.change(|l| arrange::toggle(l, &ids, &app));
                 }
             }
             Some(Outcome::Badge(app)) => {
@@ -427,8 +458,7 @@ impl ShellApp {
                 (0.86, below, l.body_text * 0.86, p.text_dim),
             ] {
                 let at = pos2(card.left() + pad, card.top() + l.touch_px * dy);
-                let text = widgets::truncate(text, (room / (size * 0.5)).max(6.0) as usize);
-                let size = widgets::fit_size(&painter, &text, size, room);
+                let text = widgets::fit_text(&painter, text, size, room);
                 widgets::text(&painter, at, Align2::LEFT_CENTER, &text, size, colour);
             }
         };
@@ -696,33 +726,175 @@ fn draw_dots(
 mod tests {
     use super::*;
     use crate::ui::testing::demo;
+    use egui::Event;
 
     /// One frame of the dock and the launcher, with the finger at `at`.
     fn frame(app: &mut ShellApp, ctx: &egui::Context, l: &Layout, ms: u64, at: Pos2, down: bool) {
+        let events = vec![Event::PointerMoved(at), button(at, down)];
+        play(app, ctx, l, ms, events);
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// One frame with these events. The screen is drawn while it is ours.
+    fn play(app: &mut ShellApp, ctx: &egui::Context, l: &Layout, ms: u64, events: Vec<Event>) {
         let mut actions = Vec::new();
         let input = egui::RawInput {
             screen_rect: Some(l.screen()),
             time: Some(ms as f64 / 1000.0),
-            events: vec![
-                egui::Event::PointerMoved(at),
-                egui::Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Primary,
-                    pressed: down,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            events,
             ..egui::RawInput::default()
         };
         let mut full = ctx.run_ui(input, |ui| {
             let mut dock = ui.new_child(egui::UiBuilder::new().max_rect(l.dock_rect()));
             app.draw_dock(&mut dock, l, &Palette::DARK, &mut actions);
-            app.draw_home(ui, l, &Palette::DARK, &mut actions, ms);
+            if app.centre_is_ours() {
+                app.draw_screen(ui, l, &Palette::DARK, &mut actions, ms);
+            }
         });
         full.textures_delta.clear();
         for action in actions {
             app.apply(action);
         }
+    }
+
+    fn launched(app: &ShellApp) -> bool {
+        let launch = |c: &ShellCommand| matches!(c, ShellCommand::Launch { .. });
+        app.sent.iter().any(launch)
+    }
+
+    /// The demo after its first frame, and the middle of the Waze icon.
+    fn at_home() -> (ShellApp, egui::Context, Layout, Pos2) {
+        let mut app = demo();
+        let ctx = egui::Context::default();
+        let l = app.layout(1920, 720);
+        app.apply_tap_options(&ctx, &l);
+        let waze = l.home(l.content_rect(), false, 1).icon_rect(1).center();
+        play(&mut app, &ctx, &l, 0, vec![Event::PointerMoved(waze)]);
+        (app, ctx, l, waze)
+    }
+
+    #[test]
+    fn a_press_that_lost_its_screen_opens_nothing_later() {
+        let (mut app, ctx, l, waze) = at_home();
+        play(&mut app, &ctx, &l, 50, vec![button(waze, true)]);
+        // Another app comes to the front before the finger is lifted.
+        app.state.foreground = Some(AppId::GoogleMaps);
+        app.pump(100);
+        play(&mut app, &ctx, &l, 100, vec![]);
+        play(&mut app, &ctx, &l, 150, vec![button(waze, false)]);
+        app.state.foreground = None;
+        for ms in [5_000, 5_050] {
+            app.pump(ms);
+            play(&mut app, &ctx, &l, ms, vec![]);
+        }
+        assert!(!launched(&app));
+    }
+
+    #[test]
+    fn a_call_that_rings_takes_the_finger_off_the_icons() {
+        for hold in [false, true] {
+            let (mut app, ctx, l, waze) = at_home();
+            play(&mut app, &ctx, &l, 50, vec![button(waze, true)]);
+            if hold {
+                play(&mut app, &ctx, &l, 700, vec![]);
+                assert!(app.home.arranging.is_some());
+            }
+            app.state.call.status = carlink_core::CallStatus::Incoming;
+            for ms in [750, 1_500] {
+                app.pump(ms);
+                play(&mut app, &ctx, &l, ms, vec![]);
+                assert!(app.home.arranging.is_none() && app.home.gestures.drag.is_none());
+            }
+            app.pump(1_600);
+            play(&mut app, &ctx, &l, 1_600, vec![button(waze, false)]);
+            assert!(!launched(&app));
+            // Beside the card the icons still work.
+            app.pump(1_700);
+            play(&mut app, &ctx, &l, 1_700, vec![button(waze, true)]);
+            app.pump(1_800);
+            play(&mut app, &ctx, &l, 1_800, vec![button(waze, false)]);
+            assert!(launched(&app));
+        }
+    }
+
+    #[test]
+    fn a_tap_between_two_frames_opens_the_app() {
+        let (mut app, ctx, l, waze) = at_home();
+        let tap = vec![button(waze, true), button(waze, false), Event::PointerGone];
+        play(&mut app, &ctx, &l, 50, tap);
+        assert!(launched(&app));
+    }
+
+    #[test]
+    fn an_icon_stays_in_a_hand_that_rests() {
+        let (mut app, ctx, l, waze) = at_home();
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos,
+            force: None,
+        };
+        let down = vec![touch(egui::TouchPhase::Start, waze), button(waze, true)];
+        play(&mut app, &ctx, &l, 100, down);
+        for ms in (200..8_000).step_by(100) {
+            play(&mut app, &ctx, &l, ms, vec![]);
+        }
+        assert!(app.home.gestures.drag.is_some(), "still held after 8 s");
+        let first = l.home(l.content_rect(), true, 1).icon_rect(0).center();
+        let up = vec![
+            Event::PointerMoved(first),
+            touch(egui::TouchPhase::End, first),
+            button(first, false),
+            Event::PointerGone,
+        ];
+        play(&mut app, &ctx, &l, 8_000, up);
+        assert!(app.home.gestures.drag.is_none());
+        app.apply(UiAction::Home);
+        let order = saved_home(&app).map(|home| home.order);
+        assert_eq!(order.as_ref().and_then(|o| o.first()), Some(&AppId::Waze));
+    }
+
+    #[test]
+    fn a_hidden_app_comes_back_wherever_it_is_tapped() {
+        let (mut app, ctx, l, _) = at_home();
+        let mut arranging = Arranging::new(HomeLayout::default(), 0);
+        arranging.change(|l| l.hidden.push(AppId::Waze));
+        app.home.arranging = Some(arranging);
+        // The hidden app is the last of eight.
+        let at = l.home(l.content_rect(), true, 1).icon_rect(7).center();
+        play(&mut app, &ctx, &l, 50, vec![]);
+        play(&mut app, &ctx, &l, 100, vec![button(at, true)]);
+        play(&mut app, &ctx, &l, 150, vec![button(at, false)]);
+        let hidden = app.home.arranging.as_ref().map(|a| a.layout.hidden.len());
+        assert_eq!(hidden, Some(0));
+        assert!(!launched(&app));
+    }
+
+    #[test]
+    fn arranging_waits_for_a_daemon_that_is_away() {
+        use crate::state::ShellInput;
+        let mut app = demo();
+        let mut arranging = Arranging::new(HomeLayout::default(), 0);
+        arranging.change(|l| l.pins.clear());
+        app.home.arranging = Some(arranging);
+        app.state.apply(ShellInput::Disconnected("eof".into()), 0);
+        app.pump(arrange::IDLE_MS * 2);
+        assert!(app.home.arranging.is_some());
+        assert_eq!(saved_home(&app), None, "it would be lost");
+        app.state.apply(ShellInput::Connected, 0);
+        let hello = carlink_core::ShellEvent::Hello { version: 1 };
+        app.state.apply(ShellInput::Event(Box::new(hello)), 0);
+        app.pump(arrange::IDLE_MS * 3);
+        assert_eq!(saved_home(&app).map(|h| h.pins.len()), Some(0));
     }
 
     fn saved_home(app: &ShellApp) -> Option<HomeLayout> {

@@ -6,6 +6,7 @@
 //! of recent autocomplete prefixes. Response parsing is pure and unit tested.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use carlink_core::ServiceError;
 use carlink_core::ServiceResult;
 use carlink_core::config::{GeocoderConfig, GeocoderProvider};
 use carlink_core::nav::{GeoPoint, Place, PlaceSuggestion};
-use carlink_core::secret::Secret;
+use carlink_core::secret::{Secret, SecretError};
 use serde_json::{Value, json};
 // The runtime's clock, so the rate gate follows paused time in tests.
 use tokio::time::Instant;
@@ -42,11 +43,52 @@ pub struct PlaceSearch {
     pub fuel: bool,
 }
 
+/// Reads a key file.
+pub type LoadKey = Arc<dyn Fn(&Path) -> Result<Secret, SecretError> + Send + Sync>;
+
+/// A key that is read from its file for every request, so a key stored or
+/// removed on the setup page counts at once.
+#[derive(Clone)]
+pub struct KeyFile {
+    path: PathBuf,
+    load: LoadKey,
+}
+
+impl std::fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyFile")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyFile {
+    /// A key in `path`, read with `load`.
+    pub fn new(path: &Path, load: LoadKey) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            load,
+        }
+    }
+
+    fn read(&self) -> ServiceResult<Secret> {
+        (self.load)(&self.path).map_err(|_| ServiceError::unavailable("no key is stored for this"))
+    }
+
+    fn usable(&self) -> bool {
+        self.read().is_ok()
+    }
+}
+
 /// One autocomplete or place provider.
 #[async_trait]
 pub trait Geocoder: Send + Sync {
     /// Short name for logs.
     fn name(&self) -> &'static str;
+    /// `false` while the provider lacks its key; it is then passed over.
+    fn ready(&self) -> bool {
+        true
+    }
     /// Autocomplete rows for a prefix, biased to `bias`.
     async fn suggest(
         &self,
@@ -367,13 +409,13 @@ fn with_distance(mut rows: Vec<PlaceSuggestion>, from: Option<GeoPoint>) -> Vec<
 pub struct GoogleGeocoder {
     client: reqwest::Client,
     base: String,
-    key: Arc<Secret>,
+    key: KeyFile,
     language: String,
 }
 
 impl GoogleGeocoder {
     /// Creates the provider.
-    pub fn new(client: reqwest::Client, cfg: &GeocoderConfig, key: Arc<Secret>) -> Self {
+    pub fn new(client: reqwest::Client, cfg: &GeocoderConfig, key: KeyFile) -> Self {
         Self {
             client,
             base: cfg.google_base.trim_end_matches('/').to_string(),
@@ -396,6 +438,10 @@ impl Geocoder for GoogleGeocoder {
         "google"
     }
 
+    fn ready(&self) -> bool {
+        self.key.usable()
+    }
+
     async fn suggest(
         &self,
         text: &str,
@@ -410,7 +456,7 @@ impl Geocoder for GoogleGeocoder {
         let v = send_json(
             self.client
                 .post(format!("{}/places:autocomplete", self.base))
-                .header("X-Goog-Api-Key", self.key.expose())
+                .header("X-Goog-Api-Key", self.key.read()?.expose())
                 .json(&body),
         )
         .await?;
@@ -431,7 +477,7 @@ impl Geocoder for GoogleGeocoder {
                     enc(id),
                     enc(session)
                 ))
-                .header("X-Goog-Api-Key", self.key.expose())
+                .header("X-Goog-Api-Key", self.key.read()?.expose())
                 .header(
                     "X-Goog-FieldMask",
                     "id,location,displayName,formattedAddress",
@@ -460,7 +506,7 @@ impl Geocoder for GoogleGeocoder {
         let v = send_json(
             self.client
                 .post(url)
-                .header("X-Goog-Api-Key", self.key.expose())
+                .header("X-Goog-Api-Key", self.key.read()?.expose())
                 .header("X-Goog-FieldMask", GOOGLE_FIELDS)
                 .json(&body),
         )
@@ -474,13 +520,13 @@ impl Geocoder for GoogleGeocoder {
 pub struct MapboxGeocoder {
     client: reqwest::Client,
     base: String,
-    token: Arc<Secret>,
+    token: KeyFile,
     language: String,
 }
 
 impl MapboxGeocoder {
     /// Creates the provider.
-    pub fn new(client: reqwest::Client, cfg: &GeocoderConfig, token: Arc<Secret>) -> Self {
+    pub fn new(client: reqwest::Client, cfg: &GeocoderConfig, token: KeyFile) -> Self {
         Self {
             client,
             base: cfg.mapbox_base.trim_end_matches('/').to_string(),
@@ -496,6 +542,10 @@ impl Geocoder for MapboxGeocoder {
         "mapbox"
     }
 
+    fn ready(&self) -> bool {
+        self.token.usable()
+    }
+
     async fn suggest(
         &self,
         text: &str,
@@ -508,7 +558,7 @@ impl Geocoder for MapboxGeocoder {
             enc(text),
             enc(&self.language),
             enc(session),
-            enc(self.token.expose())
+            enc(self.token.read()?.expose())
         );
         if let Some(b) = bias {
             url.push_str(&format!("&proximity={:.6},{:.6}", b.lon, b.lat));
@@ -528,7 +578,7 @@ impl Geocoder for MapboxGeocoder {
             self.base,
             enc(id),
             enc(session),
-            enc(self.token.expose())
+            enc(self.token.read()?.expose())
         );
         let v = send_json(self.client.get(url)).await?;
         parse_mapbox_retrieve(&v).ok_or_else(|| ServiceError::not_found("place has no location"))
@@ -772,8 +822,8 @@ impl std::fmt::Debug for GeocoderChain {
 }
 
 impl GeocoderChain {
-    /// Creates a chain. Providers whose key files are missing are left out by
-    /// the caller (see `navigation::build_chain`).
+    /// Creates a chain. Providers without their key are passed over until
+    /// they have one.
     pub fn new(providers: Vec<Arc<dyn Geocoder>>, min_chars: usize) -> Self {
         Self {
             providers,
@@ -782,9 +832,13 @@ impl GeocoderChain {
         }
     }
 
-    /// `true` when no provider is configured.
+    /// `true` when no provider can be used now.
     pub fn is_empty(&self) -> bool {
-        self.providers.is_empty()
+        self.ready().next().is_none()
+    }
+
+    fn ready(&self) -> impl Iterator<Item = &Arc<dyn Geocoder>> {
+        self.providers.iter().filter(|p| p.ready())
     }
 
     fn bias_key(bias: Option<GeoPoint>) -> String {
@@ -829,7 +883,7 @@ impl GeocoderChain {
         }
         let mut answered = false;
         let mut last_error = None;
-        for p in &self.providers {
+        for p in self.ready() {
             match p.suggest(text, bias, session).await {
                 Ok(rows) if !rows.is_empty() => {
                     self.remember(key, rows.clone());
@@ -875,7 +929,7 @@ impl GeocoderChain {
             });
         }
         let mut last = ServiceError::not_supported("no provider resolves this suggestion");
-        for p in &self.providers {
+        for p in self.ready() {
             match p.resolve(suggestion, session).await {
                 Ok(place) => return Ok(place),
                 Err(ServiceError::NotSupported(_)) => continue,
@@ -888,7 +942,7 @@ impl GeocoderChain {
     /// Places around a point, from the first provider that answers.
     pub async fn places(&self, query: &PlaceSearch) -> ServiceResult<Vec<Place>> {
         let mut last = ServiceError::unavailable("no place provider configured");
-        for p in &self.providers {
+        for p in self.ready() {
             match p.places(query).await {
                 Ok(rows) => return Ok(rows),
                 Err(e) => {
@@ -910,7 +964,7 @@ impl GeocoderChain {
         session: &str,
     ) -> ServiceResult<Place> {
         let mut last = ServiceError::not_found("no place matched");
-        for p in &self.providers {
+        for p in self.ready() {
             match p.suggest_once(text, bias, session).await {
                 Ok(rows) => {
                     if let Some(first) = rows.into_iter().next() {
@@ -944,38 +998,34 @@ impl GeocoderChain {
     }
 }
 
-/// Which providers to create, in the configured order. Providers that need a
-/// key without one are skipped, with a log line naming the key file.
+/// The providers in the configured order. One that needs a key is there even
+/// without it, because the owner may store the key later.
 pub fn providers_from_config(
     client: &reqwest::Client,
     cfg: &GeocoderConfig,
-    load: impl Fn(&std::path::Path) -> Result<Secret, carlink_core::secret::SecretError>,
+    load: LoadKey,
 ) -> Vec<Arc<dyn Geocoder>> {
-    let mut out: Vec<Arc<dyn Geocoder>> = Vec::new();
-    for provider in &cfg.order {
-        match provider {
-            GeocoderProvider::Google => match load(&cfg.google_key_file) {
-                Ok(key) => out.push(Arc::new(GoogleGeocoder::new(
-                    client.clone(),
-                    cfg,
-                    Arc::new(key),
-                ))),
-                Err(e) => tracing::info!(error = %e, "Google Places disabled: no usable key file"),
-            },
-            GeocoderProvider::Mapbox => match load(&cfg.mapbox_key_file) {
-                Ok(tok) => out.push(Arc::new(MapboxGeocoder::new(
-                    client.clone(),
-                    cfg,
-                    Arc::new(tok),
-                ))),
-                Err(e) => tracing::info!(error = %e, "Mapbox disabled: no usable token file"),
-            },
-            GeocoderProvider::Photon => {
-                out.push(Arc::new(PhotonGeocoder::new(client.clone(), cfg)))
-            }
+    let key = |path: &Path| {
+        if let Err(e) = load(path) {
+            tracing::info!(error = %e, "a place provider waits for its key");
         }
-    }
-    out
+        KeyFile::new(path, load.clone())
+    };
+    cfg.order
+        .iter()
+        .map(|provider| -> Arc<dyn Geocoder> {
+            let client = client.clone();
+            match provider {
+                GeocoderProvider::Google => {
+                    Arc::new(GoogleGeocoder::new(client, cfg, key(&cfg.google_key_file)))
+                }
+                GeocoderProvider::Mapbox => {
+                    Arc::new(MapboxGeocoder::new(client, cfg, key(&cfg.mapbox_key_file)))
+                }
+                GeocoderProvider::Photon => Arc::new(PhotonGeocoder::new(client, cfg)),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1000,6 +1050,65 @@ mod tests {
         let p = parse_google_place(&d).unwrap();
         assert_eq!(p.location, GeoPoint::new(30.27, -97.73));
         assert_eq!(p.address.as_deref(), Some("900 E 11th St"));
+    }
+
+    #[tokio::test]
+    async fn a_key_counts_from_the_moment_it_is_stored() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::install_test_crypto();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Answers with one place named after the key it was sent.
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("x-goog-api-key: ")
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                let body = json!({"suggestions": [{"placePrediction": {"text": {"text": key}}}]});
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        let cfg = GeocoderConfig {
+            order: vec![GeocoderProvider::Google],
+            google_key_file: file.clone(),
+            google_base: format!("http://{addr}"),
+            ..GeocoderConfig::default()
+        };
+        let load: LoadKey = Arc::new(|p: &Path| Secret::from_file(p, false));
+        let client = build_client(Duration::from_secs(5)).unwrap();
+        let chain = GeocoderChain::new(providers_from_config(&client, &cfg, load), 3);
+        assert!(chain.is_empty());
+        assert!(chain.suggest("cafe", None, "s").await.is_err());
+        for key in ["key-one", "key-two"] {
+            std::fs::write(&file, key).unwrap();
+            assert!(!chain.is_empty());
+            // Another text each time: answers are cached.
+            let rows = chain.suggest(&format!("cafe {key}"), None, "s").await;
+            assert_eq!(rows.unwrap()[0].title, key);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(chain.is_empty());
     }
 
     #[test]

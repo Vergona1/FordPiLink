@@ -9,6 +9,7 @@
 //! * `Config::default().to_toml_string()` produces the reference file.
 
 pub mod assistant;
+mod forgiving;
 pub mod link;
 pub mod services;
 
@@ -207,16 +208,15 @@ impl Config {
         Self::from_toml_str(&text)
     }
 
-    /// Like [`Config::load`], but a missing file gives the defaults.
+    /// Like [`Config::load`], but a missing file gives the defaults, and so
+    /// does every broken part of a damaged one (see [`Config::load_forgiving`]):
+    /// nobody can log in to the Pi in the truck, so it must start with any file.
     pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml_str(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(CoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            }),
+        let (config, problems) = Self::load_forgiving(path);
+        for problem in problems {
+            tracing::error!("configuration: {problem}; using the default");
         }
+        Ok(config)
     }
 
     /// Parses and validates TOML text.

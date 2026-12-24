@@ -13,12 +13,16 @@ mod link;
 mod logging;
 mod media;
 mod network;
+mod pair;
 mod report;
 mod settings;
+mod setup;
 mod shell;
 mod simulate;
+mod tasks;
 mod tls;
 mod watch;
+mod watchdog;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,6 +51,12 @@ struct Args {
     /// Simulate for this many seconds, then exit with 0 when the session was complete.
     #[arg(long, value_name = "SECONDS")]
     simulate_for: Option<u64>,
+    /// Screen of the made-up car.
+    #[arg(long, value_name = "WxH", value_parser = simulate::parse_size, default_value = "800x480")]
+    simulate_size: (u32, u32),
+    /// Pair a phone from this terminal; the daemon must be running.
+    #[arg(long)]
+    pair_phone: bool,
 }
 
 fn main() -> ExitCode {
@@ -63,19 +73,21 @@ fn main() -> ExitCode {
 
 #[allow(clippy::print_stdout)]
 fn start(args: Args) -> anyhow::Result<()> {
+    let watchdog = watchdog::Notifier::from_env();
     if args.print_default_config {
         print!("{}", Config::default().to_reference_file()?);
         return Ok(());
     }
     let path = args.config.unwrap_or_else(Config::default_path);
     let simulate = args.simulate || args.simulate_for.is_some();
-    // A check of a file that is not there must not pass.
-    let mut cfg = if args.check_config {
-        Config::load(&path)
+    // The check is strict, also about a file that is not there. The daemon
+    // starts with any file: nobody can repair it in the truck.
+    let (mut cfg, problems) = if args.check_config {
+        let cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+        (cfg, Vec::new())
     } else {
-        Config::load_or_default(&path)
-    }
-    .with_context(|| format!("loading {}", path.display()))?;
+        Config::load_forgiving(&path)
+    };
     let unknown = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| Config::unknown_keys(&text).ok())
@@ -88,15 +100,27 @@ fn start(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if args.pair_phone {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(pair::run(&cfg.shell.ipc_addr));
+    }
+
     logging::init(&cfg.general.log_level);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting carlinkd");
+    // Without this a panic misses the log format and its redaction.
+    std::panic::set_hook(Box::new(|info| tracing::error!("{info}")));
+    for problem in &problems {
+        tracing::error!("configuration: {problem}; using the default");
+    }
     for key in &unknown {
         tracing::warn!(key, "unknown configuration key");
     }
     if simulate {
         cfg = simulate::prepare(cfg)?;
     }
-    let saved = settings::overlay(&mut cfg);
+    let (saved, damaged) = settings::overlay(&mut cfg);
     tls::install();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -109,7 +133,10 @@ fn start(args: Args) -> anyhow::Result<()> {
         daemon::Options {
             simulate,
             simulate_for: args.simulate_for.map(Duration::from_secs),
+            simulate_size: args.simulate_size,
             saved,
+            damaged_config: damaged || !problems.is_empty(),
+            watchdog,
         },
     ));
     // Blocking reads that still wait must not hold up the exit.

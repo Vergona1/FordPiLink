@@ -611,16 +611,14 @@ async fn stale_stored_pairing_is_forgotten_and_renewed_on_the_same_connection() 
     // The store knows the car's real key, but this car has never seen us.
     let mut rig = Rig::start(options, |cfg, _| {
         let car_key = ed25519_public(&ed25519_from_seed(&CAR_SEED));
-        let mut store = PairingStore::load(&cfg.carplay.pairing_store_path).expect("store");
-        store
-            .put(
-                CAR_ID,
-                PairedCar {
-                    accessory_id: CAR_ID.to_owned(),
-                    public_key: hex(&car_key),
-                },
-            )
-            .expect("put");
+        let mut store = PairingStore::load(&cfg.carplay.pairing_store_path);
+        store.put(
+            CAR_ID,
+            PairedCar {
+                accessory_id: CAR_ID.to_owned(),
+                public_key: hex(&car_key),
+            },
+        );
     })
     .await;
     rig.streaming().await;
@@ -1541,16 +1539,14 @@ async fn a_stored_pairing_the_car_rejects_falls_back_to_the_other_profiles() {
         },
         |cfg, _| {
             let car_key = ed25519_public(&ed25519_from_seed(&CAR_SEED));
-            let mut store = PairingStore::load(&cfg.carplay.pairing_store_path).expect("store");
-            store
-                .put(
-                    CAR_ID,
-                    PairedCar {
-                        accessory_id: CAR_ID.to_owned(),
-                        public_key: hex(&car_key),
-                    },
-                )
-                .expect("put");
+            let mut store = PairingStore::load(&cfg.carplay.pairing_store_path);
+            store.put(
+                CAR_ID,
+                PairedCar {
+                    accessory_id: CAR_ID.to_owned(),
+                    public_key: hex(&car_key),
+                },
+            );
         },
     )
     .await;

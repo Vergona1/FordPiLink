@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
-//! The screen is `home`, `arrange`, `opening` or a name `--screen` knows; the
+//! The screen is `home`, `arrange`, `opening`, `setup` (the phone setup sheet),
+//! `setup-expired` or a name `--screen` knows; the
 //! colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently.
 
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use carlink_core::config::{Config, ThemeMode};
+use carlink_core::ipc::PairingCommand;
 use carlink_core::{AppId, ShellCommand};
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
@@ -36,7 +38,10 @@ fn main() -> anyhow::Result<()> {
         ThemeMode::Dark
     };
     let mut argv = vec!["carlink-shell", "--demo", "--size", size.as_str()];
-    if !matches!(screen.as_str(), "home" | "arrange" | "opening") {
+    let setup = screen.starts_with("setup");
+    if setup {
+        argv.extend(["--screen", "settings"]);
+    } else if !matches!(screen.as_str(), "home" | "arrange" | "opening") {
         argv.extend(["--screen", screen.as_str()]);
     }
     let options = Options::parse_from(argv).map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -76,6 +81,12 @@ fn main() -> anyhow::Result<()> {
                 app: AppId::Settings,
                 from: None,
             });
+        }
+        if setup && i == 2 {
+            app.apply(UiAction::PhoneSetup(true));
+        }
+        if screen == "setup-expired" && i == 5 {
+            app.send(ShellCommand::Pairing(PairingCommand::CancelHttpPairing));
         }
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(

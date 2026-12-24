@@ -76,6 +76,8 @@ pub struct FakeDaemon {
     out: VecDeque<ShellEvent>,
     settings: SettingsSnapshot,
     pairing: PairingState,
+    /// How often a code was asked for: every link is another one.
+    pairings: u32,
     recents: Vec<Destination>,
     track: usize,
     playing: bool,
@@ -142,6 +144,7 @@ impl FakeDaemon {
                 look: Default::default(),
             },
             pairing: PairingState::default(),
+            pairings: 0,
             recents: vec![Destination::from_coords(
                 "Lakeside Park",
                 GeoPoint::new(30.2600, -97.7500),
@@ -711,10 +714,17 @@ impl FakeDaemon {
                 self.pairing.http_code = Some("428193".into());
                 self.pairing.http_code_expires_s = Some(120);
                 self.pairing.http_url = Some("http://car.local:8787/".into());
+                self.pairings += 1;
+                self.pairing.setup_link = Some(format!(
+                    "http://192.168.1.50:8787/#pair=demo-only-not-a-secret-{:04}",
+                    self.pairings
+                ));
             }
             PairingCommand::CancelHttpPairing => {
                 self.pairing.http_code = None;
                 self.pairing.http_code_expires_s = None;
+                self.pairing.http_url = None;
+                self.pairing.setup_link = None;
             }
             PairingCommand::RevokeHttpDevice { device_id } => {
                 self.pairing

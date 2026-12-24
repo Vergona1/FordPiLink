@@ -10,7 +10,11 @@ use carlink_airplay::{CarPlayService, SessionIo};
 use carlink_apps::AppsDeps;
 use carlink_assistant::tools::{CarTools, ToolDeps, serve_http};
 use carlink_assistant::{Assistant, AssistantDeps};
-use carlink_core::{Config, EventBus, LocalAudio, ShutdownHandle, VehicleBus};
+use carlink_core::task::keep_running;
+use carlink_core::{
+    Config, CoreEvent, EventBus, LocalAudio, Shutdown, ShutdownHandle, ToastLevel, VehicleBus,
+    VoiceTrigger,
+};
 use carlink_media::AudioGraph;
 use carlink_phone::PhoneDeps;
 use carlink_usb::UsbLink;
@@ -22,8 +26,9 @@ use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
 use crate::settings::Settings;
+use crate::tasks::Tasks;
 use crate::watch::Sources;
-use crate::{audio, calls, input, ipc, link, shell, simulate, watch};
+use crate::{audio, calls, input, ipc, link, setup, shell, simulate, watch, watchdog};
 
 /// Longest wait for the USB side to give the port back. systemd allows 15 s
 /// for the whole stop.
@@ -38,44 +43,114 @@ pub struct Options {
     pub simulate: bool,
     /// Stop after this time and judge the session.
     pub simulate_for: Option<Duration>,
+    /// Screen of the made-up car, pixels.
+    pub simulate_size: (u32, u32),
     /// What `settings::overlay` applied to the configuration.
     pub saved: BTreeMap<String, serde_json::Value>,
+    /// Parts of the configuration file could not be used; the log names them.
+    pub damaged_config: bool,
+    /// Where systemd wants to hear that the daemon still moves.
+    pub watchdog: Option<watchdog::Notifier>,
 }
 
-/// Runs a service on its own task and logs how it ends.
-fn service<E: std::fmt::Display + Send + 'static>(
-    name: &'static str,
-    run: impl Future<Output = Result<(), E>> + Send + 'static,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        match run.await {
-            Ok(()) => tracing::info!(service = name, "stopped"),
-            Err(e) => tracing::error!(service = name, error = %e, "stopped with an error"),
+/// Said once when the screen is there.
+const DAMAGED_CONFIG: &str =
+    "The settings file on the Pi is damaged. Default values are used for the broken parts.";
+
+/// Starts a task that begins again when it panics.
+fn restarting<F>(name: &'static str, stop: &Shutdown, make: impl FnMut() -> F + Send + 'static)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(keep_running(name, stop.clone(), make));
+}
+
+/// Logs how a service ended that the car can do without.
+fn log_end<E: std::fmt::Display>(name: &'static str, ended: Result<(), E>) {
+    match ended {
+        Ok(()) => tracing::info!(service = name, "stopped"),
+        Err(e) => tracing::error!(service = name, error = %e, "stopped with an error"),
+    }
+}
+
+/// Runs the assistant. A panic in it costs one conversation, not the CarPlay
+/// session: the next voice press finds a new one.
+async fn run_assistant(
+    cfg: Arc<Config>,
+    deps: AssistantDeps,
+    triggers: mpsc::Receiver<VoiceTrigger>,
+    stop: Shutdown,
+) {
+    let triggers = Arc::new(tokio::sync::Mutex::new(triggers));
+    let mut again = false;
+    keep_running("assistant", stop.clone(), move || {
+        if std::mem::replace(&mut again, true) {
+            // The conversation that broke off can no longer clear these.
+            deps.events.publish(CoreEvent::MediaInterrupted(false));
+            deps.events
+                .publish(CoreEvent::Assistant(Default::default()));
+        }
+        let (cfg, deps) = (cfg.clone(), deps.clone());
+        let (triggers, stop) = (triggers.clone(), stop.clone());
+        async move {
+            let (press, presses) = mpsc::channel(1);
+            let run = Assistant::new(cfg, deps).run(presses, stop);
+            let pass_on = async move {
+                let mut triggers = triggers.lock().await;
+                while let Some(trigger) = triggers.recv().await {
+                    if press.send(trigger).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::pin!(run);
+            let ended = tokio::select! {
+                ended = &mut run => ended,
+                () = pass_on => run.await,
+            };
+            log_end("assistant", ended);
         }
     })
+    .await;
 }
 
-/// Resolves on SIGTERM, SIGINT or Ctrl-C.
-async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(mut term), Ok(mut int)) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
-                }
-                return;
-            }
-            (Err(e), _) | (_, Err(e)) => tracing::error!(error = %e, "no signal handler"),
+/// Shows `text` once a screen is connected; a message before that is lost.
+async fn tell_the_screen(hub: Arc<Hub>, events: EventBus, text: &'static str, mut stop: Shutdown) {
+    while !hub.has_screen() {
+        tokio::select! {
+            () = stop.wait() => return,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+    // The first picture comes a moment after the connection.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    events.toast(ToastLevel::Warning, text);
+}
+
+/// Resolves on SIGTERM, SIGINT or Ctrl-C. On Unix a signal counts from this
+/// call on, also before the future is awaited.
+// Elsewhere there is nothing to do before the wait, which reads as an `async fn`.
+#[cfg_attr(not(unix), allow(clippy::manual_async_fn))]
+fn stop_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate())
+            .and_then(|term| Ok((term, signal(SignalKind::interrupt())?)))
+            .inspect_err(|e| tracing::error!(error = %e, "no signal handler"))
+    };
+    async move {
+        #[cfg(unix)]
+        if let Ok((mut term, mut int)) = signals {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            return;
+        }
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -83,11 +158,25 @@ async fn stop_signal() {
 /// Fails when the simulated session was not complete.
 pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let cfg = Arc::new(cfg);
+    // A stop during the start must still give the USB port back.
+    let stopped = stop_signal();
+    // Before the phone appears on the bus: without this address the daemon ends,
+    // and the car must not see a phone that comes and goes with every restart.
+    let listener = ipc::bind(&cfg.shell.ipc_addr)
+        .await
+        .with_context(|| format!("listening on {}", cfg.shell.ipc_addr))?;
     let settings = Arc::new(Settings::new(cfg.clone(), options.saved));
     let events = EventBus::default();
     let vehicle_bus = VehicleBus::new(cfg.vehicle.max_age_ms);
     let (stop, shutdown) = ShutdownHandle::new();
     let hub = Hub::new(cfg.shell.arrival_banner_s);
+    let vitals = Arc::new(watchdog::Vitals::default());
+    let (tasks, mut lost) = Tasks::new(shutdown.clone(), vitals.clone());
+    if let Some(notifier) = options.watchdog {
+        let hub = hub.clone();
+        let look = move || hub.read(|_| ());
+        tokio::spawn(watchdog::run(notifier, vitals.clone(), look));
+    }
     let milestones = Arc::new(Milestones::default());
 
     // Subscribed before anything can publish.
@@ -99,19 +188,31 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     // up on a slow one. A host phase waits in this channel until the rest is up.
     let (sessions_tx, sessions) = mpsc::channel(1);
     let car = if options.simulate {
-        Some(simulate::Car::start().await?)
+        Some(simulate::Car::start(options.simulate_size).await?)
     } else {
         None
     };
     let usb = if options.simulate {
         tokio::spawn(simulate::usb(sessions_tx, shutdown.clone()))
     } else {
-        let usb = UsbLink::new(cfg.clone(), events.clone());
-        service("usb", usb.run(sessions_tx, shutdown.clone()))
+        let usb = UsbLink::new(cfg.clone(), events.clone()).run(sessions_tx, shutdown.clone());
+        if cfg!(target_os = "linux") {
+            tasks.service("usb", usb)
+        } else {
+            // There is no USB side on a development machine, the rest still runs.
+            tokio::spawn(async move { log_end("usb", usb.await) })
+        }
     };
 
     let vehicle = VehicleHub::new(cfg.clone(), vehicle_bus.clone(), events.clone());
-    service("vehicle", vehicle.clone().run(shutdown.clone()));
+    {
+        // After a restart only the feed of car positions to gpsd is missing.
+        let (vehicle, stop) = (vehicle.clone(), shutdown.clone());
+        restarting("vehicle", &shutdown, move || {
+            let run = vehicle.clone().run(stop.clone());
+            async move { log_end("vehicle", run.await) }
+        });
+    }
 
     // Picture, touch and the CarPlay session.
     let (video_tx, video) = mpsc::channel(cfg.carplay.video.queue_frames.max(1));
@@ -122,12 +223,15 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let (input_tx, input_rx) = mpsc::channel(64);
     let (passthrough_tx, passthrough) = mpsc::channel(16);
     let (display_tx, display) = watch_channel::channel(None);
-    tokio::spawn(watch::display(display_events, display_tx, shutdown.clone()));
-    service(
+    tasks.needed(
+        "display",
+        watch::display(display_events, display_tx, shutdown.clone()),
+    );
+    tasks.service(
         "video",
         carlink_media::run_video(cfg.clone(), video_requests_rx, video_tx, shutdown.clone()),
     );
-    service(
+    tasks.service(
         "touch",
         carlink_media::run_input(
             cfg.clone(),
@@ -151,7 +255,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         },
     );
     let (links, links_rx) = mpsc::channel(1);
-    let carplay_task = service("carplay", carplay_service.run(links_rx, shutdown.clone()));
+    let carplay_task = tasks.service("carplay", carplay_service.run(links_rx, shutdown.clone()));
 
     // Local audio, apps and phone do not depend on each other.
     let (graph, apps) = tokio::join!(
@@ -165,7 +269,10 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             shutdown.clone(),
         ),
     );
-    let apps = apps.context("starting the apps")?;
+    let apps = match apps.context("starting the apps") {
+        Ok(apps) => apps,
+        Err(e) => return Err(give_up(&stop, usb, vec![carplay_task], e).await),
+    };
     let graph: Arc<dyn LocalAudio> = match graph {
         Ok(graph) => graph,
         Err(e) => {
@@ -173,21 +280,39 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             Arc::new(audio::NoAudio)
         }
     };
-    for (sink, gate_ms, out) in [
-        (&cfg.media.media_sink, cfg.media.silence_gate_ms, media_tx),
-        (&cfg.media.nav_sink, cfg.media.silence_gate_ms, nav_tx),
-        (&cfg.media.alert_sink, cfg.media.silence_gate_ms, alert_tx),
+    for (name, sink, gate_ms, out) in [
+        (
+            "media sound",
+            &cfg.media.media_sink,
+            cfg.media.silence_gate_ms,
+            media_tx,
+        ),
+        (
+            "prompt sound",
+            &cfg.media.nav_sink,
+            cfg.media.silence_gate_ms,
+            nav_tx,
+        ),
+        (
+            "alert sound",
+            &cfg.media.alert_sink,
+            audio::alert_gate_ms(cfg.media.silence_gate_ms),
+            alert_tx,
+        ),
     ] {
-        tokio::spawn(audio::pump(
-            graph.clone(),
-            sink.clone(),
-            gate_ms,
-            out,
-            shutdown.clone(),
-        ));
+        let (graph, sink, stop) = (graph.clone(), sink.clone(), shutdown.clone());
+        restarting(name, &shutdown, move || {
+            audio::pump(
+                graph.clone(),
+                sink.clone(),
+                gate_ms,
+                out.clone(),
+                stop.clone(),
+            )
+        });
     }
     let speech = Arc::new(carplay.clone());
-    let phone = carlink_phone::start(
+    let phone = match carlink_phone::start(
         cfg.clone(),
         PhoneDeps {
             events: events.clone(),
@@ -197,24 +322,30 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         shutdown.clone(),
     )
     .await
-    .context("starting the phone")?;
+    .context("starting the phone")
+    {
+        Ok(phone) => phone,
+        Err(e) => return Err(give_up(&stop, usb, vec![carplay_task], e).await),
+    };
 
     // Voice.
     let (triggers, triggers_rx) = mpsc::channel(8);
-    let assistant = Assistant::new(
+    let deps = AssistantDeps {
+        speech,
+        navigator: apps.navigator.clone(),
+        music: apps.music.clone(),
+        video: apps.video.clone(),
+        telephony: phone.telephony.clone(),
+        launcher: apps.launcher.clone(),
+        vehicle: vehicle_bus.clone(),
+        events: events.clone(),
+    };
+    let assistant_task = tokio::spawn(run_assistant(
         cfg.clone(),
-        AssistantDeps {
-            speech,
-            navigator: apps.navigator.clone(),
-            music: apps.music.clone(),
-            video: apps.video.clone(),
-            telephony: phone.telephony.clone(),
-            launcher: apps.launcher.clone(),
-            vehicle: vehicle_bus.clone(),
-            events: events.clone(),
-        },
-    );
-    let assistant_task = service("assistant", assistant.run(triggers_rx, shutdown.clone()));
+        deps,
+        triggers_rx,
+        shutdown.clone(),
+    ));
     if cfg.mcp.http_enabled {
         let tools = CarTools::immediate(
             cfg.clone(),
@@ -227,9 +358,10 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
                 vehicle: vehicle_bus.clone(),
             },
         );
-        let (cfg, shutdown) = (cfg.clone(), shutdown.clone());
-        service("mcp", async move {
-            serve_http(Arc::new(tools), &cfg.mcp, shutdown).await
+        let (tools, cfg, stop) = (Arc::new(tools), cfg.clone(), shutdown.clone());
+        restarting("mcp", &shutdown, move || {
+            let (tools, cfg, stop) = (tools.clone(), cfg.clone(), stop.clone());
+            async move { log_end("mcp", serve_http(tools, &cfg.mcp, stop).await) }
         });
     }
 
@@ -240,30 +372,38 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         video: apps.video.clone(),
     };
     let (calls_tx, calls_rx) = mpsc::channel(8);
-    tokio::spawn(calls::control(
-        phone.telephony.clone(),
-        events.clone(),
-        calls_rx,
-        shutdown.clone(),
-    ));
-    tokio::spawn(calls::follow(
-        phone.telephony.watch_calls(),
-        carplay.clone(),
-        events.clone(),
-        cfg.phone.bridge_audio,
-        shutdown.clone(),
-    ));
-    tokio::spawn(input::run(
-        input::Buttons {
-            media: media.clone(),
-            launcher: apps.launcher.clone(),
-            calls: calls_tx.clone(),
-            triggers: triggers.clone(),
-            events: events.clone(),
-        },
-        passthrough,
-        shutdown.clone(),
-    ));
+    tasks.needed(
+        "call requests",
+        calls::control(
+            phone.telephony.clone(),
+            events.clone(),
+            calls_rx,
+            shutdown.clone(),
+        ),
+    );
+    // Ends when the task behind the phone is gone, so it stands for both.
+    tasks.needed(
+        "phone",
+        calls::follow(
+            phone.telephony.watch_calls(),
+            carplay.clone(),
+            shutdown.clone(),
+        ),
+    );
+    tasks.needed(
+        "buttons",
+        input::run(
+            input::Buttons {
+                media: media.clone(),
+                launcher: apps.launcher.clone(),
+                calls: calls_tx.clone(),
+                triggers: triggers.clone(),
+                events: events.clone(),
+            },
+            passthrough,
+            shutdown.clone(),
+        ),
+    );
 
     // The car screen's state and its connection.
     let refresh = Arc::new(Notify::new());
@@ -280,17 +420,47 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         carplay: carplay.clone(),
     });
     hub.show(carlink_core::ShellEvent::Spotify(apps.spotify.status()));
-    tokio::spawn(watch::events(sources.clone(), hub_events, shutdown.clone()));
-    tokio::spawn(watch::vehicle(sources.clone(), shutdown.clone()));
-    tokio::spawn(watch::video(sources.clone(), shutdown.clone()));
-    tokio::spawn(watch::sign_in(sources.clone(), shutdown.clone()));
-    tokio::spawn(watch::settings(sources, shutdown.clone()));
-    tokio::spawn(watch::pairing(
-        hub.clone(),
-        apps.pairing.watch(),
-        phone.bluetooth.watch(),
-        shutdown.clone(),
-    ));
+    tasks.needed(
+        "screen state",
+        watch::events(sources.clone(), hub_events, shutdown.clone()),
+    );
+    let (src, stop_rx) = (sources.clone(), shutdown.clone());
+    restarting("vehicle state", &shutdown, move || {
+        watch::vehicle(src.clone(), stop_rx.clone())
+    });
+    let (src, stop_rx) = (sources.clone(), shutdown.clone());
+    restarting("video state", &shutdown, move || {
+        watch::video(src.clone(), stop_rx.clone())
+    });
+    let (src, stop_rx) = (sources.clone(), shutdown.clone());
+    restarting("sign-in state", &shutdown, move || {
+        watch::sign_in(src.clone(), stop_rx.clone())
+    });
+    let stop_rx = shutdown.clone();
+    restarting("settings state", &shutdown, move || {
+        watch::settings(sources.clone(), stop_rx.clone())
+    });
+    let (screen, stop_rx) = (hub.clone(), shutdown.clone());
+    let (http, bluetooth) = (apps.pairing.watch(), phone.bluetooth.watch());
+    restarting("pairing state", &shutdown, move || {
+        watch::pairing(
+            screen.clone(),
+            http.clone(),
+            bluetooth.clone(),
+            stop_rx.clone(),
+        )
+    });
+    let hints = Arc::new(setup::Hints::default());
+    apps.setup.attach(Arc::new(setup::Host {
+        hub: hub.clone(),
+        bluetooth: phone.bluetooth.clone(),
+        refresh: refresh.clone(),
+        hints: hints.clone(),
+    }));
+    let (bus, stop_rx) = (events.clone(), shutdown.clone());
+    restarting("hints", &shutdown, move || {
+        hints.clone().follow(bus.clone(), stop_rx.clone())
+    });
     let services = Arc::new(ipc::Services {
         hub: hub.clone(),
         events: events.clone(),
@@ -307,16 +477,27 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         bluetooth: phone.bluetooth,
         spotify: apps.spotify,
     });
-    let listener = ipc::bind(&cfg.shell.ipc_addr)
-        .await
-        .with_context(|| format!("listening on {}", cfg.shell.ipc_addr))?;
-    tokio::spawn(ipc::serve(services, listener, shutdown.clone()));
+    tasks.needed(
+        "screen connection",
+        ipc::serve(services, listener, shutdown.clone()),
+    );
     if cfg.shell.spawn {
-        tokio::spawn(shell::keep_running(cfg.clone(), shutdown.clone()));
+        let (cfg, stop) = (cfg.clone(), shutdown.clone());
+        restarting("shell", &shutdown, move || {
+            shell::keep_running(cfg.clone(), stop.clone())
+        });
+    }
+    if options.damaged_config {
+        tokio::spawn(tell_the_screen(
+            hub.clone(),
+            events.clone(),
+            DAMAGED_CONFIG,
+            shutdown.clone(),
+        ));
     }
 
     // From here on the car gets answers.
-    let host = tokio::spawn(link::run(
+    let run = link::run(
         Arc::new(Link {
             cfg: cfg.clone(),
             hub,
@@ -334,17 +515,24 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         }),
         sessions,
         shutdown.clone(),
-    ));
+    );
+    let host = tasks.needed("link", run);
+    vitals.up();
     tracing::info!("carlinkd is up");
 
+    let mut failure = None;
     let problems = match (&car, options.simulate_for) {
         (Some(car), Some(time)) => tokio::select! {
-            () = stop_signal() => vec!["interrupted".to_owned()],
+            () = stopped => vec!["interrupted".to_owned()],
+            Some(what) = lost.recv() => vec![what],
             problems = simulate::judge(car, judge_events, &milestones, time) => problems,
         },
         _ => {
             drop(judge_events);
-            stop_signal().await;
+            tokio::select! {
+                () = stopped => {}
+                Some(what) = lost.recv() => failure = Some(what),
+            }
             Vec::new()
         }
     };
@@ -352,6 +540,10 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     tracing::info!("stopping");
     stop.trigger();
     finish(usb, vec![host, carplay_task, assistant_task]).await;
+    if let Some(what) = failure {
+        // systemd starts the daemon again.
+        anyhow::bail!("{what}");
+    }
     if problems.is_empty() {
         if options.simulate_for.is_some() {
             tracing::info!("the simulated session was complete");
@@ -360,6 +552,18 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("the simulated session failed: {}", problems.join("; "))
     }
+}
+
+/// Ends a start that failed, in the regular way, and hands the reason back.
+async fn give_up(
+    stop: &ShutdownHandle,
+    usb: JoinHandle<()>,
+    others: Vec<JoinHandle<()>>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    stop.trigger();
+    finish(usb, others).await;
+    error
 }
 
 /// Waits for what must not be cut off. The USB side comes with its own, longer
@@ -375,5 +579,26 @@ async fn finish(usb: JoinHandle<()>, others: Vec<JoinHandle<()>>) {
     let (usb, ()) = tokio::join!(tokio::time::timeout(USB_STOP, usb), others);
     if usb.is_err() {
         tracing::error!("the USB side did not stop in time");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn a_failed_start_waits_for_the_usb_side() {
+        let (stop, mut shutdown) = ShutdownHandle::new();
+        let given_back = Arc::new(AtomicBool::new(false));
+        let done = given_back.clone();
+        let usb = tokio::spawn(async move {
+            shutdown.wait().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            done.store(true, Ordering::SeqCst);
+        });
+        let error = give_up(&stop, usb, Vec::new(), anyhow::anyhow!("no apps")).await;
+        assert!(given_back.load(Ordering::SeqCst), "the port is given back");
+        assert_eq!(error.to_string(), "no apps");
     }
 }

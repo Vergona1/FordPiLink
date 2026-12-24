@@ -46,6 +46,7 @@ if [ -f "$orig" ]; then
     edits=()
     has quiet || edits+=(-quiet)
     has psi=1 || edits+=(-psi=1)
+    ! has splash || edits+=(+splash)
     ! has console=serial0,115200 || edits+=(+console=serial0,115200)
     if [ ${#edits[@]} -gt 0 ]; then
         # "+console=serial0" would replace every console= word: put ours in front.

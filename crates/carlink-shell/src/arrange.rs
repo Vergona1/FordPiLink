@@ -86,6 +86,8 @@ pub struct Gestures {
     /// The app in the hand.
     pub drag: Option<Drag>,
     last: Pos2,
+    /// The finger on the glass does not count any more, until it is lifted.
+    ignored: bool,
 }
 
 impl Gestures {
@@ -108,8 +110,10 @@ impl Gestures {
         self.press.is_some() || self.drag.is_some()
     }
 
-    /// Forgets the finger, for example when a call takes the screen.
+    /// Forgets the finger, for example when a call takes the screen. Lifting it
+    /// then does nothing.
     pub fn cancel(&mut self) {
+        self.ignored |= self.active();
         self.press = None;
         self.drag = None;
     }
@@ -122,12 +126,25 @@ impl Gestures {
         arranging: bool,
         under: impl Fn(Pos2) -> Option<Under>,
     ) -> Option<Outcome> {
+        if self.ignored {
+            self.ignored = finger.down;
+            return None;
+        }
         if !finger.down {
+            // The last movement can come together with the lifting.
+            self.last = finger.at;
             if let Some(drag) = self.drag.take() {
                 self.press = None;
-                return Some(Outcome::Drop(drag.app, drag.centre));
+                return Some(Outcome::Drop(drag.app, finger.at + drag.grip));
             }
-            let press = self.press.take()?;
+            let mut press = self.press.take()?;
+            if !press.swipe && finger.at.distance(press.from) > finger.slop {
+                if let Some(under) = press.under.as_ref().filter(|_| arranging) {
+                    let centre = finger.at + (under.centre - press.from);
+                    return Some(Outcome::Drop(under.app.clone(), centre));
+                }
+                press.swipe = true;
+            }
             if press.swipe {
                 let share = (self.last.x - press.from.x) / finger.page_w.max(1.0);
                 return (share.abs() >= SWIPE).then_some(Outcome::Page(if share < 0.0 {
@@ -325,6 +342,38 @@ mod tests {
         g.frame(finger(true, 500.0), 0, false, waze);
         assert_eq!(g.frame(finger(true, 500.0), 5_000, false, waze), None);
         assert_eq!(g.frame(finger(false, 500.0), 5_100, false, waze), None);
+    }
+
+    #[test]
+    fn a_movement_that_comes_with_the_lifting_counts() {
+        let mut g = Gestures::default();
+        g.frame(finger(true, 90.0), 0, false, waze);
+        assert_eq!(
+            g.frame(finger(false, -160.0), 100, false, waze),
+            Some(Outcome::Page(1)),
+            "a flick, not a tap"
+        );
+        g.frame(finger(true, 40.0), 0, true, waze);
+        assert_eq!(
+            g.frame(finger(false, 300.0), 100, true, waze),
+            Some(Outcome::Drop(AppId::Waze, pos2(310.0, 0.0)))
+        );
+    }
+
+    #[test]
+    fn a_cancelled_finger_does_nothing_until_it_is_lifted() {
+        let mut g = Gestures::default();
+        g.frame(finger(true, 40.0), 0, false, waze);
+        g.cancel();
+        assert_eq!(g.frame(finger(true, 40.0), HOLD_MS, false, waze), None);
+        assert_eq!(g.frame(finger(false, 40.0), 600, false, waze), None);
+        // The next tap counts, also when there was nothing to cancel.
+        g.cancel();
+        g.frame(finger(true, 40.0), 700, false, waze);
+        assert_eq!(
+            g.frame(finger(false, 40.0), 800, false, waze),
+            Some(Outcome::Tap(AppId::Waze))
+        );
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub struct UsbPowerConfig {
     /// How long the probe keeps sampling after the ACK, ms.
     pub probe_window_ms: u64,
     /// Boot-loop guard: when the last boot ended inside the role switch this
-    /// many times in a row, stop presenting the gadget and show a diagnosis.
+    /// many times in a row, show a diagnosis and try only every two minutes.
     pub brownout_loop_limit: u32,
     /// File recording that a role switch is in progress.
     pub switch_marker_path: PathBuf,

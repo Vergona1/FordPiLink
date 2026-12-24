@@ -4,20 +4,32 @@
 set -eu
 
 # The Pi 5 has several DRM nodes and their numbers are not fixed: use the GPU.
-for node in /sys/class/drm/renderD*; do
-    [ -e "$node/device/driver" ] || continue
-    if [ "$(basename "$(readlink -f "$node/device/driver")")" = v3d ]; then
-        WLR_RENDER_DRM_DEVICE=/dev/dri/$(basename "$node")
-        export WLR_RENDER_DRM_DEVICE
-        break
-    fi
+# At boot its driver may come a moment later than this script.
+sys=${SYS_DRM:-/sys/class/drm}
+tries=0
+while [ -z "${WLR_RENDER_DRM_DEVICE:-}" ] && [ $tries -lt "${GPU_TRIES:-50}" ]; do
+    [ $tries -eq 0 ] || sleep 0.1
+    tries=$((tries + 1))
+    for node in "$sys"/renderD*; do
+        [ -e "$node/device/driver" ] || continue
+        if [ "$(basename "$(readlink -f "$node/device/driver")")" = v3d ]; then
+            WLR_RENDER_DRM_DEVICE=/dev/dri/$(basename "$node")
+            export WLR_RENDER_DRM_DEVICE
+            break
+        fi
+    done
 done
-[ -n "${WLR_RENDER_DRM_DEVICE:-}" ] || echo "no v3d render node found, wlroots picks one" >&2
+renderer=gles2
+if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
+    # A slow picture beats none.
+    echo "no v3d render node found, drawing without the GPU" >&2
+    renderer=pixman
+fi
 
 export WLR_BACKENDS=headless,libinput
 export WLR_HEADLESS_OUTPUTS=1
 export WLR_LIBINPUT_NO_DEVICES=1
-export WLR_RENDERER=gles2
+export WLR_RENDERER=$renderer
 # No seat daemon and no VT: libseat's "noop" backend opens /dev/input/* directly,
 # which the input group allows. The touch device is created by carlinkd (uinput).
 export LIBSEAT_BACKEND=noop

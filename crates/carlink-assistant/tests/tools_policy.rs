@@ -126,6 +126,7 @@ impl Navigator for FakeNav {
 struct FakeVideo {
     plays: AtomicU32,
     pauses: AtomicU32,
+    status: Mutex<VideoStatus>,
 }
 
 #[async_trait]
@@ -168,7 +169,7 @@ impl VideoPlayer for FakeVideo {
         unavailable()
     }
     async fn status(&self) -> ServiceResult<VideoStatus> {
-        Ok(VideoStatus::default())
+        Ok(self.status.lock().unwrap().clone())
     }
 }
 
@@ -333,6 +334,8 @@ async fn video_is_refused_while_moving_when_the_gate_is_off() {
         ("youtube_play", json!({"query": "tiny house"})),
         ("youtube_search", json!({"query": "tiny house"})),
         ("youtube_resume", json!({})),
+        ("youtube_next", json!({})),
+        ("youtube_previous", json!({})),
         ("youtube_fullscreen", json!({"on": true})),
         ("open_app", json!({"app": "youtube"})),
     ] {
@@ -346,6 +349,66 @@ async fn video_is_refused_while_moving_when_the_gate_is_off() {
     let v = r.tools.invoke("youtube_pause", &json!({})).await;
     assert_eq!(v["ok"], json!(true), "{v}");
     assert_eq!(r.video.pauses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_video_accepted_while_parked_does_not_start_in_a_moving_car() {
+    let mut cfg = Config::default();
+    cfg.safety.allow_video_in_motion = false;
+    let r = rig(cfg, false);
+    r.vehicle.apply(&VehicleReading {
+        source: DataSource::Gpsd,
+        at: Stamp::now(),
+        sample: VehicleSample::Parked(true),
+    });
+    let v = r
+        .tools
+        .invoke("youtube_play", &json!({"query": "tiny house"}))
+        .await;
+    assert_eq!(v["deferred"], json!(true), "{v}");
+    r.tools
+        .invoke("spotify_play", &json!({ "uri": TRACK }))
+        .await;
+
+    r.vehicle.apply(&VehicleReading {
+        source: DataSource::Gpsd,
+        at: Stamp::now(),
+        sample: VehicleSample::Parked(false),
+    });
+    drive(&r.vehicle);
+    r.tools.run_deferred().await;
+    assert_eq!(r.video.plays.load(Ordering::SeqCst), 0);
+    assert_eq!(r.music.plays.load(Ordering::SeqCst), 1, "music may start");
+}
+
+#[tokio::test]
+async fn the_video_status_leaves_out_what_was_typed_and_private_pages() {
+    let r = rig(Config::default(), false);
+    for (url, kept) in [
+        ("https://www.youtube.com/watch?v=abc", true),
+        ("https://youtube.com/", true),
+        ("https://m.youtube.com/watch?v=abc", true),
+        ("https://music.youtube.com/", true),
+        ("https://youtu.be/abc", true),
+        ("https://accounts.youtube.com/x?Email=me@example.com", false),
+        (
+            "https://accounts.google.com/signin?Email=me@example.com",
+            false,
+        ),
+        ("https://www.youtube.com.example.com/", false),
+        ("not an address", false),
+    ] {
+        *r.video.status.lock().unwrap() = serde_json::from_value(json!({
+            "open": true, "title": "A video", "url": url,
+            "text_field": {"secret": false, "text": "me@example.com"}
+        }))
+        .unwrap();
+        let v = r.tools.invoke("youtube_status", &json!({})).await;
+        assert_eq!(v["title"], "A video", "{v}");
+        assert_eq!(v["url"].as_str(), kept.then_some(url), "{v}");
+        assert!(v["text_field"].is_null(), "{v}");
+        assert!(!v.to_string().contains("me@"), "{v}");
+    }
 }
 
 #[tokio::test]
@@ -364,7 +427,7 @@ async fn a_read_back_is_never_confirmed_in_the_same_turn() {
     let mut cfg = Config::default();
     cfg.assistant.tools.confirm_calls = true;
     let r = rig(cfg, false);
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("yes");
 
     // (a) The first call only reads back.
     let first = r
@@ -391,13 +454,14 @@ async fn a_yes_in_a_later_turn_dials_once_and_a_different_contact_does_not() {
     let mut cfg = Config::default();
     cfg.assistant.tools.confirm_calls = true;
     let r = rig(cfg, false);
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("call Alice");
     r.tools
         .invoke("phone_call", &json!({"contact": "Alice"}))
         .await;
+    r.tools.reply_heard();
 
     // (e) A different contact in the next turn is read back, not dialled.
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("yes");
     let other = r
         .tools
         .invoke("phone_call", &json!({"contact": "Bob", "confirmed": true}))
@@ -407,13 +471,14 @@ async fn a_yes_in_a_later_turn_dials_once_and_a_different_contact_does_not() {
 
     // (c) The read-back for Bob was just made, so a yes must come one turn later. Alice's
     // read-back was replaced; ask for Alice again and confirm in a later turn.
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("call Alice");
     let again = r
         .tools
         .invoke("phone_call", &json!({"contact": "Alice"}))
         .await;
     assert_eq!(again["needs_confirmation"], json!(true), "{again}");
-    r.tools.begin_user_turn();
+    r.tools.reply_heard();
+    r.tools.begin_user_turn("Yes, call Alice, please.");
     let yes = r
         .tools
         .invoke(
@@ -425,7 +490,8 @@ async fn a_yes_in_a_later_turn_dials_once_and_a_different_contact_does_not() {
     assert_eq!(r.phone.dialed(), vec!["+1 512 555 4821".to_string()]);
 
     // Once dialled, the read-back is gone: a repeat confirmation does not dial again.
-    r.tools.begin_user_turn();
+    r.tools.reply_heard();
+    r.tools.begin_user_turn("yes");
     r.tools
         .invoke(
             "phone_call",
@@ -435,18 +501,93 @@ async fn a_yes_in_a_later_turn_dials_once_and_a_different_contact_does_not() {
     assert_eq!(r.phone.dialed().len(), 1);
 }
 
+/// Asks for Alice, plays the read-back if `heard`, and lets the driver say `turns`. The model
+/// then claims that the driver has agreed.
+async fn dialed_after(heard: bool, turns: &[&str]) -> bool {
+    let r = rig(Config::default(), false);
+    r.tools.begin_user_turn("call Alice");
+    r.tools
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    if heard {
+        r.tools.reply_heard();
+    }
+    for text in turns {
+        r.tools.begin_user_turn(text);
+    }
+    let args = json!({"contact": "Alice", "confirmed": true});
+    r.tools.invoke("phone_call", &args).await;
+    !r.phone.dialed().is_empty()
+}
+
+#[tokio::test]
+async fn only_a_clear_yes_right_after_the_read_back_dials() {
+    for yes in [
+        "Yes.",
+        "yeah",
+        "Yep, go ahead.",
+        "Um, yes please",
+        "Yes, thank you.",
+        "Okay, call Alice.",
+        "That's right.",
+        "Do it",
+    ] {
+        assert!(dialed_after(true, &[yes]).await, "{yes}");
+        assert!(!dialed_after(false, &[yes]).await, "never read back: {yes}");
+    }
+    for other in [
+        "",
+        "No.",
+        "no, yes",
+        "Yes, no, wait",
+        "Yes, but not now",
+        "yes?",
+        "Yes, call Bob",
+        "Okay, thank you.",
+        "thanks",
+        "What time is it?",
+        "Call Alice",
+    ] {
+        assert!(!dialed_after(true, &[other]).await, "{other}");
+        // The question is not open any longer.
+        assert!(!dialed_after(true, &[other, "yes"]).await, "{other}, yes");
+    }
+    assert!(!dialed_after(true, &["yes", "yes"]).await, "one turn late");
+}
+
+#[tokio::test]
+async fn words_that_become_known_late_belong_to_the_turn() {
+    for (late, dials) in [("Yes", 1), ("Yes, no", 0)] {
+        let r = rig(Config::default(), false);
+        r.tools.begin_user_turn("call Alice");
+        r.tools
+            .invoke("phone_call", &json!({"contact": "Alice"}))
+            .await;
+        // Before the read-back nothing can be agreed to.
+        r.tools.user_said("yes");
+        r.tools.reply_heard();
+        r.tools.begin_user_turn("");
+        r.tools.user_said("Yes");
+        r.tools.user_said(late);
+        let args = json!({"contact": "Alice", "confirmed": true});
+        r.tools.invoke("phone_call", &args).await;
+        assert_eq!(r.phone.dialed().len(), dials, "{late}");
+    }
+}
+
 #[tokio::test]
 async fn cancelling_the_read_back_stops_a_later_yes() {
     let mut cfg = Config::default();
     cfg.assistant.tools.confirm_calls = true;
     let r = rig(cfg, false);
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("call Alice");
     r.tools
         .invoke("phone_call", &json!({"contact": "Alice"}))
         .await;
+    r.tools.reply_heard();
     // Barge-in or cancel drops the read-back, so a later yes has nothing to confirm.
     r.tools.clear_pending();
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("yes");
     let v = r
         .tools
         .invoke(
@@ -463,7 +604,7 @@ async fn calls_dial_at_once_when_confirmation_is_off() {
     let mut cfg = Config::default();
     cfg.assistant.tools.confirm_calls = false;
     let r = rig(cfg, false);
-    r.tools.begin_user_turn();
+    r.tools.begin_user_turn("call Alice");
     let v = r
         .tools
         .invoke("phone_call", &json!({"contact": "Alice"}))

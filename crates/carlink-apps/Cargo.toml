@@ -21,6 +21,9 @@ uuid.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 sha2.workspace = true
+# Keys sent by the setup page are sealed (see `seal.rs`).
+hkdf.workspace = true
+chacha20poly1305.workspace = true
 rand.workspace = true
 subtle.workspace = true
 reqwest.workspace = true
@@ -37,7 +40,14 @@ librespot-core = { version = "0.8.0", default-features = false, features = ["rus
 librespot-connect = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-playback = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+# Zeroconf: the Pi shows up in the Spotify app of a phone on the same Wi-Fi.
+# `with-avahi` talks to the running avahi-daemon over the system bus; the
+# default back end (`with-libmdns`) wants UDP port 5353 for itself.
+librespot-discovery = { version = "0.8.0", default-features = false, features = ["with-avahi", "rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+# Only for the type of the stored credentials, which librespot-core uses but
+# does not export.
+librespot-protocol = { version = "0.8.0", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["process"] }
@@ -54,6 +64,8 @@ librespot = [
     "dep:librespot-playback",
     "dep:librespot-oauth",
     "dep:librespot-metadata",
+    "dep:librespot-discovery",
+    "dep:librespot-protocol",
 ]
 
 [dev-dependencies]

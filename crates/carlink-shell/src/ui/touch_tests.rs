@@ -1,0 +1,540 @@
+//! Fingers, long texts and small targets, on the whole shell without a window.
+
+use carlink_core::ipc::{CallCommand, MusicCommand, PairingCommand, VideoCommand};
+use carlink_core::{
+    AppId, AppInfo, CallState, CallStatus, Contact, Destination, DestinationSource, PhoneNumber,
+    ShellCommand, ToastLevel, VideoTarget, WaitingCall,
+};
+use eframe::App as _;
+use egui::{
+    Event, PointerButton, Pos2, RawInput, Rect, Shape, TouchDeviceId, TouchId, TouchPhase, pos2,
+    vec2,
+};
+
+use crate::app::{ShellApp, UiAction};
+use crate::keyboard::Key;
+use crate::layout::{HOME_CELLS, Layout};
+use crate::screen::Screen;
+use crate::ui::testing::{demo_sized, take_targets};
+
+const SIZES: [(u32, u32); 3] = [(800, 480), (1280, 720), (1920, 720)];
+
+/// The shell in a window of some size, with fingers.
+struct Bench {
+    app: ShellApp,
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    size: (u32, u32),
+    time: f64,
+    /// The finger that is the pointer, as in egui-winit: the first one.
+    pointer: Option<u64>,
+    events: Vec<Event>,
+}
+
+impl Bench {
+    fn new(w: u32, h: u32) -> Self {
+        let mut bench = Self {
+            app: demo_sized(&format!("{w}x{h}")),
+            ctx: egui::Context::default(),
+            frame: eframe::Frame::_new_kittest(),
+            size: (w, h),
+            time: 0.0,
+            pointer: None,
+            events: Vec::new(),
+        };
+        bench.draw();
+        bench.draw();
+        bench
+    }
+
+    fn layout(&self) -> Layout {
+        self.app.layout(self.size.0, self.size.1)
+    }
+
+    /// One frame with the events so far. Returns the texts that were drawn.
+    fn draw(&mut self) -> Vec<(String, Rect)> {
+        self.time += 0.02;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.size.0 as f32, self.size.1 as f32),
+            )),
+            time: Some(self.time),
+            events: std::mem::take(&mut self.events),
+            ..RawInput::default()
+        };
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        app.raw_input_hook(&self.ctx, &mut input);
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What egui-winit makes of a touch.
+    fn touch(&mut self, id: u64, phase: TouchPhase, pos: Pos2) {
+        self.events.push(Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(id),
+            phase,
+            pos,
+            force: None,
+        });
+        if self.pointer.is_some_and(|p| p != id) {
+            return;
+        }
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        match phase {
+            TouchPhase::Start => {
+                self.pointer = Some(id);
+                self.events.push(Event::PointerMoved(pos));
+                self.events.push(button(true));
+            }
+            TouchPhase::Move => self.events.push(Event::PointerMoved(pos)),
+            TouchPhase::End => {
+                self.pointer = None;
+                self.events.push(button(false));
+                self.events.push(Event::PointerGone);
+            }
+            TouchPhase::Cancel => {
+                self.pointer = None;
+                self.events.push(Event::PointerGone);
+            }
+        }
+    }
+
+    /// A touch event and the frame that shows it.
+    fn step(&mut self, id: u64, phase: TouchPhase, pos: Pos2) {
+        self.touch(id, phase, pos);
+        self.draw();
+    }
+
+    fn tap(&mut self, pos: Pos2) {
+        self.step(1, TouchPhase::Start, pos);
+        self.step(1, TouchPhase::End, pos);
+        self.draw();
+    }
+
+    fn icon(&self, cell: usize) -> Pos2 {
+        let l = self.layout();
+        let tiles = crate::tiles::launcher_tiles(&self.app.state.apps);
+        let pages = tiles.len().div_ceil(HOME_CELLS);
+        l.home(l.content_rect(), false, pages)
+            .icon_rect(cell)
+            .center()
+    }
+
+    /// Opens the search and says where a key is.
+    fn key(&self, key: Key) -> Pos2 {
+        let l = self.layout();
+        let cells = self.app.keyboard.rows().concat();
+        l.keyboard_keys(l.search(l.content_rect()).keyboard, &cells)
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, rect)| rect.center())
+            .expect("the key")
+    }
+
+    fn typing(w: u32, h: u32) -> Self {
+        let mut bench = Self::new(w, h);
+        bench.app.open(Screen::Search);
+        bench.draw();
+        bench
+    }
+
+    fn typed(&self) -> &str {
+        self.app.search.text()
+    }
+
+    fn launches(&self) -> usize {
+        let opened = self.app.opening.is_some() || self.app.state.external_foreground();
+        usize::from(opened || self.app.stack.current() != Screen::Home)
+    }
+}
+
+#[test]
+fn a_touch_that_is_taken_away_taps_nothing() {
+    for (w, h) in SIZES {
+        let mut b = Bench::new(w, h);
+        let icon = b.icon(1);
+        for moved in [0.0, 200.0] {
+            b.step(1, TouchPhase::Start, icon);
+            b.step(1, TouchPhase::Move, icon + vec2(moved, 0.0));
+            b.step(1, TouchPhase::Cancel, icon + vec2(moved, 0.0));
+            b.draw();
+            assert_eq!(b.launches(), 0, "{w}x{h}");
+            assert!(!b.ctx.input(|i| i.pointer.any_down()));
+        }
+        b.tap(icon);
+        assert_eq!(b.launches(), 1, "the next tap works");
+    }
+    // On a key, and everything in one frame.
+    let mut b = Bench::typing(800, 480);
+    let g = b.key(Key::Char('g'));
+    b.touch(1, TouchPhase::Start, g);
+    b.step(1, TouchPhase::Cancel, g);
+    b.draw();
+    assert_eq!(b.typed(), "");
+    b.tap(b.key(Key::Char('h')));
+    assert_eq!(b.typed(), "h");
+}
+
+#[test]
+fn a_second_finger_neither_types_nor_disturbs_the_first() {
+    let mut b = Bench::typing(800, 480);
+    let (g, k) = (b.key(Key::Char('g')), b.key(Key::Char('k')));
+    b.step(1, TouchPhase::Start, g);
+    b.step(2, TouchPhase::Start, k);
+    b.step(2, TouchPhase::Move, k + vec2(3.0, 0.0));
+    b.step(1, TouchPhase::End, g);
+    assert_eq!(b.typed(), "g");
+    // The second one is the last to leave.
+    b.step(2, TouchPhase::Move, k);
+    b.step(2, TouchPhase::End, k);
+    b.draw();
+    assert_eq!(b.typed(), "g");
+    b.tap(k);
+    assert_eq!(b.typed(), "gk");
+
+    let mut b = Bench::new(1920, 720);
+    let (first, second) = (b.icon(1), b.icon(6));
+    b.step(1, TouchPhase::Start, first);
+    b.step(2, TouchPhase::Start, second);
+    b.step(2, TouchPhase::End, second);
+    assert_eq!(b.launches(), 0);
+    b.step(1, TouchPhase::End, first);
+    b.draw();
+    assert_eq!(b.launches(), 1);
+}
+
+#[test]
+fn backspace_deletes_once_per_tap_and_stops_with_the_finger() {
+    let mut b = Bench::typing(800, 480);
+    b.app.search.set_text("abcdefghij".into(), 0);
+    let del = b.key(Key::Backspace);
+    b.tap(del);
+    assert_eq!(b.typed(), "abcdefghi");
+    // Down and up between two frames.
+    b.touch(1, TouchPhase::Start, del);
+    b.step(1, TouchPhase::End, del);
+    b.draw();
+    assert_eq!(b.typed(), "abcdefgh");
+
+    let wait = std::time::Duration::from_millis(crate::keyboard::REPEAT_DELAY_MS + 50);
+    for gone in ["cancelled", "slid off"] {
+        b.app.search.set_text("abcdefgh".into(), 0);
+        b.step(1, TouchPhase::Start, del);
+        match gone {
+            "cancelled" => b.step(1, TouchPhase::Cancel, del),
+            _ => b.step(1, TouchPhase::Move, pos2(400.0, 100.0)),
+        }
+        std::thread::sleep(wait);
+        b.draw();
+        b.draw();
+        assert_eq!(b.typed(), "abcdefg", "{gone}");
+        assert_eq!(b.app.repeat.held_key(), None, "{gone}");
+        if gone == "slid off" {
+            b.step(1, TouchPhase::End, pos2(400.0, 100.0));
+        }
+    }
+    // Held, it repeats.
+    b.app.search.set_text("abcdefgh".into(), 0);
+    b.step(1, TouchPhase::Start, del);
+    std::thread::sleep(wait);
+    b.draw();
+    assert_eq!(b.typed(), "abcdef");
+    // The screen changes under the finger: nothing is left running.
+    b.app.apply(UiAction::Home);
+    b.draw();
+    b.step(1, TouchPhase::End, del);
+    assert_eq!(b.app.repeat.held_key(), None);
+}
+
+#[test]
+fn every_kind_of_key_works_with_a_finger() {
+    let mut b = Bench::typing(1280, 720);
+    let mut press = |keys: &[Key]| {
+        for key in keys {
+            b.tap(b.key(*key));
+        }
+        b.typed().to_owned()
+    };
+    use Key::{Backspace, Char, Go, Layer, Shift, Space};
+    assert_eq!(press(&[Space, Shift, Char('a'), Char('b')]), "Ab");
+    assert_eq!(press(&[Space, Space, Layer, Char('7')]), "Ab 7");
+    assert_eq!(press(&[Shift, Char('%'), Char('\\')]), "Ab 7%\\");
+    assert_eq!(press(&[Shift, Char('@'), Layer, Char('z')]), "Ab 7%\\@z");
+    assert_eq!(press(&[Backspace, Backspace]), "Ab 7%\\");
+    press(&[Go]);
+    let navigated = |c: &ShellCommand| matches!(c, ShellCommand::Navigate { .. });
+    assert_eq!(b.app.sent.iter().filter(|c| navigated(c)).count(), 1);
+}
+
+#[test]
+fn a_tap_while_a_page_slides_in_opens_what_is_under_the_finger() {
+    let mut b = Bench::new(800, 480);
+    for i in 0..4 {
+        b.app.state.apps.push(AppInfo {
+            id: AppId::Android(format!("com.example.app{i}")),
+            title: format!("App {i}"),
+            available: true,
+            running: false,
+        });
+    }
+    let l = b.layout();
+    let grid = l.home(l.content_rect(), false, 2).grid;
+    let apps = crate::tiles::launcher_tiles(&b.app.state.apps);
+    assert!(apps.len() > HOME_CELLS, "two pages");
+    // The page turned, but the picture has only moved a little.
+    b.app.home.page = 1;
+    b.app.home.scroll = 0.05;
+    let at = b.icon(1) - vec2(grid.width() * 0.05, 0.0);
+    b.touch(1, TouchPhase::Start, at);
+    b.step(1, TouchPhase::End, at);
+    b.draw();
+    let expected = {
+        let ids: Vec<AppId> = apps.iter().map(|t| t.id.clone()).collect();
+        b.app.look().home.arrange(&ids).0[1].clone()
+    };
+    assert_eq!(expected, AppId::Waze);
+    assert_eq!(b.app.state.foreground, Some(expected));
+}
+
+/// A name, and how to get there.
+type Situation = (&'static str, fn(&mut Bench));
+
+/// Everything that can be tapped, by situation.
+fn situations() -> Vec<Situation> {
+    fn ringing() -> CallState {
+        CallState {
+            status: CallStatus::Active,
+            number: Some("1".into()),
+            waiting: Some(WaitingCall {
+                number: Some("2".into()),
+                name: Some(LONG.into()),
+            }),
+            ..CallState::default()
+        }
+    }
+    vec![
+        ("home", |_| {}),
+        ("home while navigating", |b| {
+            let input = carlink_core::ipc::DestinationInput::Text {
+                text: "coffee".into(),
+            };
+            b.app.navigate_input(input, None);
+            b.app.pump(0);
+            b.app.apply(UiAction::Home);
+        }),
+        ("search", |b| b.app.open(Screen::Search)),
+        ("search with text", |b| {
+            b.app.open(Screen::Search);
+            b.app.search.set_text("coffee".into(), 0);
+            b.draw();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }),
+        ("fuel", |b| b.app.open(Screen::Fuel)),
+        ("music", |b| b.app.open(Screen::NowPlaying)),
+        ("music search", |b| {
+            b.app.open(Screen::NowPlaying);
+            b.app.music_search = true;
+            let request_id = b.app.request_id();
+            b.app.send(ShellCommand::Music(MusicCommand::Search {
+                request_id,
+                query: "a".into(),
+            }));
+        }),
+        ("video", |b| {
+            b.app.open(Screen::Video);
+            let request_id = b.app.request_id();
+            b.app.send(ShellCommand::Video(VideoCommand::Search {
+                request_id,
+                query: "a".into(),
+            }));
+        }),
+        ("an open video", |b| {
+            b.app.send(ShellCommand::Video(VideoCommand::Play {
+                target: VideoTarget::Id { id: "demo1".into() },
+            }));
+            b.app.pump(0);
+        }),
+        ("the controls of an open video", |b| {
+            b.app.send(ShellCommand::Video(VideoCommand::Play {
+                target: VideoTarget::Id { id: "demo1".into() },
+            }));
+            b.app.pump(0);
+            b.app.apply(UiAction::Home);
+            b.app.open(Screen::Video);
+        }),
+        ("phone", |b| b.app.open(Screen::Phone)),
+        ("contact filter", |b| {
+            b.app.open(Screen::Phone);
+            b.app.contact_filter_open = true;
+        }),
+        ("two calls with a keypad", |b| {
+            b.app.open(Screen::Phone);
+            b.app.state.call.status = CallStatus::Active;
+            b.app.second_call = true;
+            b.app.call_keypad = true;
+        }),
+        ("settings", |b| b.app.open(Screen::Settings)),
+        ("display", |b| b.app.open(Screen::Display)),
+        ("pairing", |b| b.app.open(Screen::Pairing)),
+        ("pairing with codes", |b| {
+            b.app.open(Screen::Pairing);
+            for command in [
+                PairingCommand::StartHttpPairing,
+                PairingCommand::StartBluetoothPairing,
+            ] {
+                b.app.send(ShellCommand::Pairing(command));
+            }
+        }),
+        ("phone setup", |b| {
+            b.app.open(Screen::Settings);
+            b.app.apply(UiAction::PhoneSetup(true));
+        }),
+        ("phone setup, expired", |b| {
+            b.app.open(Screen::Settings);
+            b.app.apply(UiAction::PhoneSetup(true));
+            b.app.pump(0);
+            b.app
+                .send(ShellCommand::Pairing(PairingCommand::CancelHttpPairing));
+        }),
+        ("a waiting call", |b| b.app.state.call = ringing()),
+        ("arrival and toasts", |b| {
+            b.app.state.arrival = Some(crate::state::Arrival {
+                destination: Destination::from_query(LONG, DestinationSource::Shortcut),
+                timeout_s: 60,
+                at_ms: b.app.now_ms(),
+            });
+            for _ in 0..3 {
+                let now = b.app.now_ms();
+                b.app
+                    .state
+                    .push_toast(ToastLevel::Info, format!("{LONG}{now}"), now);
+            }
+        }),
+        ("assistant", |b| b.app.assistant_open = true),
+        ("assistant over a map", |b| {
+            b.app.send(ShellCommand::Launch { app: AppId::Waze });
+            b.app.pump(0);
+            b.app.assistant_open = true;
+        }),
+        ("typing into an app", |b| {
+            b.app.send(ShellCommand::Launch { app: AppId::Waze });
+            b.app.pump(0);
+            b.app.apply(UiAction::TypeSheet(true));
+        }),
+    ]
+}
+
+const LONG: &str = "Dr. Wilhelmina WWWWWWWWW 👨\u{200D}👩\u{200D}👧 🎸 von und zu Hohenschwangau-\
+                    Neuschwanstein, 🇺🇸 the third of that name, with everything that goes with it";
+
+#[test]
+fn every_target_is_large_enough_for_a_finger() {
+    let mut small = Vec::new();
+    for (w, h) in SIZES {
+        for (name, set) in situations() {
+            let mut b = Bench::new(w, h);
+            set(&mut b);
+            b.draw();
+            take_targets();
+            b.draw();
+            let least = b.layout().touch_px - 0.5;
+            let targets = take_targets();
+            assert!(targets.len() >= 3, "{name}: {targets:?}");
+            for (rect, what) in targets {
+                if rect.width() < least || rect.height() < least {
+                    let size = rect.size();
+                    small.push(format!("{w}x{h} {name}: {what} is {size:?} of {least}"));
+                }
+                let window = vec2(w as f32, h as f32) + vec2(1.0, 1.0);
+                if !Rect::from_min_size(pos2(-0.5, -0.5), window).contains_rect(rect) {
+                    small.push(format!(
+                        "{w}x{h} {name}: {what} is off the screen: {rect:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(small.is_empty(), "{}", small.join("\n"));
+}
+
+#[test]
+fn long_names_with_emoji_stay_on_the_screen() {
+    let mut wide = Vec::new();
+    for (w, h) in SIZES {
+        for (name, set) in situations() {
+            let mut b = Bench::new(w, h);
+            set(&mut b);
+            b.draw();
+            let long = LONG.repeat(20) + "\nand a second line";
+            let state = &mut b.app.state;
+            state.contacts = vec![Contact {
+                name: long.clone(),
+                numbers: vec![PhoneNumber {
+                    label: String::new(),
+                    number: "5".repeat(500),
+                }],
+                address: None,
+            }];
+            if let Some(track) = &mut state.now_playing {
+                track.title.clone_from(&long);
+                track.artist = Some(long.clone());
+                track.album = Some(long.clone());
+            }
+            state.call.name = Some(long.clone());
+            state.video.title = state.video.title.as_ref().map(|_| long.clone());
+            for item in &mut state.video_results {
+                item.title.clone_from(&long);
+            }
+            for item in &mut state.music_results {
+                item.title.clone_from(&long);
+            }
+            b.app.contact_filter.clone_from(&long);
+            b.app.music_query.clone_from(&long);
+            b.app.video_query.clone_from(&long);
+            if b.app.type_sheet.is_some() {
+                b.app.type_sheet = Some(long.clone());
+            }
+            let window = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)).expand(1.0);
+            for (text, rect) in b.draw() {
+                if !window.contains_rect(rect) {
+                    let text: String = text.chars().take(30).collect();
+                    wide.push(format!("{w}x{h} {name}: {text:?} at {rect:?}"));
+                }
+            }
+        }
+    }
+    assert!(wide.is_empty(), "{}", wide.join("\n"));
+}
+
+#[test]
+fn an_answer_is_one_tap_even_when_the_frame_is_late() {
+    let mut b = Bench::new(800, 480);
+    b.app.state.call.status = CallStatus::Incoming;
+    b.draw();
+    take_targets();
+    b.draw();
+    let answer = take_targets()
+        .into_iter()
+        .find(|(_, what)| what.contains("Answer"))
+        .map(|(rect, _)| rect.center())
+        .expect("Answer");
+    b.touch(1, TouchPhase::Start, answer);
+    b.step(1, TouchPhase::End, answer);
+    b.draw();
+    let answers = ShellCommand::Call(CallCommand::Answer);
+    assert_eq!(b.app.sent.iter().filter(|c| **c == answers).count(), 1);
+}

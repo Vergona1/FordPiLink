@@ -93,6 +93,11 @@ impl EnergyVad {
         self.reset_run();
     }
 
+    /// The voice total when the current or last speech began.
+    pub fn voiced_before_ms(&self) -> f32 {
+        self.voiced_before_ms
+    }
+
     /// `true` while speech is in progress.
     pub fn in_speech(&self) -> bool {
         self.in_speech

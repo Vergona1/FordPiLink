@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = { workspace = true, features = ["default_fonts"] }
+qrcodegen = "1.8"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use carlink_core::{Contact, ServiceError, ServiceResult, Shutdown};
@@ -116,13 +117,15 @@ async fn remove_session(conn: &Connection, path: OwnedObjectPath) {
 /// Downloads the phone book of `address` after `delay` and sends it to the
 /// actor. Waits while a call is up (spec 4.7: never during a call). An empty
 /// book (Sync Contacts off on the phone) is not sent, so a cache is kept.
-/// Failures are logged without detail and end the attempt.
+/// Failures are logged without detail and end the attempt; `read` is set when
+/// there was a book.
 pub(crate) async fn sync_phonebook(
     address: String,
     runtime_dir: PathBuf,
     events: mpsc::Sender<HfpEvent>,
     delay: Duration,
     mut busy: watch::Receiver<bool>,
+    read: Arc<AtomicBool>,
     mut shutdown: Shutdown,
 ) {
     let attempt = async {
@@ -143,6 +146,7 @@ pub(crate) async fn sync_phonebook(
             }
             Ok(contacts) => {
                 tracing::info!(count = contacts.len(), "phone book read");
+                read.store(true, Ordering::SeqCst);
                 let _ = events.send(HfpEvent::PhoneBook(contacts)).await;
             }
             Err(e) => tracing::info!(error = %e, "phone book not available"),

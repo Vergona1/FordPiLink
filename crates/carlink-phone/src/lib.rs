@@ -28,6 +28,7 @@ pub mod number;
 pub mod once;
 pub mod pairing;
 pub mod pbap;
+pub mod reconnect;
 pub mod service;
 pub mod vcard;
 
@@ -285,9 +286,10 @@ pub async fn start(
         let (pairing_state_tx, pairing_state_rx) = watch::channel(PairingState::default());
         let (bluetooth, pairing_rx) = BluetoothPairing::channel(pairing_state_rx);
         // Set by the call backend while the hands-free link is up; the pairing
-        // actor reconnects the phone when it is down.
-        let hfp_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let backend = linux::backend(Arc::clone(&cfg), Arc::clone(&hfp_up));
+        // actor reconnects a phone when it is down.
+        let (link_tx, link) = watch::channel(linux::HfpLink::default());
+        let backend = linux::backend(Arc::clone(&cfg), link_tx);
+        let events = deps.events.clone();
         let telephony = service::spawn(
             phone_cfg.clone(),
             alert_sink,
@@ -296,7 +298,14 @@ pub async fn start(
             book,
             shutdown.clone(),
         );
-        linux::bluez::spawn(phone_cfg, pairing_rx, pairing_state_tx, hfp_up, shutdown);
+        linux::bluez::spawn(
+            phone_cfg,
+            pairing_rx,
+            pairing_state_tx,
+            link,
+            events,
+            shutdown,
+        );
         Phone {
             telephony: Arc::new(telephony),
             bluetooth,

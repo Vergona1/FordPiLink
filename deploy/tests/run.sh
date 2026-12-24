@@ -45,13 +45,13 @@ check "config.txt block is in [all]" "[all]" "$(grep -A1 '^# BEGIN fordpilink' <
 hdmi=$(config_txt_apply 'dtoverlay=vc4-kms-v3d,nohdmi' <<<"$config")
 check "config.txt HDMI swapped" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d' <<<"$hdmi")"
 
-line='console=serial0,115200 console=tty1 root=PARTUUID=x-02 rootwait cfg80211.ieee80211_regdom=GB'
-want='console=tty1 root=PARTUUID=x-02 rootwait quiet cfg80211.ieee80211_regdom=US'
-got=$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<"$line")
+line='console=serial0,115200 console=tty1 root=PARTUUID=x-02 rootwait splash plymouth.ignore-serial-consoles cfg80211.ieee80211_regdom=GB'
+want='console=tty1 root=PARTUUID=x-02 rootwait plymouth.ignore-serial-consoles quiet cfg80211.ieee80211_regdom=US'
+got=$(cmdline_edit -console=serial0,115200 -splash +quiet +cfg80211.ieee80211_regdom=US <<<"$line")
 check "cmdline edit" "$want" "$got"
-check "cmdline twice = once" "$want" "$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<"$got")"
+check "cmdline twice = once" "$want" "$(cmdline_edit -console=serial0,115200 -splash +quiet +cfg80211.ieee80211_regdom=US <<<"$got")"
 
-check "cmdline with an empty first line" "$want" "$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<$'\n'"$line")"
+check "cmdline with an empty first line" "$want" "$(cmdline_edit -console=serial0,115200 -splash +quiet +cfg80211.ieee80211_regdom=US <<<$'\n'"$line")"
 check "cmdline refuses an empty file" refused "$(cmdline_edit +quiet <<<'' >/dev/null && echo accepted || echo refused)"
 
 ini=$'[General]\n#Class = 0x000100\n# Class comment\nName=x\n\n[Policy]\n#AutoEnable=true'
@@ -70,6 +70,46 @@ check "toml missing" "" "$(toml_get shell ncm <<<"$toml")"
 # --- fast start: nothing slow in front of the daemon ---
 after=$(sed -n 's/^After=//p' systemd/carlinkd.service)
 check "carlinkd waits for modules and configfs only" "systemd-modules-load.service sys-kernel-config.mount" "$after"
+
+# --- nothing stays dead: every unit comes back, and a hung daemon is noticed ---
+for u in carlinkd carlink-compositor carlink-shell; do
+    check "$u starts again without a limit" 2 "$(grep -cxE 'Restart=always|StartLimitIntervalSec=0' systemd/$u.service)"
+done
+for f in systemd/keep-running/*.conf; do
+    check "$f restarts without a limit" 2 "$(grep -cxE 'Restart=always|StartLimitIntervalSec=0' "$f")"
+done
+check "carlinkd has a watchdog" $'WatchdogSec=30\nNotifyAccess=main' "$(grep -xE 'WatchdogSec=.*|NotifyAccess=.*' systemd/carlinkd.service)"
+
+# --- the compositor starts with and without the GPU ---
+renderer() { # <drm directory>
+    printf '#!/bin/sh\necho "$WLR_RENDERER ${WLR_RENDER_DRM_DEVICE:-none}"\n' >"$work/fake/labwc"
+    chmod +x "$work/fake/labwc"
+    PATH="$work/fake:$PATH" SYS_DRM=$1 GPU_TRIES=2 sh bin/compositor 2>/dev/null | tail -1
+}
+mkdir -p "$work/fake" "$work/drm" "$work/nodrm"
+check "compositor without a GPU draws in software" "pixman none" "$(renderer "$work/nodrm")"
+
+# --- a path like /sys/x/*/y inside a comment ends the comment ---
+check "overlay comments close once" "$(grep -o '/\*' overlays/carlink-dwc2.dts | wc -l)" "$(grep -o '\*/' overlays/carlink-dwc2.dts | wc -l)"
+
+# --- "fordpilink boot" looks for lines that the programs really log ---
+steps=$(sed -n "s/.*grep -E '\([^']*\)'.*/\1/p" bin/fordpilink)
+logged=$(grep -rh 'tracing::info!' ../crates --include='*.rs')
+while read -r text; do
+    case $text in Started | Starting) continue ;; esac   # from systemd
+    check_ok "logged: $text" grep -qF "$text" <<<"$logged"
+done < <(tr '|' '\n' <<<"$steps")
+
+# --- cloud-init reports a harmless warning with status 2 ---
+cloud_init() { # <text> <status>
+    (
+        . lib/common.sh
+        eval "cloud-init() { echo 'status: $1'; return $2; }"
+        if cloud_init_done; then echo done; else echo waiting; fi
+    )
+}
+check "cloud-init with a warning is done" done "$(cloud_init done 2)"
+check "cloud-init that runs is not done" waiting "$(cloud_init running 0)"
 
 # --- probe guard ---
 echo 2 >"$work/left"
@@ -120,10 +160,16 @@ check "second install is quiet" "" "$(grep -E '^(installed|changed|backup):' "$w
 check "arm_freq reached config.txt" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"
 check "one display overlay is active" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d' "$root/boot/firmware/config.txt")"
 check "boot file copy for a PC" "$config" "$(cat "$root/boot/firmware/config.txt.fordpilink-orig")"
+check "no splash screen" 0 "$(grep -cw splash "$root/boot/firmware/cmdline.txt" || true)"
+order=$(grep -oE 'disable --now cups\.(socket|path|service)' "$work/log1" | sed 's/.*cups\.//' | tr '\n' ' ')
+check "cups.service goes last, so all three are remembered" "socket path service " "$order"
 check "dock width" 1 "$(grep -c 'margin left="120"' "$root/etc/carlink/labwc/rc.xml")"
 check "no placeholder left" "" "$(grep -rlE '@(UID|DOCK)@' "$root" || true)"
 check "sudoers has one rule" 'carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent' "$(grep NOPASSWD "$root/etc/sudoers.d/carlink-intent")"
 check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes)"
+for d in system/bluetooth system/avahi-daemon user/pipewire user/pipewire-pulse user/wireplumber; do
+    check_ok "$d has the restart drop-in" test -f "$root/etc/systemd/$d.service.d/50-carlink.conf"
+done
 check "nothing reboots" "" "$(grep -E 'would run: .*(reboot|poweroff|overlayfs|overlayroot)' "$work/log1" "$work/log2" || true)"
 
 printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"

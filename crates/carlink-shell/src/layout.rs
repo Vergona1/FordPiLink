@@ -164,7 +164,7 @@ impl Layout {
         }
         let mut dots = Rect::from_min_max(grid.left_bottom(), grid.max);
         if pages > 1 {
-            dots.min.y -= self.touch_px * 0.5;
+            dots.min.y -= self.touch_px;
             grid.max.y = dots.top();
         }
         let cell = vec2(
@@ -238,7 +238,7 @@ impl Layout {
             let rows = ((sug_h / row_h).floor() as usize).min(MAX_SUGGESTIONS);
             (chips, sug_top, rows)
         };
-        let (mut chips, mut sug_top, mut max_rows) = place(self.touch_px * 0.9);
+        let (mut chips, mut sug_top, mut max_rows) = place(self.touch_px);
         if max_rows == 0 {
             (chips, sug_top, max_rows) = place(0.0);
         }
@@ -428,6 +428,10 @@ mod tests {
             for (arranging, pages) in [(false, 1), (true, 3)] {
                 let g = l.home(content, arranging, pages);
                 assert_eq!(g.side.is_some(), w == 1920);
+                if pages > 1 {
+                    assert!(g.dots.height() >= l.touch_px - 0.01, "{:?}", g.dots);
+                    assert!(inside(content, g.dots));
+                }
                 for i in 0..HOME_CELLS {
                     let icon = g.icon_rect(i);
                     assert!(inside(g.cells[i], icon), "{w}x{h} {i}: {icon:?}");

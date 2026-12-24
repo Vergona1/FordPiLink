@@ -6,31 +6,11 @@
 //! [`PASSKEY_TIMEOUT_MS`]. The shell only sees the `bluetooth_*` fields of
 //! [`PairingState`].
 
-use std::time::Duration;
-
 use carlink_core::ServiceError;
 use carlink_core::ipc::PairingState;
 
 /// How long a passkey waits for an answer before it is rejected, ms.
 pub const PASSKEY_TIMEOUT_MS: u64 = 30_000;
-
-/// When the hands-free connect attempts of one outage are made, in seconds
-/// since the outage was noticed (spec 4.4). After the last entry the
-/// configured reconnect interval applies.
-pub const RECONNECT_STEPS_S: [u64; 5] = [0, 2, 5, 10, 20];
-
-/// The pause after attempt number `step` (counted from zero) of an outage,
-/// before the next attempt: the gap to the next entry of
-/// [`RECONNECT_STEPS_S`], then `interval_s` (at least one second).
-pub fn reconnect_delay(step: usize, interval_s: u32) -> Duration {
-    let next = step
-        .checked_add(1)
-        .and_then(|next| RECONNECT_STEPS_S.get(next));
-    match (RECONNECT_STEPS_S.get(step), next) {
-        (Some(this), Some(next)) => Duration::from_secs(next.saturating_sub(*this)),
-        _ => Duration::from_secs(u64::from(interval_s.max(1))),
-    }
-}
 
 /// A passkey waiting for the owner's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,26 +162,6 @@ mod tests {
         p.close();
         assert!(p.pending().is_none());
         assert!(!p.snapshot(0).bluetooth_discoverable);
-    }
-
-    #[test]
-    fn reconnect_attempts_land_on_the_schedule_then_on_the_interval() {
-        // Attempt `step` is made, then the actor waits `reconnect_delay(step)`.
-        let mut at = 0_u64;
-        let mut times = Vec::new();
-        for step in 0..8 {
-            times.push(at);
-            at += reconnect_delay(step, 15).as_secs();
-        }
-        assert_eq!(times, vec![0, 2, 5, 10, 20, 35, 50, 65]);
-    }
-
-    #[test]
-    fn reconnect_interval_is_at_least_one_second() {
-        assert_eq!(reconnect_delay(4, 0), Duration::from_secs(1));
-        assert_eq!(reconnect_delay(usize::MAX, 30), Duration::from_secs(30));
-        // The schedule itself does not depend on the interval.
-        assert_eq!(reconnect_delay(0, 0), Duration::from_secs(2));
     }
 
     #[test]

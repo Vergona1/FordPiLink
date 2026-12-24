@@ -241,11 +241,11 @@ was handed to the daemon, in the background, so that write is outside the car's 
 window. A shutdown during the wait for the car or during the claim reverts the role to
 device before returning.
 
-Found at start with count >= `brownout_loop_limit` under `car_vbus`, the driver stops
-presenting, publishes a `Backoff` status and the toast "Car cut USB power at the role
-switch: hold-up hardware or a separate 5 V feed is needed", and keeps the marker so the
-next start refuses too. The status detail names the reset step: delete `usb.power.switch_marker_path`
-(the marker) or change `usb.power.supply` to a supply with a bridge.
+Found at start with count >= `brownout_loop_limit` under `car_vbus`, the driver
+publishes a `Backoff` status and the toast "Car cut USB power at the role switch: hold-up
+hardware or a separate 5 V feed is needed", waits two minutes and tries again. It never gives
+up: nobody is there to press a button. The marker keeps counting until a flip succeeds, so each
+later start pauses too.
 
 ## Gadget fallbacks
 

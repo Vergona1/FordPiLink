@@ -60,6 +60,11 @@ pub const PAGE_STYLE_JS: &str = r#"
 })();
 "#;
 
+/// Injected into every page: no menu on a long press. Its "Open link in new
+/// tab" would open a window that nobody controls.
+pub(crate) const NO_MENU_JS: &str =
+    "addEventListener('contextmenu', e => e.preventDefault(), true);";
+
 /// Leaves fullscreen, or goes one entry back in the site's own history (which
 /// restores the list's scroll position). Answers `false` on the first page.
 const BACK_JS: &str = r#"(() => {
@@ -119,7 +124,12 @@ pub fn chromium_args(cfg: &YouTubeConfig) -> Vec<String> {
         format!("--user-data-dir={}", cfg.profile_dir.display()),
         "--no-first-run".into(),
         "--noerrdialogs".into(),
+        // No desktop keyring: its password prompt, which nobody sees, would hold
+        // up every page for ever. Sign-ins are kept in the profile (mode 0700).
+        "--password-store=basic".into(),
         "--disable-session-crashed-bubble".into(),
+        // A link to another site would open a window that nobody controls.
+        "--block-new-web-contents".into(),
         "--autoplay-policy=no-user-gesture-required".into(),
         "--remote-debugging-address=127.0.0.1".into(),
         format!("--remote-debugging-port={}", cfg.devtools_port),
@@ -320,9 +330,14 @@ impl YouTubePlayer {
         }
         let port = self.cfg.devtools_port;
         let budget = Duration::from_millis(self.cfg.command_timeout_ms);
+        // Our page, or the blank one a close leaves behind.
+        let ours = |url: &str| {
+            url == "about:blank"
+                || Url::parse(url).is_ok_and(|u| host_allowed(&u, &self.cfg.allowed_hosts))
+        };
         let mut page = None;
         if let Ok(body) = cdp::http_get(port, "/json/list", budget).await {
-            page = cdp::pick_page(&cdp::parse_targets(&body));
+            page = cdp::pick_page(&cdp::parse_targets(&body), ours);
         }
         if page.is_none() {
             if start == Start::Never {
@@ -352,18 +367,22 @@ impl YouTubePlayer {
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if let Ok(body) = cdp::http_get(port, "/json/list", budget).await {
-                    page = cdp::pick_page(&cdp::parse_targets(&body));
+                    page = cdp::pick_page(&cdp::parse_targets(&body), ours);
                 }
             }
         }
         let ws = page.ok_or_else(|| ServiceError::unavailable("no browser page to control"))?;
         let mut socket = CdpSocket::connect(&ws).await.map_err(backend)?;
-        // No domain is enabled: the player uses no events, and an enabled
-        // domain would queue events in the browser between two commands.
+        // Chromium runs the scripts below only while the Page domain is on. Its
+        // few events are skipped by the next command.
+        socket
+            .call("Page.enable", serde_json::json!({}), budget)
+            .await
+            .map_err(backend)?;
         socket
             .call(
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}")}),
+                serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}\n{NO_MENU_JS}")}),
                 budget,
             )
             .await
@@ -837,6 +856,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "--app=https://www.youtube.com/"));
         // Automation markers must not appear (sign-in is refused by Google otherwise).
         assert!(!args.iter().any(|a| a.contains("automation")));
+        // No second window beside the one that is controlled.
+        assert!(args.iter().any(|a| a == "--block-new-web-contents"));
+        // A keyring prompt would hold up every page.
+        assert!(args.iter().any(|a| a == "--password-store=basic"));
     }
 
     #[test]
@@ -879,6 +902,8 @@ mod tests {
         assert_eq!(media["value"], "dark");
         let source = &calls[at("Page.addScriptToEvaluateOnNewDocument")].1["source"];
         assert!(source.as_str().unwrap().contains("#voice-search-button"));
+        assert!(source.as_str().unwrap().contains("contextmenu"));
+        assert!(at("Page.enable") < at("Page.addScriptToEvaluateOnNewDocument"));
     }
 
     #[tokio::test]

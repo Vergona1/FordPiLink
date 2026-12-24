@@ -27,12 +27,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use carlink_core::config::PhoneConfig;
+use carlink_core::task::{catch, keep_running};
 use carlink_core::{
     AudioFormat, CallState, Contact, CoreEvent, EventBus, LocalAudio, ServiceError, ServiceResult,
     Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind, SpeechRequest, SpeechStream, Telephony,
     ToastLevel,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::PhoneDeps;
@@ -317,7 +318,21 @@ pub fn spawn(
 
     let runner = Arc::clone(&backend);
     let backend_shutdown = shutdown.clone();
-    tokio::spawn(async move { runner.run(hfp_tx, backend_shutdown).await });
+    let mut again = false;
+    let run_backend = move || {
+        let (runner, events) = (Arc::clone(&runner), hfp_tx.clone());
+        let shutdown = backend_shutdown.clone();
+        let restarted = std::mem::replace(&mut again, true);
+        async move {
+            // The new run reports everything afresh; a call that ended in
+            // between must not stay.
+            if restarted && events.send(HfpEvent::PhoneDisconnected).await.is_err() {
+                return;
+            }
+            runner.run(events, shutdown).await;
+        }
+    };
+    tokio::spawn(keep_running("hands-free", shutdown.clone(), run_backend));
 
     let book_path = cfg.contacts_cache_path.clone();
     let actor = Actor {
@@ -346,7 +361,13 @@ pub fn spawn(
         node_dump_logged: Arc::new(AtomicBool::new(false)),
         alert_sink,
     };
-    tokio::spawn(actor.run(shutdown));
+    // The actor outlives a panic: its queues exist once, and the call goes on.
+    let actor = Arc::new(Mutex::new(actor));
+    let stop = shutdown.clone();
+    tokio::spawn(keep_running("phone service", shutdown, move || {
+        let (actor, stop) = (Arc::clone(&actor), stop.clone());
+        async move { actor.lock().await.run(stop).await }
+    }));
     PhoneTelephony {
         cmd: cmd_tx,
         calls: calls_rx,
@@ -361,7 +382,7 @@ fn unix_ms() -> u64 {
 }
 
 impl Actor {
-    async fn run(mut self, mut shutdown: Shutdown) {
+    async fn run(&mut self, mut shutdown: Shutdown) {
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         self.reconcile();
@@ -655,12 +676,13 @@ impl Actor {
                 stopping: false,
             });
             let done = self.task_tx.clone();
-            tokio::spawn(run_ringtone(
+            let ring = run_ringtone(
                 Arc::clone(&self.audio),
                 self.alert_sink.clone(),
                 stop_rx,
                 done,
-            ));
+            );
+            self.spawn_reported(ring, TaskMsg::RingFailed("it panicked".to_owned()));
         }
 
         // Call audio: while a call needs it, and only when the phone is known and
@@ -714,14 +736,26 @@ impl Actor {
             output_pattern: self.cfg.hfp_output_node_pattern.clone(),
             dumped: Arc::clone(&self.node_dump_logged),
         };
-        tokio::spawn(run_call_audio(
+        let bridge = run_call_audio(
             Arc::clone(&self.speech),
             Arc::clone(&self.audio),
             lookup,
             stop_rx,
             muted_rx,
             self.task_tx.clone(),
-        ));
+        );
+        self.spawn_reported(bridge, TaskMsg::BridgeEnded(BridgeEnd::PhoneEnded));
+    }
+
+    /// Runs a task that owns a [`Slot`]. When it panics, `end` reports it in its
+    /// place: the slot would stay taken, and no later call would have sound.
+    fn spawn_reported(&self, run: impl Future<Output = ()> + Send + 'static, end: TaskMsg) {
+        let done = self.task_tx.clone();
+        tokio::spawn(async move {
+            if catch(run).await.is_err() {
+                let _ = done.send(end).await;
+            }
+        });
     }
 
     fn publish(&mut self) {
@@ -1019,7 +1053,7 @@ mod tests {
     /// A scripted call backend: the test feeds events, the backend records
     /// every action it was asked to perform.
     struct FakeBackend {
-        events: StdMutex<Option<mpsc::Receiver<HfpEvent>>>,
+        events: Mutex<mpsc::Receiver<HfpEvent>>,
         log: Arc<StdMutex<Vec<String>>>,
     }
 
@@ -1027,7 +1061,7 @@ mod tests {
         fn new() -> (Arc<Self>, mpsc::Sender<HfpEvent>) {
             let (tx, rx) = mpsc::channel(64);
             let backend = Self {
-                events: StdMutex::new(Some(rx)),
+                events: Mutex::new(rx),
                 log: Arc::new(StdMutex::new(Vec::new())),
             };
             (Arc::new(backend), tx)
@@ -1042,12 +1076,12 @@ mod tests {
     #[async_trait]
     impl CallBackend for FakeBackend {
         async fn run(&self, events: mpsc::Sender<HfpEvent>, mut shutdown: Shutdown) {
-            let taken = self.events.lock().unwrap().take();
-            let Some(mut rx) = taken else { return };
+            let mut rx = self.events.lock().await;
             loop {
                 tokio::select! {
                     ev = rx.recv() => match ev {
                         Some(ev) => {
+                            assert_ne!(ev, HfpEvent::PhoneBook(vec![]), "test");
                             if events.send(ev).await.is_err() {
                                 return;
                             }
@@ -1121,6 +1155,8 @@ mod tests {
         fail: AtomicBool,
         /// `is_available` answers `false` while set.
         unavailable: AtomicBool,
+        /// The next `is_available` panics.
+        panics: AtomicBool,
         controls: StdMutex<Vec<Arc<FakeControl>>>,
         keep: StdMutex<Vec<(mpsc::Receiver<PcmChunk>, mpsc::Sender<PcmChunk>)>>,
     }
@@ -1128,6 +1164,7 @@ mod tests {
     #[async_trait]
     impl SpeechAudio for FakeSpeech {
         fn is_available(&self, _kind: SpeechKind) -> bool {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "test");
             !self.unavailable.load(Ordering::SeqCst)
         }
 
@@ -1171,6 +1208,8 @@ mod tests {
         find_calls: AtomicUsize,
         /// `capture` fails while set, counting the attempts.
         capture_fails: AtomicBool,
+        /// The next `capture` panics.
+        capture_panics: AtomicBool,
         capture_calls: AtomicUsize,
         /// How long opening a capture takes, ms.
         capture_delay_ms: AtomicUsize,
@@ -1196,6 +1235,7 @@ mod tests {
             format: AudioFormat,
         ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
             self.capture_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.capture_panics.swap(false, Ordering::SeqCst), "test");
             if self.capture_fails.load(Ordering::SeqCst) {
                 return Err(ServiceError::backend("pw-cat did not start"));
             }
@@ -1388,6 +1428,52 @@ mod tests {
         assert_eq!(state.number.as_deref(), Some("5550102030"));
         assert_eq!(state.phone_name.as_deref(), Some("iPhone"));
         assert!(h.telephony.call_state().await.unwrap().phone_connected);
+    }
+
+    #[tokio::test]
+    async fn calls_come_in_again_after_the_backend_panicked() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        let old = added("/ag0/call0", RemoteState::Incoming, None);
+        h.events.send(old).await.unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+        // The fake backend panics on this.
+        h.events.send(HfpEvent::PhoneBook(vec![])).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Idle).await;
+        assert!(!state.phone_connected, "nothing of the old run is left");
+        h.events.send(phone()).await.unwrap();
+        let new = added("/ag0/call1", RemoteState::Incoming, None);
+        h.events.send(new).await.unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+    }
+
+    #[tokio::test]
+    async fn a_call_outlives_a_panic_of_the_service() {
+        let h = harness(|_| {}, ContactBook::new());
+        *h.audio.names.lock().unwrap() = HFP_NAMES.map(str::to_owned).to_vec();
+        let mut calls = h.telephony.watch_calls();
+        h.speech.panics.store(true, Ordering::SeqCst);
+        h.events.send(phone()).await.unwrap();
+        let call = added("/ag0/call0", RemoteState::Active, None);
+        h.events.send(call).await.unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+        assert!(!h.speech.panics.load(Ordering::SeqCst));
+        h.telephony.hang_up().await.unwrap();
+        assert_eq!(h.log.lock().unwrap().last().unwrap(), "hangup:/ag0/call0");
+    }
+
+    #[tokio::test]
+    async fn call_audio_is_opened_again_after_the_bridge_panicked() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.audio.capture_panics.store(true, Ordering::SeqCst);
+        h.events.send(phone()).await.unwrap();
+        let call = added("/ag0/call0", RemoteState::Active, None);
+        h.events.send(call).await.unwrap();
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+        assert!(h.audio.capture_calls.load(Ordering::SeqCst) >= 2);
     }
 
     #[tokio::test]

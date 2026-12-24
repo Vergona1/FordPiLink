@@ -8,7 +8,11 @@
 //! Rate limits: a request is counted against its device's bucket only when its
 //! token is valid. Everything else (including invalid tokens) shares the
 //! per-IP bucket, so rotating made-up tokens does not buy a fresh allowance.
-//! The page and its assets have their own per-IP bucket.
+//! The page and its assets have their own per-IP bucket, and so have looking at
+//! the setup view and changing something there, per device.
+//!
+//! Everything the setup view changes arrives in a sealed message (see
+//! [`crate::seal`]), which only a browser paired by QR code can make.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -17,8 +21,8 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,12 +36,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::navigation::NavigationService;
-use crate::pairing::{PairError, PairingManager};
+use crate::pairing::{PairError, PairingManager, SealError};
 use crate::router::{DestinationRouter, Submission};
+use crate::seal::Envelope;
+use crate::setup::{Action, Setup};
 use crate::waydroid::AndroidHost;
 
 const INDEX_HTML: &str = include_str!("../assets/web/index.html");
 const APP_JS: &str = include_str!("../assets/web/app.js");
+const SEAL_JS: &str = include_str!("../assets/web/seal.js");
+const SETUP_JS: &str = include_str!("../assets/web/setup.js");
 const STYLE_CSS: &str = include_str!("../assets/web/style.css");
 const MANIFEST: &str = include_str!("../assets/web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../assets/web/icon.svg");
@@ -49,6 +57,17 @@ pub const MAX_BUCKETS: usize = 4096;
 
 /// Requests per minute per client for the page and its assets.
 pub const STATIC_PER_MINUTE: u32 = 60;
+
+/// Looks at the setup view per minute and device.
+pub const SETUP_READS_PER_MINUTE: u32 = 60;
+
+/// Changes on the setup view per minute and device.
+pub const SETUP_WRITES_PER_MINUTE: u32 = 12;
+
+/// What the page may load: nothing from anywhere else, and no inline script.
+const CONTENT_POLICY: &str = "default-src 'none'; img-src 'self'; connect-src 'self'; \
+     style-src 'self'; script-src 'self'; manifest-src 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; form-action 'none'";
 
 /// Fixed-window request counter per key.
 #[derive(Debug, Default)]
@@ -127,6 +146,7 @@ struct Inner {
     router: DestinationRouter,
     nav: Arc<NavigationService>,
     host: Arc<dyn AndroidHost>,
+    setup: Setup,
     limiter: Mutex<Limiter>,
     hosts: Vec<String>,
     peers: PeerNet,
@@ -151,12 +171,14 @@ impl std::fmt::Debug for ApiState {
 impl ApiState {
     /// Builds the state. `hosts` are the `Host` header values accepted and
     /// `peers` the client addresses accepted.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Arc<Config>,
         pairing: PairingManager,
         router: DestinationRouter,
         nav: Arc<NavigationService>,
         host: Arc<dyn AndroidHost>,
+        setup: Setup,
         hosts: Vec<String>,
         peers: PeerNet,
     ) -> Self {
@@ -167,6 +189,7 @@ impl ApiState {
                 router,
                 nav,
                 host,
+                setup,
                 limiter: Mutex::new(Limiter::default()),
                 hosts,
                 peers,
@@ -182,6 +205,8 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/seal.js", get(seal_js))
+        .route("/setup.js", get(setup_js))
         .route("/style.css", get(style_css))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon.svg", get(icon))
@@ -192,6 +217,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/suggest", get(suggest))
         .route("/api/v1/destinations", get(destinations))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/setup", get(setup_state))
+        .route("/api/v1/setup/{action}", post(setup_action))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -223,6 +250,21 @@ pub fn host_allowed(headers: &HeaderMap, hosts: &[String]) -> bool {
     hosts.iter().any(|h| h.eq_ignore_ascii_case(&name))
 }
 
+/// `true` when the request comes from this car's own page, or from something
+/// that is not a browser. A page of another site cannot hide its `Origin`.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    match (origin.to_str().ok(), host) {
+        (Some(origin), Some(host)) => origin
+            .strip_prefix("http://")
+            .is_some_and(|name| name.eq_ignore_ascii_case(host)),
+        _ => false,
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
@@ -238,6 +280,8 @@ fn is_static_path(path: &str) -> bool {
     matches!(
         path,
         "/" | "/app.js"
+            | "/seal.js"
+            | "/setup.js"
             | "/style.css"
             | "/manifest.webmanifest"
             | "/icon.svg"
@@ -246,25 +290,52 @@ fn is_static_path(path: &str) -> bool {
     )
 }
 
+/// Checks a request and gives every answer the same safe headers.
 async fn guard(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
     next: Next,
 ) -> Response {
+    let mut response = checked(state, peer, request, next).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, CONTENT_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        // The page belongs to the version that serves it.
+        (header::CACHE_CONTROL, "no-store"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn checked(state: ApiState, peer: SocketAddr, request: Request, next: Next) -> Response {
     if !host_allowed(request.headers(), &state.inner.hosts) {
         return json_error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
     }
     if !state.inner.peers.allows(peer.ip()) {
         return json_error(StatusCode::FORBIDDEN, "not on the car network");
     }
+    let is_static = is_static_path(request.uri().path());
+    if !is_static && !origin_allowed(request.headers()) {
+        return json_error(StatusCode::FORBIDDEN, "not the page of this car");
+    }
     let minute = state.inner.started.elapsed().as_secs() / 60;
-    let (key, per_minute) = if is_static_path(request.uri().path()) {
+    let (key, per_minute) = if is_static {
         (format!("static:{}", peer.ip()), STATIC_PER_MINUTE)
     } else if let Some(device) =
         bearer(request.headers()).and_then(|token| state.inner.pairing.authenticate(token))
     {
-        (format!("dev:{device}"), state.inner.cfg.http.rate_per_token)
+        if !request.uri().path().starts_with("/api/v1/setup") {
+            (format!("dev:{device}"), state.inner.cfg.http.rate_per_token)
+        } else if request.method() == Method::GET {
+            (format!("see:{device}"), SETUP_READS_PER_MINUTE)
+        } else {
+            (format!("set:{device}"), SETUP_WRITES_PER_MINUTE)
+        }
     } else {
         (
             format!("ip:{}", peer.ip()),
@@ -314,14 +385,18 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+const SCRIPT: &str = "application/javascript; charset=utf-8";
+
 async fn app_js() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        APP_JS,
-    )
+    ([(header::CONTENT_TYPE, SCRIPT)], APP_JS)
+}
+
+async fn seal_js() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, SCRIPT)], SEAL_JS)
+}
+
+async fn setup_js() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, SCRIPT)], SETUP_JS)
 }
 
 async fn style_css() -> impl IntoResponse {
@@ -350,17 +425,22 @@ async fn healthz() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
-#[derive(Debug, Deserialize)]
+/// Either the six digits, or the proof made from the secret in the QR code.
+#[derive(Deserialize)]
 struct PairBody {
-    code: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    proof: Option<String>,
     #[serde(default)]
     device: Option<String>,
 }
 
-async fn pair(State(state): State<ApiState>, Json(body): Json<PairBody>) -> Response {
-    if body.code.len() != 6 || !body.code.chars().all(|c| c.is_ascii_digit()) {
-        return json_error(StatusCode::BAD_REQUEST, "the code is six digits");
-    }
+async fn pair(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<PairBody>,
+) -> Response {
     let name: String = body
         .device
         .unwrap_or_default()
@@ -368,10 +448,22 @@ async fn pair(State(state): State<ApiState>, Json(body): Json<PairBody>) -> Resp
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
-    match state.inner.pairing.redeem(&body.code, &name) {
+    let pairing = &state.inner.pairing;
+    let paired = match (&body.proof, &body.code) {
+        (Some(proof), _) => pairing.redeem_link(proof, &name, bearer(&headers)),
+        (None, Some(code)) if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) => {
+            pairing.redeem(code, &name)
+        }
+        _ => return json_error(StatusCode::BAD_REQUEST, "the code is six digits"),
+    };
+    match paired {
         Ok((token, device_id)) => {
             Json(json!({"token": token, "device_id": device_id})).into_response()
         }
+        Err(PairError::Closed) if body.proof.is_some() => json_error(
+            StatusCode::FORBIDDEN,
+            "That QR code is used up or too old. Open a new one on the car screen.",
+        ),
         Err(PairError::Closed) => {
             json_error(StatusCode::FORBIDDEN, "pairing is not open on the car")
         }
@@ -576,6 +668,66 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+async fn setup_state(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    match authenticate(&state, &headers) {
+        Ok(device_id) => Json(state.inner.setup.state(&device_id).await).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn setup_action(
+    State(state): State<ApiState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(message): Json<Envelope>,
+) -> Response {
+    let device_id = match authenticate(&state, &headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let Some(action) = Action::from_name(&name) else {
+        return json_error(StatusCode::NOT_FOUND, "no such action");
+    };
+    let pairing = state.inner.pairing.clone();
+    // Uses up the counter on disk, so off the async runtime.
+    let opened =
+        tokio::task::spawn_blocking(move || pairing.open_sealed(&device_id, &name, &message))
+            .await
+            .unwrap_or(Err(SealError::Storage));
+    let text = match opened {
+        Ok(text) => text,
+        Err(SealError::NoKey) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Scan the QR code on the car screen to change things here.",
+            );
+        }
+        Err(SealError::Refused) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "The car could not read that. Scan the QR code on the car screen again.",
+            );
+        }
+        Err(SealError::Stale(last)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "Please try again.", "counter": last})),
+            )
+                .into_response();
+        }
+        Err(SealError::Storage) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The Pi could not save that",
+            );
+        }
+    };
+    match state.inner.setup.run(action, &text).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => service_error(e),
+    }
+}
+
 /// Parses an ISO 8601 / RFC 3339 date-time to Unix milliseconds.
 ///
 /// Accepts `YYYY-MM-DDTHH:MM[:SS[.fff]]` followed by `Z`, or an offset
@@ -691,6 +843,22 @@ mod tests {
     }
 
     #[test]
+    fn only_the_own_page_may_call_the_api() {
+        let mut m = mk("192.168.1.50:8787");
+        assert!(origin_allowed(&m), "the Shortcuts app sends no origin");
+        for (origin, ok) in [
+            ("http://192.168.1.50:8787", true),
+            ("http://192.168.1.50", false),
+            ("https://192.168.1.50:8787", false),
+            ("http://evil.example", false),
+            ("null", false),
+        ] {
+            m.insert(header::ORIGIN, origin.parse().unwrap());
+            assert_eq!(origin_allowed(&m), ok, "{origin}");
+        }
+    }
+
+    #[test]
     fn bearer_parsing() {
         let mut m = HeaderMap::new();
         m.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
@@ -799,6 +967,8 @@ mod serve_tests {
     struct Car {
         base: String,
         token: String,
+        pairing: PairingManager,
+        cfg: Arc<Config>,
         _handle: ShutdownHandle,
         _dir: tempfile::TempDir,
     }
@@ -809,6 +979,9 @@ mod serve_tests {
         let mut cfg = testkit::config_in(dir.path());
         cfg.http.rate_per_ip = rate_per_ip;
         cfg.http.tokens_path = dir.path().join("phones.json");
+        cfg.general.secrets_dir = dir.path().join("secrets");
+        cfg.general.data_dir = dir.path().join("data");
+        cfg.general.enforce_secret_permissions = false;
         let cfg = Arc::new(cfg);
         let host: Arc<dyn AndroidHost> = Arc::new(RecordingHost::ready());
         let events = EventBus::new(64);
@@ -826,17 +999,20 @@ mod serve_tests {
         let pairing = PairingManager::load(cfg.http.clone());
         let (code, _) = pairing.start_pairing().await.unwrap();
         let (token, _) = pairing.redeem(&code, "test phone").unwrap();
+        let setup = crate::setup::tests::setup(cfg.clone(), pairing.clone(), None).await;
         let state = ApiState::new(
-            cfg,
-            pairing,
+            cfg.clone(),
+            pairing.clone(),
             router,
             nav,
             host,
+            setup,
             vec!["127.0.0.1".to_string()],
             PeerNet::Any,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        pairing.set_address(Some(addr));
         let (handle, stop) = ShutdownHandle::new();
         tokio::spawn(async move {
             let _ = serve(listener, state, stop).await;
@@ -844,6 +1020,8 @@ mod serve_tests {
         Car {
             base: format!("http://{addr}"),
             token,
+            pairing,
+            cfg,
             _handle: handle,
             _dir: dir,
         }
@@ -929,6 +1107,193 @@ mod serve_tests {
             .await
             .unwrap();
         assert_eq!(status_ok.status(), 200);
+    }
+
+    /// A browser that scanned the QR code.
+    struct Browser {
+        http: reqwest::Client,
+        base: String,
+        token: String,
+        id: String,
+        key: crate::seal::DeviceKey,
+    }
+
+    impl Car {
+        async fn scan(&self) -> Browser {
+            self.pairing.start_pairing().await.unwrap();
+            let link = self.pairing.watch().borrow().setup_link.clone().unwrap();
+            let (page, secret) = link.split_once('#').unwrap();
+            assert_eq!(page, format!("{}/", self.base));
+            let http = reqwest::Client::new();
+            let reply: Value = http
+                .post(format!("{}/api/v1/pair", self.base))
+                .json(&json!({"proof": crate::seal::pairing_proof(secret), "device": "b"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            Browser {
+                http,
+                base: self.base.clone(),
+                token: reply["token"].as_str().unwrap().into(),
+                id: reply["device_id"].as_str().unwrap().into(),
+                key: crate::seal::device_key(secret),
+            }
+        }
+    }
+
+    impl Browser {
+        async fn send(
+            &self,
+            action: &str,
+            purpose: &str,
+            counter: u64,
+            text: Value,
+        ) -> (u16, Value) {
+            let nonce = crate::encode::random_bytes();
+            let text = text.to_string();
+            let sealed = crate::seal::seal(
+                &self.key,
+                purpose,
+                &self.id,
+                counter,
+                nonce,
+                text.as_bytes(),
+            );
+            let reply = self
+                .http
+                .post(format!("{}/api/v1/setup/{action}", self.base))
+                .bearer_auth(&self.token)
+                .json(&sealed)
+                .send()
+                .await
+                .unwrap();
+            (reply.status().as_u16(), reply.json().await.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scanned_browser_can_change_keys_and_a_message_counts_once() {
+        let car = start(100).await;
+        let browser = car.scan().await;
+        let key = crate::setup::tests::FAKE_KEY;
+        let text = json!({"name": "openai", "value": key});
+        let (status, body) = browser.send("key", "key", 5, text.clone()).await;
+        assert_eq!((status, &body["ok"]), (200, &json!(true)));
+        assert_eq!(car.cfg.load_openai_key().unwrap().expose(), key);
+        // The same counter again, and a message for something else.
+        let (status, body) = browser.send("key", "key", 5, text.clone()).await;
+        assert_eq!((status, &body["counter"]), (409, &json!(5)));
+        assert_eq!(browser.send("key", "forget", 6, text).await.0, 403);
+        assert_eq!(
+            browser.send("nothing", "nothing", 7, json!({})).await.0,
+            404
+        );
+
+        let state: Value = browser
+            .http
+            .get(format!("{}/api/v1/setup", car.base))
+            .bearer_auth(&browser.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state["can_change"], true);
+        assert_eq!(state["browsers"].as_array().unwrap().len(), 2);
+        assert!(!state.to_string().contains(key));
+
+        // It can sign itself out.
+        let me = json!({"device_id": browser.id});
+        assert_eq!(browser.send("forget", "forget", 8, me).await.0, 200);
+        assert_eq!(
+            browser.send("key-test", "key-test", 9, json!({})).await.0,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_with_six_digits_only_looks() {
+        let car = start(100).await;
+        let mut browser = car.scan().await;
+        // The token of the phone that typed the code.
+        browser.token = car.token.clone();
+        let (status, body) = browser.send("pair-phone", "pair-phone", 5, json!({})).await;
+        assert_eq!(status, 403);
+        assert!(body["error"].as_str().unwrap().contains("QR code"));
+        let state = browser
+            .http
+            .get(format!("{}/api/v1/setup", car.base))
+            .bearer_auth(&car.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(state.status(), 200);
+        assert_eq!(state.json::<Value>().await.unwrap()["can_change"], false);
+        let nobody = reqwest::get(format!("{}/api/v1/setup", car.base)).await;
+        assert_eq!(nobody.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn other_sites_are_refused_and_every_answer_has_safe_headers() {
+        let car = start(100).await;
+        let c = reqwest::Client::new();
+        let foreign = c
+            .get(format!("{}/api/v1/setup", car.base))
+            .bearer_auth(&car.token)
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), 403);
+        for path in [
+            "/",
+            "/app.js",
+            "/seal.js",
+            "/setup.js",
+            "/style.css",
+            "/api/v1/setup",
+        ] {
+            let r = c.get(format!("{}{path}", car.base)).send().await.unwrap();
+            let policy = r.headers()["content-security-policy"].to_str().unwrap();
+            assert!(policy.starts_with("default-src 'none'"), "{path}");
+            assert!(!policy.contains("unsafe"));
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_have_their_own_small_budget() {
+        let car = start(100).await;
+        let browser = car.scan().await;
+        let forget = json!({"device_id": "nobody"});
+        for n in 0..SETUP_WRITES_PER_MINUTE {
+            let (status, _) = browser
+                .send("forget", "forget", u64::from(n) + 1, forget.clone())
+                .await;
+            assert_eq!(status, 404);
+        }
+        assert_eq!(browser.send("forget", "forget", 99, forget).await.0, 429);
+    }
+
+    #[test]
+    fn the_page_loads_nothing_from_elsewhere_and_writes_no_markup() {
+        for text in [INDEX_HTML, APP_JS, SETUP_JS, SEAL_JS, STYLE_CSS] {
+            assert!(!text.contains("innerHTML") && !text.contains("eval("));
+            assert!(!text.contains("//cdn") && !text.contains("@import"));
+        }
+        assert!(!INDEX_HTML.contains("style=") && !INDEX_HTML.contains("onclick"));
+        // Every element the scripts look up is on the page.
+        for script in [APP_JS, SETUP_JS] {
+            for part in script.split("$(\"").skip(1) {
+                let id = part.split('"').next().unwrap();
+                assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "{id}");
+            }
+        }
     }
 
     #[tokio::test]

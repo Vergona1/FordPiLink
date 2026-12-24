@@ -17,6 +17,7 @@ use carlink_core::ToastLevel;
 use carlink_core::config::Config;
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
+use carlink_core::task::keep_running;
 use carlink_core::vehicle::VehicleBus;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -26,6 +27,8 @@ pub mod accounts;
 pub mod cdp;
 #[cfg(feature = "librespot")]
 mod connect;
+#[cfg(feature = "librespot")]
+mod discovery;
 pub mod encode;
 mod field;
 pub mod focus;
@@ -39,9 +42,12 @@ pub mod navigation;
 pub mod pairing;
 pub mod process;
 pub mod router;
+pub mod seal;
+pub mod setup;
 pub mod signin;
 pub mod spotify;
 pub mod spotify_device;
+pub mod spotify_local;
 pub mod store;
 #[cfg(test)]
 mod testkit;
@@ -56,6 +62,7 @@ pub use router::{DestinationRouter, Submission};
 
 use focus::{FocusedMusic, FocusedVideo};
 use process::ChildEnv;
+use setup::Setup;
 use spotify::SpotifyPlayer;
 use waydroid::{AndroidHost, Waydroid};
 use youtube::YouTubePlayer;
@@ -68,6 +75,9 @@ pub const HTTP_RESTART_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often the container is asked whether it is ready.
 const CONTAINER_HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// First and longest pause before the boot start of the container is repeated.
+const BOOT_RETRY: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
 
 /// Timeout of the Spotify client (Web API and token calls).
 pub const SPOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -105,6 +115,8 @@ pub struct Apps {
     pub router: DestinationRouter,
     /// The two Spotify sign-ins for the Settings screen.
     pub spotify: SpotifyAccounts,
+    /// The setup page; the daemon attaches what it knows of the car.
+    pub setup: Setup,
 }
 
 impl std::fmt::Debug for Apps {
@@ -205,6 +217,7 @@ struct HttpContext {
     router: DestinationRouter,
     nav: Arc<navigation::NavigationService>,
     host: Arc<dyn AndroidHost>,
+    setup: Setup,
     serve: ServeFn,
 }
 
@@ -247,8 +260,9 @@ pub async fn start(
     let session_env = ChildEnv::session(&cfg.media);
     let waydroid = Waydroid::new(cfg.apps.waydroid.clone(), session_env.clone());
     let host: Arc<dyn AndroidHost> = waydroid.clone();
-    let providers =
-        geocode::providers_from_config(&client, &cfg.nav.geocoder, |p: &Path| cfg.load_secret(p));
+    let keys = cfg.clone();
+    let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
+    let providers = geocode::providers_from_config(&client, &cfg.nav.geocoder, load_key);
     let geo = Arc::new(geocode::GeocoderChain::new(
         providers,
         cfg.nav.geocoder.min_chars,
@@ -302,47 +316,55 @@ pub async fn start(
         deps.events.clone(),
     ));
 
-    tokio::spawn(launcher::follow_foreground(
-        launcher.clone(),
-        Arc::new(windows::Compositor::new(&cfg.media)),
-        deps.events.subscribe(),
-        shutdown.clone(),
-    ));
-
-    if cfg.http.enabled {
-        let ctx = HttpContext {
-            cfg: cfg.clone(),
-            pairing: pairing.clone(),
-            router: router.clone(),
-            nav: nav.clone(),
-            host: host.clone(),
-            serve: serve_api(),
-        };
-        let (bound_tx, _bound_rx) = watch::channel(None);
-        tokio::spawn(http_supervisor(ctx, shutdown.clone(), bound_tx));
+    {
+        let (launcher, media) = (launcher.clone(), cfg.media.clone());
+        let (events, stop) = (deps.events.clone(), shutdown.clone());
+        // Subscribed here, so that the first run misses nothing.
+        let mut first = Some(events.subscribe());
+        tokio::spawn(keep_running("foreground", shutdown.clone(), move || {
+            launcher::follow_foreground(
+                launcher.clone(),
+                Arc::new(windows::Compositor::new(&media)),
+                first.take().unwrap_or_else(|| events.subscribe()),
+                stop.clone(),
+            )
+        }));
     }
 
     spotify::spawn_poller(spotify.clone(), shutdown.clone());
     navigation::spawn_arrival_watch(nav.clone(), deps.vehicle.clone(), shutdown.clone());
-    tokio::spawn(media_guard(
-        deps.events.clone(),
-        youtube.clone() as Arc<dyn VideoPlayer>,
-        spotify.clone() as Arc<dyn MusicPlayer>,
-        shutdown.clone(),
-    ));
+    {
+        let video = youtube.clone() as Arc<dyn VideoPlayer>;
+        let music = spotify.clone() as Arc<dyn MusicPlayer>;
+        let (events, stop) = (deps.events.clone(), shutdown.clone());
+        tokio::spawn(keep_running("media guard", shutdown.clone(), move || {
+            media_guard(events.clone(), video.clone(), music.clone(), stop.clone())
+        }));
+    }
 
     if cfg.apps.waydroid.enabled {
         spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, shutdown.clone());
     }
     #[cfg(feature = "librespot")]
+    let mut device_stored = None;
+    #[cfg(feature = "librespot")]
     let device: accounts::Slot = if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
-        Ok(Arc::new(connect::ConnectDevice::spawn(
+        let device = connect::ConnectDevice::spawn(
             cfg.clone(),
             session_env.clone(),
             deps.events.clone(),
             device_client,
             shutdown.clone(),
-        )))
+        );
+        device_stored = Some(device.stored());
+        let playing = spotify_local::LocalPlayer::playing(device.as_ref());
+        let video = youtube.clone() as Arc<dyn VideoPlayer>;
+        let stop = shutdown.clone();
+        tokio::spawn(keep_running("one player", shutdown.clone(), move || {
+            focus::yield_to_local(playing.clone(), video.clone(), stop.clone())
+        }));
+        spotify.attach_local(device.clone());
+        Ok(Arc::new(device))
     } else {
         Err(DEVICE_OFF)
     };
@@ -377,9 +399,8 @@ pub async fn start(
 
     let web_api: accounts::Slot = if !cfg.apps.spotify.enabled {
         Err("Spotify is turned off")
-    } else if !spotify.configured() {
-        Err("apps.spotify.client_id is not set")
     } else {
+        // Without a client ID it says so itself; the owner can add one.
         Ok(Arc::new(spotify.clone()))
     };
     let accounts = SpotifyAccounts::new(
@@ -396,6 +417,40 @@ pub async fn start(
         shutdown.clone(),
     ));
 
+    #[cfg(feature = "librespot")]
+    if let Some(stored) = device_stored {
+        let (accounts, stop) = (accounts.clone(), shutdown.clone());
+        tokio::spawn(keep_running(
+            "Spotify player",
+            shutdown.clone(),
+            move || watch_device(stored.clone(), accounts.clone(), stop.clone()),
+        ));
+    }
+
+    let setup = Setup::new(
+        cfg.clone(),
+        client,
+        pairing.clone(),
+        spotify.clone(),
+        accounts.clone(),
+    );
+    if cfg.http.enabled {
+        let ctx = HttpContext {
+            cfg: cfg.clone(),
+            pairing: pairing.clone(),
+            router: router.clone(),
+            nav: nav.clone(),
+            host: host.clone(),
+            setup: setup.clone(),
+            serve: serve_api(),
+        };
+        let (bound_tx, _bound_rx) = watch::channel(None);
+        let stop = shutdown.clone();
+        tokio::spawn(keep_running("phone API", shutdown.clone(), move || {
+            http_supervisor(ctx.clone(), stop.clone(), bound_tx.clone())
+        }));
+    }
+
     let music: Arc<dyn MusicPlayer> = Arc::new(FocusedMusic::new(spotify.clone(), youtube.clone()));
     let video: Arc<dyn VideoPlayer> = Arc::new(FocusedVideo::new(youtube.clone(), spotify.clone()));
     Ok(Apps {
@@ -406,6 +461,7 @@ pub async fn start(
         pairing,
         router,
         spotify: accounts,
+        setup,
     })
 }
 
@@ -431,6 +487,28 @@ fn return_ports(cfg: &Config) -> Vec<u16> {
         .into_iter()
         .chain([spotify_device::DEVICE_LOGIN_PORT])
         .collect()
+}
+
+/// Follows the sign-in of the player: a tap in the Spotify app on a phone, or
+/// a refusal by Spotify.
+#[cfg(feature = "librespot")]
+async fn watch_device(
+    mut stored: watch::Receiver<bool>,
+    accounts: SpotifyAccounts,
+    mut stop: Shutdown,
+) {
+    loop {
+        tokio::select! {
+            _ = stop.wait() => return,
+            changed = stored.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let signed_in = *stored.borrow_and_update();
+                accounts.device_changed(signed_in).await;
+            }
+        }
+    }
 }
 
 /// Shows the account as signed out when Spotify refuses the stored sign-in.
@@ -459,6 +537,36 @@ const fn became_ready(was_ready: bool, ready: bool) -> bool {
     ready && !was_ready
 }
 
+/// Starts the container at boot. The session bus and the compositor may come
+/// later than the daemon, so a failed start is tried again until one works.
+async fn until_started<F>(start: impl Fn() -> F, mut stop: Shutdown)
+where
+    F: Future<Output = Result<(), carlink_core::ServiceError>>,
+{
+    let mut pause = BOOT_RETRY.0;
+    let mut told = false;
+    loop {
+        tokio::select! {
+            _ = stop.wait() => return,
+            started = start() => match started {
+                Ok(()) => {
+                    tracing::info!("Waydroid started at boot");
+                    return;
+                }
+                Err(e) if !told => {
+                    told = true;
+                    tracing::warn!(kind = e.kind(), "Waydroid did not start at boot; trying again");
+                }
+                Err(e) => tracing::debug!(kind = e.kind(), "Waydroid still does not start"),
+            }
+        }
+        tokio::select! {
+            _ = stop.wait() => return,
+            _ = tokio::time::sleep(pause) => pause = (pause * 2).min(BOOT_RETRY.1),
+        }
+    }
+}
+
 /// Background work for the container: readiness heartbeat, the boot start and
 /// the mock GPS feed.
 fn spawn_container_tasks(
@@ -471,36 +579,40 @@ fn spawn_container_tasks(
 ) {
     let beat = waydroid.clone();
     let waiting = nav.clone();
-    let mut heart_stop = shutdown.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(CONTAINER_HEARTBEAT);
-        let mut was_ready = false;
-        loop {
-            tokio::select! {
-                _ = heart_stop.wait() => break,
-                _ = tick.tick() => {
-                    let ready = beat.refresh().await;
-                    if became_ready(was_ready, ready) {
-                        // Destinations that arrived while the container was
-                        // down are offered now that they can start (spec 09 5.1).
-                        let offered = waiting.reannounce_pending();
-                        if offered > 0 {
-                            tracing::info!(offered, "navigation is ready; waiting destinations offered again");
+    let heart_stop = shutdown.clone();
+    tokio::spawn(keep_running(
+        "container heartbeat",
+        shutdown.clone(),
+        move || {
+            let (beat, waiting) = (beat.clone(), waiting.clone());
+            let mut heart_stop = heart_stop.clone();
+            async move {
+                let mut tick = tokio::time::interval(CONTAINER_HEARTBEAT);
+                let mut was_ready = false;
+                loop {
+                    tokio::select! {
+                        _ = heart_stop.wait() => break,
+                        _ = tick.tick() => {
+                            let ready = beat.refresh().await;
+                            if became_ready(was_ready, ready) {
+                                // Destinations that arrived while the container was
+                                // down are offered now that they can start (spec 09 5.1).
+                                let offered = waiting.reannounce_pending();
+                                if offered > 0 {
+                                    tracing::info!(offered, "navigation is ready; waiting destinations offered again");
+                                }
+                            }
+                            was_ready = ready;
                         }
                     }
-                    was_ready = ready;
                 }
             }
-        }
-    });
+        },
+    ));
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
-        tokio::spawn(async move {
-            match boot.ensure_ready().await {
-                Ok(()) => tracing::info!("Waydroid started at boot"),
-                Err(e) => tracing::warn!(kind = e.kind(), "Waydroid did not start at boot"),
-            }
-        });
+        let boot_stop = shutdown.clone();
+        tokio::spawn(async move { until_started(|| boot.ensure_ready(), boot_stop).await });
     }
     if waydroid.mock_location() {
         location::spawn(
@@ -517,20 +629,24 @@ fn spawn_container_tasks(
 /// when the address appears, re-binds when it changes, drops the listener when
 /// the address goes, binds again when the server stopped by itself, and
 /// retries bind errors every [`HTTP_POLL`]. The bound address is published on
-/// `bound` for the status line and the tests.
+/// `bound` for the tests, and the pairing manager puts it into the setup link.
 async fn http_supervisor(
     ctx: HttpContext,
     mut stop: Shutdown,
     bound: watch::Sender<Option<SocketAddr>>,
 ) {
     let mut current: Option<BoundApi> = None;
+    let announce = |address| {
+        ctx.pairing.set_address(address);
+        bound.send_replace(address);
+    };
     loop {
         // A server that ended on its own leaves no listener behind: forget
         // it, so this pass binds again even though the address is unchanged.
         if current.as_ref().is_some_and(|c| c.task.is_finished()) {
             tracing::warn!("the phone API server stopped; binding again");
             current = None;
-            bound.send_replace(None);
+            announce(None);
         }
         let want = bind_address(&ctx.cfg);
         match (current.as_ref().map(|c| c.ip), want) {
@@ -538,15 +654,15 @@ async fn http_supervisor(
             (Some(_), None) => {
                 tracing::warn!("the Wi-Fi address is gone; the phone API is off");
                 current = None;
-                bound.send_replace(None);
+                announce(None);
             }
             (_, Some(next)) => {
                 // Stop the old listener before taking the new address.
                 current = None;
-                bound.send_replace(None);
+                announce(None);
                 match bind_and_serve(&ctx, next).await {
                     Ok((addr, api)) => {
-                        bound.send_replace(Some(addr));
+                        announce(Some(addr));
                         current = Some(api);
                     }
                     Err(e) => tracing::warn!(error = %e, "phone API could not bind; retrying"),
@@ -585,6 +701,7 @@ async fn bind_and_serve(
         ctx.router.clone(),
         ctx.nav.clone(),
         ctx.host.clone(),
+        ctx.setup.clone(),
         allowed_hosts(&ctx.cfg, ip),
         peer_net(ip),
     );
@@ -614,8 +731,10 @@ async fn within(budget: Duration, pause: impl Future<Output = bool>) -> bool {
 }
 
 /// Pauses playing media while the assistant or a phone call holds the audio,
-/// and resumes what it paused one second after the interruption ends
-/// (spec 06 section 5). A new interruption cancels a pending resume.
+/// and resumes what it paused one second after both are over (spec 06 section
+/// 5). A new interruption cancels a pending resume. Calls are followed
+/// directly: [`CoreEvent::MediaInterrupted`] speaks for the car's audio stream
+/// and the assistant, which may both be done while a call goes on.
 async fn media_guard(
     events: EventBus,
     video: Arc<dyn VideoPlayer>,
@@ -629,6 +748,8 @@ async fn media_guard(
     let mut paused_video = false;
     let mut paused_music = false;
     let mut resume_at: Option<tokio::time::Instant> = None;
+    let mut interrupted = false;
+    let mut in_call = false;
     loop {
         tokio::select! {
             _ = stop.wait() => break,
@@ -641,8 +762,23 @@ async fn media_guard(
                     let _ = music.resume().await;
                 }
             }
-            ev = rx.recv() => match ev {
-                Ok(CoreEvent::MediaInterrupted(true)) => {
+            ev = rx.recv() => {
+                let pause = match ev {
+                    Ok(CoreEvent::MediaInterrupted(on)) => {
+                        interrupted = on;
+                        on
+                    }
+                    Ok(CoreEvent::Call(call)) => {
+                        let was = std::mem::replace(&mut in_call, call.status.is_in_call());
+                        if was == in_call {
+                            continue;
+                        }
+                        in_call
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                };
+                if pause {
                     resume_at = None;
                     let pause_video = async {
                         match video.status().await {
@@ -662,15 +798,9 @@ async fn media_guard(
                     );
                     paused_video |= v;
                     paused_music |= m;
+                } else if !interrupted && !in_call && (paused_video || paused_music) {
+                    resume_at = Some(tokio::time::Instant::now() + RESUME_DELAY);
                 }
-                Ok(CoreEvent::MediaInterrupted(false)) => {
-                    if paused_video || paused_music {
-                        resume_at = Some(tokio::time::Instant::now() + RESUME_DELAY);
-                    }
-                }
-                Ok(_) => {}
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => break,
             }
         }
     }
@@ -742,7 +872,7 @@ mod tests {
         let apps = start(Arc::new(cfg), deps, stop).await.unwrap();
         let status = apps.spotify.status();
         assert_eq!(status.web_api, SignInState::Unavailable);
-        assert!(status.detail.as_deref().unwrap().contains("client_id"));
+        assert!(status.detail.as_deref().unwrap().contains("client ID"));
         assert!(matches!(rx.try_recv(), Ok(CoreEvent::Spotify(s)) if s == status));
         assert!(apps.spotify.sign_in(SpotifyAccount::WebApi).await.is_err());
     }
@@ -765,10 +895,9 @@ mod tests {
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn a_paused_video_goes_on_even_when_spotify_does_not_answer() {
+    /// The media guard with a video that plays and a Spotify that is silent.
+    async fn guarded(dir: &Path) -> (testkit::FakeBrowser, EventBus, ShutdownHandle) {
         install_test_crypto();
-        let dir = tempfile::tempdir().unwrap();
         let browser = testkit::FakeBrowser::start(Box::new(|method, params| {
             let script = params["expression"].as_str().unwrap_or_default();
             let value = if method != "Runtime.evaluate" {
@@ -782,15 +911,15 @@ mod tests {
             serde_json::json!({"result": {"value": value}})
         }))
         .await;
-        let mut cfg = testkit::config_in(dir.path());
+        let mut cfg = testkit::config_in(dir);
         cfg.apps.youtube.devtools_port = browser.port();
         cfg.apps.spotify.enabled = true;
         cfg.apps.spotify.client_id = "cid".into();
         cfg.apps.spotify.accounts_base = silent_api().await;
-        cfg.general.secrets_dir = dir.path().to_path_buf();
+        cfg.general.secrets_dir = dir.to_path_buf();
         cfg.general.enforce_secret_permissions = false;
         cfg.apps.spotify.refresh_token_file = "rt".into();
-        std::fs::write(dir.path().join("rt"), "RT").unwrap();
+        std::fs::write(dir.join("rt"), "RT").unwrap();
         let events = EventBus::new(16);
         let video = Arc::new(YouTubePlayer::new(
             cfg.apps.youtube.clone(),
@@ -800,18 +929,70 @@ mod tests {
         video.open().await.unwrap();
         let client = geocode::build_client(Duration::from_secs(30)).unwrap();
         let music = Arc::new(SpotifyPlayer::new(Arc::new(cfg), client, events.clone()));
-        let (_handle, stop) = ShutdownHandle::new();
+        let (handle, stop) = ShutdownHandle::new();
         tokio::spawn(media_guard(events.clone(), video, music, stop));
         tokio::task::yield_now().await;
-        let ran = |what: &'static str| {
-            move |_: &str, p: &serde_json::Value| {
-                p["expression"].as_str().is_some_and(|e| e.contains(what))
-            }
-        };
+        (browser, events, handle)
+    }
+
+    fn ran(what: &'static str) -> impl Fn(&str, &serde_json::Value) -> bool {
+        move |_, p| p["expression"].as_str().is_some_and(|e| e.contains(what))
+    }
+
+    #[tokio::test]
+    async fn a_paused_video_goes_on_even_when_spotify_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, events, _handle) = guarded(dir.path()).await;
         events.publish(CoreEvent::MediaInterrupted(true));
         browser.wait_for(ran("v.pause()")).await;
         events.publish(CoreEvent::MediaInterrupted(false));
         browser.wait_for(ran("v.play()")).await;
+    }
+
+    #[tokio::test]
+    async fn media_stays_paused_until_the_call_is_over() {
+        use carlink_core::{CallState, CallStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, events, _handle) = guarded(dir.path()).await;
+        let call = |status| {
+            CoreEvent::Call(CallState {
+                status,
+                ..CallState::default()
+            })
+        };
+        // The call alone pauses, wherever its sound goes.
+        events.publish(call(CallStatus::Incoming));
+        browser.wait_for(ran("v.pause()")).await;
+        // The ringtone, or an assistant turn, ends while the call goes on.
+        events.publish(CoreEvent::MediaInterrupted(true));
+        events.publish(call(CallStatus::Active));
+        events.publish(CoreEvent::MediaInterrupted(false));
+        // Two pauses of 2 s at most, then the resume delay.
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        let plays = ran("v.play()");
+        assert!(
+            !browser.calls().iter().any(|(m, p)| plays(m, p)),
+            "played during the call"
+        );
+        events.publish(call(CallStatus::Idle));
+        browser.wait_for(ran("v.play()")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_boot_start_is_repeated_until_it_works() {
+        let tries = std::cell::Cell::new(0);
+        let (_handle, stop) = ShutdownHandle::new();
+        let start = || {
+            tries.set(tries.get() + 1);
+            let works = tries.get() == 3;
+            async move {
+                works
+                    .then_some(())
+                    .ok_or_else(|| carlink_core::ServiceError::unavailable("no session bus"))
+            }
+        };
+        until_started(start, stop).await;
+        assert_eq!(tries.get(), 3);
     }
 
     #[test]
@@ -852,9 +1033,11 @@ mod tests {
                 Box::pin(http::serve(listener, state, stop))
             }
         });
+        let pairing = PairingManager::load(cfg.http.clone());
         let ctx = HttpContext {
             cfg: cfg.clone(),
-            pairing: PairingManager::load(cfg.http.clone()),
+            setup: setup::tests::setup(cfg.clone(), pairing.clone(), None).await,
+            pairing: pairing.clone(),
             router: DestinationRouter::new(cfg.clone(), nav.clone(), events, host.clone(), client),
             nav,
             host,
@@ -906,9 +1089,11 @@ mod tests {
             None,
         ));
         let client = geocode::build_client(Duration::from_secs(1)).unwrap();
+        let pairing = PairingManager::load(cfg.http.clone());
         let ctx = HttpContext {
             cfg: cfg.clone(),
-            pairing: PairingManager::load(cfg.http.clone()),
+            setup: setup::tests::setup(cfg.clone(), pairing.clone(), None).await,
+            pairing: pairing.clone(),
             router: DestinationRouter::new(cfg.clone(), nav.clone(), events, host.clone(), client),
             nav,
             host,
@@ -929,6 +1114,10 @@ mod tests {
         .expect("the API binds");
         assert!(addr.ip().is_loopback());
         assert_ne!(addr.port(), 0);
+        // The QR code names the address that was really bound.
+        pairing.start_pairing().await.unwrap();
+        let link = pairing.watch().borrow().setup_link.clone().unwrap();
+        assert!(link.starts_with(&format!("http://{addr}/#")));
         handle.trigger();
         let _ = task.await;
     }

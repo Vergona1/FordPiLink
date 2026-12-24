@@ -29,7 +29,7 @@ carlink-shell --tap-slop-px 36 --tap-max-s 3
 | `--size WxH` | Window size, 320 to 4096 per side, until the daemon reports the car's display. After that the window follows the display. |
 | `--demo` | Use the built-in fake daemon. No network, no Pi. |
 | `--screen NAME` | First screen of the demo (`home`, `search`, `fuel`, `now-playing`, `video`, `phone`, `settings`, `pairing`), to look at one screen on the bench. Needs `--demo`. |
-| `--fullscreen` | Start fullscreen (Wayland/labwc on the Pi). |
+| `--fullscreen` | Start fullscreen. Not for the Pi: there the shell sets its own size, because it shrinks to the dock in `strip` mode. |
 | `--external-mode strip\|transparent` | What the window does while an external app (Waze, Maps, YouTube in Chromium) is in front. `strip` (default) shrinks the window to the dock so the app gets the touches; `transparent` keeps the full window with a see-through centre. Both are logged on every switch. |
 | `--tap-slop-px PX` | How far a finger may move between touch-down and lift and still count as a tap, 2 to 400 px. Default: 0.35 of the touch target (about 28 px on the 12-inch screen, 19 px at 800x480). |
 | `--tap-max-s SECONDS` | How long a finger may stay down and still count as a tap, 0.2 to 60 s. Default 5. |
@@ -82,7 +82,7 @@ To look at a screen without a window (a software-drawn PPM picture):
 cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
-Screens: `home`, `arrange`, `opening`, `display` and the names of `--screen`.
+Screens: `home`, `arrange`, `opening`, `setup`, `setup-expired`, `display` and the names of `--screen`.
 
 ## Layout
 
@@ -148,6 +148,8 @@ Who owns the centre of the screen:
   visible around them. In `strip` mode the window grows to full size while an
   overlay is up and shrinks back to the dock afterwards. The type-into-app sheet
   is opaque.
+- The window holds its size: while it is not the one asked for (a compositor may
+  shrink a new window to its usable area), the shell asks again once a second.
 - Toasts do not grow the window: in `strip` mode a toast that arrives while an
   external app is in front is not seen unless an overlay is up.
 - Video gate, second line of defence: with the YouTube window in front and video
@@ -268,7 +270,7 @@ Search, lists and text:
 - `ui::{dock, home, search, media, phone, overlay, settings, widgets}`: drawing and hit-testing. `widgets::gated_keyboard` is the only keyboard entry point.
 - `state`: everything the screens show, built from daemon events. Toasts, the arrival banner, motion gates, per-list request ids.
 - `search`: destination search model. Debounce 300 ms, minimum 3 characters, 200-entry cache (least recently used goes first), stale answers dropped, pending requests re-sent after 5 s.
-- `keyboard`: on-screen keyboard model with letter and symbol layers, one-shot shift, backspace auto-repeat (400 ms delay, 80 ms interval), 256-character cap.
+- `keyboard`: on-screen keyboard model with letters and two layers of symbols (all of printable ASCII), one-shot shift, backspace auto-repeat (400 ms delay, 80 ms interval), 256-character cap.
 - `layout`: geometry for every screen from the window size and the safe area.
 - `screen`: screen stack (max depth 8). `Screen::app_id` is `None` for the YouTube controls.
 - `tiles`: launcher tiles; 8 fixed tiles in a fixed order, then up to 8 Android apps from the daemon's list.
@@ -277,6 +279,10 @@ Search, lists and text:
 - `demo`: fake daemon used by `--demo`. Scripted incoming and waiting call, Spotify sign-in, arrival, assistant reply, and parked/moving vehicle.
 - `ipc_client`: tokio thread with a reconnect loop (1 s delay), sends `Hello`, checks the protocol version, pings, logs each distinct down reason once. `command_name` gives the log name of a command.
 - `format`: clock, distance, speed, temperature, durations, phone digits, pairing code grouping.
+
+"Set up with your phone" in Settings asks the daemon for a one-time code and shows
+the setup page as a QR code, with the address and code to type beside it. Closing
+the sheet ends the pairing. The link is never logged.
 
 ## Tests
 
@@ -305,7 +311,7 @@ list below.
 7. Arrival banner: Go starts guidance, Dismiss drops the banner, the countdown clears it, and the text shows the sender.
 8. Incoming call card: shows over Waze and over the launcher; Answer and Decline work; the card goes when the call stops ringing. The same with a second call during a call, then Swap, End and End all (each depends on what the phone link supports).
 9. Type-into-app sheet: the dock keyboard button types into a Waze or Maps text field, and into the fields of a Spotify sign-in page; Go clears the field; nothing is logged.
-10. Pairing: the six-digit code and the URL are readable at arm's length; Bluetooth passkey confirmation works with a real phone and opens the pairing screen by itself.
+10. "Set up with your phone": an iPhone reads the QR code from the seat, by day and by night. Pairing: the six-digit code and the URL are readable at arm's length; Bluetooth passkey confirmation works with a real phone and opens the pairing screen by itself.
 11. Theme: `auto` follows night mode from the car; light palette is readable in daylight.
 12. Glyphs: the drawn icons (including the new Keyboard, Rewind and Forward) are recognisable at the sizes used on the dock and in tiles.
 13. Wayland/labwc: `--fullscreen` works; the window is not decorated; the app id is `carlink-shell`; the window is not blocked by vsync (vsync is off on purpose).

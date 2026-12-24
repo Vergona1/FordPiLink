@@ -234,8 +234,10 @@ from phone: iOS Share Sheet shortcut or the Pi-served web page
 both:       ─► apps::DestinationRouter ─► Navigator::navigate ─► arrival policy
             ─► `am start -a android.intent.action.VIEW -d <uri> -p <package>` via `waydroid shell`
             ─► AppLauncher brings Waze / Google Maps to the front; recents persisted atomically
-pairing:    Settings ─ ShellCommand::Pairing(StartHttpPairing) ─► 6-digit code for 120 s
-            ─► POST /api/v1/pair ─► token (only its SHA-256 is stored)
+pairing:    Settings ─ ShellCommand::Pairing(StartHttpPairing) ─► QR link and 6-digit code for 300 s
+            ─► POST /api/v1/pair (proof of the QR secret, or the code) ─► token (only its SHA-256 is stored)
+setup page: QR link ─► key derived on both sides ─► sealed POST /api/v1/setup/<action>
+            ─► keys, Spotify, paired browsers, Bluetooth pairing (crates/carlink-apps/README.md)
 ```
 
 ### 3.7 Vehicle data
@@ -500,8 +502,8 @@ verdict).
 
 Boot-loop guard: `UsbLink` writes `usb.power.switch_marker_path` before the role flip and removes
 it once the host phase is up. Finding the marker at boot `brownout_loop_limit` times in a row
-means the car cut power at the flip: stop presenting, publish a `Toast` and a `LinkStatus.detail`
-that says hold-up hardware or a separate 5 V feed is needed (`usb.power.supply`).
+means the car cut power at the flip: publish a `Toast` and a `LinkStatus.detail` that says hold-up
+hardware or a separate 5 V feed is needed (`usb.power.supply`), then try only every two minutes.
 
 ### 5.3 `carlink-airplay`
 
@@ -617,6 +619,7 @@ pub struct Apps {
     pub pairing: PairingManager,
     pub router: DestinationRouter,
     pub spotify: SpotifyAccounts,
+    pub setup: Setup,              // carlinkd attaches a SetupHost: car state, Bluetooth pairing
 }
 /// Starts the actors (lazy: Waydroid and Chromium start on first use unless configured
 /// otherwise) and, when http.enabled, the phone-facing HTTP server.
@@ -636,7 +639,7 @@ impl PairingManager {
     pub async fn cancel_pairing(&self);
     pub async fn devices(&self) -> Vec<PairedDevice>;
     pub async fn revoke(&self, device_id: &str) -> ServiceResult<()>;
-    pub fn watch(&self) -> watch::Receiver<PairingState>;      // http_* fields only
+    pub fn watch(&self) -> watch::Receiver<PairingState>;      // http_* fields and setup_link
 }
 
 #[derive(Clone)] pub struct DestinationRouter;
@@ -652,8 +655,9 @@ pub mod cdp;     // minimal Chrome DevTools Protocol client (JSON over WebSocket
 ```
 
 **Spotify sign-in.** There are two: the Web API (search, library, transport) and the Connect device on
-this Pi (librespot). Both redirect to 127.0.0.1, so the page must open in the browser on the Pi, not
-on the iPhone. The Settings screen sends `ShellCommand::Spotify(SignIn { account })`; the apps open
+this Pi (librespot). The Connect device needs no page: the owner picks the car in the Spotify app on
+the same Wi-Fi, and that is enough for music and its controls. The setup page can do the Web API
+sign-in on the phone. Otherwise both redirect to 127.0.0.1 in the browser on the Pi. The Settings screen sends `ShellCommand::Spotify(SignIn { account })`; the apps open
 the page as `AppId::Browser`, publish `InProgress`, and on the redirect publish `SignedIn` and go
 home. A sign-in that is not finished within 5 minutes goes back to `SignedOut` with a `detail`. The
 login URL is never logged or sent to the shell. The page opens in its own browser window; the YouTube
@@ -666,8 +670,8 @@ HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, el
 address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
 (pause / resume the active player) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
 `DestinationArrived`. Cargo feature `librespot` (off by default: its audio back ends need C) adds
-the in-process Connect device; without it Spotify is controlled through the Web API on whatever
-Connect device carries `apps.spotify.device_name`.
+the in-process Connect device and its announcement through avahi; without it Spotify is controlled
+through the Web API on whatever Connect device carries `apps.spotify.device_name`.
 
 ### 5.6 `carlink-phone`
 

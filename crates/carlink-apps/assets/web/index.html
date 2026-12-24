@@ -4,8 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'">
-  <title>Car destination</title>
+  <title>Car</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-180.png">
@@ -13,11 +12,17 @@
 </head>
 <body>
   <main>
-    <h1>Send a destination to the car</h1>
+    <nav id="tabs" aria-label="Pages" hidden>
+      <button id="tab-send" type="button">Destination</button>
+      <button id="tab-setup" type="button">Setup</button>
+    </nav>
+
+    <h1 id="title">Car</h1>
+    <p id="error" role="alert" hidden></p>
 
     <section id="pair" hidden>
       <h2>Pair this phone</h2>
-      <p>Enter the six-digit code shown on the car screen.</p>
+      <p>Scan the QR code in Settings on the car screen with the camera of this phone. Or enter the six-digit code: that is enough to send destinations, but not to change keys.</p>
       <form id="pair-form">
         <label for="code">Pairing code</label>
         <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
@@ -51,9 +56,64 @@
       </section>
     </section>
 
-    <p id="error" role="alert" hidden></p>
-    <p class="hint">Your phone stays signed in to this car until you forget it in Settings.</p>
+    <section id="setup" hidden>
+      <p id="setup-look-only" class="card" hidden>This phone can only look. To change something, open Settings on the car screen and scan the QR code there.</p>
+      <p id="setup-done" role="status" hidden></p>
+
+      <section class="card" aria-labelledby="music-title">
+        <h2 id="music-title">Spotify</h2>
+        <p id="player-state"></p>
+        <p id="player-help"></p>
+        <details id="library">
+          <summary>Search and likes from the car (optional)</summary>
+          <p id="library-state"></p>
+          <p>This needs a free Spotify developer app. On developer.spotify.com create an app, enter the redirect address below, and copy its client ID.</p>
+          <p>Redirect address: <code id="redirect-uri"></code></p>
+          <form id="client-form">
+            <label for="client-id">Client ID</label>
+            <input id="client-id" name="client-id" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button type="submit">Save client ID</button>
+          </form>
+          <button id="library-start" type="button">Sign in on this phone</button>
+          <div id="library-finish" hidden>
+            <ol>
+              <li><a id="library-link" target="_blank" rel="noopener noreferrer">Open the Spotify page</a> and agree.</li>
+              <li>The phone then shows a page that does not open. That is expected: copy its whole address.</li>
+              <li>Come back here and paste the address.</li>
+            </ol>
+            <form id="address-form">
+              <label for="address">Address of that page</label>
+              <input id="address" name="address" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button type="submit">Finish sign-in</button>
+            </form>
+          </div>
+        </details>
+      </section>
+
+      <section class="card" aria-labelledby="keys-title">
+        <h2 id="keys-title">Keys</h2>
+        <div id="keys"></div>
+      </section>
+
+      <section class="card" aria-labelledby="car-title">
+        <h2 id="car-title">Car</h2>
+        <dl id="car"></dl>
+        <button id="pair-phone" type="button">Pair a phone for calls</button>
+        <p id="pair-phone-help" hidden>Open Bluetooth in the settings of the phone, pick the car, and compare the number with the one on the car screen.</p>
+        <h3 id="hints-title" hidden>Last warnings</h3>
+        <ul id="hints"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="browsers-title">
+        <h2 id="browsers-title">Paired browsers</h2>
+        <ul id="browsers"></ul>
+      </section>
+    </section>
+
+    <p class="hint">Your phone stays signed in to this car until you remove it in Settings.</p>
   </main>
+  <script src="/seal.js"></script>
+  <script src="/setup.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

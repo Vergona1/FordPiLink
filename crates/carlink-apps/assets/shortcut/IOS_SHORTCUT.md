@@ -30,7 +30,7 @@ keyboard ("Select Variable").
      line each.
 3. For the first run only: the car in front of you. On the car screen open
    Settings, then "Send from iPhone", to show the six-digit code. The code is
-   valid for about two minutes; five wrong codes lock pairing for five
+   valid for about five minutes; five wrong codes lock pairing for five
    minutes.
 
 The first time a shortcut contacts the car, iOS asks whether Shortcuts may

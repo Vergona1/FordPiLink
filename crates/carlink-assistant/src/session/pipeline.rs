@@ -30,7 +30,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 
 use super::{
-    MIC_GUARD, MicInput, Runtime, Session, SessionEnd, log_vad, play_earcon_and_wait, played_out,
+    MIC_GUARD, MicInput, Runtime, Session, SessionEnd, leave, log_vad, play_earcon_and_wait,
+    played_out,
 };
 use crate::AssistantError;
 use crate::audio::{Earcon, LinearResampler};
@@ -193,7 +194,11 @@ impl<'a> Pipeline<'a> {
                     // The transcription socket dropped between turns: open it once more.
                     reopened = true;
                     tracing::info!("transcription socket closed; reopening it");
-                    self.transcript = self.rt.openai.open_transcription().await?;
+                    let reopen = self.rt.openai.open_transcription();
+                    self.transcript = match s.while_recording(reopen).await {
+                        Err(end) => return Ok(leave(s, end, a.earcons).await),
+                        Ok(opened) => opened?,
+                    };
                     mic_open_at = Instant::now();
                     continue;
                 }
@@ -215,7 +220,7 @@ impl<'a> Pipeline<'a> {
                 }
             };
             tracing::info!(chars = text.chars().count(), "user turn transcribed");
-            s.tools.begin_user_turn();
+            s.tools.begin_user_turn(&text);
             match self.answer(s, &text, &bridge).await? {
                 Answer::Cancelled => {
                     play_earcon_and_wait(&s.stream, Earcon::Cancelled, a.earcons).await;
@@ -478,6 +483,8 @@ impl<'a> Pipeline<'a> {
         let mut rounds: u8 = 0;
         let mut failure: Option<AssistantError> = None;
         let mut interrupted: Option<Interrupt> = None;
+        // The model said something after its last tool call.
+        let mut concluded = false;
 
         'rounds: loop {
             if rounds >= a.responses.max_tool_rounds {
@@ -525,6 +532,7 @@ impl<'a> Pipeline<'a> {
             }
             history.extend(output.items);
             if output.calls.is_empty() {
+                concluded = !output.text.trim().is_empty();
                 break 'rounds;
             }
             for batch in batches(&output.calls) {
@@ -583,7 +591,12 @@ impl<'a> Pipeline<'a> {
         }
         match spoke {
             // The reply is already in `history` as the output message item.
-            Ok(Ok(())) => Ok(Answer::Done),
+            Ok(Ok(())) => {
+                if concluded {
+                    s.tools.reply_heard();
+                }
+                Ok(Answer::Done)
+            }
             Ok(Err(e)) => Err(e),
             Err(join) => Err(AssistantError::Protocol(format!(
                 "speech task failed: {join}"
@@ -765,16 +778,20 @@ async fn until(deadline: Option<TokioInstant>) {
     }
 }
 
-/// Drops the oldest items, keeping the conversation starting at a user message.
+/// Drops the oldest items, keeping the conversation starting at a user message. The last user
+/// message always stays.
 pub fn trim_history(history: &mut Vec<Value>, max_items: usize) {
     if history.len() <= max_items {
         return;
     }
     let excess = history.len() - max_items;
+    let by_user = |item: &Value| item["role"].as_str() == Some("user");
     let cut = history[excess..]
         .iter()
-        .position(|item| item["role"].as_str() == Some("user"))
-        .map_or(history.len(), |p| excess + p);
+        .position(by_user)
+        .map(|p| excess + p)
+        .or_else(|| history.iter().rposition(by_user))
+        .unwrap_or(history.len());
     history.drain(..cut);
 }
 
@@ -890,6 +907,18 @@ mod tests {
         let mut h = vec![json!({"role": "user", "content": "a"})];
         trim_history(&mut h, 10);
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn history_trim_never_drops_the_current_question() {
+        // `history_turns = 0`: no earlier turns.
+        let mut h = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "b"}),
+            json!({"role": "user", "content": "c"}),
+        ];
+        trim_history(&mut h, 0);
+        assert_eq!(h, [json!({"role": "user", "content": "c"})]);
     }
 
     #[test]

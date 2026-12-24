@@ -44,7 +44,7 @@ impl ResultArea {
         }
         let pager = Rect::from_min_size(
             pos2(self.area.right() - l.touch_px * 2.2, self.area.top()),
-            vec2(l.touch_px * 2.2, self.row_h - l.gap),
+            vec2(l.touch_px * 2.2, self.row_h),
         );
         let mut rows = self.area;
         rows.max.x = pager.left() - l.gap;
@@ -65,7 +65,7 @@ pub fn result_area(l: &Layout, field_bottom: f32, keyboard: Rect) -> ResultArea 
     let top = field_bottom + l.gap;
     let bottom = (keyboard.top() - l.gap).max(top);
     let room = bottom - top;
-    let full = l.touch_px * 0.9;
+    let full = l.touch_px;
     let (row_h, rows) = if room >= full {
         (full, (room / full).floor() as usize)
     } else if room >= MIN_TOUCH_PX {
@@ -108,7 +108,7 @@ pub fn video_geometry(
     want_rows: bool,
 ) -> VideoGeometry {
     let keyboard = l.search(content).keyboard;
-    let full = l.touch_px * 0.9;
+    let full = l.touch_px;
     let place = |controls_h: f32, title: bool| {
         let mut y = content.top();
         let controls = (controls_h > 0.0).then(|| {
@@ -192,7 +192,7 @@ impl ShellApp {
                     &painter,
                     pos2(left.left(), y),
                     Align2::LEFT_TOP,
-                    &widgets::truncate(&track.title, 26),
+                    &widgets::fit_text(&painter, &track.title, l.title_text * 0.8, left.width()),
                     l.title_text * 0.8,
                     p.text,
                 );
@@ -202,7 +202,7 @@ impl ShellApp {
                     &painter,
                     pos2(left.left(), y),
                     Align2::LEFT_TOP,
-                    &widgets::truncate(&artist, 30),
+                    &widgets::fit_text(&painter, &artist, l.body_text, left.width()),
                     l.body_text,
                     p.text_dim,
                 );
@@ -212,7 +212,7 @@ impl ShellApp {
                     &painter,
                     pos2(left.left(), y),
                     Align2::LEFT_TOP,
-                    &widgets::truncate(&album, 30),
+                    &widgets::fit_text(&painter, &album, l.body_text * 0.85, left.width()),
                     l.body_text * 0.85,
                     p.text_dim,
                 );
@@ -248,10 +248,7 @@ impl ShellApp {
             painter.rect_filled(filled, egui::CornerRadius::same(4), p.accent);
         }
         // A tap anywhere on the bar seeks to that point (absolute seconds).
-        let seek_area = Rect::from_min_max(
-            pos2(bar.left(), bar.top() - l.gap),
-            pos2(bar.right(), bar.bottom() + l.gap),
-        );
+        let seek_area = Rect::from_center_size(bar.center(), vec2(bar.width(), l.touch_px));
         let seek = widgets::hit(ui, seek_area, "seek-bar");
         if seek.clicked()
             && duration > 0
@@ -460,9 +457,10 @@ impl ShellApp {
                 pos2(rect.right() + l.gap, rect.top()),
                 vec2(queue_w, rect.height()),
             );
-            if widgets::button(
+            if widgets::button_in(
                 ui,
                 queue,
+                queue.expand2(vec2(0.0, l.gap / 2.0)),
                 "",
                 Some(IconKind::Plus),
                 Look::Normal,
@@ -630,7 +628,7 @@ impl ShellApp {
                 &painter,
                 pos2(content.left(), y),
                 Align2::LEFT_TOP,
-                &widgets::truncate(title, 60),
+                &widgets::fit_text(&painter, title, l.body_text * 0.9, content.width()),
                 l.body_text * 0.9,
                 p.text_dim,
             );

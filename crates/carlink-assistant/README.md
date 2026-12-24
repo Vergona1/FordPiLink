@@ -32,8 +32,11 @@ VoiceTrigger::Activate
 - **Resumed speech.** If the user goes on for `vad.min_speech_ms` or more after a reply or call
   arrived, the reply is dropped, the call gets a `cancelled` output and is not run, and the model is
   told that it was not heard. Calls that come later from the same delegation are not run either.
+- **Noise.** A sound without a transcript while the assistant works is ignored: it cancels no call, no
+  reply and no media.
 - **Half duplex** (default): while a reply plays, the service's input is muted
-  (`session.input_audio.mute`) and no audio is sent. A press flushes the reply and listens again.
+  (`session.input_audio.mute`) and no audio is sent. The microphone is back 120 ms after the speaker
+  is empty, so a quick answer is heard; more reply audio mutes it again. A press flushes the reply and listens again.
   With `half_duplex = false` the microphone stays open and speaking up stops the reply too; that needs
   a car with working echo cancellation.
 - **Calls.** Each gets exactly one output, repeated items are ignored. Lookups run together, a call
@@ -173,9 +176,12 @@ after the microphone opens is the turn's item; the id of the turn before is igno
 ## Behaviour worth knowing
 
 - Key file: the runtime is built on the first `Activate` or `Prewarm` and rebuilt when the key
-  file's modification time or length changes. The file is looked up where the key is loaded from
+  file's modification time, length or inode changes, so a new or replaced key counts from the next
+  press on and a removed file means "no key". The file is looked up where the key is loaded from
   (`$CREDENTIALS_DIRECTORY`, then `general.secrets_dir`). After a 401 new sessions are refused
-  until the file changes; after a 429 for 60 s.
+  until the file changes. After every other failure (403, 429, 5xx, no network, a timeout) there is
+  one message and the next press tries again. A live session the service refused is not tried again
+  for 10 minutes; the pipeline serves meanwhile.
 - Budget: every minute of an open live session (the service's running total, or our clock when no final
   figure came), Responses call (reported tokens), second of audio sent to the transcriber and second
   of speech received is priced with `[assistant.pricing]` and booked on the local day. The totals are
@@ -199,7 +205,14 @@ after the microphone opens is the turn's item; the id of the turn before is igno
 - One turn can ask for at most 8 deferred media actions.
 - Deferred media (`spotify_play`, `youtube_play`, ...) starts only after a session that ran to its
   end, and only if no call is in progress then. Cancel, barge-in, a call, an error and the session
-  time limit drop it. Each deferred action has its tool timeout.
+  time limit drop it, and so does a press while it starts; that press is served next. Each deferred
+  action has its tool timeout. A video is not started when the car has begun to move and
+  `allow_video_in_motion` is off.
+- A phone call is dialled only when a reply was played after the read-back and the user's very next
+  words, by their transcript, are a clear yes (`is_clear_yes`, English). No transcript, "no" or
+  anything else drops the read-back, and the model has to ask again.
+- `youtube_status` never tells what is typed on the page, and gives the address only for YouTube
+  pages (not the sign-in).
 - An interruption during a tool call is seen at once. The rest of that round is not run; every call
   that has no result yet gets a `{"ok":false,"kind":"cancelled"}` output so the history stays valid.
   Calls that were already running in the service are not recalled (the MCP request is dropped on our

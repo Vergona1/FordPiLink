@@ -9,9 +9,29 @@ use crate::app::{ShellApp, UiAction, demo_app};
 use crate::args::Options;
 use crate::layout::Layout;
 
+thread_local! {
+    static TARGETS: std::cell::RefCell<Vec<(Rect, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remembers a rectangle that takes taps.
+pub(crate) fn note_target(rect: Rect, salt: &impl std::fmt::Debug) {
+    TARGETS.with_borrow_mut(|t| t.push((rect, format!("{salt:?}"))));
+}
+
+/// The rectangles that took taps since the last call.
+pub(crate) fn take_targets() -> Vec<(Rect, String)> {
+    TARGETS.with_borrow_mut(std::mem::take)
+}
+
 /// The shell on the demo daemon, with its first events applied.
 pub(crate) fn demo() -> ShellApp {
-    let options = Options::parse_from(["carlink-shell", "--demo"]).expect("options");
+    demo_sized("1280x720")
+}
+
+/// The same in a car with a display of this size.
+pub(crate) fn demo_sized(size: &str) -> ShellApp {
+    let argv = ["carlink-shell", "--demo", "--size", size];
+    let options = Options::parse_from(argv).expect("options");
     let mut app = demo_app(&options, Arc::new(Config::default()));
     app.pump(0);
     app

@@ -54,7 +54,7 @@ pub enum PairingError {
     #[error("pairing reply lacks {0}")]
     Missing(&'static str),
     /// The car answered with an error code (spec 03 §6.1: 1 unknown ... 7 busy).
-    #[error("car refused pairing with error {0}")]
+    #[error("car refused pairing with error {0} ({meaning})", meaning = refusal_meaning(*.0))]
     Refused(u8),
     /// A proof, signature or tag did not verify.
     #[error("pairing verification failed: {0}")]
@@ -69,13 +69,88 @@ pub enum PairingError {
 
 impl PairingError {
     /// `true` for the failures that mean the stored key is no longer accepted
-    /// by the car, so it must be forgotten and pair-setup run again. Storage
-    /// and local errors keep the key.
+    /// by the car: unknown (1), authentication (2) or a failed proof. It must
+    /// be forgotten and pair-setup run again.
     pub fn forgets_pairing(&self) -> bool {
-        matches!(
-            self,
-            Self::Refused(_) | Self::Verify(_) | Self::Missing(_) | Self::Tlv(_)
-        )
+        matches!(self, Self::Refused(1 | 2) | Self::Verify(_))
+    }
+
+    /// `true` when the car cannot pair right now (back-off, too many tries,
+    /// unavailable, busy). The stored key stays and the next try comes later.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Refused(3 | 5 | 6 | 7))
+    }
+}
+
+/// The pairing error codes in words (spec 03 §6.1).
+fn refusal_meaning(code: u8) -> &'static str {
+    match code {
+        1 => "unknown error",
+        2 => "authentication failed: wrong PIN or key",
+        3 => "wait before the next try",
+        4 => "the car's list of phones is full",
+        5 => "too many tries",
+        6 => "unavailable",
+        7 => "busy",
+        _ => "not a known code",
+    }
+}
+
+/// Pauses after refused pair-setups. Receivers lock pairing after a number of
+/// failed tries.
+const PAIRING_PAUSES_MS: [u64; 4] = [5_000, 30_000, 120_000, 600_000];
+/// Longest pause when the car was only busy, or after the cable was replugged.
+const SHORT_PAUSE_MS: u64 = 30_000;
+
+/// Keeps failed pair-setups apart. Lives as long as the service, so a new USB
+/// attachment does not start the tries over.
+#[derive(Debug, Default)]
+pub(crate) struct PairingGate {
+    failures: usize,
+    hold_until_ms: u64,
+    /// The current pause is a long one.
+    long: bool,
+}
+
+impl PairingGate {
+    /// How long pair-setup still has to wait.
+    pub(crate) fn remaining_ms(&self, now_ms: u64) -> Option<u64> {
+        Some(self.hold_until_ms.saturating_sub(now_ms)).filter(|ms| *ms > 0)
+    }
+
+    /// End of a long pause, which the link must outlive; 0 without one. Short
+    /// pauses do not count: a car that is busy for ever would otherwise never
+    /// get a new USB phase.
+    pub(crate) fn long_hold_until_ms(&self) -> u64 {
+        if self.long { self.hold_until_ms } else { 0 }
+    }
+
+    /// The car refused a pair-setup. Returns the pause before the next one.
+    /// `only_busy`: it did not judge the try, so the pauses do not grow.
+    pub(crate) fn failed(&mut self, only_busy: bool, now_ms: u64) -> u64 {
+        let step = self.failures.min(PAIRING_PAUSES_MS.len() - 1);
+        let mut pause = PAIRING_PAUSES_MS[step];
+        if only_busy {
+            pause = pause.min(SHORT_PAUSE_MS);
+        } else {
+            self.failures += 1;
+        }
+        self.long = pause > SHORT_PAUSE_MS;
+        self.hold_until_ms = now_ms.saturating_add(pause);
+        pause
+    }
+
+    pub(crate) fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A new attachment, perhaps because somebody replugged the cable to try
+    /// again: a long pause becomes a short one.
+    pub(crate) fn new_link(&mut self, now_ms: u64) {
+        self.hold_until_ms = self
+            .hold_until_ms
+            .min(now_ms.saturating_add(SHORT_PAUSE_MS));
+        self.long = false;
     }
 }
 
@@ -1069,11 +1144,46 @@ mod tests {
 
     #[test]
     fn only_authentication_failures_forget_a_pairing() {
-        assert!(PairingError::Refused(2).forgets_pairing());
+        for code in [1, 2] {
+            assert!(PairingError::Refused(code).forgets_pairing());
+            assert!(!PairingError::Refused(code).is_temporary());
+        }
+        for code in [3, 5, 6, 7] {
+            assert!(!PairingError::Refused(code).forgets_pairing());
+            assert!(PairingError::Refused(code).is_temporary());
+        }
         assert!(PairingError::Verify("x").forgets_pairing());
-        assert!(PairingError::Missing("x").forgets_pairing());
-        assert!(PairingError::Tlv("x").forgets_pairing());
+        assert!(!PairingError::Missing("x").forgets_pairing());
+        assert!(!PairingError::Tlv("x").forgets_pairing());
         assert!(!PairingError::Store("disk".into()).forgets_pairing());
         assert!(!PairingError::BadSrpValue.forgets_pairing());
+        assert_eq!(
+            PairingError::Refused(7).to_string(),
+            "car refused pairing with error 7 (busy)"
+        );
+    }
+
+    #[test]
+    fn refused_pair_setups_are_kept_apart() {
+        let mut gate = PairingGate::default();
+        assert_eq!(gate.remaining_ms(0), None);
+        assert_eq!(gate.failed(true, 0), 5_000);
+        assert_eq!(gate.failed(true, 0), 5_000, "busy costs no try");
+        assert_eq!(gate.long_hold_until_ms(), 0);
+        assert_eq!(gate.failed(false, 0), 5_000);
+        assert_eq!(gate.remaining_ms(4_000), Some(1_000));
+        assert_eq!(gate.remaining_ms(5_000), None);
+        for pause in [30_000, 120_000, 600_000, 600_000] {
+            assert_eq!(gate.failed(false, 0), pause);
+        }
+        assert_eq!(gate.long_hold_until_ms(), 600_000);
+        assert_eq!(gate.failed(true, 0), 30_000);
+        assert_eq!(gate.long_hold_until_ms(), 0);
+        gate.failed(false, 0);
+        gate.new_link(1_000);
+        assert_eq!(gate.remaining_ms(1_000), Some(30_000));
+        assert_eq!(gate.long_hold_until_ms(), 0);
+        gate.succeeded();
+        assert_eq!(gate.failed(false, 0), 5_000);
     }
 }

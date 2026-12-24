@@ -43,6 +43,7 @@ mod persist;
 
 pub use driver::{run, run_with_tunables};
 pub use identification::CarIdentification;
+pub use persist::remember_strategy;
 pub use session::{Iap2Session, SessionTunables};
 
 use link::SessionType;

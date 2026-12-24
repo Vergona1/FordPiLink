@@ -48,6 +48,7 @@ struct Rig {
     runner: JoinHandle<Result<(), crate::AirPlayError>>,
     _hint: watch::Sender<Option<CarPlayStartHint>>,
     _ended: watch::Sender<bool>,
+    _stuck: oneshot::Receiver<crate::LinkStuck>,
     _links: mpsc::Sender<LinkUp>,
     seen: Vec<CarReport>,
 }
@@ -107,6 +108,7 @@ impl Rig {
             ..CarPlayStartHint::default()
         }));
         let (ended_tx, ended_rx) = watch::channel(false);
+        let (stuck_tx, stuck_rx) = oneshot::channel();
         link_tx
             .send(LinkUp {
                 net: NetLink {
@@ -115,7 +117,9 @@ impl Rig {
                     mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
                 },
                 hint: hint_rx,
+                ready: watch::channel(Some(0)).1,
                 ended: ended_rx,
+                stuck: stuck_tx,
             })
             .await
             .expect("link accepted");
@@ -135,6 +139,7 @@ impl Rig {
             runner,
             _hint: hint_tx,
             _ended: ended_tx,
+            _stuck: stuck_rx,
             _links: link_tx,
             seen: Vec::new(),
         }
@@ -1313,7 +1318,9 @@ async fn a_session_starts_from_the_remembered_call_state() {
                 mac: [2, 0, 0, 0, 0, 1],
             },
             hint: hint_rx,
+            ready: watch::channel(Some(0)).1,
             ended: ended_rx,
+            stuck: oneshot::channel().0,
         })
         .await
         .expect("link accepted");
@@ -1621,4 +1628,96 @@ async fn the_handle_works_as_soon_as_streaming_is_announced() {
     assert!(rig.handle.is_streaming());
     rig.handle.request_ui().await.expect("a live session");
     rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_screen_sync_falls_back_to_the_plain_modes() {
+    let options = FakeCarOptions {
+        screen_take_in_info: true,
+        refuse_screen_sync: true,
+        ..FakeCarOptions::default()
+    };
+    let mut rig = Rig::start(options, |_, _| {}).await;
+    rig.streaming().await;
+    let seen = rig.car.observed();
+    assert_eq!(seen.control_connections, 1, "the same connection goes on");
+    assert_eq!(
+        seen.last_modes.as_ref().and_then(|m| resource_entity(m, 1)),
+        Some(1),
+        "the screen is the phone's"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_audio_setup_that_holds_up_feedback_does_not_end_the_session() {
+    let options = FakeCarOptions {
+        audio_setup_delay: Duration::from_secs(5),
+        ..FakeCarOptions::default()
+    };
+    let mut rig = Rig::start(options, |_, _| {}).await;
+    rig.streaming().await;
+    rig.saw("the slow SETUP is answered", |r| {
+        matches!(r, CarReport::AudioSetup { .. })
+    })
+    .await;
+    rig.report("feedback goes on", |r| matches!(r, CarReport::Feedback))
+        .await;
+    assert!(rig.handle.is_streaming());
+    assert_eq!(rig.car.observed().control_connections, 1);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_never_shows_a_picture_is_given_up() {
+    let dir = scratch_dir();
+    let cfg = Arc::new(test_config(&dir, 1));
+    let io = SessionIo {
+        video: mpsc::channel(1).1,
+        video_requests: mpsc::channel(1).0,
+        media_audio: mpsc::channel(1).1,
+        nav_audio: mpsc::channel(1).1,
+        alert_audio: mpsc::channel(1).1,
+        input: mpsc::channel(1).0,
+        events: EventBus::new(64),
+        vehicle: VehicleBus::new(5_000),
+    };
+    let (mut service, _handle) = CarPlayService::new(cfg, io);
+    service.stuck_after_ms = 300;
+    let (shutdown, listener) = ShutdownHandle::new();
+    let (links, links_rx) = mpsc::channel(1);
+    let runner = tokio::spawn(service.run(links_rx, listener));
+    let (ready_tx, ready) = watch::channel(None);
+    let (_hint_tx, hint) = watch::channel(None);
+    let (_ended_tx, ended) = watch::channel(false);
+    let (stuck, mut told) = oneshot::channel();
+    let net = NetLink {
+        ifname: "test0".to_owned(),
+        ifindex: 0,
+        mac: [2, 0, 0, 0, 0, 1],
+    };
+    let up = LinkUp {
+        net,
+        hint,
+        ready,
+        ended,
+        stuck,
+    };
+    links.send(up).await.expect("link accepted");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(told.try_recv().is_err(), "iAP2 is not ready yet");
+    ready_tx.send_replace(Some(carlink_core::time::mono_ms()));
+    let told = tokio::time::timeout(WAIT, told)
+        .await
+        .expect("in time")
+        .expect("told");
+    assert!(!told.streamed);
+    assert!(
+        told.reason.contains("car address unknown"),
+        "{}",
+        told.reason
+    );
+    shutdown.trigger();
+    let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

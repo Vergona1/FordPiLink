@@ -139,9 +139,10 @@ step_config() {
     fi
     tmp=$(mktemp)
     cat >"$tmp" <<EOF
-# FordPiLink settings. Only what differs from the defaults; every key is listed
-# in /usr/share/doc/fordpilink/carlink.example.toml. No keys or passwords here:
-# use "sudo fordpilink key openai".
+# FordPiLink settings. Only what differs from the defaults. The keys are listed
+# in /usr/share/doc/fordpilink/carlink.example.toml, those without a default
+# value (such as nav.home) in docs/ARCHITECTURE.md section 8. No API keys or
+# passwords here: use "sudo fordpilink key openai".
 
 [shell]
 # carlink-shell.service starts the UI.
@@ -477,6 +478,9 @@ echo
 if [ "$REBOOT_NEEDED" = 1 ]; then
     say "Boot files changed (originals: /boot/firmware/*.fordpilink-orig). Reboot when it suits you: sudo reboot"
 fi
-if wants enable; then
+if wants build && old_version_runs; then
+    say "The services still run the version they were started with. To use the installed one:"
+    say "  sudo systemctl restart carlink-compositor carlink-shell carlinkd"
+elif wants enable; then
     say "Next: sudo fordpilink key openai, then the truck power test in deploy/README.md."
 fi

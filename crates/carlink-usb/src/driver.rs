@@ -772,8 +772,3 @@ async fn switch_and_host(
         car_saw_failure: false,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

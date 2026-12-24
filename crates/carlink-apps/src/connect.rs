@@ -47,13 +47,20 @@ use carlink_core::config::Config;
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::{ServiceError, ServiceResult, ToastLevel, fsutil};
-use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, Spirc};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
+use librespot_connect::{
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    Spirc,
+};
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
 use librespot_core::error::ErrorKind;
 use librespot_core::{Session, SessionConfig};
 use librespot_metadata::audio::{AudioItem, UniqueFields};
+use librespot_metadata::image::ImageSize;
 use librespot_oauth::OAuthClientBuilder;
 use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
 use librespot_playback::config::{Bitrate, PlayerConfig};
@@ -76,8 +83,11 @@ use crate::spotify::{
     self, CallbackEnd, FAILED_PAGE, LOGIN_TTL, SIGNED_IN_PAGE, code_challenge, code_verifier,
     form_body, parse_token_reply, respond, wait_for_callback,
 };
+use crate::spotify_catalog::SessionCatalog;
 use crate::spotify_device as plan;
 use crate::spotify_local::{LocalCommand, LocalPlayer, Playback, volume_steps};
+use crate::spotify_pages::{Catalog, PLAYING_COVER, TrackRecord, best_picture};
+use crate::spotify_pictures::picture_address;
 
 /// How long a stopping `pw-cat` gets to play out its buffer before it is killed.
 const SINK_DRAIN: Duration = Duration::from_millis(300);
@@ -87,6 +97,18 @@ const PROOF_POLL: Duration = Duration::from_secs(1);
 
 /// How long the Connect event loop gets to say goodbye at shutdown.
 const SPIRC_GOODBYE: Duration = Duration::from_secs(3);
+
+/// How long Spotify may take to answer a token request.
+const TOKEN_BUDGET: Duration = Duration::from_secs(20);
+
+/// What the stored refresh token gave.
+enum Refreshed {
+    Credentials(Credentials),
+    /// There is no token, or Spotify refused it.
+    SignedOut,
+    /// Spotify did not answer; the token may still be good.
+    TryAgain,
+}
 
 /// librespot's sink: PCM into the stdin of a `pw-cat` child.
 struct PwCatSink {
@@ -243,6 +265,8 @@ pub(crate) struct ConnectDevice {
     stored: watch::Sender<bool>,
     /// The running Connect session.
     spirc: Mutex<Option<Spirc>>,
+    /// Looks things up through the running session.
+    catalog: Mutex<Option<Arc<SessionCatalog>>>,
     /// What the player has loaded.
     playback: Mutex<Playback>,
     /// Whether it plays.
@@ -275,6 +299,7 @@ impl ConnectDevice {
         let device = Arc::new(Self {
             stored: watch::channel(stored).0,
             spirc: Mutex::new(None),
+            catalog: Mutex::new(None),
             playback: Mutex::default(),
             playing: watch::channel(false).0,
             cfg,
@@ -515,16 +540,17 @@ impl ConnectDevice {
     }
 
     /// A new access token from the stored device refresh token, as
-    /// credentials. `None` when there is no token or Spotify refuses it.
-    async fn credentials_from_refresh(&self) -> Option<Credentials> {
+    /// credentials.
+    async fn credentials_from_refresh(&self) -> Refreshed {
         let path = plan::refresh_token_file(&self.dir());
         let stored = tokio::task::spawn_blocking(move || std::fs::read_to_string(path).ok())
             .await
             .ok()
-            .flatten()?;
+            .flatten()
+            .unwrap_or_default();
         let stored = stored.trim();
         if stored.is_empty() {
-            return None;
+            return Refreshed::SignedOut;
         }
         let client_id = Self::client_id();
         let redirect = plan::device_redirect_uri();
@@ -533,20 +559,25 @@ impl ConnectDevice {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e, "Spotify device token client could not be built");
-                return None;
+                return Refreshed::SignedOut;
             }
         };
-        match client.refresh_token_async(stored).await {
-            Ok(token) => {
+        let answer = tokio::time::timeout(TOKEN_BUDGET, client.refresh_token_async(stored)).await;
+        match answer {
+            Ok(Ok(token)) => {
                 if !token.refresh_token.is_empty() && token.refresh_token != stored {
                     self.save_refresh(token.refresh_token.clone()).await;
                 }
-                Some(Credentials::with_access_token(token.access_token))
+                Refreshed::Credentials(Credentials::with_access_token(token.access_token))
             }
-            Err(_) => {
-                // The error text may quote the request: keep it out of the log.
+            // The error text may quote the request: keep it out of the log.
+            Ok(Err(e)) if plan::sign_in_is_void(&e.to_string()) => {
                 tracing::warn!("Spotify refused the stored device sign-in");
-                None
+                Refreshed::SignedOut
+            }
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("Spotify could not be asked about the stored device sign-in");
+                Refreshed::TryAgain
             }
         }
     }
@@ -596,11 +627,18 @@ impl ConnectDevice {
                 Some(fresh) => (Some(fresh.credentials), Some(fresh.refresh)),
                 None => (self.load_credentials().await, None),
             };
+            let mut try_again = false;
             if credentials.is_none() {
-                credentials = self.credentials_from_refresh().await;
+                match self.credentials_from_refresh().await {
+                    Refreshed::Credentials(new) => credentials = Some(new),
+                    Refreshed::SignedOut => {}
+                    Refreshed::TryAgain => try_again = true,
+                }
             }
             let Some(credentials) = credentials else {
-                if !told_owner {
+                if try_again {
+                    failures = failures.saturating_add(1);
+                } else if !told_owner {
                     told_owner = true;
                     tracing::warn!("the Spotify Connect device has no sign-in");
                     let name = &self.cfg.apps.spotify.device_name;
@@ -610,6 +648,7 @@ impl ConnectDevice {
                 tokio::select! {
                     _ = shutdown.wait() => return,
                     _ = self.signed_in.notified() => continue,
+                    _ = tokio::time::sleep(plan::reconnect_delay(failures)), if try_again => continue,
                 }
             };
             told_owner = false;
@@ -628,6 +667,7 @@ impl ConnectDevice {
                 .session(credentials, refresh, cache, &mut shutdown)
                 .await;
             *lock(&self.spirc) = None;
+            *lock(&self.catalog) = None;
             self.stopped();
             // The mark is still there when the sign-in was not stored yet.
             let unproven = new && self.mark_trying(false).await;
@@ -750,6 +790,10 @@ impl ConnectDevice {
             };
         tracing::info!(device = %spotify_cfg.device_name, "Spotify Connect device is online");
         *lock(&self.spirc) = Some(spirc);
+        let catalog = Arc::new(SessionCatalog::new(session.clone()));
+        *lock(&self.catalog) = Some(Arc::clone(&catalog));
+        let mut lookups: FuturesUnordered<BoxFuture<'static, Option<TrackRecord>>> =
+            FuturesUnordered::new();
 
         tokio::pin!(spirc_task);
         let mut to_keep = Some(fresh);
@@ -797,8 +841,23 @@ impl ConnectDevice {
                     session.shutdown();
                     return SessionEnd::Shutdown;
                 }
+                Some(found) = lookups.next(), if !lookups.is_empty() => {
+                    let now = found.and_then(|track| lock(&self.playback).learned(&track));
+                    if let Some(now) = now {
+                        self.events
+                            .publish(CoreEvent::NowPlaying(Some(Arc::new(now))));
+                    }
+                }
                 event = player_events.recv() => match event {
-                    Some(event) => self.on_player(event),
+                    Some(event) => {
+                        if let PlayerEvent::TrackChanged { audio_item } = &event
+                            && audio_item.uri.starts_with("spotify:track:")
+                        {
+                            let (catalog, uri) = (Arc::clone(&catalog), audio_item.uri.clone());
+                            lookups.push(Box::pin(async move { catalog.playing_track(uri).await }));
+                        }
+                        self.on_player(event);
+                    }
                     None => {
                         session.shutdown();
                         return SessionEnd::Lost;
@@ -832,6 +891,7 @@ impl ConnectDevice {
                     state.volume(volume);
                     state.now()
                 }
+                PlayerEvent::ShuffleChanged { shuffle } => state.shuffled(shuffle),
                 PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. } => {
                     drop(state);
                     self.stopped();
@@ -860,6 +920,32 @@ impl ConnectDevice {
             self.events.publish(CoreEvent::NowPlaying(None));
         }
         self.set_playing(false);
+    }
+
+    /// Plays a context, from one of its songs on when that is given.
+    fn load(
+        &self,
+        spirc: &Spirc,
+        context: &str,
+        track: Option<String>,
+    ) -> Result<(), librespot_core::Error> {
+        let shuffle = lock(&self.playback).shuffle_for(context);
+        let options = LoadRequestOptions {
+            start_playing: true,
+            context_options: Some(LoadContextOptions::Options(Options {
+                shuffle,
+                ..Options::default()
+            })),
+            playing_track: track.map(PlayingTrack::Uri),
+            ..LoadRequestOptions::default()
+        };
+        let uri = match lock(&self.catalog).as_ref() {
+            Some(catalog) => catalog.context_uri(context),
+            None => context.to_string(),
+        };
+        // Without effect when this is the active device already.
+        spirc.activate()?;
+        spirc.load(LoadRequest::from_context_uri(uri, options))
     }
 
     fn set_playing(&self, playing: bool) {
@@ -893,22 +979,20 @@ impl LocalPlayer for ConnectDevice {
             LocalCommand::Seek(ms) => spirc.set_position_ms(ms),
             LocalCommand::Volume(percent) => spirc.set_volume(volume_steps(percent)),
             LocalCommand::TakeOver => spirc.transfer(None),
-            LocalCommand::Play(uri) => {
-                let options = LoadRequestOptions {
-                    start_playing: true,
-                    ..LoadRequestOptions::default()
-                };
-                // Without effect when this is the active device already.
-                spirc
-                    .activate()
-                    .and_then(|()| spirc.load(LoadRequest::from_context_uri(uri, options)))
-            }
+            LocalCommand::Shuffle(on) => spirc.shuffle(on),
+            LocalCommand::Play(uri) => self.load(spirc, &uri, None),
+            LocalCommand::PlayIn { context, uri } => self.load(spirc, &context, Some(uri)),
         };
         sent.map_err(|_| ServiceError::unavailable("Spotify is not connected"))
     }
 
     fn playing(&self) -> watch::Receiver<bool> {
         self.playing.subscribe()
+    }
+
+    fn catalog(&self) -> Option<Arc<dyn Catalog>> {
+        let catalog = lock(&self.catalog).clone()?;
+        Some(catalog)
     }
 }
 
@@ -919,6 +1003,21 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// An item as the car screen shows it.
 fn describe(item: &AudioItem) -> NowPlaying {
+    let artist_uri = match &item.unique_fields {
+        UniqueFields::Track { artists, .. } => artists.first().and_then(|a| a.id.to_uri().ok()),
+        _ => None,
+    };
+    let covers = item.covers.iter().map(|c| {
+        let width = match (c.width, c.size) {
+            (known @ 1.., _) => known.unsigned_abs(),
+            (_, ImageSize::SMALL) => 64,
+            (_, ImageSize::DEFAULT) => 300,
+            (_, ImageSize::LARGE) => 640,
+            (_, ImageSize::XLARGE) => 1000,
+        };
+        (width, c.url.clone())
+    });
+    let cover = best_picture(covers.collect(), PLAYING_COVER);
     let (artist, album) = match &item.unique_fields {
         UniqueFields::Track { artists, album, .. } => {
             let names: Vec<&str> = artists.iter().map(|a| a.name.as_str()).collect();
@@ -936,7 +1035,10 @@ fn describe(item: &AudioItem) -> NowPlaying {
         artist,
         album,
         uri: Some(item.uri.clone()),
-        image_url: item.covers.first().map(|c| c.url.clone()),
+        artist_uri,
+        album_uri: None,
+        shuffle: None,
+        image_url: cover.and_then(|c| picture_address(&c)).map(String::from),
         duration_ms: Some(u64::from(item.duration_ms)),
         position_ms: None,
         playing: false,

@@ -6,11 +6,14 @@
 //! the state that its events build up; it knows nothing of librespot, so it is
 //! tested in every build. `connect.rs` implements it.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carlink_core::apps::NowPlaying;
 use carlink_core::{ServiceError, ServiceResult};
 use tokio::sync::watch;
+
+use crate::spotify_pages::{Catalog, TrackRecord, is_list};
 
 /// How long a player may take to start what it was asked for.
 const START_WAIT: Duration = Duration::from_secs(8);
@@ -35,6 +38,15 @@ pub enum LocalCommand {
     Volume(u8),
     /// Play a `spotify:` URI (an item, a list or a search).
     Play(String),
+    /// Play a list from one of its songs on.
+    PlayIn {
+        /// The list.
+        context: String,
+        /// The song.
+        uri: String,
+    },
+    /// Random order on or off.
+    Shuffle(bool),
     /// Take over what the account plays on another device.
     TakeOver,
 }
@@ -49,6 +61,10 @@ pub trait LocalPlayer: Send + Sync {
     fn send(&self, command: LocalCommand) -> ServiceResult<()>;
     /// Whether it plays, for those who have to make room for it.
     fn playing(&self) -> watch::Receiver<bool>;
+    /// Its connection for looking things up, while it is online.
+    fn catalog(&self) -> Option<Arc<dyn Catalog>> {
+        None
+    }
 }
 
 /// Waits until the player plays something that `accept` agrees with.
@@ -68,11 +84,15 @@ async fn started(
     }
 }
 
-/// Starts `uri` and returns what plays then.
-pub async fn play(player: &dyn LocalPlayer, uri: &str) -> ServiceResult<NowPlaying> {
+/// Starts what a play command names and returns what plays then.
+pub async fn play(player: &dyn LocalPlayer, command: LocalCommand) -> ServiceResult<NowPlaying> {
+    let wanted = match &command {
+        LocalCommand::Play(uri) | LocalCommand::PlayIn { uri, .. } => Some(uri.clone()),
+        _ => None,
+    };
     let before = player.now().filter(|n| n.playing).and_then(|n| n.uri);
-    player.send(LocalCommand::Play(uri.to_string()))?;
-    let other = |n: &NowPlaying| n.uri != before || n.uri.as_deref() == Some(uri);
+    player.send(command)?;
+    let other = |n: &NowPlaying| n.uri != before || n.uri == wanted;
     match started(player, other).await {
         Some(now) => Ok(now),
         // The same song may be the answer again.
@@ -107,6 +127,7 @@ pub struct Playback {
     /// When `position_ms` of the item was true.
     at: Option<Instant>,
     volume_pct: Option<u8>,
+    shuffle: Option<bool>,
 }
 
 impl Playback {
@@ -137,8 +158,44 @@ impl Playback {
         self.volume_pct = Some((f64::from(volume) * 100.0 / f64::from(u16::MAX)).round() as u8);
     }
 
+    /// Random order was turned on or off.
+    pub fn shuffled(&mut self, on: bool) -> Option<NowPlaying> {
+        self.shuffle = Some(on);
+        self.now()
+    }
+
+    /// Whether `uri` is to start in random order: a list does when the last one
+    /// did. The player forgets that with every new list and does not say so.
+    pub fn shuffle_for(&mut self, uri: &str) -> bool {
+        let on = self.shuffle == Some(true) && is_list(uri);
+        self.shuffle = Some(on);
+        on
+    }
+
+    /// Adds what the player's events do not tell, when that song is still
+    /// loaded.
+    pub fn learned(&mut self, track: &TrackRecord) -> Option<NowPlaying> {
+        let item = self.item.as_mut();
+        let item = item.filter(|i| i.uri.as_deref() == Some(&track.uri))?;
+        let album = track.album.as_ref().filter(|a| !a.uri.is_empty());
+        item.album_uri = album.map(|a| a.uri.clone());
+        let names: Vec<&str> = track.artists.iter().map(|a| a.name.as_str()).collect();
+        if item.artist.is_none() && !names.is_empty() {
+            item.artist = Some(names.join(", "));
+        }
+        let artist = track.artists.first().filter(|a| !a.uri.is_empty());
+        if item.artist_uri.is_none() {
+            item.artist_uri = artist.map(|a| a.uri.clone());
+        }
+        if item.image_url.is_none() {
+            item.image_url = album.and_then(|a| a.image.clone());
+        }
+        self.now()
+    }
+
     /// Nothing is loaded any more, or another device took over.
     pub fn stopped(&mut self) {
+        self.shuffle = None;
         self.item = None;
         self.at = None;
     }
@@ -151,6 +208,7 @@ impl Playback {
             now.position_ms = Some(position.min(now.duration_ms.unwrap_or(u64::MAX)));
         }
         now.volume_pct = self.volume_pct;
+        now.shuffle = self.shuffle;
         now.updated_unix_ms = carlink_core::time::unix_ms();
         Some(now)
     }
@@ -173,6 +231,7 @@ pub(crate) mod fake {
         /// `TakeOver` and `Play` have no effect.
         pub(crate) deaf: bool,
         pub(crate) playing: watch::Sender<bool>,
+        pub(crate) catalog: Option<Arc<dyn Catalog>>,
     }
 
     impl FakeLocal {
@@ -182,6 +241,7 @@ pub(crate) mod fake {
                 sent: Mutex::default(),
                 deaf,
                 playing: watch::channel(false).0,
+                catalog: None,
             }
         }
 
@@ -193,6 +253,9 @@ pub(crate) mod fake {
                 artist: None,
                 album: None,
                 uri: Some(uri.into()),
+                artist_uri: None,
+                album_uri: None,
+                shuffle: None,
                 image_url: Some("https://i.scdn.co/image/x".into()),
                 duration_ms: Some(200_000),
                 position_ms: None,
@@ -219,7 +282,12 @@ pub(crate) mod fake {
         fn send(&self, command: LocalCommand) -> ServiceResult<()> {
             self.sent.lock().unwrap().push(command.clone());
             match command {
-                LocalCommand::Play(uri) if !self.deaf => self.load(&uri, true),
+                LocalCommand::Play(uri) | LocalCommand::PlayIn { uri, .. } if !self.deaf => {
+                    self.load(&uri, true);
+                }
+                LocalCommand::Shuffle(on) => {
+                    self.state.lock().unwrap().shuffled(on);
+                }
                 LocalCommand::TakeOver if !self.deaf => self.load("spotify:track:taken", true),
                 LocalCommand::Pause => {
                     self.state.lock().unwrap().moved(0, false);
@@ -234,6 +302,10 @@ pub(crate) mod fake {
 
         fn playing(&self) -> watch::Receiver<bool> {
             self.playing.subscribe()
+        }
+
+        fn catalog(&self) -> Option<Arc<dyn Catalog>> {
+            self.catalog.clone()
         }
     }
 }
@@ -266,6 +338,39 @@ mod tests {
     }
 
     #[test]
+    fn what_the_events_lack_is_added_to_the_same_song_only() {
+        let fake = FakeLocal::new(false);
+        fake.load("spotify:track:a", true);
+        let mut state = fake.state.into_inner().unwrap();
+        let mut track = TrackRecord {
+            uri: "spotify:track:a".into(),
+            artists: vec![crate::spotify_pages::fake::artist("Tom")],
+            album: Some(crate::spotify_pages::AlbumRecord {
+                uri: "spotify:album:w".into(),
+                ..Default::default()
+            }),
+            ..TrackRecord::default()
+        };
+        let now = state.learned(&track).unwrap();
+        assert_eq!(now.album_uri.as_deref(), Some("spotify:album:w"));
+        assert_eq!(now.artist.as_deref(), Some("Tom"));
+        assert!(now.artist_uri.is_some());
+        track.uri = "spotify:track:b".into();
+        assert!(state.learned(&track).is_none());
+    }
+
+    #[test]
+    fn random_order_stays_for_lists() {
+        let list = "spotify:collection";
+        let mut state = Playback::default();
+        assert!(!state.shuffle_for(list));
+        state.shuffled(true);
+        assert!(state.shuffle_for(list));
+        assert!(!state.shuffle_for("spotify:search:x"));
+        assert!(!state.shuffle_for(list));
+    }
+
+    #[test]
     fn volumes_and_searches_are_translated() {
         assert_eq!(volume_steps(0), 0);
         assert_eq!(volume_steps(100), u16::MAX);
@@ -279,7 +384,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn starting_waits_for_the_player_and_says_when_nothing_comes() {
         let fake = FakeLocal::new(false);
-        let now = play(&fake, "spotify:track:a").await.unwrap();
+        let start = || LocalCommand::Play("spotify:track:a".into());
+        let now = play(&fake, start()).await.unwrap();
         assert_eq!(now.uri.as_deref(), Some("spotify:track:a"));
         fake.send(LocalCommand::Pause).unwrap();
         resume(&fake).await.unwrap();
@@ -289,7 +395,7 @@ mod tests {
         );
 
         let deaf = FakeLocal::new(true);
-        assert!(play(&deaf, "spotify:track:a").await.is_err());
+        assert!(play(&deaf, start()).await.is_err());
         assert!(resume(&deaf).await.is_err());
         assert_eq!(
             deaf.sent.lock().unwrap().last(),

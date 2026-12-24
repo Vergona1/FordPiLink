@@ -102,14 +102,14 @@ impl Palette {
         accent: Color32::from_rgb(255, 138, 76),
         on_accent: Color32::from_rgb(36, 16, 10),
         warning: Color32::from_rgb(255, 210, 94),
-        danger: Color32::from_rgb(255, 133, 133),
+        danger: Color32::from_rgb(255, 111, 145),
         ok: Color32::from_rgb(111, 221, 160),
         sky_top: Color32::from_rgb(9, 26, 36),
         sky_bottom: Color32::from_rgb(27, 60, 74),
         ridge_far: Color32::from_rgb(29, 61, 74),
         ridge_mid: Color32::from_rgb(22, 49, 61),
         ridge_near: Color32::from_rgb(15, 37, 48),
-        celestial: Color32::from_rgb(217, 232, 234),
+        celestial: Color32::from_rgb(111, 141, 152),
     };
 
     /// Day.
@@ -123,7 +123,7 @@ impl Palette {
         accent: Color32::from_rgb(179, 63, 12),
         on_accent: Color32::from_rgb(255, 255, 255),
         warning: Color32::from_rgb(122, 82, 0),
-        danger: Color32::from_rgb(179, 38, 30),
+        danger: Color32::from_rgb(168, 18, 74),
         ok: Color32::from_rgb(27, 110, 67),
         sky_top: Color32::from_rgb(183, 213, 220),
         sky_bottom: Color32::from_rgb(237, 244, 242),

@@ -519,6 +519,7 @@ dependencies = [
  "librespot-playback",
  "librespot-protocol",
  "percent-encoding",
+ "protobuf",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "rustix 1.1.7",
@@ -634,11 +635,13 @@ name = "carlink-shell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "carlink-core",
  "chrono",
  "clap",
  "eframe",
  "egui",
+ "image",
  "qrcodegen",
  "serde",
  "serde_json",
@@ -689,6 +692,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "carlink-airplay",
  "carlink-apps",
  "carlink-assistant",
@@ -2631,6 +2635,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

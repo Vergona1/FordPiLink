@@ -223,6 +223,9 @@ struct Inner {
     spawns: u32,
     /// Earliest time another browser may be started.
     next_spawn: Option<tokio::time::Instant>,
+    /// The page did not answer (it crashed or hangs) and has not since. When
+    /// a new session does not get through either, the browser is replaced.
+    silent: bool,
 }
 
 /// Wait before starting the browser again, after `spawns` starts without a
@@ -233,16 +236,32 @@ pub fn respawn_delay(spawns: u32) -> Duration {
     Duration::from_secs(STEPS_S[index])
 }
 
-/// Maps a broken DevTools link to a retryable error and forgets the session,
-/// so the next command reconnects. Other protocol errors are kept as backend
-/// errors.
-fn link_lost(inner: &mut Inner, error: CdpError) -> ServiceError {
+/// Whether the page itself is dead or hangs. The browser may still run and
+/// accept new sessions, all of them just as useless.
+fn page_is_silent(error: &CdpError) -> bool {
     match error {
-        CdpError::Io(_) | CdpError::Unreachable => {
-            inner.socket = None;
-            ServiceError::unavailable("browser connection lost; retry")
+        CdpError::Timeout => true,
+        CdpError::Protocol(text) => text.to_ascii_lowercase().contains("crashed"),
+        CdpError::Io(_) | CdpError::Unreachable => false,
+    }
+}
+
+/// Maps a broken DevTools link or a dead page to an error the driver can read,
+/// and forgets the session, so the next command reconnects. Other protocol
+/// errors keep it.
+fn link_lost(inner: &mut Inner, error: CdpError) -> ServiceError {
+    let silent = page_is_silent(&error);
+    if silent || !matches!(error, CdpError::Protocol(_)) {
+        inner.socket = None;
+        inner.silent |= silent;
+    }
+    tracing::warn!(%error, "a YouTube browser command failed");
+    match error {
+        CdpError::Unreachable | CdpError::Io(_) => {
+            ServiceError::unavailable("YouTube lost its connection. Try again")
         }
-        other => backend(other),
+        CdpError::Timeout => ServiceError::timeout("YouTube did not answer. Try again"),
+        CdpError::Protocol(_) => ServiceError::backend("YouTube had a problem. Try again"),
     }
 }
 
@@ -314,13 +333,59 @@ impl YouTubePlayer {
 
     async fn ensure(&self, inner: &mut Inner, start: Start) -> ServiceResult<()> {
         if !self.cfg.enabled {
-            return Err(ServiceError::not_supported(
-                "YouTube is disabled in the configuration",
-            ));
+            return Err(ServiceError::not_supported("YouTube is turned off"));
         }
         if inner.socket.is_some() {
             return Ok(());
         }
+        let was_silent = inner.silent;
+        match self.connect(inner, start).await {
+            Err(_) if was_silent && inner.silent && start == Start::Allowed => {
+                tracing::warn!("the YouTube page is dead; starting the browser again");
+                self.stop_browser(inner).await;
+                self.connect(inner, start).await
+            }
+            done => done,
+        }
+    }
+
+    /// Ends the browser, also one that this process did not start. A newer tap
+    /// may cut this short, so the child is forgotten only when it is gone.
+    async fn stop_browser(&self, inner: &mut Inner) {
+        const POLITE: Duration = Duration::from_secs(2);
+        const EXIT: Duration = Duration::from_secs(3);
+        let port = self.cfg.devtools_port;
+        inner.socket = None;
+        // Asked first: a browser that is killed may lose its newest cookies.
+        if let Ok(body) = cdp::http_get(port, "/json/version", POLITE).await
+            && let Ok(version) = serde_json::from_str::<Value>(&body)
+            && let Some(ws) = version["webSocketDebuggerUrl"].as_str()
+            && let Ok(mut browser) = CdpSocket::connect(ws).await
+        {
+            let _ = browser
+                .call("Browser.close", serde_json::json!({}), POLITE)
+                .await;
+        }
+        if let Some(child) = inner.child.as_mut() {
+            if tokio::time::timeout(EXIT, child.wait()).await.is_err() {
+                // Killed and reaped, so that the profile is free again.
+                let _ = tokio::time::timeout(EXIT, child.kill()).await;
+            }
+        } else {
+            let gone = async {
+                while cdp::http_get(port, "/json/version", POLITE).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            let _ = tokio::time::timeout(EXIT, gone).await;
+        }
+        inner.child = None;
+        inner.silent = false;
+    }
+
+    /// Finds the page, starting the browser when that is allowed, and opens a
+    /// session with it.
+    async fn connect(&self, inner: &mut Inner, start: Start) -> ServiceResult<()> {
         // A browser we started that has exited is forgotten, so it is started again.
         if let Some(child) = inner.child.as_mut()
             && !matches!(child.try_wait(), Ok(None))
@@ -348,22 +413,37 @@ impl YouTubePlayer {
                 if let Some(at) = inner.next_spawn
                     && now < at
                 {
-                    let wait = at.duration_since(now).as_secs() + 1;
-                    return Err(ServiceError::unavailable(format!(
-                        "the browser is restarting; retry in {wait} s"
-                    )));
+                    let wait_s = at.duration_since(now).as_secs() + 1;
+                    tracing::info!(wait_s, "the YouTube browser is not started again yet");
+                    return Err(ServiceError::unavailable(
+                        "YouTube is restarting. Try again in a moment",
+                    ));
                 }
                 let args = chromium_args(&self.cfg);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let program = self.cfg.chromium_command.to_string_lossy().into_owned();
-                inner.child = Some(process::spawn_detached(&program, &refs, &self.env)?);
+                let child = process::spawn_detached(&program, &refs, &self.env).map_err(|e| {
+                    tracing::warn!(error = %e, "the YouTube browser did not start");
+                    match e {
+                        ServiceError::Unavailable(_) => {
+                            ServiceError::unavailable("The YouTube browser is not installed")
+                        }
+                        _ => ServiceError::backend("YouTube did not open. Tap to try again"),
+                    }
+                })?;
+                inner.child = Some(child);
                 inner.spawns = inner.spawns.saturating_add(1);
                 inner.next_spawn = Some(now + respawn_delay(inner.spawns));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             while page.is_none() {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(ServiceError::timeout("the browser did not open in time"));
+                    // A stuck browser never recovers: the next tap starts a new one.
+                    tracing::warn!("the YouTube browser did not open in time; ending it");
+                    self.stop_browser(inner).await;
+                    return Err(ServiceError::timeout(
+                        "YouTube did not open. Tap to try again",
+                    ));
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if let Ok(body) = cdp::http_get(port, "/json/list", budget).await {
@@ -371,22 +451,35 @@ impl YouTubePlayer {
                 }
             }
         }
-        let ws = page.ok_or_else(|| ServiceError::unavailable("no browser page to control"))?;
-        let mut socket = CdpSocket::connect(&ws).await.map_err(backend)?;
+        let ws = page.ok_or_else(not_open)?;
+        let socket = match self.attach(&ws, budget).await {
+            Ok(socket) => socket,
+            Err(e) => return Err(link_lost(inner, e)),
+        };
+        inner.socket = Some(socket);
+        inner.open = true;
+        inner.spawns = 0;
+        inner.next_spawn = None;
+        inner.silent = false;
+        tracing::info!("YouTube browser session connected");
+        Ok(())
+    }
+
+    /// Opens a session with the page and prepares it.
+    async fn attach(&self, ws: &str, budget: Duration) -> Result<CdpSocket, CdpError> {
+        let mut socket = CdpSocket::connect(ws).await?;
         // Chromium runs the scripts below only while the Page domain is on. Its
         // few events are skipped by the next command.
         socket
             .call("Page.enable", serde_json::json!({}), budget)
-            .await
-            .map_err(backend)?;
+            .await?;
         socket
             .call(
                 "Page.addScriptToEvaluateOnNewDocument",
                 serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}\n{NO_MENU_JS}")}),
                 budget,
             )
-            .await
-            .map_err(backend)?;
+            .await?;
         if self.cfg.dark {
             // Lasts as long as this session, across navigations. The flag alone
             // depends on the desktop's theme support.
@@ -398,16 +491,10 @@ impl YouTubePlayer {
                     ]}),
                     budget,
                 )
-                .await
-                .map_err(backend)?;
+                .await?;
         }
         Self::guard_current_page(&mut socket, budget).await?;
-        inner.socket = Some(socket);
-        inner.open = true;
-        inner.spawns = 0;
-        inner.next_spawn = None;
-        tracing::info!("YouTube browser session connected");
-        Ok(())
+        Ok(socket)
     }
 
     /// The guard registered above only runs in documents created after it.
@@ -415,18 +502,14 @@ impl YouTubePlayer {
     /// before any DevTools session existed) is reloaded once, so a video
     /// started by touch from it is H.264 too. YouTube is a single-page app:
     /// without this the first document would stay unguarded for good.
-    async fn guard_current_page(socket: &mut CdpSocket, budget: Duration) -> ServiceResult<()> {
-        let missing = socket
-            .evaluate(GUARD_MISSING_JS, budget)
-            .await
-            .map_err(backend)?;
+    async fn guard_current_page(socket: &mut CdpSocket, budget: Duration) -> Result<(), CdpError> {
+        let missing = socket.evaluate(GUARD_MISSING_JS, budget).await?;
         if missing.as_bool() != Some(true) {
             return Ok(());
         }
         socket
             .call("Page.reload", serde_json::json!({}), budget)
-            .await
-            .map_err(backend)?;
+            .await?;
         let deadline = tokio::time::Instant::now() + GUARD_RELOAD_BUDGET;
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -440,7 +523,7 @@ impl YouTubePlayer {
                 Ok(v) if v.as_bool() == Some(true) => return Ok(()),
                 // The old document is going away: not ready yet.
                 Ok(_) | Err(CdpError::Protocol(_)) | Err(CdpError::Timeout) => {}
-                Err(e) => return Err(backend(e)),
+                Err(e) => return Err(e),
             }
             if tokio::time::Instant::now() >= deadline {
                 // A slow network must not block the player; the guard is
@@ -487,7 +570,10 @@ impl YouTubePlayer {
         };
         // Page.navigate reports a failed load in errorText, not as a protocol error.
         if let Some(text) = reply.get("errorText").and_then(Value::as_str) {
-            return Err(ServiceError::backend(format!("navigation failed: {text}")));
+            tracing::warn!(error = text, "a YouTube page did not load");
+            return Err(ServiceError::backend(
+                "YouTube could not load the page. Check the internet connection",
+            ));
         }
         // Also after a close, which leaves the browser running on a blank
         // page; `close` clears the flag itself.
@@ -642,14 +728,6 @@ impl YouTubePlayer {
             duration_s: status.duration_s.map(|d| d as u32),
             url: status.url.unwrap_or(url),
         })
-    }
-}
-
-fn backend(e: CdpError) -> ServiceError {
-    match e {
-        CdpError::Unreachable => ServiceError::unavailable("browser is not running"),
-        CdpError::Timeout => ServiceError::timeout("browser did not answer"),
-        other => ServiceError::backend(other.to_string()),
     }
 }
 
@@ -1169,6 +1247,99 @@ mod tests {
         assert!(matches!(err, ServiceError::Unavailable(_)), "{err:?}");
         player.pause().await.unwrap();
         assert_eq!(browser.connections(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_dead_page_gets_a_new_browser() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dead = std::sync::Arc::new(AtomicBool::new(false));
+        let (state, page) = (dead.clone(), playing_page("https://www.youtube.com/"));
+        let browser = crate::testkit::FakeBrowser::start(Box::new(move |method, params| {
+            if method == "Browser.close" {
+                state.store(false, Ordering::SeqCst);
+            } else if state.load(Ordering::SeqCst) {
+                return serde_json::json!({"error": {"message": "Target crashed"}});
+            }
+            page(method, params)
+        }))
+        .await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        dead.store(true, Ordering::SeqCst);
+        // A status read or a pause never ends the browser.
+        assert!(player.pause().await.is_err());
+        assert!(player.pause().await.is_err());
+        let closed = || {
+            let calls = browser.calls();
+            calls.iter().filter(|(m, _)| m == "Browser.close").count()
+        };
+        assert_eq!(closed(), 0);
+        player.open().await.unwrap();
+        assert_eq!(closed(), 1);
+        assert!(player.status().await.unwrap().playing);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_does_not_answer_loses_its_session() {
+        let browser =
+            crate::testkit::FakeBrowser::start(playing_page("https://www.youtube.com/")).await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        let mut inner = player.inner.lock().await;
+        // An ordinary script error keeps it.
+        link_lost(&mut inner, CdpError::Protocol("script raised".into()));
+        assert!(inner.socket.is_some() && !inner.silent);
+        let told = link_lost(&mut inner, CdpError::Timeout);
+        assert!(matches!(told, ServiceError::Timeout(_)));
+        assert!(inner.socket.is_none() && inner.silent);
+    }
+
+    /// A browser that runs for a while without ever opening its port.
+    fn stuck_browser(dir: &std::path::Path) -> YouTubePlayer {
+        #[cfg(windows)]
+        let (name, script) = ("browser.cmd", "@ping -n 20 127.0.0.1 >nul\r\n");
+        #[cfg(not(windows))]
+        let (name, script) = ("browser", "#!/bin/sh\nexec sleep 20\n");
+        let program = dir.join(name);
+        std::fs::write(&program, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = YouTubeConfig {
+            chromium_command: program,
+            ..unspawnable()
+        };
+        YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(8))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_tap_does_not_lose_a_browser_that_is_being_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = stuck_browser(dir.path());
+        let mut inner = player.inner.lock().await;
+        let program = player.cfg.chromium_command.to_string_lossy().into_owned();
+        inner.child = Some(process::spawn_detached(&program, &[], &player.env).unwrap());
+        inner.silent = true;
+        let cut = tokio::time::timeout(Duration::from_secs(1), player.stop_browser(&mut inner));
+        assert!(cut.await.is_err());
+        assert!(inner.child.is_some() && inner.silent);
+        player.stop_browser(&mut inner).await;
+        assert!(inner.child.is_none() && !inner.silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_never_opens_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = stuck_browser(dir.path());
+        for spawns in 1..=2 {
+            let err = player.open().await.unwrap_err();
+            assert_eq!(err.message(), "YouTube did not open. Tap to try again");
+            let inner = player.inner.lock().await;
+            assert!(inner.child.is_none());
+            assert_eq!(inner.spawns, spawns);
+        }
     }
 
     #[tokio::test]

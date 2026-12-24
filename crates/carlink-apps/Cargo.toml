@@ -45,9 +45,11 @@ librespot-oauth = { version = "0.8.0", default-features = false, features = ["ru
 # default back end (`with-libmdns`) wants UDP port 5353 for itself.
 librespot-discovery = { version = "0.8.0", default-features = false, features = ["with-avahi", "rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
-# Only for the type of the stored credentials, which librespot-core uses but
-# does not export.
+# The type of the stored credentials, which librespot-core uses but does not
+# export, and the records of songs, albums, artists and playlists.
 librespot-protocol = { version = "0.8.0", default-features = false, optional = true }
+# The version librespot uses: to read the records it passes on as bytes.
+protobuf = { version = "3.7.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["process"] }
@@ -66,6 +68,7 @@ librespot = [
     "dep:librespot-metadata",
     "dep:librespot-discovery",
     "dep:librespot-protocol",
+    "dep:protobuf",
 ]
 
 [dev-dependencies]

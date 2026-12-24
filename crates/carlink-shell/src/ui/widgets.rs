@@ -29,7 +29,7 @@ pub enum Look {
     Danger,
     /// Positive action (call, go).
     Ok,
-    /// Flat, for keyboard helper keys.
+    /// Quiet, for keyboard helper keys and Close.
     Ghost,
 }
 
@@ -64,7 +64,8 @@ pub(crate) fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
         Look::Selected => (p.accent, p.on_accent),
         Look::Danger => (p.danger, p.on_accent),
         Look::Ok => (p.ok, p.on_accent),
-        Look::Ghost => (p.dock, p.text),
+        // Unlike a letter key, and never the colour of the screen behind it.
+        Look::Ghost => (p.surface_hi, p.text),
     }
 }
 
@@ -88,11 +89,16 @@ pub fn paint_button(
 ) {
     let (mut fill, mut fg) = colours(look, p);
     if pressed && enabled {
-        (fill, fg) = (p.surface_hi, p.text);
+        let down = if look == Look::Ghost {
+            p.surface
+        } else {
+            p.surface_hi
+        };
+        (fill, fg) = (down, p.text);
     }
     if !enabled {
-        fill = fill.gamma_multiply(0.5);
-        fg = fg.gamma_multiply(0.6);
+        // Greyed out whatever its colour was: a pale green still looks like "go".
+        (fill, fg) = (p.surface.gamma_multiply(0.6), p.text_dim);
     }
     painter.rect_filled(rect, corner(rect.height()), fill);
     let icon_size = (rect.height() * 0.5).min(text_size * 1.6);
@@ -107,19 +113,20 @@ pub fn paint_button(
             );
         }
         (Some(kind), false) => {
-            let left = rect.left() + rect.height() * 0.25;
+            // The icon stands beside its words, and both together in the middle.
+            let space = rect.height() * 0.2;
+            let room = rect.width() - rect.height() * 0.4 - icon_size - space;
+            let text_size = fit_size(painter, label, text_size, room);
+            let words = width_of(painter, label, text_size).min(room.max(0.0));
+            let left = rect.center().x - (icon_size + space + words) / 2.0;
             let icon_rect = Rect::from_center_size(
                 pos2(left + icon_size / 2.0, rect.center().y),
                 vec2(icon_size, icon_size),
             );
             icons::paint(painter, kind, icon_rect, fg);
-            let text_x = icon_rect.right() + rect.height() * 0.2;
-            let text_rect_center = pos2((text_x + rect.right()) / 2.0, rect.center().y);
-            let room = rect.right() - rect.height() * 0.1 - text_x;
-            let text_size = fit_size(painter, label, text_size, room);
             painter.text(
-                text_rect_center,
-                Align2::CENTER_CENTER,
+                pos2(icon_rect.right() + space, rect.center().y),
+                Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(text_size),
                 fg,
@@ -181,6 +188,72 @@ pub fn button_in(
         enabled,
         pressed,
     );
+    enabled && response.clicked()
+}
+
+/// What a settings row shows at its right end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowEnd<'a> {
+    /// A switch, on or off.
+    Switch(bool),
+    /// The value that holds now.
+    Value(&'a str),
+}
+
+/// A row of the settings: its name on the left, a switch or a value on the right.
+/// The whole row is the target. Returns `true` on the frame it is tapped.
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    end: RowEnd<'_>,
+    enabled: bool,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
+    let salt = ("setting", label, rect.min.x as i32, rect.min.y as i32);
+    let response = hit(ui, rect, salt);
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    let fill = if pressed { p.surface_hi } else { p.surface };
+    painter.rect_filled(rect, corner(rect.height()), fill);
+    let quiet = if pressed { p.text } else { p.text_dim };
+    let inset = rect.height() * 0.3;
+    let y = rect.center().y;
+    let left = match end {
+        RowEnd::Switch(on) => {
+            let track = Rect::from_center_size(
+                pos2(rect.right() - inset - rect.height() * 0.42, y),
+                vec2(rect.height() * 0.84, rect.height() * 0.46),
+            );
+            let radius = track.height() / 2.0;
+            let round = CornerRadius::same(radius as u8);
+            let knob = radius * 0.72;
+            // On is filled with its knob at the right, off an outline.
+            if on {
+                painter.rect_filled(track, round, p.accent);
+                let at = pos2(track.right() - radius, y);
+                painter.circle_filled(at, knob, p.on_accent);
+            } else {
+                let line = Stroke::new((rect.height() * 0.035).max(2.0), quiet);
+                painter.rect_stroke(track, round, line, egui::StrokeKind::Inside);
+                painter.circle_filled(pos2(track.left() + radius, y), knob * 0.8, quiet);
+            }
+            track.left()
+        }
+        RowEnd::Value(value) => {
+            let room = rect.width() * 0.5;
+            let size = fit_size(painter, value, text_size, room);
+            let shown = fit_text(painter, value, size, room);
+            let at = pos2(rect.right() - inset, y);
+            text(painter, at, Align2::RIGHT_CENTER, &shown, size, quiet);
+            at.x - width_of(painter, &shown, size)
+        }
+    };
+    let at = pos2(rect.left() + inset, y);
+    let size = fit_size(painter, label, text_size, left - inset * 0.5 - at.x);
+    text(painter, at, Align2::LEFT_CENTER, label, size, p.text);
     enabled && response.clicked()
 }
 
@@ -249,7 +322,7 @@ fn most(count: usize, fits: impl Fn(usize) -> bool) -> usize {
     low
 }
 
-fn width_of(painter: &Painter, value: &str, size: f32) -> f32 {
+pub(crate) fn width_of(painter: &Painter, value: &str, size: f32) -> f32 {
     let font = FontId::proportional(size.max(1.0));
     painter
         .layout_no_wrap(value.to_owned(), font, Color32::PLACEHOLDER)

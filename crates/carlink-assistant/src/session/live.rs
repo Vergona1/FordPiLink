@@ -132,11 +132,12 @@ impl LiveStart {
 
 /// The instructions of the Responses model with the vehicle state of this moment.
 fn backend_instructions(rt: &Runtime) -> String {
-    let vehicle = prompt::vehicle_json(&rt.deps.vehicle.snapshot(), &rt.cfg, Stamp::now());
+    let cfg = rt.current.get();
+    let vehicle = prompt::vehicle_json(&rt.deps.vehicle.snapshot(), &cfg, Stamp::now());
     prompt::instructions(
-        &rt.cfg.assistant.responses.instructions,
-        rt.cfg.nav.default_app.display_name(),
-        rt.cfg.general.units,
+        &cfg.assistant.responses.instructions,
+        cfg.nav.default_app.display_name(),
+        cfg.general.units,
         &vehicle,
     )
 }
@@ -1175,8 +1176,7 @@ impl<'c, 's> Talk<'c, 's> {
         }
 
         if !self.mic_seen && now >= self.started + FIRST_MIC {
-            tracing::info!("no microphone audio arrived after the session opened");
-            return Ok(Some(SessionEnd::Completed));
+            return Err(AssistantError::NoMicrophone);
         }
         // While the user speaks nothing below applies.
         if !self.has_floor && self.heard {

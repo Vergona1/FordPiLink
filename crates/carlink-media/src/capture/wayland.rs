@@ -70,13 +70,11 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
-use super::{FrameSource, OutputMode};
+use super::{FailureRun, FrameSource, OutputMode};
 use crate::error::MediaError;
 
 /// How long a mode change may take to be acknowledged.
 const CONFIGURE_WAIT: Duration = Duration::from_secs(2);
-/// Consecutive failed captures (`failed` events) before a warning, repeated every this many.
-const FAILURE_LOG_EVERY: u32 = 100;
 /// How long a session may take to finish a new set of buffer constraints at connect.
 const SESSION_WAIT: Duration = Duration::from_secs(5);
 
@@ -373,7 +371,7 @@ pub struct WaylandCapture {
     buffer_fresh: bool,
     /// The capture request in flight, if any.
     pending: Option<Pending>,
-    consecutive_failures: u32,
+    failures: FailureRun,
     epoch: Instant,
 }
 
@@ -516,7 +514,7 @@ impl WaylandCapture {
             buffer: None,
             buffer_fresh: true,
             pending: None,
-            consecutive_failures: 0,
+            failures: FailureRun::default(),
             epoch: Instant::now(),
         };
         if protocol == Protocol::ExtImageCopy {
@@ -638,7 +636,8 @@ impl WaylandCapture {
             if let Some(ok) = self.events.wlr_result {
                 self.drop_pending();
                 if !ok {
-                    self.note_failure("wlr-screencopy frame failed");
+                    self.failures
+                        .failed("wlr-screencopy frame failed", Instant::now())?;
                     return Ok(false);
                 }
                 let flip = self.events.wlr_y_invert;
@@ -738,7 +737,8 @@ impl WaylandCapture {
                     self.buffer_fresh = true;
                 } else {
                     tracing::debug!(?reason, "ext capture frame failed");
-                    self.note_failure("ext-image-copy-capture frame failed");
+                    self.failures
+                        .failed("ext-image-copy-capture frame failed", Instant::now())?;
                 }
                 return Ok(false);
             }
@@ -804,23 +804,6 @@ impl WaylandCapture {
         Ok(())
     }
 
-    /// Counts a `failed` event. Every [`FAILURE_LOG_EVERY`] in a row produce a warning, so
-    /// a compositor that fails every copy is visible in the log. A capture that merely
-    /// times out on a static screen is not a failure and never gets here.
-    fn note_failure(&mut self, what: &'static str) {
-        if self.consecutive_failures == 0 {
-            tracing::debug!(what, "screen capture failed");
-        }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures.is_multiple_of(FAILURE_LOG_EVERY) {
-            tracing::warn!(
-                failures = self.consecutive_failures,
-                what,
-                "screen captures keep failing"
-            );
-        }
-    }
-
     /// Hands the buffer of a frame that reported `ready` to the caller.
     fn deliver(
         &mut self,
@@ -843,10 +826,7 @@ impl WaylandCapture {
             pts_us,
         )
         .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
-        if self.consecutive_failures >= FAILURE_LOG_EVERY {
-            tracing::info!("screen captures succeed again");
-        }
-        self.consecutive_failures = 0;
+        self.failures.worked();
         self.buffer_fresh = false;
         f(frame, flip);
         Ok(true)

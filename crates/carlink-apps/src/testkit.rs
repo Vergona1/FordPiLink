@@ -215,7 +215,8 @@ pub fn router_for(dir: &Path, host: Arc<RecordingHost>) -> DestinationRouter {
     DestinationRouter::new(cfg, nav, events, host, client)
 }
 
-/// Answers one DevTools command: `(method, params) -> result`.
+/// Answers one DevTools command: `(method, params) -> result`. A result with
+/// an `error` member is sent as a protocol error.
 pub type BrowserReply = Box<dyn Fn(&str, &Value) -> Value + Send + Sync>;
 
 #[derive(Default)]
@@ -267,9 +268,12 @@ impl FakeBrowser {
         if head[..n].starts_with(b"GET /json") {
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf).await;
-            let body = json!([{"type": "page", "url": "about:blank",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/P1")}])
-            .to_string();
+            let mut body = json!({"type": "page", "url": "about:blank",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/P1")});
+            if !head[..n].starts_with(b"GET /json/versio") {
+                body = json!([body]);
+            }
+            let body = body.to_string();
             let _ = stream
                 .write_all(
                     format!(
@@ -299,7 +303,12 @@ impl FakeBrowser {
                     let v: Value = serde_json::from_str(body.as_ref()).unwrap();
                     let method = v["method"].as_str().unwrap().to_string();
                     log.calls.lock().unwrap().push((method.clone(), v["params"].clone()));
-                    json!({"id": v["id"], "result": reply(&method, &v["params"])}).to_string()
+                    let result = reply(&method, &v["params"]);
+                    match result.get("error") {
+                        Some(error) => json!({"id": v["id"], "error": error}),
+                        None => json!({"id": v["id"], "result": result}),
+                    }
+                    .to_string()
                 }
             };
             if ws.send(Message::Text(text.into())).await.is_err() {

@@ -8,8 +8,8 @@
 //! Rate limits: a request is counted against its device's bucket only when its
 //! token is valid. Everything else (including invalid tokens) shares the
 //! per-IP bucket, so rotating made-up tokens does not buy a fresh allowance.
-//! The page and its assets have their own per-IP bucket, and so have looking at
-//! the setup view and changing something there, per device.
+//! The page and its assets have their own per-IP bucket. Suggestions, looking at
+//! the setup view and changing something there have their own per device.
 //!
 //! Everything the setup view changes arrives in a sealed message (see
 //! [`crate::seal`]), which only a browser paired by QR code can make.
@@ -57,6 +57,10 @@ pub const MAX_BUCKETS: usize = 4096;
 
 /// Requests per minute per client for the page and its assets.
 pub const STATIC_PER_MINUTE: u32 = 60;
+
+/// Suggestions per minute and device. The page asks after every pause in the
+/// typing, which must not use up what sending the destination needs.
+pub const SUGGESTIONS_PER_MINUTE: u32 = 120;
 
 /// Looks at the setup view per minute and device.
 pub const SETUP_READS_PER_MINUTE: u32 = 60;
@@ -329,7 +333,10 @@ async fn checked(state: ApiState, peer: SocketAddr, request: Request, next: Next
     } else if let Some(device) =
         bearer(request.headers()).and_then(|token| state.inner.pairing.authenticate(token))
     {
-        if !request.uri().path().starts_with("/api/v1/setup") {
+        let path = request.uri().path();
+        if path == "/api/v1/suggest" {
+            (format!("type:{device}"), SUGGESTIONS_PER_MINUTE)
+        } else if !path.starts_with("/api/v1/setup") {
             (format!("dev:{device}"), state.inner.cfg.http.rate_per_token)
         } else if request.method() == Method::GET {
             (format!("see:{device}"), SETUP_READS_PER_MINUTE)
@@ -530,7 +537,7 @@ async fn destination(
         Err(resp) => return resp,
     };
     let app = match body.app.as_deref() {
-        None | Some("default") => None,
+        None | Some("default") => state.inner.setup.default_nav_app(),
         Some(name) => match NavApp::parse_loose(name) {
             Some(app) => Some(app),
             None => return json_error(StatusCode::BAD_REQUEST, "unknown app"),
@@ -968,6 +975,7 @@ mod serve_tests {
         base: String,
         token: String,
         pairing: PairingManager,
+        setup: Setup,
         cfg: Arc<Config>,
         _handle: ShutdownHandle,
         _dir: tempfile::TempDir,
@@ -1006,7 +1014,7 @@ mod serve_tests {
             router,
             nav,
             host,
-            setup,
+            setup.clone(),
             vec!["127.0.0.1".to_string()],
             PeerNet::Any,
         );
@@ -1021,6 +1029,7 @@ mod serve_tests {
             base: format!("http://{addr}"),
             token,
             pairing,
+            setup,
             cfg,
             _handle: handle,
             _dir: dir,
@@ -1107,6 +1116,46 @@ mod serve_tests {
             .await
             .unwrap();
         assert_eq!(status_ok.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn typing_does_not_use_up_the_allowance_for_sending() {
+        let car = start(100).await;
+        let c = reqwest::Client::new();
+        for _ in 0..car.cfg.http.rate_per_token + 5 {
+            let suggest = c
+                .get(format!("{}/api/v1/suggest?q=cafe", car.base))
+                .bearer_auth(&car.token);
+            // No place search in this test.
+            assert_eq!(suggest.send().await.unwrap().status(), 503);
+        }
+        let status = c
+            .get(format!("{}/api/v1/status", car.base))
+            .bearer_auth(&car.token);
+        assert_eq!(status.send().await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_destination_opens_in_the_app_chosen_in_settings() {
+        let car = start(100).await;
+        let host = Arc::new(crate::setup::tests::FakeHost::default());
+        car.setup.attach(host.clone());
+        let c = reqwest::Client::new();
+        for app in [NavApp::GoogleMaps, NavApp::Waze] {
+            *host.nav_app.lock().unwrap() = Some(app);
+            let sent = c
+                .post(format!("{}/api/v1/destination", car.base))
+                .bearer_auth(&car.token)
+                .json(&json!({
+                    "input": "x",
+                    "lat": 30.27,
+                    "lon": -97.74,
+                    "app": "default",
+                    "action": "save"
+                }));
+            let out: Value = sent.send().await.unwrap().json().await.unwrap();
+            assert_eq!(out["app"], json!(app));
+        }
     }
 
     /// A browser that scanned the QR code.

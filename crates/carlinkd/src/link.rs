@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use carlink_airplay::hid::CarHidDecoder;
-use carlink_airplay::{CarPlayHandle, LinkUp};
+use carlink_airplay::{CarPlayHandle, LinkStuck, LinkUp};
+use carlink_core::config::{Iap2Config, Iap2StartStrategy};
 use carlink_core::time::mono_ms;
 use carlink_core::{
     BytePipe, CarPlayStartHint, Config, CoreEvent, DataSource, DisplayInfo, EventBus, InputEvent,
@@ -17,7 +18,7 @@ use carlink_iap2::{Iap2Command, Iap2Event, LinkDownReason};
 use carlink_usb::{HostEnd, HostSession};
 use carlink_vehicle::VehicleHub;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::calls::Request;
@@ -65,6 +66,7 @@ pub async fn run(
     mut sessions: mpsc::Receiver<HostSession>,
     mut shutdown: Shutdown,
 ) {
+    let mut trial = None;
     loop {
         let session = tokio::select! {
             () = shutdown.wait() => return,
@@ -73,38 +75,74 @@ pub async fn run(
                 None => return,
             },
         };
-        host_phase(&link, session, &mut shutdown).await;
+        host_phase(&link, session, &mut trial, &mut shutdown).await;
     }
 }
 
-async fn host_phase(link: &Arc<Link>, mut session: HostSession, shutdown: &mut Shutdown) {
+/// The way to start iAP2 that was not used. Both end in a ready link on many
+/// cars, but only one of them may bring up CarPlay.
+fn other(used: Iap2StartStrategy) -> Iap2StartStrategy {
+    match used {
+        Iap2StartStrategy::Modern => Iap2StartStrategy::RejectStartSession,
+        Iap2StartStrategy::RejectStartSession => Iap2StartStrategy::Modern,
+    }
+}
+
+/// Serves one host phase. `trial` is the start strategy to use instead of the
+/// stored one, since that one did not lead to a picture.
+async fn host_phase(
+    link: &Arc<Link>,
+    mut session: HostSession,
+    trial: &mut Option<Iap2StartStrategy>,
+    shutdown: &mut Shutdown,
+) {
     link.notes.add(format!("usb {:?}", session.car));
     // Only these two move out: dropping `session` at the end of this function
     // is what ends the host phase.
-    let mut current = Attachment::start(link, session.iap2, session.net).await;
-    loop {
+    let mut current = Attachment::start(link, session.iap2, session.net, *trial).await;
+    let mut was_ready = false;
+    let why = loop {
         tokio::select! {
             biased;
-            () = shutdown.wait() => break,
-            () = phase_ended(&mut session.ended) => break,
+            () = shutdown.wait() => break "the daemon stops".to_owned(),
+            () = phase_ended(&mut session.ended) => {
+                break format!("the USB side ended it: {:?}", *session.ended.borrow());
+            }
             next = session.reattached.recv() => match next {
                 Some(again) => {
                     tracing::info!(generation = again.generation, "the car came back; starting over");
+                    was_ready |= current.used().is_some();
                     current.finish().await;
-                    current = Attachment::start(link, again.iap2, again.net).await;
+                    current = Attachment::start(link, again.iap2, again.net, *trial).await;
                 }
-                None => break,
+                None => break "the USB side is gone".to_owned(),
             },
-            reason = current.iap2_ended() => match reason {
+            over = current.over() => match over {
                 // The car left the bus. The USB side now either sends a new
                 // attachment or ends the phase.
-                Some(LinkDownReason::TransportClosed) => {}
-                reason => {
-                    tracing::warn!(?reason, "iAP2 ended; starting the USB phase again");
-                    break;
+                Over::Iap2(Some(LinkDownReason::TransportClosed)) => {
+                    tracing::info!("iAP2 ended: the USB pipe closed; waiting for the USB side");
+                }
+                Over::Iap2(reason) => {
+                    break format!("iAP2 ended ({reason:?}); starting the USB phase again");
+                }
+                Over::Stuck(stuck) => {
+                    if !stuck.streamed {
+                        *trial = current.used().map(other);
+                    }
+                    break format!(
+                        "CarPlay did not start: {}; starting the USB phase again, iAP2 start strategy for it: {trial:?}",
+                        stuck.reason
+                    );
                 }
             },
         }
+    };
+    tracing::warn!("host phase over: {why}");
+    link.notes.add(format!("host phase over: {why}"));
+    was_ready |= current.used().is_some();
+    if !was_ready && trial.take().is_some() {
+        tracing::info!("the other iAP2 start strategy did not get ready; back to the stored one");
     }
     current.finish().await;
 }
@@ -115,26 +153,53 @@ async fn phase_ended(ended: &mut watch::Receiver<Option<HostEnd>>) {
     let _ = ended.wait_for(Option::is_some).await;
 }
 
+/// What iAP2 tells the CarPlay side. The CarPlay side sees a closed hint as
+/// "no more hints": this lives for as long as the attachment does.
+struct Signals {
+    hint: watch::Sender<Option<CarPlayStartHint>>,
+    /// When iAP2 became ready.
+    ready: watch::Sender<Option<u64>>,
+    /// The start strategy of the last ready link.
+    used: watch::Sender<Option<Iap2StartStrategy>>,
+}
+
+/// Why an attachment is over.
+enum Over {
+    Iap2(Option<LinkDownReason>),
+    /// iAP2 runs, but CarPlay does not start.
+    Stuck(LinkStuck),
+}
+
 /// One appearance of the car on the bus.
 struct Attachment {
     ended: watch::Sender<bool>,
     stop: ShutdownHandle,
     iap2: Option<JoinHandle<Option<LinkDownReason>>>,
-    /// The CarPlay side sees a closed hint as "no more hints": it stays open
-    /// for as long as the attachment lasts.
-    _hint: Arc<watch::Sender<Option<CarPlayStartHint>>>,
+    stuck: Option<oneshot::Receiver<LinkStuck>>,
+    signals: Arc<Signals>,
 }
 
 impl Attachment {
-    async fn start(link: &Arc<Link>, pipe: BytePipe, net: NetLink) -> Self {
-        let (hint_tx, hint) = watch::channel(None);
-        let hint_tx = Arc::new(hint_tx);
+    async fn start(
+        link: &Arc<Link>,
+        pipe: BytePipe,
+        net: NetLink,
+        trial: Option<Iap2StartStrategy>,
+    ) -> Self {
+        let signals = Arc::new(Signals {
+            hint: watch::Sender::new(None),
+            ready: watch::Sender::new(None),
+            used: watch::Sender::new(None),
+        });
         let (ended, ended_rx) = watch::channel(false);
+        let (stuck_tx, stuck) = oneshot::channel();
         let (stop, listener) = ShutdownHandle::new();
         let up = LinkUp {
             net,
-            hint,
+            hint: signals.hint.subscribe(),
+            ready: signals.ready.subscribe(),
             ended: ended_rx,
+            stuck: stuck_tx,
         };
         if !matches!(
             tokio::time::timeout(PATIENCE, link.links.send(up)).await,
@@ -142,26 +207,51 @@ impl Attachment {
         ) {
             tracing::error!("the CarPlay service does not take the new link");
         }
-        let iap2 = tokio::spawn(iap2(link.clone(), pipe, hint_tx.clone(), listener));
+        let iap2 = tokio::spawn(iap2(link.clone(), pipe, signals.clone(), trial, listener));
         Self {
             ended,
             stop,
             iap2: Some(iap2),
-            _hint: hint_tx,
+            stuck: Some(stuck),
+            signals,
         }
     }
 
-    /// Resolves once, when iAP2 ends by itself. Safe to cancel.
-    async fn iap2_ended(&mut self) -> Option<LinkDownReason> {
-        let Some(task) = self.iap2.as_mut() else {
-            return std::future::pending().await;
-        };
-        let reason = task.await.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "the iAP2 task failed");
-            None
-        });
-        self.iap2 = None;
-        reason
+    /// The start strategy iAP2 got ready with, if it did.
+    fn used(&self) -> Option<Iap2StartStrategy> {
+        *self.signals.used.borrow()
+    }
+
+    /// Resolves when iAP2 ends by itself or CarPlay is stuck, once for each.
+    /// Safe to cancel.
+    async fn over(&mut self) -> Over {
+        loop {
+            tokio::select! {
+                ended = async {
+                    match self.iap2.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.iap2 = None;
+                    return Over::Iap2(ended.unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "the iAP2 task failed");
+                        None
+                    }));
+                }
+                told = async {
+                    match self.stuck.as_mut() {
+                        Some(stuck) => stuck.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.stuck = None;
+                    if let Ok(stuck) = told {
+                        return Over::Stuck(stuck);
+                    }
+                }
+            }
+        }
     }
 
     async fn finish(mut self) {
@@ -176,17 +266,50 @@ impl Attachment {
     }
 }
 
+/// `[iap2]` for one attachment: with the serial the gadget presented as the
+/// USB identifier, unless one is configured, and with the strategy on trial.
+/// A trial is not stored before it has led to a picture.
+async fn iap2_config(cfg: &Config, trial: Option<Iap2StartStrategy>) -> Iap2Config {
+    let mut iap2 = cfg.iap2.clone();
+    if iap2.usb_transport_identifier.is_none() {
+        let identity = cfg.usb.identity.clone();
+        iap2.usb_transport_identifier = tokio::task::spawn_blocking(move || {
+            carlink_usb::identity::presented(identity.serial.as_deref(), &identity.serial_path)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    let known = iap2
+        .usb_transport_identifier
+        .as_ref()
+        .is_some_and(|id| !id.is_empty());
+    tracing::info!(
+        usb_identifier = known,
+        ?trial,
+        "starting iAP2 (usb_identifier: whether the car is told the USB serial)"
+    );
+    if let Some(strategy) = trial {
+        iap2.start_strategy = strategy;
+        iap2.persist_strategy = false;
+    }
+    iap2
+}
+
 /// Runs iAP2 on one pipe and everything the car says there.
 async fn iap2(
     link: Arc<Link>,
     pipe: BytePipe,
-    hint: Arc<watch::Sender<Option<CarPlayStartHint>>>,
+    signals: Arc<Signals>,
+    trial: Option<Iap2StartStrategy>,
     stop: Shutdown,
 ) -> Option<LinkDownReason> {
     let (events_tx, events) = mpsc::channel(64);
     let (commands, commands_rx) = mpsc::channel(16);
-    let driver = carlink_iap2::run(link.cfg.iap2.clone(), pipe, events_tx, commands_rx, stop);
-    let (ended, ()) = tokio::join!(driver, listen(&link, events, commands, &hint));
+    let cfg = iap2_config(&link.cfg, trial).await;
+    let driver = carlink_iap2::run(cfg, pipe, events_tx, commands_rx, stop);
+    let on_trial = trial.is_some();
+    let (ended, ()) = tokio::join!(driver, listen(&link, events, commands, &signals, on_trial));
     ended
         .inspect_err(|e| tracing::error!(error = %e, "iAP2 failed"))
         .ok()
@@ -203,7 +326,8 @@ async fn listen(
     link: &Arc<Link>,
     mut events: mpsc::Receiver<Iap2Event>,
     commands: mpsc::Sender<Iap2Command>,
-    hint: &watch::Sender<Option<CarPlayStartHint>>,
+    signals: &Signals,
+    mut on_trial: bool,
 ) {
     let mut bus = link.events.subscribe();
     let display = link
@@ -221,8 +345,10 @@ async fn listen(
                     link.milestones.ready.store(true, Ordering::Relaxed);
                     note_ready(link);
                     if let Some(fixed) = &link.fixed_hint {
-                        hint.send_replace(Some(fixed.clone()));
+                        signals.hint.send_replace(Some(fixed.clone()));
                     }
+                    signals.used.send_replace(Some(used_strategy));
+                    signals.ready.send_replace(Some(mono_ms()));
                     if let Some(old) = reports.take() {
                         old.abort();
                     }
@@ -230,12 +356,13 @@ async fn listen(
                 }
                 Some(Iap2Event::CarPlayStart(told)) => {
                     if link.fixed_hint.is_none() {
-                        hint.send_replace(Some(told));
+                        signals.hint.send_replace(Some(told));
                     }
                 }
                 Some(Iap2Event::LinkRestarted) => {
                     // The old address may be wrong now; the car tells it again.
-                    hint.send_replace(None);
+                    signals.hint.send_replace(None);
+                    signals.ready.send_replace(None);
                 }
                 Some(event) => on_event(link, event),
                 None => break,
@@ -244,6 +371,19 @@ async fn listen(
                 Ok(CoreEvent::Display(display)) => hid.set_display(display),
                 Ok(CoreEvent::ScreenOwned(ours)) => {
                     forward(link, hid.set_touch_enabled(ours, mono_ms()));
+                }
+                // The strategy on trial led to a picture: now it is worth storing.
+                Ok(CoreEvent::Link(status))
+                    if on_trial && status.phase == LinkPhase::Streaming =>
+                {
+                    let used = *signals.used.borrow();
+                    if let Some(used) = used {
+                        on_trial = false;
+                        let link = link.clone();
+                        tokio::spawn(async move {
+                            carlink_iap2::remember_strategy(&link.cfg.iap2, used).await;
+                        });
+                    }
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => break,
@@ -423,8 +563,17 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn a_car_that_drops_off_the_bus_starts_over_in_the_same_host_phase() {
+    /// A link whose CarPlay side is the test.
+    struct Rig {
+        link: Arc<Link>,
+        links: mpsc::Receiver<LinkUp>,
+        stop: ShutdownHandle,
+        shutdown: Shutdown,
+        dir: tempfile::TempDir,
+        _input: mpsc::Receiver<InputEvent>,
+    }
+
+    async fn rig() -> Rig {
         crate::tls::install();
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
@@ -451,7 +600,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (input, _input_rx) = mpsc::channel(8);
+        let (input, input_rx) = mpsc::channel(8);
         let io = SessionIo {
             video: mpsc::channel(1).1,
             video_requests: mpsc::channel(1).0,
@@ -464,7 +613,7 @@ mod tests {
         };
         // Only its handle is needed: the test is the CarPlay side.
         let (_service, carplay) = CarPlayService::new(cfg.clone(), io);
-        let (links_tx, mut links) = mpsc::channel(1);
+        let (links_tx, links) = mpsc::channel(1);
         let link = Arc::new(Link {
             hub: hub.clone(),
             events: events.clone(),
@@ -484,14 +633,28 @@ mod tests {
             notes: Notes::start(&cfg),
             cfg,
         });
-        let (sessions_tx, sessions) = mpsc::channel(1);
-        let running = tokio::spawn(run(link, sessions, shutdown));
+        Rig {
+            link,
+            links,
+            stop,
+            shutdown,
+            dir,
+            _input: input_rx,
+        }
+    }
 
-        let (pipe, first_car) = car();
+    /// A host session on `iap2`, with the ends the USB side holds.
+    fn session(
+        iap2: BytePipe,
+    ) -> (
+        HostSession,
+        watch::Sender<Option<HostEnd>>,
+        mpsc::Sender<HostReattach>,
+    ) {
         let (ended_tx, ended) = watch::channel(None);
         let (again, reattached) = mpsc::channel(1);
         let session = HostSession {
-            iap2: pipe,
+            iap2,
             net: net(),
             car: CarUsbInfo {
                 vid: 0,
@@ -507,6 +670,99 @@ mod tests {
             ended,
             reattached,
         };
+        (session, ended_tx, again)
+    }
+
+    #[tokio::test]
+    async fn a_stuck_link_starts_over_with_the_other_strategy_and_keeps_it_once_it_works() {
+        let mut rig = rig().await;
+        let stored = rig.dir.path().join("strategy.json");
+        let (sessions_tx, sessions) = mpsc::channel(1);
+        let running = tokio::spawn(run(rig.link.clone(), sessions, rig.shutdown.clone()));
+        let modern = || std::fs::read_to_string(&stored).is_ok_and(|t| t.contains("modern"));
+
+        // Ready, but no picture: the host phase ends and nothing is stored yet.
+        let (pipe, _car) = car();
+        let (first, _ended, again) = session(pipe);
+        sessions_tx.send(first).await.unwrap();
+        let mut up = next(&mut rig.links).await;
+        assert!(up.ready.borrow().is_none(), "iAP2 is only starting");
+        hint_of(&mut up).await;
+        up.ready.wait_for(Option::is_some).await.unwrap();
+        up.stuck
+            .send(LinkStuck {
+                reason: "test".into(),
+                streamed: false,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), again.closed())
+            .await
+            .unwrap();
+        assert!(!modern());
+
+        // The next phase uses the other strategy, stored once a picture is up.
+        let (phone, far) = BytePipe::pair(BYTE_PIPE_DEPTH);
+        let _car = tokio::spawn(
+            FakeCar::new(FakeCarOptions {
+                offer_carplay_start: true,
+                ..FakeCarOptions::default()
+            })
+            .run(far, None),
+        );
+        let (second, _ended, _again) = session(phone);
+        sessions_tx.send(second).await.unwrap();
+        let mut up = next(&mut rig.links).await;
+        up.ready.wait_for(Option::is_some).await.unwrap();
+        assert!(!modern(), "ready alone proves nothing");
+        rig.link.events.publish(CoreEvent::Link(LinkStatus {
+            phase: LinkPhase::Streaming,
+            detail: None,
+            attempt: 0,
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !modern() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        rig.stop.trigger();
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn iap2_gets_the_presented_serial_and_a_trial_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.usb.identity.serial_path = dir.path().join("serial");
+        let plain = iap2_config(&cfg, None).await;
+        assert_eq!(plain.usb_transport_identifier, None);
+        assert_eq!(plain.persist_strategy, cfg.iap2.persist_strategy);
+        std::fs::write(&cfg.usb.identity.serial_path, "ABC123\n").unwrap();
+        let trial = iap2_config(&cfg, Some(Iap2StartStrategy::Modern)).await;
+        assert_eq!(trial.usb_transport_identifier.as_deref(), Some("ABC123"));
+        assert_eq!(trial.start_strategy, Iap2StartStrategy::Modern);
+        assert!(!trial.persist_strategy);
+        cfg.iap2.usb_transport_identifier = Some("MINE".into());
+        let own = iap2_config(&cfg, None).await;
+        assert_eq!(own.usb_transport_identifier.as_deref(), Some("MINE"));
+    }
+
+    #[tokio::test]
+    async fn a_car_that_drops_off_the_bus_starts_over_in_the_same_host_phase() {
+        let Rig {
+            link,
+            mut links,
+            stop,
+            shutdown,
+            dir: _dir,
+            _input,
+        } = rig().await;
+        let (sessions_tx, sessions) = mpsc::channel(1);
+        let running = tokio::spawn(run(link, sessions, shutdown));
+
+        let (pipe, first_car) = car();
+        let (session, ended_tx, again) = session(pipe);
         sessions_tx.send(session).await.unwrap();
         let mut first = next(&mut links).await;
         hint_of(&mut first).await;

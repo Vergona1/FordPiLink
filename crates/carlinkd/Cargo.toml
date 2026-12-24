@@ -14,6 +14,7 @@ default = []
 tls-native = ["rustls/ring"]
 
 [dependencies]
+base64.workspace = true
 carlink-core.workspace = true
 carlink-iap2.workspace = true
 carlink-usb.workspace = true

@@ -1105,6 +1105,7 @@ async fn ncm_rx(
     let mut decoder = NcmDecoder::new();
     let mut drops = DropLog::default();
     let mut failures = 0u32;
+    let (mut any_block, mut any_frame) = (false, false);
     // One buffer for the life of the pump: it is resubmitted after each block.
     let mut buf = Buffer::new(size);
     loop {
@@ -1129,6 +1130,10 @@ async fn ncm_rx(
             buf = block;
             continue;
         }
+        if !any_block {
+            any_block = true;
+            tracing::info!("usb: first NCM block from the car ({} bytes)", block.len());
+        }
         let mut fatal: Option<std::io::Error> = None;
         let decoded = decoder.decode(&block[..], &mut |frame: &[u8]| {
             if fatal.is_some() {
@@ -1139,7 +1144,15 @@ async fn ncm_rx(
                 return;
             }
             match tap.write_frame(frame) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if !any_frame {
+                        any_frame = true;
+                        tracing::info!(
+                            "usb: first network frame from the car ({} bytes)",
+                            frame.len()
+                        );
+                    }
+                }
                 Ok(false) => drops.frame(),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENODEV)) => {
                     fatal = Some(e);
@@ -1168,6 +1181,7 @@ async fn ncm_tx(mut out: OutPipe, tap: Arc<Tap>, mut encoder: NcmEncoder) -> Res
     let mut buf = vec![0u8; tap::MAX_FRAME];
     // A frame in `buf` that did not fit the previous block.
     let mut carried: Option<usize> = None;
+    let mut any_sent = false;
     loop {
         let n = match carried.take() {
             Some(n) => n,
@@ -1178,6 +1192,10 @@ async fn ncm_tx(mut out: OutPipe, tap: Arc<Tap>, mut encoder: NcmEncoder) -> Res
         // Empty when the frame was too large for any block.
         if let Some(ntb) = encoder.finish() {
             out.send(&ntb).await?;
+            if !any_sent {
+                any_sent = true;
+                tracing::info!("usb: first network frame sent to the car");
+            }
         }
     }
 }

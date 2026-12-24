@@ -99,6 +99,19 @@ impl ServiceError {
         }
     }
 
+    /// Puts what was tried in front of the detail text.
+    pub fn context(mut self, what: &str) -> Self {
+        let (Self::Unavailable(m)
+        | Self::NotFound(m)
+        | Self::InvalidArgument(m)
+        | Self::Timeout(m)
+        | Self::Denied(m)
+        | Self::NotSupported(m)
+        | Self::Backend(m)) = &mut self;
+        *m = format!("{what}: {m}");
+        self
+    }
+
     /// `true` when trying again later may succeed without changing the request.
     pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::Unavailable(_) | Self::Timeout(_))
@@ -156,6 +169,15 @@ mod tests {
     fn backend_errors_are_redacted() {
         let e = ServiceError::backend("401 for key sk-proj-ABCDEFGH12345678");
         assert!(!e.to_string().contains("ABCDEFGH"));
+    }
+
+    #[test]
+    fn context_keeps_the_kind() {
+        let e = ServiceError::denied("no premium account").context("Could not play that");
+        assert_eq!(
+            e,
+            ServiceError::denied("Could not play that: no premium account")
+        );
     }
 
     #[test]

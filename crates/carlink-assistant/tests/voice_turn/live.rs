@@ -288,6 +288,18 @@ fn refusal(code: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_microphone_is_reported_and_not_tried_on_the_pipeline() {
+    let mock = Mock {
+        dead_mic: true,
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |_| {}).await;
+    let events = car.drive(|_, _| async {}).await;
+    assert!(events.iter().any(|e| is_error_with(e, "microphone")));
+    assert!(car.h.seen.ws_transcription.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_waits_two_seconds_before_acting_and_answering() {
     let mut car = car(Start::Accept, &[(400, false), (500, true)], |cfg| {
         cfg.assistant.vad.end_silence_ms = 2_000;

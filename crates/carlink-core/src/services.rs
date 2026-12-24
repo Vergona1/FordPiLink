@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::apps::{
-    AppId, AppInfo, CallState, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo,
-    TextField, VideoItem, VideoStatus, VideoTarget,
+    AppId, AppInfo, CallState, Contact, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying,
+    SeekTo, TextField, VideoItem, VideoStatus, VideoTarget,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
@@ -93,6 +93,26 @@ pub trait MusicPlayer: Send + Sync {
     async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>>;
     /// Saves (`true`) or removes (`false`) the current track in the library.
     async fn set_liked(&self, liked: bool) -> ServiceResult<()>;
+    /// Random order on or off.
+    async fn set_shuffle(&self, _on: bool) -> ServiceResult<()> {
+        Err(ServiceError::unavailable("this player has no shuffle"))
+    }
+    /// Repeats the list, the song or nothing.
+    async fn set_repeat(&self, _mode: crate::apps::RepeatMode) -> ServiceResult<()> {
+        Err(ServiceError::unavailable("this player has no repeat"))
+    }
+    /// A page of the music screen (see [`MusicPage`]).
+    async fn browse(&self, _uri: &str) -> ServiceResult<MusicPage> {
+        Err(ServiceError::unavailable("this player has no pages"))
+    }
+    /// Starts the radio of an artist, album, track or playlist.
+    async fn radio(&self, _uri: &str) -> ServiceResult<()> {
+        Err(ServiceError::unavailable("this player has no radio"))
+    }
+    /// The bytes of a cover (JPEG or PNG).
+    async fn picture(&self, _url: &str) -> ServiceResult<Vec<u8>> {
+        Err(ServiceError::unavailable("this player has no covers"))
+    }
 }
 
 /// Video: YouTube in the Chromium kiosk.

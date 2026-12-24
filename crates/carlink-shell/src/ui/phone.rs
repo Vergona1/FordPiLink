@@ -80,7 +80,7 @@ impl ShellApp {
             ui,
             refresh,
             "Refresh",
-            Some(IconKind::Phone),
+            Some(IconKind::Refresh),
             Look::Normal,
             true,
             p,

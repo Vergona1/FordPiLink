@@ -23,10 +23,10 @@ use carlink_core::vehicle::{
 };
 use carlink_core::{
     AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, Contact,
-    Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem, NavApp,
-    NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber, Place, PlaceSuggestion,
-    ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount, SpotifyStatus, Stamp,
-    ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
+    Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem, MusicPage,
+    MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber, Place,
+    PlaceSuggestion, ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount,
+    SpotifyStatus, Stamp, ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 use carlink_core::{DictationPhase, DictationState};
 
@@ -84,6 +84,7 @@ pub struct FakeDaemon {
     position_ms: u64,
     volume: u8,
     liked: bool,
+    shuffle: bool,
     video: VideoStatus,
     video_index: usize,
     call: CallState,
@@ -155,6 +156,7 @@ impl FakeDaemon {
             position_ms: 42_000,
             volume: 40,
             liked: false,
+            shuffle: false,
             video: VideoStatus::default(),
             video_index: 0,
             call: CallState {
@@ -256,7 +258,10 @@ impl FakeDaemon {
             artist: Some(artist.into()),
             album: Some("Demo Album".into()),
             uri: Some(format!("spotify:track:demo{}", self.track)),
-            image_url: None,
+            artist_uri: Some("spotify:artist:demo".into()),
+            album_uri: Some("spotify:album:demo".into()),
+            shuffle: Some(self.shuffle),
+            image_url: Some(format!("demo:{}", self.track % TRACKS.len())),
             duration_ms: Some(215_000),
             position_ms: Some(self.position_ms),
             playing: self.playing,
@@ -463,17 +468,9 @@ impl FakeDaemon {
         match cmd {
             MusicCommand::Search { request_id, .. } => {
                 // The demo has a fixed catalogue; every search returns it.
-                let items = TRACKS
-                    .iter()
-                    .map(|(title, artist)| MusicItem {
-                        kind: MusicKind::Track,
-                        uri: format!("spotify:track:{}", title.len()),
-                        title: (*title).into(),
-                        subtitle: Some((*artist).into()),
-                        duration_ms: Some(215_000),
-                        image_url: None,
-                    })
-                    .collect();
+                let mut items = demo_songs(6);
+                items.extend(demo_shelf(MusicKind::Artist, 4));
+                items.extend(demo_shelf(MusicKind::Album, 6));
                 self.push(ShellEvent::MusicResults { request_id, items });
             }
             MusicCommand::Play { target } => {
@@ -520,6 +517,24 @@ impl FakeDaemon {
             }
             MusicCommand::SetVolume { percent } => {
                 self.volume = percent.min(100);
+                self.push_now_playing();
+            }
+            MusicCommand::Browse { request_id, uri } => {
+                let result = Ok(Box::new(demo_page(&uri)));
+                self.push(ShellEvent::MusicPage { request_id, result });
+            }
+            MusicCommand::Picture { url } => {
+                let data = Some(demo_cover(&url));
+                self.push(ShellEvent::Picture { url, data });
+            }
+            MusicCommand::Radio { .. } => {
+                self.track = self.track.wrapping_add(1);
+                self.playing = true;
+                self.position_ms = 0;
+                self.push_now_playing();
+            }
+            MusicCommand::SetShuffle { on } => {
+                self.shuffle = on;
                 self.push_now_playing();
             }
             MusicCommand::SetLiked { liked } => {
@@ -713,7 +728,7 @@ impl FakeDaemon {
             PairingCommand::StartHttpPairing => {
                 self.pairing.http_code = Some("428193".into());
                 self.pairing.http_code_expires_s = Some(120);
-                self.pairing.http_url = Some("http://car.local:8787/".into());
+                self.pairing.http_url = Some("http://fordpilink.local:8787/".into());
                 self.pairings += 1;
                 self.pairing.setup_link = Some(format!(
                     "http://192.168.1.50:8787/#pair=demo-only-not-a-secret-{:04}",
@@ -1072,6 +1087,163 @@ fn vehicle_state_with(speed: f32, moving: bool, unix_ms: u64) -> VehicleState {
         at,
     ));
     state
+}
+
+/// Invented names for the music pages of the demo.
+const ALBUMS: &[&str] = &[
+    "Blue Ridge",
+    "Low Tide",
+    "Paper Maps",
+    "Night Shift",
+    "Copper Sky",
+    "Two Lanes",
+    "Weather Station",
+    "Slow Rivers",
+];
+
+fn demo_songs(count: usize) -> Vec<MusicItem> {
+    const MORE: &[&str] = &[
+        "Gravel",
+        "Halfway There",
+        "Porch Light",
+        "Mile Marker",
+        "Undertow",
+    ];
+    let names = TRACKS
+        .iter()
+        .map(|(title, _)| *title)
+        .chain(MORE.iter().copied());
+    names
+        .cycle()
+        .take(count)
+        .enumerate()
+        .map(|(i, title)| MusicItem {
+            kind: MusicKind::Track,
+            uri: format!("spotify:track:demo{i}"),
+            title: title.into(),
+            subtitle: Some(TRACKS[i % TRACKS.len()].1.into()),
+            duration_ms: Some(171_000 + i as u64 * 13_000),
+            image_url: Some(format!("demo:{i}")),
+        })
+        .collect()
+}
+
+fn demo_shelf(kind: MusicKind, count: usize) -> Vec<MusicItem> {
+    let word = match kind {
+        MusicKind::Artist => "artist",
+        MusicKind::Playlist => "playlist",
+        _ => "album",
+    };
+    (0..count)
+        .map(|i| MusicItem {
+            kind,
+            uri: format!("spotify:{word}:demo{i}"),
+            title: ALBUMS[(i + word.len()) % ALBUMS.len()].into(),
+            subtitle: (kind == MusicKind::Album).then(|| "Demo Artist".into()),
+            duration_ms: None,
+            image_url: Some(format!("demo:{}", i * 5 + word.len())),
+        })
+        .collect()
+}
+
+fn demo_page(uri: &str) -> MusicPage {
+    let section = |title: &str, items| MusicSection {
+        title: title.into(),
+        items,
+    };
+    let page = |title: &str, subtitle: &str, sections| MusicPage {
+        uri: uri.into(),
+        title: title.into(),
+        subtitle: Some(subtitle.into()),
+        image_url: Some("demo:2".into()),
+        play_uri: Some(uri.into()),
+        sections,
+        ..MusicPage::default()
+    };
+    if uri == MusicPage::HOME {
+        let mut mixes = demo_shelf(MusicKind::Playlist, 6);
+        for (i, mix) in mixes.iter_mut().enumerate() {
+            mix.title = format!("Daily Mix {}", i + 1);
+            mix.subtitle = Some("Made for you".into());
+        }
+        let mut own = demo_shelf(MusicKind::Playlist, 7);
+        own[0].uri = MusicPage::LIKED.into();
+        own[0].title = "Liked songs".into();
+        MusicPage {
+            title: "Spotify".into(),
+            image_url: None,
+            play_uri: None,
+            sections: vec![
+                section("Made for you", mixes),
+                section("Your playlists", own),
+                section("Recently played", demo_shelf(MusicKind::Album, 8)),
+            ],
+            ..page("", "", Vec::new())
+        }
+    } else if uri.starts_with("spotify:artist:") {
+        MusicPage {
+            radio: true,
+            ..page(
+                "Demo Artist",
+                "Artist",
+                vec![
+                    section("Popular", demo_songs(5)),
+                    section("Albums", demo_shelf(MusicKind::Album, 6)),
+                    section("Fans also like", demo_shelf(MusicKind::Artist, 6)),
+                ],
+            )
+        }
+    } else if uri.starts_with("spotify:album:") {
+        MusicPage {
+            artist_uri: Some("spotify:artist:demo".into()),
+            ..page(
+                "Demo Album",
+                "Demo Artist, 2026",
+                vec![section("", demo_songs(9))],
+            )
+        }
+    } else {
+        page(
+            "Demo playlist",
+            "14 songs",
+            vec![section("", demo_songs(14))],
+        )
+    }
+}
+
+/// A cover of our own, drawn from the number at the end of `url`.
+fn demo_cover(url: &str) -> String {
+    use base64::Engine as _;
+    let n: f32 = url
+        .rsplit(':')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0.0);
+    let wave = |phase: f32| 0.5 + 0.5 * (n * 1.7 + phase).sin();
+    let sky = [wave(0.0), wave(2.1), wave(4.2)];
+    let land = [wave(3.0), wave(5.1), wave(1.2)];
+    let size = 240_u32;
+    let picture = image::RgbImage::from_fn(size, size, |x, y| {
+        let (u, v) = (x as f32 / size as f32, y as f32 / size as f32);
+        let sun = (u - 0.3 - 0.4 * wave(1.0)).hypot(v - 0.34) < 0.13 + 0.08 * wave(2.0);
+        let hill = v > 0.62 + 0.13 * (u * (4.0 + n % 4.0) + n).sin();
+        let near = v > 0.8 + 0.08 * (u * (6.0 + n % 3.0) + n * 2.0).cos();
+        image::Rgb(std::array::from_fn(|i| {
+            let shade = if near {
+                land[i] * 0.35
+            } else if hill {
+                land[i] * 0.75
+            } else if sun {
+                0.95 - 0.25 * land[i]
+            } else {
+                sky[i] * (0.55 + 0.4 * v)
+            };
+            (shade * 255.0) as u8
+        }))
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    let _ = picture.write_to(&mut file, image::ImageFormat::Png);
+    base64::engine::general_purpose::STANDARD.encode(file.into_inner())
 }
 
 #[cfg(test)]

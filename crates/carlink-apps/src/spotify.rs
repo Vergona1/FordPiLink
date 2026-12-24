@@ -31,7 +31,9 @@ use async_trait::async_trait;
 use carlink_core::ServiceError;
 use carlink_core::ServiceResult;
 use carlink_core::ToastLevel;
-use carlink_core::apps::{MediaSource, MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo};
+use carlink_core::apps::{
+    AppId, MediaSource, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, SeekTo,
+};
 use carlink_core::config::{Config, SpotifyConfig};
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::fsutil;
@@ -51,6 +53,8 @@ use crate::accounts::{LoginEnd, LoginStarted, SignIn};
 use crate::encode::{base64url, random_bytes, random_token, sha256};
 use crate::spotify_device::web_client_id_file;
 use crate::spotify_local::{self as local, LocalCommand, LocalPlayer};
+use crate::spotify_pages::{self as pages, Catalog, ITEM_COVER, PLAYING_COVER, Pages};
+use crate::spotify_pictures::Pictures;
 use crate::uri::enc;
 
 /// Scopes the owner grants once (spec 06 section 2.3). `user-library-modify`
@@ -81,10 +85,21 @@ const CALLBACK_MAX_CONNECTIONS: usize = 8;
 pub const SAVE_FAILED_TOAST: &str = "Spotify sign-in could not be saved";
 
 /// Why the Web API account cannot be used without a client ID.
-pub const NO_CLIENT_ID: &str = "Search and likes need a Spotify client ID: see the setup page";
+pub const NO_CLIENT_ID: &str = "Saving songs needs a Spotify client ID: see the setup page";
 
 /// Why a command that only the Web API has is refused.
-const NEEDS_WEB_API: &str = "Spotify search and likes need the second sign-in: see the setup page";
+const NEEDS_WEB_API: &str = "Saving songs needs the second Spotify sign-in: see the setup page";
+
+/// Why there is nothing to look at.
+const NOT_CONNECTED: &str =
+    "Spotify is not connected: pick the car in the Spotify app on your phone";
+
+/// Stands for the account of the Web API among the kept pages. No Spotify
+/// account has a space in its name.
+const WEB_ACCOUNT: &str = "web api";
+
+/// Spotify answered 404 to a command.
+const NO_DEVICE: &str = "no active Spotify device";
 
 /// Length of a Spotify client ID, hexadecimal digits.
 const CLIENT_ID_CHARS: usize = 32;
@@ -211,6 +226,12 @@ fn kind_from_key(key: &str) -> Option<MusicKind> {
     })
 }
 
+/// The text at a path of object keys.
+pub(crate) fn text_at(v: &Value, path: &[&str]) -> Option<String> {
+    let found = path.iter().try_fold(v, |v, key| v.get(key))?;
+    found.as_str().map(str::to_string)
+}
+
 /// Artist names joined, or the owner of a playlist.
 fn artists_of(item: &Value) -> Option<String> {
     let names: Vec<&str> = item
@@ -237,14 +258,10 @@ pub fn parse_item(item: &Value, kind: MusicKind) -> Option<MusicItem> {
     }
     let title = item.get("name")?.as_str()?.to_string();
     let uri = item.get("uri")?.as_str()?.to_string();
-    let image_url = item
+    let images = item
         .get("images")
-        .or_else(|| item.get("album").and_then(|a| a.get("images")))
-        .and_then(Value::as_array)
-        .and_then(|imgs| imgs.first())
-        .and_then(|i| i.get("url"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+        .or_else(|| item.get("album").and_then(|a| a.get("images")));
+    let image_url = pages::json_picture(images, ITEM_COVER);
     Some(MusicItem {
         kind,
         uri,
@@ -304,20 +321,20 @@ pub fn parse_now_playing(v: &Value, now_unix_ms: u64) -> Option<NowPlaying> {
         .and_then(|a| a.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let image_url = item
-        .get("album")
-        .and_then(|a| a.get("images"))
-        .and_then(Value::as_array)
-        .and_then(|i| i.first())
-        .and_then(|i| i.get("url"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let images = item.get("album").and_then(|a| a.get("images"));
+    let image_url = pages::json_picture(images, PLAYING_COVER);
     Some(NowPlaying {
         source: MediaSource::Spotify,
         title,
         artist: artists_of(item),
         album,
-        uri: item.get("uri").and_then(Value::as_str).map(str::to_string),
+        uri: text_at(item, &["uri"]),
+        artist_uri: item
+            .get("artists")
+            .and_then(|a| a.get(0))
+            .and_then(|a| text_at(a, &["uri"])),
+        album_uri: text_at(item, &["album", "uri"]),
+        shuffle: v.get("shuffle_state").and_then(Value::as_bool),
         image_url,
         duration_ms: item.get("duration_ms").and_then(Value::as_u64),
         position_ms: v.get("progress_ms").and_then(Value::as_u64),
@@ -437,6 +454,9 @@ pub struct SpotifyPlayer {
     login: AsyncMutex<Option<Login>>,
     /// Spotify refused the stored refresh token; ends with the next sign-in.
     refused: watch::Sender<bool>,
+    /// Pages of the music screen, for the way back.
+    pages: Pages,
+    pictures: Pictures,
 }
 
 impl std::fmt::Debug for SpotifyPlayer {
@@ -577,6 +597,8 @@ impl SpotifyPlayer {
             api_base,
             login: AsyncMutex::new(None),
             refused: watch::channel(false).0,
+            pages: Pages::default(),
+            pictures: Pictures::default(),
         }
     }
 
@@ -661,6 +683,109 @@ impl SpotifyPlayer {
         } else {
             None
         }
+    }
+
+    /// Looks things up through the player in this process.
+    fn catalog(&self) -> Option<Arc<dyn Catalog>> {
+        self.local.get()?.catalog()
+    }
+
+    /// What the player in this process has to do for a target.
+    async fn local_command(&self, target: &MusicTarget) -> ServiceResult<LocalCommand> {
+        let wrong = || ServiceError::invalid("not a Spotify URI");
+        match target {
+            MusicTarget::Uri { uri } => {
+                if uri != MusicPage::LIKED {
+                    parse_spotify_uri(uri).ok_or_else(wrong)?;
+                }
+                Ok(LocalCommand::Play(uri.clone()))
+            }
+            MusicTarget::InContext { context, uri } => {
+                parse_spotify_uri(uri).ok_or_else(wrong)?;
+                if !pages::is_list(context) {
+                    return Err(wrong());
+                }
+                Ok(LocalCommand::PlayIn {
+                    context: context.clone(),
+                    uri: uri.clone(),
+                })
+            }
+            MusicTarget::Search { query, .. } if query.trim().is_empty() => {
+                Err(ServiceError::invalid("empty search"))
+            }
+            MusicTarget::Search { query, kind } => {
+                // A search plays songs; an album or artist has to be found.
+                if let Some(kind @ (MusicKind::Album | MusicKind::Artist)) = kind
+                    && let Some(catalog) = self.catalog()
+                    && let Ok(found) = pages::search(catalog.as_ref(), query, &[*kind], 1).await
+                    && let Some(first) = found.into_iter().next()
+                {
+                    return Ok(LocalCommand::Play(first.uri));
+                }
+                Ok(LocalCommand::Play(local::search_uri(query)))
+            }
+        }
+    }
+
+    /// Plays on the player in this process and brings Spotify to the front.
+    async fn play_locally(
+        &self,
+        player: &dyn LocalPlayer,
+        command: LocalCommand,
+    ) -> ServiceResult<NowPlaying> {
+        let now = local::play(player, command.clone()).await?;
+        if let LocalCommand::Play(list) | LocalCommand::PlayIn { context: list, .. } = &command {
+            self.pages.started(list);
+        }
+        self.events.publish(CoreEvent::Foreground(AppId::Spotify));
+        Ok(now)
+    }
+
+    /// A page from the Web API, and whether it is complete.
+    async fn web_page(&self, uri: &str) -> ServiceResult<(MusicPage, bool)> {
+        let get = |path: String, query: Vec<(&'static str, String)>| async move {
+            let got = self.api(reqwest::Method::GET, &path, &query, None).await;
+            got.map(Option::unwrap_or_default).map_err(|e| {
+                if e.message() == NO_DEVICE {
+                    ServiceError::not_found("Spotify does not have that any more")
+                } else {
+                    e
+                }
+            })
+        };
+        let many = || vec![("limit", pages::MAX_TRACKS.to_string())];
+        let market = || vec![("market", self.cfg.market.clone())];
+        let page = match parse_spotify_uri(uri) {
+            None if uri == MusicPage::LIKED => {
+                Some(pages::web_liked(&get("/me/tracks".into(), many()).await?))
+            }
+            None => {
+                let lists = get("/me/playlists".into(), many()).await?;
+                Some(pages::home_page(pages::web_lists(&lists)))
+            }
+            Some((MusicKind::Artist, id)) => {
+                let about = get(format!("/artists/{id}"), Vec::new()).await?;
+                let mut query = market();
+                query.push(("include_groups", "album,single".into()));
+                let (albums, top) = tokio::join!(
+                    get(format!("/artists/{id}/albums"), query),
+                    get(format!("/artists/{id}/top-tracks"), market()),
+                );
+                // Not every client ID may read these.
+                let complete = albums.is_ok();
+                let (albums, top) = (albums.unwrap_or_default(), top.unwrap_or_default());
+                let page = pages::web_artist(&about, uri, &albums, &top);
+                return page
+                    .map(|p| (p, complete))
+                    .ok_or_else(|| ServiceError::backend("Spotify sent no page"));
+            }
+            Some((kind, id)) => {
+                let path = format!("/{}s/{id}", kind_name(kind));
+                pages::web_list(&get(path, market()).await?, uri)
+            }
+        };
+        page.map(|p| (p, true))
+            .ok_or_else(|| ServiceError::backend("Spotify sent no page"))
     }
 
     /// Refuses what only the Web API can do, in words for the owner, when
@@ -901,6 +1026,9 @@ impl SpotifyPlayer {
         let mut token = self.token.lock().await;
         self.save_refresh(refresh).await?;
         self.refused.send_replace(false);
+        if self.catalog().is_none() {
+            self.pages.forget();
+        }
         let until = Instant::now() + Duration::from_secs(reply.expires_in);
         token.value = Some((reply.access_token, until));
         Ok(())
@@ -1060,7 +1188,7 @@ impl SpotifyPlayer {
             403 => Err(ServiceError::denied(
                 "Spotify refused: Premium or permission needed",
             )),
-            404 => Err(ServiceError::Unavailable("no active Spotify device".into())),
+            404 => Err(ServiceError::unavailable(NO_DEVICE)),
             429 => {
                 let secs = response
                     .headers()
@@ -1099,7 +1227,7 @@ impl SpotifyPlayer {
     /// The Spotify URI to start for a target, with its metadata when known.
     async fn resolve(&self, target: MusicTarget) -> ServiceResult<(String, Option<MusicItem>)> {
         match target {
-            MusicTarget::Uri { uri } => {
+            MusicTarget::Uri { uri } | MusicTarget::InContext { uri, .. } => {
                 let (kind, id) = parse_spotify_uri(&uri)
                     .ok_or_else(|| ServiceError::invalid("not a Spotify URI"))?;
                 let meta = self
@@ -1134,7 +1262,7 @@ impl SpotifyPlayer {
         limit: usize,
     ) -> ServiceResult<Vec<MusicItem>> {
         let wanted: Vec<&str> = if kinds.is_empty() {
-            vec!["track", "album", "playlist"]
+            vec!["track", "artist", "album", "playlist"]
         } else {
             kinds.iter().map(|k| kind_name(*k)).collect()
         };
@@ -1230,6 +1358,26 @@ pub fn spawn_poller(player: Arc<SpotifyPlayer>, mut stop: Shutdown) {
     });
 }
 
+/// Body of the Web API's play command. `songs` are those of the list on the
+/// screen: only an album or a playlist can be started in the middle, of
+/// anything else the songs are sent.
+fn web_play_body(context: Option<&str>, uri: &str, songs: &[String]) -> Value {
+    let kind = |uri: &str| parse_spotify_uri(uri).map(|(kind, _)| kind);
+    match (context, kind(uri)) {
+        (None, Some(MusicKind::Track | MusicKind::Episode)) => json!({"uris": [uri]}),
+        (None, _) => json!({"context_uri": uri}),
+        (Some(list), _) => {
+            if let Some(MusicKind::Album | MusicKind::Playlist) = kind(list) {
+                return json!({"context_uri": list, "offset": {"uri": uri}});
+            }
+            match songs.iter().position(|s| s == uri) {
+                Some(at) => json!({"uris": songs[at..]}),
+                None => json!({"uris": [uri]}),
+            }
+        }
+    }
+}
+
 /// The player, when it has something loaded: it ignores buttons otherwise.
 fn loaded(player: &dyn LocalPlayer) -> ServiceResult<&dyn LocalPlayer> {
     match player.now() {
@@ -1249,47 +1397,61 @@ impl MusicPlayer for SpotifyPlayer {
         if query.trim().is_empty() {
             return Err(ServiceError::invalid("empty search"));
         }
-        self.need_web_api().await?;
-        self.search_kinds(query, kinds, limit).await
+        let Some(catalog) = self.catalog() else {
+            self.need_web_api().await?;
+            return self.search_kinds(query, kinds, limit).await;
+        };
+        if self.web_usable().await
+            && let Ok(found) = self.search_kinds(query, kinds, limit).await
+        {
+            return Ok(found);
+        }
+        pages::search(catalog.as_ref(), query, kinds, limit).await
     }
 
     async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
-        if !self.web_usable().await
-            && let Some(player) = self.local().await
+        // The Web API is only the better one for finding something.
+        let player = self.local.get().map(Arc::as_ref);
+        if let Some(player) = player.filter(|p| p.online() || p.now().is_some())
+            && (!matches!(target, MusicTarget::Search { .. }) || !self.web_usable().await)
         {
-            let (uri, kind) = match &target {
-                MusicTarget::Uri { uri } => {
-                    let (kind, _) = parse_spotify_uri(uri)
-                        .ok_or_else(|| ServiceError::invalid("not a Spotify URI"))?;
-                    (uri.clone(), kind)
-                }
-                MusicTarget::Search { query, .. } if query.trim().is_empty() => {
-                    return Err(ServiceError::invalid("empty search"));
-                }
-                MusicTarget::Search { query, .. } => (local::search_uri(query), MusicKind::Track),
-            };
-            let now = local::play(player, &uri).await?;
-            self.events
-                .publish(CoreEvent::Foreground(carlink_core::apps::AppId::Spotify));
+            let command = self.local_command(&target).await?;
+            let now = self.play_locally(player, command).await?;
+            let uri = now.uri.unwrap_or_default();
             return Ok(MusicItem {
-                kind,
-                uri: now.uri.unwrap_or(uri),
+                kind: parse_spotify_uri(&uri).map_or(MusicKind::Track, |(kind, _)| kind),
+                uri,
                 title: now.title,
                 subtitle: now.artist,
                 duration_ms: now.duration_ms,
                 image_url: now.image_url,
             });
         }
-        let (uri, meta) = self.resolve(target).await?;
+        let context = match &target {
+            MusicTarget::InContext { context, .. } if !pages::is_list(context) => {
+                return Err(ServiceError::invalid("not a Spotify URI"));
+            }
+            MusicTarget::InContext { context, .. } => Some(context.clone()),
+            MusicTarget::Uri { uri } if uri == MusicPage::LIKED => Some(uri.clone()),
+            _ => None,
+        };
+        let (uri, meta) = match target {
+            // It has no address in the Web API: its songs are sent.
+            MusicTarget::Uri { uri } if uri == MusicPage::LIKED => {
+                let first = self.pages.songs(&uri).into_iter().next();
+                let first = first.ok_or_else(|| {
+                    ServiceError::unavailable("Open the liked songs first, then play them")
+                })?;
+                (first, None)
+            }
+            target => self.resolve(target).await?,
+        };
         let device = self.device_id().await?;
         let kind = parse_spotify_uri(&uri)
             .map(|(k, _)| k)
             .unwrap_or(MusicKind::Track);
-        let body = if kind == MusicKind::Track || kind == MusicKind::Episode {
-            json!({"uris": [uri]})
-        } else {
-            json!({"context_uri": uri})
-        };
+        let songs = context.as_deref().map(|c| self.pages.songs(c));
+        let body = web_play_body(context.as_deref(), &uri, &songs.unwrap_or_default());
         self.api(
             reqwest::Method::PUT,
             "/me/player/play",
@@ -1305,8 +1467,8 @@ impl MusicPlayer for SpotifyPlayer {
             duration_ms: None,
             image_url: None,
         });
-        self.events
-            .publish(CoreEvent::Foreground(carlink_core::apps::AppId::Spotify));
+        self.pages.started(context.as_deref().unwrap_or(&uri));
+        self.events.publish(CoreEvent::Foreground(AppId::Spotify));
         self.refresh_now().await;
         Ok(item)
     }
@@ -1471,12 +1633,16 @@ impl MusicPlayer for SpotifyPlayer {
     }
 
     async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>> {
-        if let Some(player) = self.local().await {
-            return Ok(player.now());
+        let now = if let Some(player) = self.local().await {
+            player.now()
+        } else {
+            let v = self.now_playing_json().await?;
+            v.and_then(|v| parse_now_playing(&v, Self::now_ms()))
+        };
+        if let Some(now) = &now {
+            self.pages.heard(now);
         }
-        let v = self.now_playing_json().await?;
-        Ok(v.as_ref()
-            .and_then(|v| parse_now_playing(v, Self::now_ms())))
+        Ok(now)
     }
 
     async fn set_liked(&self, liked: bool) -> ServiceResult<()> {
@@ -1500,6 +1666,62 @@ impl MusicPlayer for SpotifyPlayer {
         self.api(method, "/me/library", &[("uris", uri)], None)
             .await?;
         Ok(())
+    }
+
+    async fn set_shuffle(&self, on: bool) -> ServiceResult<()> {
+        if let Some(player) = self.local().await {
+            return loaded(player)?.send(LocalCommand::Shuffle(on));
+        }
+        let device = self.device_id().await?;
+        self.api(
+            reqwest::Method::PUT,
+            "/me/player/shuffle",
+            &[("state", on.to_string()), ("device_id", device)],
+            None,
+        )
+        .await?;
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    async fn browse(&self, uri: &str) -> ServiceResult<MusicPage> {
+        if !pages::has_page(uri) {
+            return Err(ServiceError::invalid("There is no page for this"));
+        }
+        if let Some(catalog) = self.catalog() {
+            let page = self.pages.browse(catalog.as_ref(), uri).await;
+            if page.is_err()
+                && self.web_usable().await
+                && let Ok((page, _)) = self.web_page(uri).await
+            {
+                return Ok(page);
+            }
+            return page;
+        }
+        if !self.web_usable().await {
+            return Err(ServiceError::unavailable(NOT_CONNECTED));
+        }
+        if let Some(page) = self.pages.kept(WEB_ACCOUNT, uri) {
+            return Ok(page);
+        }
+        let (page, complete) = tokio::time::timeout(pages::PAGE_TIME, self.web_page(uri))
+            .await
+            .map_err(|_| ServiceError::timeout("Spotify did not answer in time"))??;
+        Ok(self.pages.keep(WEB_ACCOUNT, page, complete))
+    }
+
+    async fn radio(&self, uri: &str) -> ServiceResult<()> {
+        let (Some(player), Some(catalog)) = (self.local.get(), self.catalog()) else {
+            return Err(ServiceError::unavailable(NOT_CONNECTED));
+        };
+        let list = pages::radio(catalog.as_ref(), uri).await?;
+        self.play_locally(player.as_ref(), LocalCommand::Play(list))
+            .await
+            .map(drop)
+    }
+
+    async fn picture(&self, url: &str) -> ServiceResult<Vec<u8>> {
+        self.pictures.get(&self.client, url).await
     }
 }
 
@@ -1788,6 +2010,7 @@ mod tests {
         };
         let item = player.play(search).await.unwrap();
         assert_eq!(item.uri, "spotify:search:road+songs");
+        assert!(player.browse(MusicPage::HOME).await.is_err());
         assert!(matches!(
             rx.try_recv(),
             Ok(CoreEvent::Foreground(carlink_core::apps::AppId::Spotify))
@@ -1812,6 +2035,89 @@ mod tests {
         ] {
             assert!(matches!(refused, Err(ServiceError::NotSupported(_))));
         }
+    }
+
+    #[tokio::test]
+    async fn the_music_screen_works_without_the_web_api() {
+        use crate::spotify_local::fake::FakeLocal;
+        use crate::spotify_pages::fake::{FakeCatalog, uri};
+        let dir = tempfile::tempdir().unwrap();
+        let (player, _port, _events) = login_player(dir.path(), "http://127.0.0.1:1".into()).await;
+        let mut fake = FakeLocal::new(false);
+        let songs = vec![uri("track", "s1"), uri("track", "s2")];
+        fake.catalog = Some(Arc::new(FakeCatalog {
+            songs: songs.clone(),
+            ..FakeCatalog::default()
+        }));
+        let fake = Arc::new(fake);
+        player.attach_local(fake.clone());
+
+        let liked = player.browse(MusicPage::LIKED).await.unwrap();
+        assert_eq!(liked.sections[0].items[1].uri, songs[1]);
+        let target = MusicTarget::InContext {
+            context: MusicPage::LIKED.into(),
+            uri: songs[1].clone(),
+        };
+        assert_eq!(player.play(target).await.unwrap().uri, songs[1]);
+        player.set_shuffle(true).await.unwrap();
+        assert_eq!(
+            player.now_playing().await.unwrap().unwrap().shuffle,
+            Some(true)
+        );
+        player.radio(&uri("artist", "Tom")).await.unwrap();
+        let all = MusicTarget::Uri {
+            uri: MusicPage::LIKED.into(),
+        };
+        player.play(all).await.unwrap();
+        let album = MusicTarget::Search {
+            query: "wildflowers".into(),
+            kind: Some(MusicKind::Album),
+        };
+        player.play(album).await.unwrap();
+        assert_eq!(
+            *fake.sent.lock().unwrap(),
+            [
+                LocalCommand::PlayIn {
+                    context: MusicPage::LIKED.into(),
+                    uri: songs[1].clone(),
+                },
+                LocalCommand::Shuffle(true),
+                LocalCommand::Play(uri("playlist", "mix")),
+                LocalCommand::Play(MusicPage::LIKED.into()),
+                LocalCommand::Play(uri("album", "wild")),
+            ]
+        );
+        assert!(!player.search("tom", &[], 5).await.unwrap().is_empty());
+        let nowhere = MusicTarget::InContext {
+            context: "spotify:user:me".into(),
+            uri: songs[0].clone(),
+        };
+        assert!(player.play(nowhere).await.is_err());
+        assert!(player.browse("spotify:user:me").await.is_err());
+        assert!(player.picture("https://evil.example/x").await.is_err());
+    }
+
+    #[test]
+    fn the_web_api_starts_a_list_at_a_song() {
+        let song = |n: &str| format!("spotify:track:{n:0>22}");
+        let songs = [song("1"), song("2"), song("3")];
+        let album = format!("spotify:album:{:0>22}", 1);
+        assert_eq!(
+            web_play_body(Some(&album), &songs[1], &songs),
+            json!({"context_uri": album, "offset": {"uri": songs[1]}})
+        );
+        assert_eq!(
+            web_play_body(Some(MusicPage::LIKED), &songs[1], &songs),
+            json!({"uris": [songs[1], songs[2]]})
+        );
+        assert_eq!(
+            web_play_body(None, &album, &[]),
+            json!({"context_uri": album})
+        );
+        assert_eq!(
+            web_play_body(None, &songs[0], &[]),
+            json!({"uris": [songs[0]]})
+        );
     }
 
     #[tokio::test]

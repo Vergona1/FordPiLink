@@ -5,6 +5,7 @@
 pub mod dock;
 pub mod home;
 pub mod media;
+pub(crate) mod music;
 pub mod overlay;
 pub mod phone;
 pub mod search;
@@ -56,7 +57,7 @@ impl ShellApp {
             Screen::Home => self.draw_home(ui, layout, palette, actions, now_ms),
             Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
             Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
-            Screen::NowPlaying => self.draw_now_playing(ui, layout, palette, actions, now_ms),
+            Screen::NowPlaying => self.draw_music(ui, layout, actions, now_ms),
             Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),

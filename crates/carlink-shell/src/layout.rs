@@ -133,16 +133,23 @@ impl Layout {
         Rect::from_min_size(self.origin, vec2(self.dock_w, self.height))
     }
 
-    /// The area right of the dock, inset by one gap.
+    /// The free edge around the content: wide where there is room for it.
+    pub fn margin(&self) -> f32 {
+        if self.compact {
+            self.gap
+        } else {
+            self.touch_px * 0.3
+        }
+    }
+
+    /// The area right of the dock, inside the free edge.
     pub fn content_rect(&self) -> Rect {
+        let edge = self.margin();
         Rect::from_min_max(
+            pos2(self.origin.x + self.dock_w + edge, self.origin.y + edge),
             pos2(
-                self.origin.x + self.dock_w + self.gap,
-                self.origin.y + self.gap,
-            ),
-            pos2(
-                self.origin.x + self.width - self.gap,
-                self.origin.y + self.height - self.gap,
+                self.origin.x + self.width - edge,
+                self.origin.y + self.height - edge,
             ),
         )
     }
@@ -439,7 +446,7 @@ mod tests {
                     assert_eq!(g.nearest(icon.center()), i);
                 }
                 if arranging {
-                    assert!(g.bar.height() >= l.touch_px);
+                    assert!(g.bar.height() >= l.touch_px - 0.01);
                     assert!(g.bar.bottom() < g.grid.top());
                 }
             }

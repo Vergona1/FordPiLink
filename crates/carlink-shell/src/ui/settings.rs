@@ -15,7 +15,7 @@ use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::theme::Palette;
-use crate::ui::widgets::{self, Look};
+use crate::ui::widgets::{self, Look, RowEnd};
 
 /// Smallest distance between two status lines, px.
 const MIN_STATUS_PITCH: f32 = 19.0;
@@ -33,8 +33,8 @@ impl ShellApp {
         let painter = ui.painter().clone();
         widgets::text(
             &painter,
-            pos2(content.left(), content.top()),
-            Align2::LEFT_TOP,
+            pos2(content.left(), content.top() + l.touch_px / 2.0),
+            Align2::LEFT_CENTER,
             "Settings",
             l.title_text,
             p.text,
@@ -43,29 +43,34 @@ impl ShellApp {
 
         // The way to everything that is tedious to type in a car comes first.
         let entry = "Set up with your phone";
-        let icon = Some(IconKind::Phone);
+        let icon = Some(IconKind::Smartphone);
         let look = Look::Primary;
         if widgets::button(ui, row_rect(l, 0), entry, icon, look, true, p, l.body_text) {
             a.push(UiAction::PhoneSetup(true));
         }
 
         let col_w = (content.width() - l.gap) / 2.0;
-        let toggles: [(&str, bool, &str, serde_json::Value); 4] = [
+        let nav_app = s.default_nav_app.display_name();
+        let toggles: [(&str, RowEnd<'_>, &str, serde_json::Value); 4] = [
             (
                 "Video while moving",
-                s.allow_video_in_motion,
+                RowEnd::Switch(s.allow_video_in_motion),
                 "safety.allow_video_in_motion",
                 json!(!s.allow_video_in_motion),
             ),
             (
                 "Keyboard while moving",
-                s.allow_keyboard_in_motion,
+                RowEnd::Switch(s.allow_keyboard_in_motion),
                 "safety.allow_keyboard_in_motion",
                 json!(!s.allow_keyboard_in_motion),
             ),
             (
-                "Imperial units",
-                s.imperial_units,
+                "Units",
+                RowEnd::Value(if s.imperial_units {
+                    "Miles, °F"
+                } else {
+                    "Kilometres, °C"
+                }),
                 "general.units",
                 json!(if s.imperial_units {
                     "metric"
@@ -74,8 +79,8 @@ impl ShellApp {
                 }),
             ),
             (
-                "Default navigation: Waze",
-                s.default_nav_app == NavApp::Waze,
+                "Navigation app",
+                RowEnd::Value(nav_app),
                 "nav.default_app",
                 json!(if s.default_nav_app == NavApp::Waze {
                     "google_maps"
@@ -84,32 +89,14 @@ impl ShellApp {
                 }),
             ),
         ];
-        for (i, (label, on, key, value)) in toggles.iter().enumerate() {
+        for (i, (label, end, key, value)) in toggles.iter().enumerate() {
             let col = (i % 2) as f32;
             let row = row_rect(l, 1 + i / 2);
             let rect = Rect::from_min_size(
                 row.min + vec2((col_w + l.gap) * col, 0.0),
                 vec2(col_w, row.height()),
             );
-            let text = if i == 3 {
-                "Default navigation".to_owned()
-            } else {
-                (*label).to_owned()
-            };
-            let value_label = if i == 3 {
-                if s.default_nav_app == NavApp::Waze {
-                    "Waze"
-                } else {
-                    "Google Maps"
-                }
-            } else if *on {
-                "On"
-            } else {
-                "Off"
-            };
-            let shown = format!("{text}: {value_label}");
-            let look = toggle_look(*on);
-            if widgets::button(ui, rect, &shown, None, look, true, p, l.body_text) {
+            if widgets::setting_row(ui, rect, label, *end, true, p, l.body_text) {
                 a.push(UiAction::Send(ShellCommand::SetSetting {
                     key: (*key).to_owned(),
                     value: value.clone(),
@@ -125,8 +112,9 @@ impl ShellApp {
                 SpotifyAccount::WebApi => spotify.web_api,
                 SpotifyAccount::ConnectDevice => spotify.connect_device,
             };
-            let (label, look, enabled) = spotify_label(account, state);
-            if widgets::button(ui, rect, &label, None, look, enabled, p, l.body_text) {
+            let (label, value, enabled) = spotify_label(account, state);
+            let end = RowEnd::Value(value);
+            if widgets::setting_row(ui, rect, label, end, enabled, p, l.body_text) {
                 a.push(UiAction::Send(ShellCommand::Spotify(
                     SpotifyCommand::SignIn { account },
                 )));
@@ -149,8 +137,9 @@ impl ShellApp {
         }
         status_top += l.gap;
 
-        // Read-only status. The lines get closer (and smaller) on a short screen; the
-        // last ones are left out rather than drawn too small to read.
+        // Read-only status in two columns under the switches. The lines get closer (and
+        // smaller) on a short screen; the last ones are left out rather than drawn too
+        // small to read.
         let exhausted = s.assistant_spend.is_some_and(|c| c.is_exhausted());
         let lines = [
             (
@@ -186,12 +175,17 @@ impl ShellApp {
             ("Software".to_owned(), s.version.clone()),
         ];
         let room = content.bottom() - status_top;
-        let pitch = (room / lines.len() as f32).clamp(MIN_STATUS_PITCH, l.body_text * 1.8);
-        let shown = (room / pitch).floor().max(0.0) as usize;
-        let size = (pitch / 1.25).clamp(MIN_TEXT, l.body_text.max(MIN_TEXT));
-        let value_x = content.left() + col_w * 0.5;
-        for (i, (label, value)) in lines.iter().take(shown).enumerate() {
-            let y = status_top + pitch * i as f32;
+        let rows = lines.len().div_ceil(2);
+        let pitch = (room / rows as f32).clamp(MIN_STATUS_PITCH, l.body_text * 1.6);
+        let fitting = (room / pitch).floor().max(0.0) as usize;
+        let size = (pitch / 1.25).clamp(MIN_TEXT, (l.body_text * 0.9).max(MIN_TEXT));
+        for (i, (label, value)) in lines.iter().enumerate() {
+            if i % rows >= fitting {
+                continue;
+            }
+            let left = content.left() + (col_w + l.gap) * (i / rows) as f32;
+            let value_x = left + col_w * 0.3;
+            let y = status_top + pitch * (i % rows) as f32;
             let warn = match label.as_str() {
                 "Assistant" => exhausted,
                 "Spotify" => spotify.detail.is_some(),
@@ -199,7 +193,7 @@ impl ShellApp {
             };
             widgets::text(
                 &painter,
-                pos2(content.left(), y),
+                pos2(left, y),
                 Align2::LEFT_TOP,
                 label,
                 size,
@@ -209,7 +203,7 @@ impl ShellApp {
                 &painter,
                 pos2(value_x, y),
                 Align2::LEFT_TOP,
-                &widgets::fit_text(&painter, value, size, content.right() - value_x),
+                &widgets::fit_text(&painter, value, size, left + col_w - value_x),
                 size,
                 if warn { p.warning } else { p.text },
             );
@@ -248,11 +242,10 @@ impl ShellApp {
     ) {
         let content = l.content_rect();
         let painter = ui.painter().clone();
-        let at = content.left_top();
         widgets::text(
             &painter,
-            at,
-            Align2::LEFT_TOP,
+            pos2(content.left(), content.top() + l.touch_px / 2.0),
+            Align2::LEFT_CENTER,
             "Display",
             l.title_text,
             p.text,
@@ -336,8 +329,8 @@ impl ShellApp {
         let pairing = self.state.pairing.clone();
         widgets::text(
             &painter,
-            pos2(content.left(), content.top()),
-            Align2::LEFT_TOP,
+            pos2(content.left(), content.top() + l.touch_px / 2.0),
+            Align2::LEFT_CENTER,
             "Pairing",
             l.title_text,
             p.text,
@@ -422,7 +415,7 @@ impl ShellApp {
                     ui,
                     start,
                     "Show code",
-                    Some(IconKind::Link),
+                    None,
                     Look::Primary,
                     true,
                     p,
@@ -447,7 +440,7 @@ impl ShellApp {
                 rect,
                 &format!("Remove {name}"),
                 None,
-                Look::Normal,
+                Look::Ghost,
                 true,
                 p,
                 l.body_text * 0.9,
@@ -520,8 +513,8 @@ impl ShellApp {
             ui,
             toggle,
             toggle_label,
-            Some(IconKind::Link),
-            Look::Normal,
+            Some(IconKind::Bluetooth),
+            Look::Ghost,
             true,
             p,
             l.body_text,
@@ -545,7 +538,7 @@ impl ShellApp {
                 rect,
                 &label,
                 None,
-                Look::Normal,
+                Look::Ghost,
                 true,
                 p,
                 l.body_text * 0.9,
@@ -576,11 +569,6 @@ pub(crate) fn row_rect(l: &Layout, n: usize) -> Rect {
     Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), l.touch_px))
 }
 
-/// A switch: filled with the accent while it is on, like a chosen value.
-const fn toggle_look(on: bool) -> Look {
-    if on { Look::Primary } else { Look::Normal }
-}
-
 /// Where the two Spotify buttons sit.
 fn spotify_buttons(l: &Layout) -> [(SpotifyAccount, Rect); 2] {
     let row = row_rect(l, 3);
@@ -595,21 +583,24 @@ fn spotify_buttons(l: &Layout) -> [(SpotifyAccount, Rect); 2] {
     ]
 }
 
-/// Label, look and whether a tap does something, for one Spotify sign-in. A tap
+/// Name, state and whether a tap does something, for one Spotify sign-in. A tap
 /// while the page is open starts again, and one when signed in signs in anew (for
 /// example with another account).
-fn spotify_label(account: SpotifyAccount, state: SignInState) -> (String, Look, bool) {
+fn spotify_label(
+    account: SpotifyAccount,
+    state: SignInState,
+) -> (&'static str, &'static str, bool) {
     let name = match account {
         SpotifyAccount::WebApi => "Spotify library",
         SpotifyAccount::ConnectDevice => "Spotify player",
     };
-    let (text, look, enabled) = match state {
-        SignInState::Unavailable => ("not available", Look::Normal, false),
-        SignInState::SignedOut => ("sign in", Look::Normal, true),
-        SignInState::InProgress => ("waiting, tap to retry", Look::Normal, true),
-        SignInState::SignedIn => ("signed in", toggle_look(true), true),
+    let (text, enabled) = match state {
+        SignInState::Unavailable => ("Not available", false),
+        SignInState::SignedOut => ("Sign in", true),
+        SignInState::InProgress => ("Waiting, tap to retry", true),
+        SignInState::SignedIn => ("Signed in", true),
     };
-    (format!("{name}: {text}"), look, enabled)
+    (name, text, enabled)
 }
 
 /// The assistant line: on or off, and what it has cost.
@@ -651,14 +642,11 @@ mod tests {
     use crate::ui::testing::{demo, tap};
 
     #[test]
-    fn switches_are_readable_on_and_off() {
-        let (_, signed_in, _) = spotify_label(SpotifyAccount::WebApi, SignInState::SignedIn);
-        for p in [Palette::DARK, Palette::LIGHT] {
-            for look in [toggle_look(true), toggle_look(false), signed_in] {
-                let (fill, text) = widgets::colours(look, &p);
-                assert!(crate::theme::contrast(text, fill) >= 4.5, "{look:?}");
-            }
-        }
+    fn a_sign_in_says_its_state_in_words() {
+        let shown = spotify_label(SpotifyAccount::WebApi, SignInState::SignedIn);
+        assert_eq!(shown, ("Spotify library", "Signed in", true));
+        let shown = spotify_label(SpotifyAccount::ConnectDevice, SignInState::SignedOut);
+        assert_eq!(shown, ("Spotify player", "Sign in", true));
     }
 
     #[test]

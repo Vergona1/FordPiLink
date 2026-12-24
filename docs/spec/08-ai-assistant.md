@@ -512,8 +512,8 @@ Connectivity states from a monitor task (`online`, `degraded`, `offline`), based
 | Offline at ButtonDown | No connection attempt beyond one 3 s try. Play bundled prompt "I'm offline right now." Show on-screen buttons for the local commands |
 | Drop mid-session | Stop audio, play bundled "Lost connection" prompt, discard pending unconfirmed actions, never auto-replay a tool call |
 | 401 / invalid key | Prompt "Assistant key is not valid"; show Settings hint; no retry until key file changes |
-| 429 / quota | Prompt "Assistant limit reached"; back off 60 s |
-| Live backend error at start (`invalid_model`, `responses_validation_failed`) | Automatic one-time fallback to Realtime backend for this session; log |
+| 429 / quota | Prompt "The assistant limit has been reached. Try again later."; no waiting time, the next press tries again |
+| Live backend error at start (`invalid_model`, `responses_validation_failed`) | The same press is served by the pipeline; Live is tried again after 10 minutes; log |
 | Local-only commands (phase 2, optional) | Small on-device recognizer for a fixed grammar: "call <contact>", "pause", "next", "volume up/down", "go home". Engine choice and Pi 5 performance are **UNCONFIRMED**; v1 ships on-screen buttons only |
 
 Local tools that need no internet (`place_call`, `set_volume`, `open_app`, media-session transport controls) remain usable from the touch UI at all times.

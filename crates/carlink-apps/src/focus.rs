@@ -10,7 +10,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use carlink_core::ServiceResult;
 use carlink_core::apps::{
-    MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo, VideoItem, VideoStatus, VideoTarget,
+    MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, SeekTo, VideoItem, VideoStatus,
+    VideoTarget,
 };
 use carlink_core::services::{MusicPlayer, VideoPlayer};
 
@@ -96,6 +97,24 @@ impl MusicPlayer for FocusedMusic {
 
     async fn set_liked(&self, liked: bool) -> ServiceResult<()> {
         self.music.set_liked(liked).await
+    }
+
+    async fn set_shuffle(&self, on: bool) -> ServiceResult<()> {
+        self.music.set_shuffle(on).await
+    }
+
+    async fn browse(&self, uri: &str) -> ServiceResult<MusicPage> {
+        self.music.browse(uri).await
+    }
+
+    async fn radio(&self, uri: &str) -> ServiceResult<()> {
+        self.music.radio(uri).await?;
+        self.yield_video().await;
+        Ok(())
+    }
+
+    async fn picture(&self, url: &str) -> ServiceResult<Vec<u8>> {
+        self.music.picture(url).await
     }
 }
 

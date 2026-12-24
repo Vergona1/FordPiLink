@@ -6,14 +6,15 @@
 //! is still wanted (see `search::SearchModel`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
     AppId, AppInfo, AssistantUiState, CallState, Contact, Destination, DictationPhase,
-    DictationState, DisplayInfo, LinkStatus, MusicItem, NavOutcome, NavStatus, NowPlaying, Place,
-    PlaceSuggestion, ServiceError, ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem,
-    VideoStatus,
+    DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage, NavOutcome, NavStatus,
+    NowPlaying, Place, PlaceSuggestion, ServiceError, ShellEvent, SpotifyStatus, TextField,
+    ToastLevel, VideoItem, VideoStatus,
 };
 
 /// Toasts stay this long, ms.
@@ -88,6 +89,9 @@ pub struct Expected {
     pub contacts: Option<u64>,
 }
 
+/// Pages of the music screen that are kept.
+const MAX_PAGES: usize = 24;
+
 /// The complete view state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellState {
@@ -137,6 +141,12 @@ pub struct ShellState {
     pub now_playing: Option<NowPlaying>,
     /// Latest Spotify search results.
     pub music_results: Vec<MusicItem>,
+    /// Pages of the music screen by URI, the newest last.
+    music_pages: Vec<(String, Result<Arc<MusicPage>, String>)>,
+    /// Pages on their way: request, URI, and when it was asked for.
+    pages_asked: Vec<(u64, String, u64)>,
+    /// Covers that arrived and were not taken yet: address and file.
+    pub pictures: Vec<(String, Option<String>)>,
     /// YouTube player status.
     pub video: VideoStatus,
     /// The text field the user tapped on the sign-in page.
@@ -191,6 +201,9 @@ impl Default for ShellState {
             arrival: None,
             now_playing: None,
             music_results: Vec::new(),
+            music_pages: Vec::new(),
+            pages_asked: Vec::new(),
+            pictures: Vec::new(),
             video: VideoStatus::default(),
             sign_in_field: None,
             video_results: Vec::new(),
@@ -223,6 +236,8 @@ impl ShellState {
                 self.foreground_known = false;
             }
             ShellInput::Disconnected(reason) => {
+                self.pages_asked.clear();
+                self.expected.music = None;
                 self.connected = false;
                 self.hello = false;
                 self.foreground = None;
@@ -299,9 +314,14 @@ impl ShellState {
             ShellEvent::NowPlaying { now } => self.now_playing = now,
             ShellEvent::MusicResults { request_id, items } => {
                 if self.expected.music == Some(request_id) {
+                    self.expected.music = None;
                     self.music_results = items;
                 }
             }
+            ShellEvent::MusicPage { request_id, result } => {
+                self.on_music_page(request_id, result);
+            }
+            ShellEvent::Picture { url, data } => self.pictures.push((url, data)),
             ShellEvent::Video(status) => self.video = status,
             ShellEvent::SignInField { field } => self.sign_in_field = field,
             ShellEvent::VideoResults { request_id, items } => {
@@ -330,11 +350,62 @@ impl ShellState {
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
                 self.launch_failures += u64::from(command == "launch");
-                let text = format!("{command}: {}", error.message());
-                self.push_toast(ToastLevel::Error, text, now_ms);
+                tracing::warn!(command, error = error.message(), "a command failed");
+                self.push_toast(ToastLevel::Error, sentence(error.message()), now_ms);
             }
             ShellEvent::Pong => {}
         }
+    }
+
+    /// The page at `uri`, or why there is none; `None` while it is not known.
+    pub fn music_page(&self, uri: &str) -> Option<&Result<Arc<MusicPage>, String>> {
+        self.music_pages
+            .iter()
+            .find(|(known, _)| known == uri)
+            .map(|(_, page)| page)
+    }
+
+    /// The page at `uri` was asked for no longer than `wait_ms` ago.
+    pub fn page_pending(&self, uri: &str, now_ms: u64, wait_ms: u64) -> bool {
+        self.pages_asked
+            .iter()
+            .any(|(_, asked, at)| asked == uri && now_ms.saturating_sub(*at) < wait_ms)
+    }
+
+    /// Notes a request for a page.
+    pub fn expect_music_page(&mut self, request_id: u64, uri: &str, now_ms: u64) {
+        self.pages_asked.retain(|(_, asked, _)| asked != uri);
+        self.pages_asked.push((request_id, uri.to_owned(), now_ms));
+        // An error is no reason to show it again while the next answer is due.
+        self.music_pages
+            .retain(|(known, p)| known != uri || p.is_ok());
+    }
+
+    /// Drops a page, so that it is loading again.
+    pub fn forget_music_page(&mut self, uri: &str) {
+        self.music_pages.retain(|(known, _)| known != uri);
+    }
+
+    fn on_music_page(&mut self, request_id: u64, result: Result<Box<MusicPage>, ServiceError>) {
+        let Some(at) = self
+            .pages_asked
+            .iter()
+            .position(|(id, ..)| *id == request_id)
+        else {
+            return;
+        };
+        let (_, uri, _) = self.pages_asked.remove(at);
+        let page = match result {
+            Ok(page) => Ok(Arc::from(page)),
+            // An old page is better than none.
+            Err(_) if self.music_page(&uri).is_some() => return,
+            Err(e) => Err(sentence(e.message())),
+        };
+        self.forget_music_page(&uri);
+        if self.music_pages.len() >= MAX_PAGES {
+            drop(self.music_pages.remove(0));
+        }
+        self.music_pages.push((uri, page));
     }
 
     /// Adds a toast, dropping the oldest when full.
@@ -426,6 +497,14 @@ impl ShellState {
     pub fn in_call(&self) -> bool {
         self.call.status.is_in_call()
     }
+}
+
+/// The text with a capital at its start, as it is shown on its own.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 #[cfg(test)]
@@ -649,7 +728,7 @@ mod tests {
             100,
         );
         assert_eq!(s.toasts.len(), 1);
-        assert!(s.toasts[0].text.starts_with("music.play: "));
+        assert_eq!(s.toasts[0].text, "No premium account");
         assert_eq!(s.toasts[0].level, ToastLevel::Error);
     }
 
@@ -690,6 +769,9 @@ mod tests {
             artist: None,
             album: None,
             uri: None,
+            artist_uri: None,
+            album_uri: None,
+            shuffle: None,
             image_url: None,
             duration_ms: Some(200_000),
             position_ms: Some(10_000),

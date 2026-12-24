@@ -377,7 +377,7 @@ fn service_error(error: &Value) -> AssistantError {
     let message = error["message"].as_str().unwrap_or("live session error");
     match code {
         "invalid_api_key" => AssistantError::Unauthorized,
-        "insufficient_quota" | "rate_limit_exceeded" => AssistantError::RateLimited,
+        "insufficient_quota" | "rate_limit_exceeded" => super::limit_error(code),
         _ => AssistantError::Protocol(
             carlink_core::secret::redact(&format!("{code} {message}"))
                 .trim()
@@ -403,9 +403,9 @@ fn parse(v: &Value) -> Option<LiveEvent> {
         "error" => {
             let error = service_error(&v["error"]);
             Some(match error {
-                AssistantError::Unauthorized | AssistantError::RateLimited => {
-                    LiveEvent::Failed(LiveFailure::refused(error))
-                }
+                AssistantError::Unauthorized
+                | AssistantError::RateLimited
+                | AssistantError::NoCredit => LiveEvent::Failed(LiveFailure::refused(error)),
                 // Not fatal for the service, but without a backend nothing can be answered.
                 _ if v["error"]["code"].as_str() == Some("responses_validation_failed") => {
                     LiveEvent::Failed(LiveFailure::refused(error))

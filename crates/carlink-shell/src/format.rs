@@ -22,6 +22,12 @@ pub fn clock_text(unix_ms: u64, twelve_hour: bool) -> String {
     }
 }
 
+/// The clock of the dock: the hour and minute alone, as large as they fit.
+pub fn dock_clock(unix_ms: u64, twelve_hour: bool) -> String {
+    let text = clock_text(unix_ms, twelve_hour);
+    text.split(' ').next().unwrap_or(&text).to_owned()
+}
+
 /// Distance from metres: `"350 ft"`, `"1.2 mi"`, `"240 m"` or `"3.4 km"`.
 pub fn distance(metres: f64, imperial: bool) -> String {
     if !metres.is_finite() || metres < 0.0 {

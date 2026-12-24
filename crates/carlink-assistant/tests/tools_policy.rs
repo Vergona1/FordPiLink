@@ -14,7 +14,7 @@ use carlink_core::apps::{
     AppInfo, CallState, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, PhoneNumber,
     SeekTo, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
-use carlink_core::config::Config;
+use carlink_core::config::{Config, CurrentConfig, Units};
 use carlink_core::nav::{
     Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
     PlaceSuggestion,
@@ -23,7 +23,7 @@ use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, Telephony, Vid
 use carlink_core::shutdown::ShutdownHandle;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::{DataSource, VehicleBus, VehicleReading, VehicleSample};
-use carlink_core::{AppId, ServiceError, ServiceResult};
+use carlink_core::{AppId, NavApp, ServiceError, ServiceResult};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -86,11 +86,15 @@ impl MusicPlayer for FakeMusic {
     }
 }
 
-struct FakeNav;
+#[derive(Default)]
+struct FakeNav {
+    requests: Mutex<Vec<NavRequest>>,
+}
 
 #[async_trait]
 impl Navigator for FakeNav {
-    async fn navigate(&self, _: NavRequest) -> ServiceResult<NavOutcome> {
+    async fn navigate(&self, request: NavRequest) -> ServiceResult<NavOutcome> {
+        self.requests.lock().unwrap().push(request);
         unavailable()
     }
     async fn search_places(&self, _: PlaceQuery) -> ServiceResult<Vec<Place>> {
@@ -273,6 +277,8 @@ impl AppLauncher for FakeLauncher {
 }
 
 struct Rig {
+    settings: watch::Sender<Arc<Config>>,
+    nav: Arc<FakeNav>,
     tools: Arc<CarTools>,
     /// The same services behind the tool set for external MCP clients.
     immediate: Arc<CarTools>,
@@ -294,14 +300,16 @@ fn rig(cfg: Config, slow_music: bool) -> Rig {
 }
 
 fn rig_with(cfg: Config, music: FakeMusic) -> Rig {
-    let cfg = Arc::new(cfg);
+    let settings = watch::Sender::new(Arc::new(cfg));
+    let cfg = CurrentConfig::from(settings.subscribe());
     let music = Arc::new(music);
     let launcher = Arc::new(FakeLauncher::default());
     let video = Arc::new(FakeVideo::default());
     let phone = Arc::new(FakePhone::new());
     let vehicle = VehicleBus::new(5_000);
+    let nav = Arc::new(FakeNav::default());
     let deps = ToolDeps {
-        navigator: Arc::new(FakeNav),
+        navigator: Arc::clone(&nav) as Arc<dyn Navigator>,
         music: Arc::clone(&music) as Arc<dyn MusicPlayer>,
         video: Arc::clone(&video) as Arc<dyn VideoPlayer>,
         telephony: Arc::clone(&phone) as Arc<dyn Telephony>,
@@ -309,8 +317,10 @@ fn rig_with(cfg: Config, music: FakeMusic) -> Rig {
         vehicle: vehicle.clone(),
     };
     Rig {
-        tools: Arc::new(CarTools::new(Arc::clone(&cfg), deps.clone())),
+        tools: Arc::new(CarTools::new(cfg.clone(), deps.clone())),
         immediate: Arc::new(CarTools::immediate(cfg, deps)),
+        settings,
+        nav,
         music,
         video,
         phone,
@@ -385,7 +395,11 @@ async fn a_video_accepted_while_parked_does_not_start_in_a_moving_car() {
         sample: VehicleSample::Parked(false),
     });
     drive(&r.vehicle);
-    r.tools.run_deferred().await;
+    let failed = r.tools.run_deferred().await;
+    assert_eq!(
+        failed.as_deref(),
+        Some("Could not start the video: the car is moving")
+    );
     assert_eq!(r.video.plays.load(Ordering::SeqCst), 0);
     assert_eq!(r.music.plays.load(Ordering::SeqCst), 1, "music may start");
 }
@@ -705,7 +719,11 @@ async fn media_starts_wait_for_run_deferred() {
         0,
         "nothing played yet"
     );
-    r.tools.run_deferred().await;
+    let failed = r.tools.run_deferred().await;
+    assert_eq!(
+        failed.as_deref(),
+        Some("Could not start the music: not used in this test")
+    );
     assert_eq!(
         r.music.plays.load(Ordering::SeqCst),
         1,
@@ -772,9 +790,51 @@ async fn dropped_media_actions_never_run() {
     // Cancel, barge-in, a call, an error or the session time limit.
     assert_eq!(r.tools.clear_deferred(), 2);
     assert!(!r.tools.has_deferred());
-    r.tools.run_deferred().await;
+    assert_eq!(r.tools.run_deferred().await, None);
     assert_eq!(r.music.plays.load(Ordering::SeqCst), 0);
     assert_eq!(r.video.plays.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn changed_settings_count_at_once() {
+    let r = rig(Config::default(), false);
+    drive(&r.vehicle);
+    let play = json!({"query": "tiny house"});
+    let v = r.tools.invoke("youtube_play", &play).await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+    r.settings.send_modify(|cfg| {
+        let cfg = Arc::make_mut(cfg);
+        cfg.safety.allow_video_in_motion = false;
+        cfg.nav.default_app = NavApp::GoogleMaps;
+        cfg.general.units = Units::Metric;
+    });
+    let v = r.tools.invoke("youtube_play", &play).await;
+    assert_eq!(v["kind"], json!("denied"), "{v}");
+    let v = r.tools.invoke("get_vehicle_state", &json!({})).await;
+    assert_eq!(v["units"], json!(Units::Metric.spoken()), "{v}");
+    let there = json!({"destination": "the lake"});
+    r.tools.invoke("navigate", &there).await;
+    let sent = r.nav.requests.lock().unwrap();
+    assert_eq!(sent[0].app, Some(NavApp::GoogleMaps));
+}
+
+#[tokio::test]
+async fn home_and_work_are_the_configured_addresses() {
+    let mut cfg = Config::default();
+    cfg.nav.home = Some("1 Example Street".into());
+    let r = rig(cfg, false);
+    for name in ["Home", "work"] {
+        let args = json!({ "destination": name });
+        r.tools.invoke("navigate", &args).await;
+    }
+    let sent = r.nav.requests.lock().unwrap();
+    assert_eq!(sent[0].destination.label, "Home");
+    assert_eq!(
+        sent[0].destination.query.as_deref(),
+        Some("1 Example Street")
+    );
+    // Not configured: searched for as before.
+    assert_eq!(sent[1].destination.query.as_deref(), Some("work"));
 }
 
 #[tokio::test]

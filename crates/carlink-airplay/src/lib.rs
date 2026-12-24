@@ -34,12 +34,20 @@ use carlink_core::input::InputEvent;
 use carlink_core::media::{DisplayInfo, EncodedVideo, PcmChunk, VideoRequest};
 use carlink_core::services::{SpeechAudio, SpeechKind, SpeechRequest, SpeechStream};
 use carlink_core::shutdown::Shutdown;
+use carlink_core::time::mono_ms;
 use carlink_core::transport::{CarPlayStartHint, NetLink};
 use carlink_core::vehicle::{CarInfo, VehicleBus};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio_task::{AudioCmd, AudioInputs};
 use crate::discovery::Discovery;
+
+/// A link without a CarPlay picture this long after iAP2 became ready is given
+/// up. Long on purpose: the car may be starting, or show a question to the
+/// driver.
+const STUCK_AFTER_MS: u64 = 120_000;
+/// Time a pair-setup still gets after a pause has ended.
+const AFTER_PAIRING_PAUSE_MS: u64 = 60_000;
 
 /// Longest wait for a session to take a command of the handle.
 const COMMAND_WAIT: Duration = Duration::from_secs(2);
@@ -100,6 +108,8 @@ pub(crate) struct Shared {
     /// The car lists a usable duplex format for the assistant / for calls.
     pub(crate) speech_ok: AtomicBool,
     pub(crate) telephony_ok: AtomicBool,
+    /// Pauses between refused pair-setups.
+    pairing: Mutex<pairing::PairingGate>,
     /// The audio task of the live session.
     audio: Mutex<Option<mpsc::Sender<AudioCmd>>>,
 }
@@ -183,6 +193,9 @@ pub struct SessionIo {
 #[derive(Debug)]
 pub struct CarPlayService {
     ports: Ports,
+    pub(crate) stuck_after_ms: u64,
+    /// Links given up in a row.
+    given_up: u32,
 }
 
 /// Cheap handle for the rest of the daemon.
@@ -201,8 +214,76 @@ pub struct LinkUp {
     pub net: NetLink,
     /// Filled when iAP2 delivers `CarPlayStartSession` (0x4301).
     pub hint: watch::Receiver<Option<CarPlayStartHint>>,
+    /// When iAP2 became ready (`mono_ms`); `None` before that and while it
+    /// starts again. Until then only the car starts the session.
+    pub ready: watch::Receiver<Option<u64>>,
     /// True when the USB host phase is over.
     pub ended: watch::Receiver<bool>,
+    /// Told once when CarPlay does not start on this link. The service is done
+    /// with the link then; only a new USB host phase can help.
+    pub stuck: oneshot::Sender<LinkStuck>,
+}
+
+/// CarPlay did not start although USB and iAP2 work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStuck {
+    /// For the log.
+    pub reason: String,
+    /// A picture was up on this link before, so the way iAP2 started was fine.
+    pub streamed: bool,
+}
+
+/// When a link counts as stuck: `patience_ms` after iAP2 became ready or the
+/// last picture ended, and never during a long pause between pair-setups.
+fn stuck_at(
+    ready_ms: Option<u64>,
+    streamed_ms: Option<u64>,
+    pairing_hold_ms: u64,
+    patience_ms: u64,
+) -> Option<u64> {
+    let since = ready_ms?.max(streamed_ms.unwrap_or(0));
+    let after_pairing = match pairing_hold_ms {
+        0 => 0,
+        hold => hold.saturating_add(AFTER_PAIRING_PAUSE_MS),
+    };
+    Some(since.saturating_add(patience_ms).max(after_pairing))
+}
+
+/// Watches one link for [`stuck_at`].
+struct StuckWatch {
+    shared: Arc<Shared>,
+    ready: watch::Receiver<Option<u64>>,
+    ready_closed: bool,
+    /// When the last picture on this link ended.
+    streamed_ms: Option<u64>,
+    patience_ms: u64,
+}
+
+impl StuckWatch {
+    /// Resolves when the link is stuck. Safe to cancel.
+    async fn expired(&mut self) {
+        loop {
+            let ready = *self.ready.borrow_and_update();
+            let hold = lock(&self.shared.pairing).long_hold_until_ms();
+            let due = stuck_at(ready, self.streamed_ms, hold, self.patience_ms);
+            let now = mono_ms();
+            if due.is_some_and(|at| at <= now) {
+                return;
+            }
+            let wait = async {
+                match due {
+                    Some(at) => tokio::time::sleep(Duration::from_millis(at - now)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = wait => {}
+                changed = self.ready.changed(), if !self.ready_closed => {
+                    self.ready_closed = changed.is_err();
+                }
+            }
+        }
+    }
 }
 
 impl CarPlayService {
@@ -235,7 +316,11 @@ impl CarPlayService {
                 alert: io.alert_audio,
             })),
         };
-        let service = CarPlayService { ports };
+        let service = CarPlayService {
+            ports,
+            stuck_after_ms: STUCK_AFTER_MS,
+            given_up: 0,
+        };
         let handle = CarPlayHandle {
             commands: command_tx,
             shared,
@@ -293,20 +378,58 @@ impl CarPlayService {
         let LinkUp {
             net,
             mut hint,
+            mut ready,
             mut ended,
+            stuck,
         } = link;
+        let mut stuck = Some(stuck);
         let cfg = self.ports.config.carplay.clone();
         let backoff = Duration::from_millis(cfg.backoff_ms.max(1));
+        let shared = Arc::clone(&self.ports.shared);
+        lock(&shared.pairing).new_link(mono_ms());
+        let mut watch = StuckWatch {
+            shared: Arc::clone(&shared),
+            ready: ready.clone(),
+            ready_closed: false,
+            streamed_ms: None,
+            // Less often each time, when nothing seems to help.
+            patience_ms: self
+                .stuck_after_ms
+                .saturating_mul(1 << self.given_up.saturating_sub(1).min(2)),
+        };
         self.publish_link(LinkPhase::NetworkUp, None, 0);
-        let mut discovery = Discovery::start(&cfg, &net, &mut ended, shutdown).await;
+        let events = self.ports.events.clone();
+        let mut discovery = Discovery::start(&cfg, &net, events, &mut ended, shutdown).await;
         let mut attempt = 0u32;
+        let mut last = "never dialled".to_owned();
         loop {
             self.drain_commands();
-            let Some(target) = discovery.next_dial(&mut hint, &mut ended, shutdown).await else {
-                return;
+            let target = tokio::select! {
+                biased;
+                () = watch.expired(), if stuck.is_some() => {
+                    let reason = format!(
+                        "no CarPlay picture {} s after iAP2 was ready; {attempt} failed dials, last: {last}; {}",
+                        watch.patience_ms / 1_000,
+                        discovery.known(),
+                    );
+                    tracing::warn!("CarPlay is stuck on this link: {reason}");
+                    let told = LinkStuck { reason, streamed: watch.streamed_ms.is_some() };
+                    if stuck.take().is_some_and(|tx| tx.send(told).is_ok()) {
+                        self.given_up = self.given_up.saturating_add(1);
+                        return;
+                    }
+                    // Nobody can restart the link: keep trying on this one.
+                    continue;
+                }
+                target = discovery.next_dial(&mut hint, &mut ready, &mut ended, shutdown) => match target {
+                    Some(target) => target,
+                    None => {
+                        tracing::info!("CarPlay stopped waiting for the car: the USB link ended");
+                        return;
+                    }
+                },
             };
             self.drain_commands();
-            let shared = Arc::clone(&self.ports.shared);
             let finished = tokio::select! {
                 finished = session::run(&mut self.ports, &net, &target, attempt, &mut ended, shutdown) => finished,
                 // Queries are still answered and invites refused meanwhile.
@@ -314,12 +437,21 @@ impl CarPlayService {
             };
             if finished.streamed {
                 attempt = 0;
+                self.given_up = 0;
+                watch.streamed_ms = Some(mono_ms());
             }
             match finished.end {
-                session::End::Shutdown | session::End::LinkGone => return,
+                session::End::Shutdown | session::End::LinkGone => {
+                    tracing::info!(end = ?finished.end, after = %finished.reached, "CarPlay session ended with the USB link");
+                    return;
+                }
                 session::End::Failed(error) => {
                     attempt = attempt.saturating_add(1);
-                    tracing::warn!(%error, attempt, "CarPlay session ended; backing off");
+                    last = format!("{error} (after {})", finished.reached);
+                    tracing::warn!(
+                        %error, after = %finished.reached, addr = %target.addr, port = target.port,
+                        attempt, "CarPlay session ended; backing off"
+                    );
                     self.publish_link(LinkPhase::Backoff, Some(error.to_string()), attempt);
                     tokio::select! {
                         () = shutdown.wait() => return,
@@ -422,5 +554,21 @@ impl SpeechAudio for CarPlayHandle {
                 "the car did not open the audio stream",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_stuck_only_after_ready_and_never_during_a_pairing_pause() {
+        assert_eq!(stuck_at(None, Some(5), 0, 100), None, "iAP2 is not ready");
+        assert_eq!(stuck_at(Some(1_000), None, 0, 100), Some(1_100));
+        assert_eq!(stuck_at(Some(1_000), Some(9_000), 0, 100), Some(9_100));
+        assert_eq!(
+            stuck_at(Some(1_000), None, 600_000, 100),
+            Some(600_000 + AFTER_PAIRING_PAUSE_MS)
+        );
     }
 }

@@ -71,6 +71,20 @@ fn store_strategy(path: &Path, record: StrategyRecord) {
     }
 }
 
+/// Stores `strategy` for the next runs with this configuration. For a caller
+/// that tried a strategy with `iap2.persist_strategy` off and saw it work.
+pub async fn remember_strategy(cfg: &Iap2Config, strategy: Iap2StartStrategy) {
+    if !cfg.persist_strategy {
+        return;
+    }
+    let path = cfg.strategy_path.clone();
+    let record = StrategyRecord {
+        strategy,
+        configured: Some(cfg.start_strategy),
+    };
+    let _ = tokio::task::spawn_blocking(move || store_strategy(&path, record)).await;
+}
+
 /// Reads the device UUID, or generates and stores one. `None` when it can be
 /// neither read nor stored; the session then derives a stable one.
 fn load_or_create_uuid(path: &Path) -> Option<String> {

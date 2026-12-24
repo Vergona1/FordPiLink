@@ -2,9 +2,9 @@
 
 For a Raspberry Pi 5 (8 GB) with Raspberry Pi OS trixie, user `pi`, and SSH access.
 
-**Status:** `carlinkd` is written and passes a simulated drive on a PC (`carlinkd --simulate`), but
-neither it nor these scripts have run on a Pi or in the truck yet. What was and was not checked is listed
-under [What has been tested](#what-has-been-tested).
+**Status:** it runs on a Pi 5 with a simulated car (`carlinkd --simulate`). A CarPlay session in the
+truck is not confirmed yet. What was and was not checked is listed under
+[What has been tested](#what-has-been-tested).
 
 ## 1. Install
 
@@ -22,12 +22,15 @@ scp $env:TEMP\fordpilink.tar pi@fordpilink.local:
 On the Pi:
 
 ```sh
-mkdir -p ~/FordPiLink && tar -xf ~/fordpilink.tar -C ~/FordPiLink && cd ~/FordPiLink
+mkdir -p ~/FordPiLink && tar -xmf ~/fordpilink.tar -C ~/FordPiLink && cd ~/FordPiLink
 sudo bash deploy/install.sh --dry-run     # shows what would change
 sudo bash deploy/install.sh
 sudo reboot                               # the installer never reboots by itself
 sudo fordpilink status
 ```
+
+Keep the `m` in `tar -xmf`: it gives the files the current time. With the times of the PC, cargo can
+take a changed file for an old one, and the old program is installed again.
 
 The first build is long. If it stops for lack of memory, use `--jobs 2`. Rust is installed for the
 user `pi` from Debian's `rustup` package when there is no Rust 1.90 or newer.
@@ -36,14 +39,16 @@ After the reboot `fordpilink status` must show a USB role knob ending in `-role-
 it the Pi cannot do CarPlay; see [Problems](#problems).
 
 You can run `install.sh` again at any time, for example after copying a new version. It replaces
-only what changed. `/etc/carlink/carlink.toml` and your keys are never overwritten.
+only what changed. The old version keeps running until you reboot; `--start` restarts it at once.
+`/etc/carlink/carlink.toml` and your keys are never overwritten.
 
 ## 2. Add the OpenAI key
 
 ```sh
 sudo fordpilink key openai                # paste the key, it is not shown
-sudo systemctl restart carlinkd
 ```
+
+No restart is needed: the assistant uses the key at the next press.
 
 The key goes to `/etc/carlink/secrets/openai_api_key` (mode 0600, folder 0700). It is not on the
 command line, in the shell history or in the logs. Never put it in `carlink.toml`.
@@ -115,9 +120,25 @@ sudo bash deploy/waydroid-setup.sh kernel          # 4 KiB pages; then reboot an
 sudo bash deploy/waydroid-setup.sh install         # adds the package source repo.waydro.id
 sudo bash deploy/waydroid-setup.sh init gapps      # about 1 GB; Google's terms apply to you
 sudo bash deploy/waydroid-setup.sh configure --density 200
+```
+
+Google Play has no tile of its own. Add this to `/etc/carlink/carlink.toml`, then run
+`sudo systemctl restart carlinkd`. If the file already has `[apps.waydroid]`, add only the second
+line there: the same heading twice makes the file invalid.
+
+```toml
+[apps.waydroid]
+extra_apps = [["com.android.vending", "Google Play"]]
+```
+
+Open Google Play on the FordPiLink screen, wait a few minutes, and go on:
+
+```sh
 sudo bash deploy/waydroid-setup.sh certify         # shows an ID and what to do with it
 sudo bash deploy/waydroid-setup.sh location        # the app that passes on the truck's position
 ```
+
+After the steps that `certify` shows, sign in to Google Play and install Waze and Google Maps there.
 
 Build the location app first (`android/location-helper/README.md`, section Build). The daemon does
 the rest of the "Install" section there by itself.
@@ -215,7 +236,7 @@ sudo fordpilink logs        # live log
 
 | Failure | What follows |
 | --- | --- |
-| `carlinkd` crashes, or one of its main tasks is lost | the USB port is given back, systemd starts it again after 20 s |
+| `carlinkd` crashes, or one of its main tasks is lost | the USB port is given back; systemd starts it again after 2 s, and after repeated crashes with growing waits of up to 20 s |
 | `carlinkd` hangs | it stops its signs of life, systemd kills it (`WatchdogSec=30`) and starts it again |
 | a panic in a task that can stand alone (assistant, vehicle data, sound capture, phone page) | only that task starts again |
 | `carlink.toml` or a file below `/var/lib/carlink` is damaged | the broken parts get default values; the log names them and the screen says so for the settings. `carlinkd --check-config` stays strict |
@@ -244,18 +265,18 @@ sample boot files and runs the installer and uninstaller in a scratch folder.
 
 * On Windows (Git Bash): `bash -n` on every script and `tests/run.sh`, including install twice,
   uninstall and the refused options; `xmllint` on `labwc/rc.xml`.
-* **Not run anywhere:** `shellcheck`, `dtc`, `visudo` and `systemd-analyze verify` (no Linux was
-  available). `tests/run.sh` uses each of them when it is installed, and `install.sh` itself runs
-  `dtc`, `visudo` and `systemd-analyze` on the Pi before it relies on the files.
-* **Not run on a Pi:** everything else. In particular: the USB overlay and role switch, the file
-  capabilities of `carlinkd`, labwc with libseat's `noop` backend and touch through uinput, the
-  window rules (app names of Chromium and Waydroid, the shell's dock), Bluetooth calls without a
-  login session, and all of Waydroid.
+* On a Pi 5: the installer, the USB overlay and role switch, simulated drives, YouTube and Waydroid.
+* In the truck: the Pi did not become USB host at the CarPlay role switch, because the kernel's role
+  knob does nothing while the truck powers the port. `carlinkd` now forces the mode
+  (`docs/spec/01-usb-gadget.md`).
+* **Not confirmed:** that fix in the truck, and with it everything after the role switch (picture,
+  sound, touch and the voice button); Bluetooth calls without a login session; the location app.
+* **Not run:** `shellcheck`. `tests/run.sh` uses it when it is installed.
 
 ### Known gaps
 
 * A plain `cargo build` uses an alpha TLS library. The installer builds with the `tls-native`
-  feature of `carlinkd` instead, which has not been compiled on a Pi yet.
+  feature of `carlinkd` instead.
 * gpsd cannot read `vehicle.nmea_fifo` (`/run/carlink/nmea`): that folder is private because the
   phone book passes through it. Nothing needs it at present.
 * The dock width is a fixed number, while the shell works its own out from the size the truck

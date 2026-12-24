@@ -214,6 +214,7 @@ impl<'a> Pipeline<'a> {
                 }
                 Heard::Stop(Stop::Preempted) => return Ok(SessionEnd::Preempted),
                 Heard::Stop(Stop::Shutdown) => return Ok(SessionEnd::Shutdown),
+                Heard::Stop(Stop::NoMic) => return Err(AssistantError::NoMicrophone),
                 Heard::Stop(reason) => {
                     tracing::info!(?reason, "assistant listening ended");
                     return Ok(SessionEnd::Completed);
@@ -477,8 +478,9 @@ impl<'a> Pipeline<'a> {
         let tool_defs =
             bridge.responses_tools(a.responses.web_search, &a.responses.web_search_tool_type);
         let think = Duration::from_millis(a.think_timeout_ms);
-        let nav_app = rt.cfg.nav.default_app.display_name();
-        let units = rt.cfg.general.units;
+        let cfg = rt.current.get();
+        let nav_app = cfg.nav.default_app.display_name();
+        let units = cfg.general.units;
 
         let mut rounds: u8 = 0;
         let mut failure: Option<AssistantError> = None;
@@ -493,7 +495,7 @@ impl<'a> Pipeline<'a> {
                 break 'rounds;
             }
             rounds += 1;
-            let vehicle = prompt::vehicle_json(&rt.deps.vehicle.snapshot(), &rt.cfg, Stamp::now());
+            let vehicle = prompt::vehicle_json(&rt.deps.vehicle.snapshot(), &cfg, Stamp::now());
             let instructions =
                 prompt::instructions(&a.responses.instructions, nav_app, units, &vehicle);
             let request = ResponsesRequest {

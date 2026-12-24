@@ -283,6 +283,7 @@ struct FakeSpeech {
     /// Opening the stream takes this long.
     open_ms: u64,
     mic: Option<Vec<(u32, bool)>>,
+    dead_mic: bool,
 }
 
 struct FakeControl {
@@ -345,7 +346,11 @@ impl SpeechAudio for FakeSpeech {
         let mut script = vec![0i16; format.sample_rate as usize * 6 / 10];
         script.extend(tone(format.sample_rate, 300.0, 500, 0.3));
         script.extend(vec![0i16; format.sample_rate as usize * 24 / 10]);
-        let rounds = if self.repeat { 8 } else { 1 };
+        let rounds = match (self.dead_mic, self.repeat) {
+            (true, _) => 0,
+            (_, true) => 8,
+            _ => 1,
+        };
         if let Some(parts) = &self.mic {
             script.clear();
             for (ms, voice) in parts {
@@ -440,6 +445,8 @@ struct Mock {
     always_call: bool,
     /// What the microphone hears: `(length in ms, voice)`, then quiet. Default: one utterance.
     mic: Option<Vec<(u32, bool)>>,
+    /// The car opens the audio session but sends no microphone audio.
+    dead_mic: bool,
 }
 
 impl Default for Mock {
@@ -465,6 +472,7 @@ impl Default for Mock {
             preamble: None,
             always_call: false,
             mic: None,
+            dead_mic: false,
         }
     }
 }
@@ -830,6 +838,7 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
             repeat: mock.repeat_mic,
             open_ms: mock.open_ms,
             mic: mock.mic.clone(),
+            dead_mic: mock.dead_mic,
         }),
         navigator: Arc::new(FakeNav {
             lookup_ms: mock.lookup_ms,
@@ -1612,6 +1621,8 @@ fn spoken_error_texts_never_contain_the_key() {
         AssistantError::KeyMissing,
         AssistantError::Unauthorized,
         AssistantError::RateLimited,
+        AssistantError::NoCredit,
+        AssistantError::NoMicrophone,
         AssistantError::BudgetReached,
         AssistantError::Network(format!("failed with {KEY}")),
         AssistantError::Timeout("model"),
@@ -1621,6 +1632,26 @@ fn spoken_error_texts_never_contain_the_key() {
     for e in errors {
         assert!(!e.spoken().contains("sk-"), "{}", e.spoken());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_without_microphone_sound_is_reported() {
+    install_crypto();
+    let mock = Mock {
+        dead_mic: true,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+    let mut events = h.events.subscribe();
+    let rt = runtime(&h, loopback_policy());
+    let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    let run = rt.run_session(&mut rx, &mut shutdown);
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("ends by itself");
+    let events = drain(&mut events);
+    assert!(events.iter().any(|e| is_error_with(e, "microphone")));
 }
 
 /// The model asks for music; the reply is being spoken when `interrupt` happens.

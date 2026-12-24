@@ -15,8 +15,10 @@ pub mod services;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 pub use assistant::{
     AssistantBackend, AssistantConfig, LiveConfig, McpConfig, PricingConfig, RealtimeConfig,
@@ -88,6 +90,31 @@ pub struct Config {
     pub assistant: AssistantConfig,
     /// MCP tool server transports.
     pub mcp: McpConfig,
+}
+
+/// The configuration as it is at the moment: the driver changes a few settings
+/// on the car screen while everything runs.
+#[derive(Debug, Clone)]
+pub struct CurrentConfig(watch::Receiver<Arc<Config>>);
+
+impl CurrentConfig {
+    /// The configuration with every change so far.
+    pub fn get(&self) -> Arc<Config> {
+        self.0.borrow().clone()
+    }
+}
+
+impl From<watch::Receiver<Arc<Config>>> for CurrentConfig {
+    fn from(rx: watch::Receiver<Arc<Config>>) -> Self {
+        Self(rx)
+    }
+}
+
+/// A configuration that never changes.
+impl From<Arc<Config>> for CurrentConfig {
+    fn from(cfg: Arc<Config>) -> Self {
+        Self(watch::channel(cfg).1)
+    }
 }
 
 /// `[general]`.

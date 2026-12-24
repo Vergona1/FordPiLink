@@ -67,8 +67,6 @@ enum Chip {
     Home(String),
     /// The configured work address, sent as typed text.
     Work(String),
-    /// The on-screen microphone (assistant).
-    Mic,
     /// A recent destination.
     Recent(Destination),
 }
@@ -95,7 +93,6 @@ impl ShellApp {
         {
             chips.push(Chip::Work(work.clone()));
         }
-        chips.push(Chip::Mic);
         chips.extend(
             self.state
                 .recents
@@ -153,11 +150,11 @@ impl ShellApp {
             }
         }
 
-        // Chips: Fuel, Home, Work, microphone, then recent destinations. A chip that
+        // Chips: Fuel, Home, Work, then recent destinations. A chip that
         // does not fit the row is left out, and so is the whole row when the layout
         // had to drop it to keep a result row.
         let chip_h = geometry.chips.height();
-        let chip_w = (geometry.chips.width() / 4.0).min(l.touch_px * 3.0);
+        let chip_w = (geometry.chips.width() / 4.0).min(l.touch_px * 3.4);
         let chips = if geometry.has_chips() {
             self.search_chips()
         } else {
@@ -173,9 +170,8 @@ impl ShellApp {
                 Chip::Fuel => ("Fuel".to_owned(), IconKind::Fuel, l.body_text),
                 Chip::Home(_) => ("Home".to_owned(), IconKind::Home, l.body_text),
                 Chip::Work(_) => ("Work".to_owned(), IconKind::Pin, l.body_text),
-                Chip::Mic => (String::new(), IconKind::Mic, l.body_text),
                 Chip::Recent(dest) => (
-                    widgets::truncate(&dest.label, 12),
+                    widgets::truncate(&dest.label, 18),
                     IconKind::Clock,
                     l.body_text * 0.9,
                 ),
@@ -186,7 +182,6 @@ impl ShellApp {
                     Chip::Home(address) | Chip::Work(address) => {
                         self.navigate_input(DestinationInput::Text { text: address }, None)
                     }
-                    Chip::Mic => a.push(UiAction::Assistant(true)),
                     Chip::Recent(destination) => {
                         self.navigate_input(DestinationInput::Known { destination }, None);
                     }
@@ -252,7 +247,7 @@ impl ShellApp {
                 self.state.recents.iter().take(rows_fit).cloned().collect();
             for (i, dest) in recent_rows.iter().enumerate() {
                 let rect = row_rect(i);
-                if row(ui, &painter, p, l, rect, &dest.label, Some("recent"), i) {
+                if row(ui, &painter, p, l, rect, &dest.label, None, i) {
                     self.navigate_input(
                         DestinationInput::Known {
                             destination: dest.clone(),
@@ -347,7 +342,7 @@ impl ShellApp {
             ui,
             refresh,
             "Refresh",
-            Some(IconKind::Fuel),
+            Some(IconKind::Refresh),
             Look::Normal,
             true,
             p,

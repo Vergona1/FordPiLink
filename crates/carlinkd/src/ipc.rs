@@ -3,7 +3,8 @@
 //! A command must never hold up the next one of another kind, and a slow
 //! player must not delay hanging up a call. So each kind of command has its
 //! own queue, worked through in order, while searches and everything about
-//! ending a call run on their own. Pings are answered at once.
+//! ending a call run on their own. Of the taps on apps and Home only the newest
+//! counts, because Android can take a minute to start. Pings are answered at once.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -231,7 +232,9 @@ enum Lane {
     Music,
     Video,
     Phone,
-    /// Screens, navigation and typing.
+    /// Apps and Home: a newer tap replaces the one before.
+    Front,
+    /// Navigation and typing.
     Screen,
     Setup,
 }
@@ -249,7 +252,11 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Suggest { .. }
         | C::FindFuel { .. }
         | C::GetRecents
-        | C::Music(MusicCommand::Search { .. })
+        | C::Music(
+            MusicCommand::Search { .. }
+            | MusicCommand::Browse { .. }
+            | MusicCommand::Picture { .. },
+        )
         | C::Video(VideoCommand::Search { .. })
         | C::Spotify(SpotifyCommand::SignIn { .. })
         | C::Call(
@@ -262,13 +269,64 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
-        C::Launch { .. }
-        | C::GoHome
-        | C::Navigate { .. }
+        C::Launch { .. } | C::GoHome => Lane::Front,
+        C::Navigate { .. }
         | C::CancelNavigation
         | C::ResolveArrival { .. }
         | C::TypeText { .. } => Lane::Screen,
         C::Pairing(_) | C::SetSetting { .. } => Lane::Setup,
+    }
+}
+
+/// Whether a command of another queue brings up an app itself, so that a launch
+/// still under way is no longer wanted.
+fn replaces_launch(command: &ShellCommand) -> bool {
+    match command {
+        ShellCommand::Navigate { action, .. } => *action != carlink_core::NavAction::Save,
+        ShellCommand::ResolveArrival { accept, .. } => *accept,
+        ShellCommand::Video(VideoCommand::Play { .. }) => true,
+        _ => false,
+    }
+}
+
+/// What the driver reads before the reason when the command `name` failed.
+fn trouble(name: &str) -> &'static str {
+    match name {
+        "launch" => "Could not open the app",
+        "go_home" => "Could not go to the home screen",
+        "suggest" => "Could not look up places",
+        "cancel_navigation" => "Could not stop the navigation",
+        "find_fuel" => "Could not find fuel stations",
+        // The answer of `navigate` carries its own failure; what is left is the list.
+        "navigate" | "get_recents" => "Could not load the last destinations",
+        "resolve_arrival" => "Could not start the navigation",
+        "type_text" => "Could not type the text",
+        "music.search" => "Could not search for music",
+        "music.play" | "music.resume" | "music.radio" => "Could not play the music",
+        "music.queue" => "Could not add to the queue",
+        "music.set_liked" => "Could not change your library",
+        "video.search" => "Could not search for videos",
+        "video.play" | "video.resume" => "Could not play the video",
+        "call.dial" => "Could not place the call",
+        "call.answer" => "Could not answer the call",
+        "call.hang_up" | "call.hang_up_all" => "Could not end the call",
+        "call.reject_waiting" => "Could not reject the call",
+        "call.swap" => "Could not switch between the calls",
+        "call.dtmf" => "Could not send the digits",
+        "call.set_muted" => "Could not mute or unmute the call",
+        "call.find_contacts" => "Could not search the contacts",
+        "pairing" => "Pairing did not work",
+        "set_setting" => "Setting not saved",
+        music if music.starts_with("music.") => "Could not control the music",
+        video if video.starts_with("video.") => "Could not control the video",
+        _ => "That did not work",
+    }
+}
+
+fn failure(command: &str, error: ServiceError) -> ShellEvent {
+    ShellEvent::CommandFailed {
+        command: command.to_owned(),
+        error: error.context(trouble(command)),
     }
 }
 
@@ -298,6 +356,11 @@ fn name(command: &ShellCommand) -> &'static str {
             MusicCommand::Seek { .. } => "music.seek",
             MusicCommand::SetVolume { .. } => "music.set_volume",
             MusicCommand::SetLiked { .. } => "music.set_liked",
+            MusicCommand::SetShuffle { .. } => "music.set_shuffle",
+            MusicCommand::SetRepeat { .. } => "music.set_repeat",
+            MusicCommand::Browse { .. } => "music.browse",
+            MusicCommand::Radio { .. } => "music.radio",
+            MusicCommand::Picture { .. } => "music.picture",
         },
         C::Video(v) => match v {
             VideoCommand::Search { .. } => "video.search",
@@ -340,6 +403,37 @@ fn name(command: &ShellCommand) -> &'static str {
 /// that one, whatever a slow launch brings to the front meanwhile.
 type Queued = (ShellCommand, AppId);
 
+/// Works through the taps on apps and Home. A newer one ends the one before,
+/// but the same tap again changes nothing: an impatient driver must not start
+/// the wait for Android anew each time. `None` ends it without a successor.
+async fn newest_tap(
+    to: Arc<Services>,
+    reply: mpsc::Sender<ShellEvent>,
+    mut taps: mpsc::Receiver<Option<Queued>>,
+) {
+    let mut next = taps.recv().await;
+    while let Some(tap) = next {
+        let Some((command, front)) = tap else {
+            next = taps.recv().await;
+            continue;
+        };
+        let current = command.clone();
+        let work = run(&to, command, &front, &reply);
+        tokio::pin!(work);
+        next = loop {
+            tokio::select! {
+                biased;
+                Some(newer) = taps.recv() => {
+                    if !matches!(&newer, Some((command, _)) if *command == current) {
+                        break Some(newer);
+                    }
+                }
+                () = &mut work => break taps.recv().await,
+            }
+        };
+    }
+}
+
 /// The queues of one connection. They end with it, after their last command.
 struct Lanes {
     to: Arc<Services>,
@@ -348,6 +442,7 @@ struct Lanes {
     music: mpsc::Sender<Queued>,
     video: mpsc::Sender<Queued>,
     phone: mpsc::Sender<Queued>,
+    front: mpsc::Sender<Option<Queued>>,
     screen: mpsc::Sender<Queued>,
     setup: mpsc::Sender<Queued>,
 }
@@ -364,6 +459,8 @@ impl Lanes {
             });
             tx
         };
+        let (front, taps) = mpsc::channel(QUEUE);
+        tokio::spawn(newest_tap(to.clone(), reply.clone(), taps));
         Self {
             to: to.clone(),
             reply: reply.clone(),
@@ -371,6 +468,7 @@ impl Lanes {
             music: queue(),
             video: queue(),
             phone: queue(),
+            front,
             screen: queue(),
             setup: queue(),
         }
@@ -378,6 +476,9 @@ impl Lanes {
 
     async fn dispatch(&self, command: ShellCommand) {
         let front = self.to.hub.read(Snapshot::front);
+        if replaces_launch(&command) {
+            let _ = self.front.try_send(None);
+        }
         let queue = match lane(&command) {
             Lane::Now => return at_once(&self.to, command, &self.reply).await,
             Lane::Free => {
@@ -395,6 +496,13 @@ impl Lanes {
             Lane::Music => &self.music,
             Lane::Video => &self.video,
             Lane::Phone => &self.phone,
+            Lane::Front => {
+                let what = name(&command);
+                if self.front.try_send(Some((command, front))).is_err() {
+                    self.busy(what).await;
+                }
+                return;
+            }
             Lane::Screen => &self.screen,
             Lane::Setup => &self.setup,
         };
@@ -487,11 +595,7 @@ async fn run(
     };
     if let Err(error) = result {
         tracing::warn!(command = what, error = %error, "command failed");
-        let failed = ShellEvent::CommandFailed {
-            command: what.to_owned(),
-            error,
-        };
-        let _ = reply.send(failed).await;
+        let _ = reply.send(failure(what, error)).await;
     }
 }
 
@@ -652,6 +756,29 @@ async fn music(
         MusicCommand::Seek { to } => music.seek(to).await,
         MusicCommand::SetVolume { percent } => music.set_volume(percent).await,
         MusicCommand::SetLiked { liked } => music.set_liked(liked).await,
+        MusicCommand::SetShuffle { on } => music.set_shuffle(on).await,
+        MusicCommand::SetRepeat { mode } => music.set_repeat(mode).await,
+        MusicCommand::Browse { request_id, uri } => {
+            let result = music.browse(&uri).await.map(Box::new);
+            let _ = reply
+                .send(ShellEvent::MusicPage { request_id, result })
+                .await;
+            Ok(())
+        }
+        MusicCommand::Radio { uri } => music.radio(&uri).await,
+        MusicCommand::Picture { url } => {
+            use base64::Engine as _;
+            // A missing cover is no error for the owner: the shell draws a note.
+            let data = match music.picture(&url).await {
+                Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                Err(e) => {
+                    tracing::debug!(error = %e, "no cover");
+                    None
+                }
+            };
+            let _ = reply.send(ShellEvent::Picture { url, data }).await;
+            Ok(())
+        }
     }
 }
 
@@ -897,6 +1024,77 @@ mod tests {
             let what = name(&command);
             run(&to, command, &AppId::Browser, &reply).await;
             assert_eq!(to.hub.read(|s| s.sign_in_field.clone()), None, "{what}");
+        }
+    }
+
+    /// Waze waits for Android for ever; everything else opens at once.
+    struct SlowAndroid(mpsc::UnboundedSender<AppId>);
+
+    #[async_trait::async_trait]
+    impl AppLauncher for SlowAndroid {
+        async fn launch(&self, app: AppId) -> ServiceResult<()> {
+            let _ = self.0.send(app.clone());
+            if app == AppId::Waze {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+        async fn close(&self, _: AppId) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn go_home(&self) -> ServiceResult<()> {
+            let _ = self.0.send(AppId::Home);
+            Ok(())
+        }
+        async fn foreground(&self) -> ServiceResult<AppId> {
+            Ok(AppId::Home)
+        }
+        async fn list(&self) -> ServiceResult<Vec<carlink_core::AppInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_tap_does_not_wait_for_an_app_that_is_still_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut to, _stop) = services(dir.path()).await;
+        let (opened, mut opens) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut to).unwrap().launcher = Arc::new(SlowAndroid(opened));
+        let (reply, _replies) = mpsc::channel(8);
+        let lanes = Lanes::start(&to, &reply);
+        let launch = |app| ShellCommand::Launch { app };
+        for (command, app) in [
+            (launch(AppId::Waze), AppId::Waze),
+            (ShellCommand::GoHome, AppId::Home),
+            (launch(AppId::Waze), AppId::Waze),
+            (launch(AppId::Settings), AppId::Settings),
+        ] {
+            lanes.dispatch(command).await;
+            let open = tokio::time::timeout(Duration::from_secs(5), opens.recv()).await;
+            assert_eq!(open.unwrap(), Some(app));
+        }
+        // The same app again while it is starting: the first tap goes on.
+        lanes.dispatch(launch(AppId::Waze)).await;
+        assert_eq!(opens.recv().await, Some(AppId::Waze));
+        lanes.dispatch(launch(AppId::Waze)).await;
+        let again = tokio::time::timeout(Duration::from_millis(100), opens.recv()).await;
+        assert!(again.is_err(), "{again:?}");
+        lanes.dispatch(launch(AppId::Settings)).await;
+        let open = tokio::time::timeout(Duration::from_secs(5), opens.recv()).await;
+        assert_eq!(open.unwrap(), Some(AppId::Settings));
+    }
+
+    #[test]
+    fn a_failure_is_told_in_words() {
+        let ShellEvent::CommandFailed { command, error } =
+            failure("call.dial", ServiceError::unavailable("no phone"))
+        else {
+            panic!("not a failure");
+        };
+        assert_eq!(command, "call.dial");
+        assert_eq!(error.message(), "Could not place the call: no phone");
+        for other in ["music.next", "video.seek", "suggest"] {
+            assert_ne!(trouble(other), "That did not work", "{other}");
         }
     }
 

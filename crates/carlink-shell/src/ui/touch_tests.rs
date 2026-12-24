@@ -347,12 +347,24 @@ fn situations() -> Vec<Situation> {
         ("music", |b| b.app.open(Screen::NowPlaying)),
         ("music search", |b| {
             b.app.open(Screen::NowPlaying);
-            b.app.music_search = true;
+            b.app.open_music_search();
             let request_id = b.app.request_id();
             b.app.send(ShellCommand::Music(MusicCommand::Search {
                 request_id,
                 query: "a".into(),
             }));
+        }),
+        ("music page: home", |b| {
+            b.app.open(Screen::NowPlaying);
+            b.app.open_music_page(carlink_core::MusicPage::HOME);
+        }),
+        ("music page: artist", |b| {
+            b.app.open(Screen::NowPlaying);
+            b.app.open_music_page("spotify:artist:demo");
+        }),
+        ("music page: album", |b| {
+            b.app.open(Screen::NowPlaying);
+            b.app.open_music_page("spotify:album:demo");
         }),
         ("video", |b| {
             b.app.open(Screen::Video);
@@ -476,6 +488,10 @@ fn long_names_with_emoji_stay_on_the_screen() {
     let mut wide = Vec::new();
     for (w, h) in SIZES {
         for (name, set) in situations() {
+            if name.starts_with("music page") || name == "music search" {
+                // Lists run out under the edge of the screen on purpose.
+                continue;
+            }
             let mut b = Bench::new(w, h);
             set(&mut b);
             b.draw();
@@ -537,4 +553,105 @@ fn an_answer_is_one_tap_even_when_the_frame_is_late() {
     b.draw();
     let answers = ShellCommand::Call(CallCommand::Answer);
     assert_eq!(b.app.sent.iter().filter(|c| **c == answers).count(), 1);
+}
+
+/// The music screen on a page of the demo, with its answers in.
+fn music_page(uri: &str) -> Bench {
+    let mut b = Bench::new(1920, 720);
+    b.app.open(Screen::NowPlaying);
+    b.draw();
+    b.app.open_music_page(uri);
+    b.draw();
+    take_targets();
+    b.draw();
+    b
+}
+
+fn target(what: &str) -> Rect {
+    let all = take_targets();
+    let found = all.iter().find(|(_, name)| name.contains(what));
+    found.unwrap_or_else(|| panic!("no {what} in {all:?}")).0
+}
+
+#[test]
+fn a_song_plays_with_the_rest_of_its_album_and_back_leads_to_the_album() {
+    let mut b = music_page("spotify:album:demo");
+    let song = target("\"song\", (0, 2)");
+    b.tap(song.center());
+    let play = ShellCommand::Music(MusicCommand::Play {
+        target: carlink_core::MusicTarget::InContext {
+            context: "spotify:album:demo".into(),
+            uri: "spotify:track:demo2".into(),
+        },
+    });
+    assert!(b.app.sent.contains(&play));
+    // The player came up; Back goes to the album, the player and the launcher.
+    take_targets();
+    b.draw();
+    target("seek-bar");
+    b.app.apply(UiAction::Back);
+    b.draw();
+    target("\"song\", (0, 2)");
+    b.app.apply(UiAction::Back);
+    assert_eq!(b.app.stack.current(), Screen::NowPlaying);
+    b.app.apply(UiAction::Back);
+    assert_eq!(b.app.stack.current(), Screen::Home);
+}
+
+#[test]
+fn a_finger_moves_a_page_and_plays_nothing() {
+    let mut b = music_page("spotify:album:demo");
+    let song = target("\"song\", (0, 3)").center();
+    let sent = b.app.sent.len();
+    b.step(1, TouchPhase::Start, song);
+    for i in 1..=8 {
+        b.step(1, TouchPhase::Move, song - vec2(0.0, 25.0 * i as f32));
+    }
+    b.step(1, TouchPhase::End, song - vec2(0.0, 200.0));
+    take_targets();
+    b.draw();
+    assert!(target("\"song\", (0, 3)").center().y < song.y - 80.0);
+    let plays = |c: &ShellCommand| matches!(c, ShellCommand::Music(MusicCommand::Play { .. }));
+    assert!(!b.app.sent[sent..].iter().any(plays));
+}
+
+#[test]
+fn the_artist_of_the_song_leads_to_the_page_and_the_radio() {
+    let mut b = Bench::new(1920, 720);
+    b.app.open(Screen::NowPlaying);
+    b.draw();
+    take_targets();
+    b.draw();
+    b.tap(target("link").center());
+    take_targets();
+    b.draw();
+    b.tap(target("\"Radio\"").center());
+    let radio = ShellCommand::Music(MusicCommand::Radio {
+        uri: "spotify:artist:demo".into(),
+    });
+    assert!(b.app.sent.contains(&radio));
+}
+
+#[test]
+fn a_page_that_fails_says_why_and_can_be_asked_for_again() {
+    let mut b = music_page("spotify:album:demo");
+    let uri = "spotify:album:gone";
+    b.app.state.expect_music_page(9_999, uri, b.app.now_ms());
+    b.app.state.apply(
+        crate::state::ShellInput::Event(Box::new(carlink_core::ShellEvent::MusicPage {
+            request_id: 9_999,
+            result: Err(carlink_core::ServiceError::unavailable("no internet")),
+        })),
+        0,
+    );
+    assert_eq!(
+        b.app.state.music_page(uri),
+        Some(&Err("No internet".to_owned()))
+    );
+    b.app.open_music_page(uri);
+    b.draw();
+    assert!(
+        b.app.state.music_page(uri).is_some_and(Result::is_ok),
+        "opening it asks again"
+    );
 }

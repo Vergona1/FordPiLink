@@ -19,7 +19,7 @@ use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::nav::NavApp;
 use carlink_core::services::{AppLauncher, VideoPlayer};
 use carlink_core::shutdown::Shutdown;
-use carlink_core::{ServiceError, ServiceResult};
+use carlink_core::{ServiceError, ServiceResult, ToastLevel};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -86,6 +86,16 @@ impl Launcher {
         }
     }
 
+    async fn launch_android(&self, package: &str) -> ServiceResult<()> {
+        if self.cfg.apps.waydroid.enabled && !self.waydroid.is_ready().await {
+            self.events.toast(
+                ToastLevel::Info,
+                "Android is starting. This can take a minute",
+            );
+        }
+        self.waydroid.launch(package).await
+    }
+
     fn package_of(app: &AppId) -> Option<String> {
         match app {
             AppId::Waze => Some(NavApp::Waze.package().to_string()),
@@ -109,11 +119,11 @@ impl AppLauncher for Launcher {
                 if !valid_package(pkg) {
                     return Err(ServiceError::invalid("bad Android package name"));
                 }
-                self.waydroid.launch(pkg).await?;
+                self.launch_android(pkg).await?;
             }
             AppId::Waze | AppId::GoogleMaps => {
                 let pkg = Self::package_of(&app).unwrap_or_default();
-                self.waydroid.launch(&pkg).await?;
+                self.launch_android(&pkg).await?;
             }
             _ => {}
         }

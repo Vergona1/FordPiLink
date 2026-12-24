@@ -42,7 +42,12 @@ fn main() -> anyhow::Result<()> {
     if setup {
         argv.extend(["--screen", "settings"]);
     } else if !matches!(screen.as_str(), "home" | "arrange" | "opening") {
-        argv.extend(["--screen", screen.as_str()]);
+        let name = if screen.starts_with("music") {
+            "now-playing"
+        } else {
+            screen.as_str()
+        };
+        argv.extend(["--screen", name]);
     }
     let options = Options::parse_from(argv).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let mut app = demo_app(&options, Arc::new(config.clone()));
@@ -81,6 +86,16 @@ fn main() -> anyhow::Result<()> {
                 app: AppId::Settings,
                 from: None,
             });
+        }
+        if i == 2 {
+            match screen.as_str() {
+                "music-home" => app.open_music_page(carlink_core::MusicPage::HOME),
+                "music-artist" => app.open_music_page("spotify:artist:demo"),
+                "music-album" => app.open_music_page("spotify:album:demo"),
+                "music-playlist" => app.open_music_page("spotify:playlist:demo"),
+                "music-search" => app.open_music_search(),
+                _ => {}
+            }
         }
         if setup && i == 2 {
             app.apply(UiAction::PhoneSetup(true));
@@ -182,9 +197,17 @@ fn triangle(
             }
             let mix = |f: fn(&Vertex) -> f32| k[0] * f(&v[0]) + k[1] * f(&v[1]) + k[2] * f(&v[2]);
             let (u, q) = (mix(|v| v.uv.x), mix(|v| v.uv.y));
-            let tx = ((u * *tw as f32) as usize).min(tw - 1);
-            let ty = ((q * *th as f32) as usize).min(th - 1);
-            let texel = texels[ty * tw + tx];
+            // Between four texels, as the graphics card does it.
+            let along = |t: f32, n: usize| {
+                let at = (t * n as f32 - 0.5).clamp(0.0, n as f32 - 1.0);
+                (at as usize, (at as usize + 1).min(n - 1), at.fract())
+            };
+            let ((x0, x1, fx), (y0, y1, fy)) = (along(u, *tw), along(q, *th));
+            let texel: [f32; 4] = std::array::from_fn(|i| {
+                let row =
+                    |y: usize| texels[y * tw + x0][i] * (1.0 - fx) + texels[y * tw + x1][i] * fx;
+                row(y0) * (1.0 - fy) + row(y1) * fy
+            });
             let colour = [
                 mix(|v| f32::from(v.color.r())),
                 mix(|v| f32::from(v.color.g())),

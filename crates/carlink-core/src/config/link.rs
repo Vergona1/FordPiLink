@@ -69,6 +69,16 @@ pub struct UsbConfig {
     pub ncm_rx_ntb_max: u32,
     /// Cap for the NCM transmit NTB size, bytes.
     pub ncm_tx_ntb_max: u32,
+    /// How long a car that dropped off the bus gets to come back before the
+    /// host phase ends, ms (spec 01 §5.2).
+    pub reattach_wait_ms: u64,
+    /// Re-claims allowed in one host phase.
+    pub reattach_max: u32,
+    /// Failed bulk transfers in a row that end a pump.
+    pub transfer_retries: u32,
+    /// File listing the cars seen so far, one VID:PID per line; their usbcore
+    /// quirk is applied before the next attempt (spec 01 §4.4).
+    pub known_cars_path: PathBuf,
     /// Expected VID:PID pairs of the car in the host phase; empty accepts any
     /// device with a vendor `FF/F0/00` interface.
     pub car_device_ids: Vec<(u16, u16)>,
@@ -107,6 +117,10 @@ impl Default for UsbConfig {
             ncm_alt_setting_delay_ms: 220,
             ncm_rx_ntb_max: 12_288,
             ncm_tx_ntb_max: 15_224,
+            reattach_wait_ms: 1_500,
+            reattach_max: 3,
+            transfer_retries: 3,
+            known_cars_path: PathBuf::from("/var/lib/carlink/known_cars"),
             car_device_ids: Vec::new(),
             trace: true,
             power: UsbPowerConfig::default(),
@@ -298,6 +312,39 @@ pub struct Iap2Config {
     pub authentication_deadline_ms: u64,
     /// Maximum link negotiation rounds.
     pub max_negotiation_rounds: u8,
+    /// Refuse to send messages the car did not list as accepted (spec 02 §4.3).
+    pub send_gate: bool,
+    /// Authenticate before identification (spec 02 §4.1).
+    pub auth_first: bool,
+    /// Receive window advertised in the SYN+ACK (spec 02 §12 item 5).
+    pub advertised_window: u8,
+    /// Longest packet we say we accept in the SYN+ACK (spec 02 §12 item 5).
+    pub advertised_max_len: u16,
+    /// Session id of ACK-only packets (spec 02 §12 item 6).
+    pub ack_session_mode: AckSessionMode,
+    /// Echo the car's detect sequence while the link is open (spec 02 §2.1).
+    pub echo_detect_when_open: bool,
+    /// An EAK asking for packets we no longer hold ends the link (spec 02
+    /// §2.8). Off: it is answered with a plain ACK.
+    pub eak_without_unacked_is_fatal: bool,
+    /// Send DeviceTimeUpdate when the system clock is set (spec 02 §4.6).
+    pub send_time_update: bool,
+    /// Time zone offset for DeviceTimeUpdate, minutes east of UTC.
+    pub tz_offset_minutes: i16,
+    /// Daylight saving offset for DeviceTimeUpdate, minutes.
+    pub dst_offset_minutes: i8,
+    /// USB transport identifier to announce; not sent when unset.
+    pub usb_transport_identifier: Option<String>,
+    /// Bluetooth address to announce; not sent when unset.
+    pub bluetooth_address: Option<String>,
+    /// Pin the device UUID; generated once and stored in `device_uuid_path`
+    /// when unset.
+    pub device_uuid: Option<String>,
+    /// Where the generated device UUID is stored.
+    pub device_uuid_path: PathBuf,
+    /// Challenge lengths tried in turn for certificates other than 607 to 609
+    /// bytes (spec 02 §4.5).
+    pub challenge_ladder_rsa: Vec<usize>,
     /// Our link parameters offered in the SYN.
     pub link: Iap2LinkParams,
     /// Hex-dump every link packet.
@@ -312,7 +359,7 @@ impl Default for Iap2Config {
             start_strategy: Iap2StartStrategy::RejectStartSession,
             persist_strategy: true,
             strategy_path: PathBuf::from("/var/lib/carlink/iap2_strategy.json"),
-            device_name: "iPhone".into(),
+            device_name: crate::PRODUCT_NAME.into(),
             request_location: true,
             location_sentences: vec![
                 "GPGGA".into(),
@@ -328,6 +375,21 @@ impl Default for Iap2Config {
             identification_deadline_ms: 5_000,
             authentication_deadline_ms: 15_000,
             max_negotiation_rounds: 10,
+            send_gate: true,
+            auth_first: false,
+            advertised_window: 0x7F,
+            advertised_max_len: 0xFFFF,
+            ack_session_mode: AckSessionMode::Zero,
+            echo_detect_when_open: true,
+            eak_without_unacked_is_fatal: true,
+            send_time_update: false,
+            tz_offset_minutes: 0,
+            dst_offset_minutes: 0,
+            usb_transport_identifier: None,
+            bluetooth_address: None,
+            device_uuid: None,
+            device_uuid_path: PathBuf::from("/var/lib/carlink/iap2_device_uuid"),
+            challenge_ladder_rsa: vec![20, 32, 16],
             link: Iap2LinkParams::default(),
             trace_packets: false,
             trace_messages: true,
@@ -343,6 +405,16 @@ pub enum Iap2StartStrategy {
     RejectStartSession,
     /// Accept, send `CarPlayAvailability` and wait for `CarPlayStartSession`.
     Modern,
+}
+
+/// Session id carried by ACK-only link packets (spec 02 §12 item 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckSessionMode {
+    /// Session 0.
+    Zero,
+    /// The session of the packet being acknowledged.
+    AckedSession,
 }
 
 /// Link synchronisation payload we offer (spec 02 §2.5).
@@ -402,6 +474,9 @@ pub struct CarPlayConfig {
     pub initial_screen_sync: bool,
     /// Send audio sync (0xD4) packets.
     pub audio_sync_packets: bool,
+    /// Send `Content-Length: 0` on requests without a body (spec 03 §4.1
+    /// allows both forms).
+    pub always_content_length: bool,
     /// Screen stream.
     pub video: CarPlayVideoConfig,
     /// Audio streams.
@@ -439,6 +514,7 @@ impl Default for CarPlayConfig {
             record_before_streams: true,
             initial_screen_sync: true,
             audio_sync_packets: false,
+            always_content_length: false,
             video: CarPlayVideoConfig::default(),
             audio: CarPlayAudioConfig::default(),
             voice: VoiceButtonConfig::default(),
@@ -484,7 +560,7 @@ impl Default for CarPlayIdentityConfig {
             os_build: "19A404".into(),
             model: "iPhone8.1".into(),
             device_info_model: "D84AP".into(),
-            name: "iPhone".into(),
+            name: crate::PRODUCT_NAME.into(),
             identity_path: PathBuf::from("/var/lib/carlink/carplay_identity.json"),
         }
     }
@@ -532,7 +608,8 @@ pub struct CarPlayVideoConfig {
     pub keyframe_interval: u32,
     /// `latencyMs` in the screen SETUP.
     pub latency_ms: u32,
-    /// Send the VideoConfig header variant with the extra fields.
+    /// Send the VideoConfig header variant with the extra fields (paired
+    /// sessions only). Off: the minimal form spec 03 §8.1 says to start with.
     pub extended_video_config: bool,
     /// Frames the encoder-to-sender queue holds before dropping to the next IDR.
     pub queue_frames: usize,
@@ -549,7 +626,7 @@ impl Default for CarPlayVideoConfig {
             bitrate_kbps: 4_000,
             keyframe_interval: 0,
             latency_ms: 25,
-            extended_video_config: true,
+            extended_video_config: false,
             queue_frames: 4,
             idle_frame_interval_ms: 1_000,
         }

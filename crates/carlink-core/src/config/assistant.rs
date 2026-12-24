@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct AssistantConfig {
     /// Offer the assistant.
     pub enabled: bool,
-    /// Which pipeline talks to OpenAI.
+    /// Which route talks to OpenAI.
     pub backend: AssistantBackend,
     /// File holding the OpenAI API key. Relative names are looked up under
     /// `$CREDENTIALS_DIRECTORY` (systemd credentials), then
@@ -47,15 +47,24 @@ pub struct AssistantConfig {
     pub earcons: bool,
     /// Keep a rolling transcript log on disk (off: RAM only).
     pub log_transcripts: bool,
+    /// Refuse new sessions once the estimated spend of the local day reaches
+    /// this, US dollars (0: no limit). Estimated from `pricing`; the limit set
+    /// on the OpenAI project is the real protection.
+    pub daily_budget_usd: f32,
+    /// Where the running spend totals are stored.
+    pub usage_path: PathBuf,
+    /// Prices the spend estimate uses.
+    pub pricing: PricingConfig,
     /// Streaming transcription.
     pub transcription: TranscriptionConfig,
-    /// Client-side end-of-speech detection (the transcription model has none).
+    /// Client-side end-of-speech detection. `end_silence_ms` is also how long
+    /// the live backend holds a reply back.
     pub vad: VadConfig,
     /// The text model that reasons and calls tools.
     pub responses: ResponsesConfig,
     /// Text to speech.
     pub tts: TtsConfig,
-    /// Alternative backend: GPT-Live with Responses delegation.
+    /// The main backend: GPT-Live with Responses delegation.
     pub live: LiveConfig,
     /// Alternative backend: Realtime speech-to-speech.
     pub realtime: RealtimeConfig,
@@ -67,7 +76,7 @@ impl Default for AssistantConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            backend: AssistantBackend::Pipeline,
+            backend: AssistantBackend::Live,
             api_key_file: PathBuf::from("openai_api_key"),
             allowed_hosts: vec!["api.openai.com".into()],
             organization: None,
@@ -82,6 +91,9 @@ impl Default for AssistantConfig {
             think_timeout_ms: 20_000,
             earcons: true,
             log_transcripts: false,
+            daily_budget_usd: 2.0,
+            usage_path: PathBuf::from("/var/lib/carlink/assistant_usage.json"),
+            pricing: PricingConfig::default(),
             transcription: TranscriptionConfig::default(),
             vad: VadConfig::default(),
             responses: ResponsesConfig::default(),
@@ -93,17 +105,49 @@ impl Default for AssistantConfig {
     }
 }
 
-/// Which OpenAI pipeline is used.
+/// Which OpenAI route is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantBackend {
     /// Streaming transcription, then the Responses API (tools, web search),
-    /// then text to speech. The owner's requested design and the default.
+    /// then text to speech. Also the automatic fallback of `live`.
     Pipeline,
-    /// GPT-Live voice session delegating to the Responses model.
+    /// GPT-Live voice session that delegates reasoning and tools to the
+    /// Responses model of `[assistant.responses]`. The default.
     Live,
     /// Realtime speech-to-speech model with function tools.
     Realtime,
+}
+
+/// `[assistant.pricing]`: list prices for the spend estimate (spec 08 §10).
+/// Update them when OpenAI's prices change; nothing else depends on them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PricingConfig {
+    /// GPT-Live, per minute of open session.
+    pub live_usd_per_min: f32,
+    /// Responses model, per million input tokens.
+    pub responses_input_usd_per_mtok: f32,
+    /// Responses model, per million output tokens.
+    pub responses_output_usd_per_mtok: f32,
+    /// Transcription, per minute of audio sent. The spec names no figure:
+    /// this default is an assumption, check it against the price list.
+    pub transcription_usd_per_min: f32,
+    /// Speech output, per minute of audio played (1,200 audio tokens at the
+    /// price of the default realtime model).
+    pub speech_usd_per_min: f32,
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            live_usd_per_min: 0.05,
+            responses_input_usd_per_mtok: 0.10,
+            responses_output_usd_per_mtok: 0.50,
+            transcription_usd_per_min: 0.02,
+            speech_usd_per_min: 0.024,
+        }
+    }
 }
 
 /// `[assistant.transcription]`: realtime transcription session.
@@ -164,7 +208,7 @@ pub struct VadConfig {
     pub noise_margin: f32,
     /// Speech must last this long to count, ms.
     pub min_speech_ms: u32,
-    /// Silence this long ends the turn, ms.
+    /// The user must be quiet this long before the turn counts as finished, ms.
     pub end_silence_ms: u32,
     /// Audio kept from before the detected start, ms.
     pub preroll_ms: u32,
@@ -178,7 +222,7 @@ impl Default for VadConfig {
             adaptive: true,
             noise_margin: 2.5,
             min_speech_ms: 200,
-            end_silence_ms: 800,
+            end_silence_ms: 2_000,
             preroll_ms: 300,
         }
     }
@@ -301,6 +345,9 @@ impl Default for TtsConfig {
 }
 
 /// `[assistant.live]`: GPT-Live with delegation (spec 08 §3).
+///
+/// The delegated model, its reasoning effort, instructions, token cap and web
+/// search come from `[assistant.responses]`, so both routes think alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveConfig {
@@ -308,8 +355,21 @@ pub struct LiveConfig {
     pub url: String,
     /// Voice model id.
     pub model: String,
-    /// low, medium or high.
+    /// Voice name.
+    pub voice: String,
+    /// How soon the model wants to answer: low, medium or high. Fixed for the
+    /// session at start.
     pub speech_eagerness: String,
+    /// The session must be connected and started within this, ms; after that
+    /// the start counts as failed.
+    pub start_timeout_ms: u64,
+    /// When the session cannot start, or ends with an error before it has
+    /// answered, serve the same button press with the pipeline.
+    pub fallback_to_pipeline: bool,
+    /// Do not play a reply until the user has been quiet for
+    /// `assistant.vad.end_silence_ms`; a reply the user talks over while it is
+    /// held is dropped. Off: play as soon as audio arrives.
+    pub hold_reply_until_quiet: bool,
     /// Voice persona instructions.
     pub instructions: String,
 }
@@ -319,7 +379,11 @@ impl Default for LiveConfig {
         Self {
             url: "wss://api.openai.com/v1/live/sessions".into(),
             model: "gpt-live-1.2".into(),
+            voice: "marin".into(),
             speech_eagerness: "medium".into(),
+            start_timeout_ms: 4_000,
+            fallback_to_pipeline: true,
+            hold_reply_until_quiet: true,
             instructions: "You are the voice assistant of a car. Keep replies to one or two \
                            short sentences. For anything that needs information or an action, \
                            delegate. Never claim an action happened until a tool result says so."

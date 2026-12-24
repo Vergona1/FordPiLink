@@ -13,6 +13,9 @@ pub const TIMING_LEN: usize = 32;
 /// Seconds between 1 Jan 1900 (NTP) and 1 Jan 1970 (Unix).
 pub const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
 
+/// Pause after a socket error, so a lasting one does not spin the task.
+const ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Request type byte.
 const REQUEST: u8 = 0xD2;
 /// Reply type byte.
@@ -77,7 +80,16 @@ pub async fn serve(socket: UdpSocket, mut shutdown: Shutdown) -> std::io::Result
         tokio::select! {
             () = shutdown.wait() => return Ok(()),
             received = socket.recv_from(&mut buf) => {
-                let (len, from) = received?;
+                let (len, from) = match received {
+                    Ok(received) => received,
+                    // Without this responder the car's screen SETUP hangs, so
+                    // an error of one datagram must not end it.
+                    Err(error) => {
+                        tracing::debug!(%error, "timing socket error");
+                        tokio::time::sleep(ERROR_PAUSE).await;
+                        continue;
+                    }
+                };
                 let Some(datagram) = buf.get(..len) else { continue };
                 if let Some(reply) = answer(datagram, ntp_now()) {
                     // A failed reply is the car's problem to retry; nothing to unwind.

@@ -10,6 +10,7 @@
 //! across a sleep or a child process. Starts are serialised by a separate
 //! `starting` lock, so [`AndroidHost::is_ready`] never waits behind a start.
 
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,10 @@ use crate::uri;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
+
+/// Our location app (`android/location-helper`). The root helper grants
+/// rights to this package only, whatever the configuration names.
+pub const COMPANION_PACKAGE: &str = "org.fordpilink.location";
 
 /// Timeout for quick `waydroid` queries.
 const QUICK: Duration = Duration::from_secs(8);
@@ -98,7 +103,7 @@ pub fn parse_app_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Android package names: at least two dot-separated segments of lowercase
+/// Android package names: at least two dot-separated segments of ASCII
 /// letters, digits and underscores, each starting with a letter.
 pub fn valid_package(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
@@ -107,9 +112,8 @@ pub fn valid_package(name: &str) -> bool {
     let segments: Vec<&str> = name.split('.').collect();
     segments.len() >= 2
         && segments.iter().all(|s| {
-            s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-                && s.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
 }
 
@@ -189,6 +193,11 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     /// Feeds one position to Android as the mock GPS fix. Returns the first
     /// words of Android's reply, for the log.
     async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError>;
+    /// `true` when our location app is installed.
+    async fn companion_installed(&self) -> Result<bool, ServiceError>;
+    /// Gives our location app its rights and starts its service, which then
+    /// reads the position from `feed` (see [`crate::location_feed`]).
+    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError>;
 }
 
 #[derive(Debug, Default)]
@@ -376,18 +385,52 @@ impl Waydroid {
         Ok(apps)
     }
 
-    /// Fails with `NotFound` when `package` is not installed.
-    async fn ensure_installed(&self, package: &str, name: &str) -> Result<(), ServiceError> {
+    /// `true` when `package` is installed.
+    async fn is_installed(&self, package: &str) -> Result<bool, ServiceError> {
         if self.installed().await?.iter().any(|p| p == package) {
-            return Ok(());
+            return Ok(true);
         }
         // The owner may have installed the app since the list was read: ask
         // the container once more before answering "not installed".
         self.lock().apps = None;
-        if self.installed().await?.iter().any(|p| p == package) {
+        Ok(self.installed().await?.iter().any(|p| p == package))
+    }
+
+    /// Fails with `NotFound` when `package` is not installed.
+    async fn ensure_installed(&self, package: &str, name: &str) -> Result<(), ServiceError> {
+        if self.is_installed(package).await? {
             Ok(())
         } else {
             Err(ServiceError::not_found(format!("{name} is not installed")))
+        }
+    }
+
+    /// Starts our location app through the helper. Like
+    /// [`Waydroid::set_location`] it does not start the container.
+    pub async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
+        if self.cfg.companion_package != COMPANION_PACKAGE {
+            return Err(ServiceError::not_supported(format!(
+                "only {COMPANION_PACKAGE} can be started; start the configured package by hand"
+            )));
+        }
+        if !self.recently_ready() {
+            return Err(ServiceError::unavailable("Waydroid is not ready"));
+        }
+        let out = process::run(
+            "sudo",
+            &["-n", HELPER_PATH, "companion", &feed.to_string()],
+            &self.helper_env,
+            None,
+            LAUNCH,
+        )
+        .await?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(ServiceError::backend(format!(
+                "the location app was refused: {}",
+                helper_detail(&out.stderr)
+            )))
         }
     }
 
@@ -607,6 +650,14 @@ impl AndroidHost for Waydroid {
     async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError> {
         Waydroid::set_location(self, point, accuracy_m).await
     }
+
+    async fn companion_installed(&self) -> Result<bool, ServiceError> {
+        self.is_installed(&self.cfg.companion_package).await
+    }
+
+    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
+        Waydroid::start_companion(self, feed).await
+    }
 }
 
 #[cfg(test)]
@@ -651,7 +702,8 @@ mod tests {
         assert!(valid_package("com.waze"));
         assert!(valid_package("com.google.android.apps.maps"));
         assert!(!valid_package("waze"));
-        assert!(!valid_package("com.Waze"));
+        assert!(valid_package("com.google.android.GoogleCamera"));
+        assert!(!valid_package("com.1waze"));
         assert!(!valid_package("com.waze;reboot"));
         assert!(!valid_package("com. waze"));
         assert!(!valid_package(""));
@@ -727,6 +779,24 @@ mod tests {
                 .await,
             Err(ServiceError::InvalidArgument(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn only_our_own_location_app_is_started() {
+        let cfg = WaydroidConfig {
+            companion_package: "com.example.other".into(),
+            ..WaydroidConfig::default()
+        };
+        let w = Waydroid::new(cfg, ChildEnv::inherit());
+        w.mark_ready();
+        assert!(matches!(
+            w.start_companion(Ipv4Addr::new(192, 168, 240, 1)).await,
+            Err(ServiceError::NotSupported(_))
+        ));
+        assert_eq!(
+            WaydroidConfig::default().companion_package,
+            COMPANION_PACKAGE
+        );
     }
 
     #[tokio::test]

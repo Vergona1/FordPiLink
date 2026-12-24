@@ -631,7 +631,7 @@ impl ReorderBuffer {
         self.concealed
     }
 
-    /// Times the stream jumped so far ahead that the buffer started over.
+    /// Times the stream jumped so far that the buffer started over.
     pub fn resyncs(&self) -> u64 {
         self.resyncs
     }
@@ -639,16 +639,22 @@ impl ReorderBuffer {
     /// Adds a packet and returns the samples that are now in order.
     pub fn push(&mut self, seq: u16, samples: Vec<i16>) -> Vec<i16> {
         let expected = *self.expected.get_or_insert(seq);
-        // Late packets (already played) are dropped.
-        if seq_before(seq, expected) {
-            return Vec::new();
-        }
-        // A jump far beyond the window (the car restarted its counter) is a
-        // resynchronisation, not thousands of lost packets to conceal.
-        if usize::from(seq.wrapping_sub(expected)) > 4 * self.window {
+        let late = seq_before(seq, expected);
+        let distance = if late {
+            expected.wrapping_sub(seq)
+        } else {
+            seq.wrapping_sub(expected)
+        };
+        // A jump far beyond the window, either way, means the car restarted
+        // its counter: start over, instead of concealing thousands of packets
+        // or taking everything for late until the old number comes round.
+        if usize::from(distance) > 4 * self.window {
             self.packets.clear();
             self.expected = Some(seq);
             self.resyncs += 1;
+        } else if late {
+            // Already played or concealed.
+            return Vec::new();
         }
         self.packets.entry(seq).or_insert(samples);
         let mut out = Vec::new();
@@ -668,6 +674,35 @@ impl ReorderBuffer {
             break;
         }
         out
+    }
+}
+
+/// Level of the microphone audio between two log lines (spec 07 §7.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LevelMeter {
+    peak: u16,
+    sum_squares: u64,
+    samples: u64,
+}
+
+impl LevelMeter {
+    /// Adds samples.
+    pub fn push(&mut self, samples: &[i16]) {
+        for s in samples {
+            let magnitude = s.unsigned_abs();
+            self.peak = self.peak.max(magnitude);
+            self.sum_squares += u64::from(magnitude) * u64::from(magnitude);
+        }
+        self.samples += samples.len() as u64;
+    }
+
+    /// RMS and peak in dBFS since the last call, and starts over. Silence, or
+    /// no samples at all, is -96 dBFS.
+    pub fn take(&mut self) -> (f32, f32) {
+        let meter = std::mem::take(self);
+        let dbfs = |v: f64| (20.0 * (v / 32_768.0).max(1e-9).log10()).max(-96.0) as f32;
+        let rms = (meter.sum_squares as f64 / meter.samples.max(1) as f64).sqrt();
+        (dbfs(rms), dbfs(f64::from(meter.peak)))
     }
 }
 
@@ -1255,5 +1290,29 @@ mod tests {
             m.plan(false),
             vec![AudioAction::Setup(AudioStreamKind::Media)]
         );
+    }
+
+    #[test]
+    fn a_counter_that_restarts_backwards_resyncs_at_once() {
+        let mut rb = ReorderBuffer::new(3, 2);
+        assert_eq!(rb.push(5_000, vec![1, 1]), [1, 1]);
+        // Late by less than four windows: dropped.
+        assert!(rb.push(4_995, vec![9, 9]).is_empty());
+        assert_eq!(rb.resyncs(), 0);
+        // The car started again from a low number: played from there on.
+        assert_eq!(rb.push(7, vec![2, 2]), [2, 2]);
+        assert_eq!(rb.push(8, vec![3, 3]), [3, 3]);
+        assert_eq!((rb.resyncs(), rb.concealed()), (1, 0));
+    }
+
+    #[test]
+    fn level_meter_reads_dbfs_and_starts_over() {
+        let mut m = LevelMeter::default();
+        m.push(&[i16::MIN; 10]);
+        assert_eq!(m.take(), (0.0, 0.0));
+        assert_eq!(m.take(), (-96.0, -96.0));
+        m.push(&[16_384, 0, 0, 0]);
+        let (rms, peak) = m.take();
+        assert!((peak + 6.02).abs() < 0.01 && (rms + 12.04).abs() < 0.01);
     }
 }

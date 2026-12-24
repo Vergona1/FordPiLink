@@ -140,3 +140,73 @@ fn write_line(file: &mut File, line: &str) -> io::Result<()> {
     buf.push('\n');
     file.write_all(buf.as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn fifo_is_created_with_its_mode_and_other_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/nmea");
+        ensure_fifo(&path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(meta.file_type().is_fifo());
+        assert_eq!(meta.permissions().mode() & 0o777, FIFO_MODE);
+        // an existing FIFO is accepted
+        ensure_fifo(&path).unwrap();
+
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        assert!(matches!(ensure_fifo(&plain), Err(VehicleError::Config(_))));
+        assert_eq!(
+            open_writer(&plain).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn opening_without_a_reader_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nmea");
+        ensure_fifo(&path).unwrap();
+        assert!(open_writer(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_reader_gets_whole_lines_and_shutdown_ends_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nmea");
+        ensure_fifo(&path).unwrap();
+        // Opening for reading blocks until the writer opens its end.
+        let for_reader = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(File::open(for_reader).unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            line
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let (stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let writer = tokio::spawn(run(path, rx, shutdown));
+        // Sentences sent before the reader is there are discarded, so repeat.
+        let feed = async {
+            while !reader.is_finished() {
+                let _ = tx.try_send("$GPHDT,1.0,T*00".to_string());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), feed)
+            .await
+            .expect("the reader got no line");
+        assert_eq!(reader.join().unwrap(), "$GPHDT,1.0,T*00\n");
+        stop.trigger();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer did not stop")
+            .unwrap();
+    }
+}

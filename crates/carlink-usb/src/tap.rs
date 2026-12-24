@@ -162,6 +162,27 @@ impl Tap {
         }
     }
 
+    /// Reads one Ethernet frame when one is waiting, without blocking. `None`
+    /// when the queue is empty.
+    pub fn try_read_frame(&self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+        // SAFETY: `buf` is a valid writable slice of the given length.
+        let n = unsafe {
+            libc::read(
+                self.fd.get_ref().as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n >= 0 {
+            return Ok(Some(n as usize));
+        }
+        let e = std::io::Error::last_os_error();
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => Ok(None),
+            _ => Err(e),
+        }
+    }
+
     /// Writes one Ethernet frame. `Ok(true)` when the kernel took it, `Ok(false)`
     /// when the queue was full and the frame was dropped (the network tolerates
     /// loss and blocking would stall the car's link). Any other error is returned

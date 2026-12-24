@@ -38,6 +38,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::AssistantError;
@@ -60,6 +61,28 @@ const DEFERRED_TOOLS: &[&str] = &[
     "youtube_play",
     "youtube_resume",
 ];
+
+/// Media actions one turn may collect. More than this is a model gone wrong.
+const MAX_DEFERRED: usize = 8;
+
+/// Tools that only look something up. `youtube_search` is not one: it drives the player's page.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "youtube_status",
+    "spotify_search",
+    "spotify_now_playing",
+    "search_places",
+    "find_fuel",
+    "navigation_status",
+    "phone_find_contact",
+    "phone_status",
+    "get_vehicle_state",
+];
+
+/// `true` when the tool changes nothing, so calls of it may run at the same time and in any
+/// order. Unknown names count as having an effect.
+pub fn is_read_only(name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name)
+}
 
 /// Which service a tool belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,8 +585,9 @@ struct PendingCall {
     turn: u64,
 }
 
-/// The tool implementations. One instance per voice session so that a pending
-/// call read-back cannot leak into another session.
+/// The tool implementations. One instance per voice session, so that a pending call read-back
+/// cannot leak into another session, or one [`immediate`](CarTools::immediate) instance for the
+/// external MCP transports.
 pub struct CarTools {
     cfg: Arc<Config>,
     deps: ToolDeps,
@@ -574,6 +598,11 @@ pub struct CarTools {
     turn: AtomicU64,
     /// Media actions validated during this turn, run once the car stream is closed.
     deferred: Mutex<Vec<(&'static str, Value)>>,
+    /// Part of a voice session: media waits for the end of the reply, and calls can be
+    /// confirmed in a later turn. Off for external MCP clients, which have neither.
+    in_session: bool,
+    /// Changes when the calls in progress are given up.
+    stop: watch::Sender<()>,
 }
 
 impl std::fmt::Debug for CarTools {
@@ -583,8 +612,20 @@ impl std::fmt::Debug for CarTools {
 }
 
 impl CarTools {
-    /// Creates the tool set.
+    /// Creates the tool set of a voice session. Media actions are collected and only run by
+    /// [`run_deferred`](Self::run_deferred).
     pub fn new(cfg: Arc<Config>, deps: ToolDeps) -> Self {
+        Self::build(cfg, deps, true)
+    }
+
+    /// Creates the tool set for clients outside a voice session ([`serve_http`],
+    /// [`serve_stdio`]): media actions run at once, and `phone_call` is refused while
+    /// `confirm_calls` is on, because nobody can be asked.
+    pub fn immediate(cfg: Arc<Config>, deps: ToolDeps) -> Self {
+        Self::build(cfg, deps, false)
+    }
+
+    fn build(cfg: Arc<Config>, deps: ToolDeps, in_session: bool) -> Self {
         let defs = definitions_for(&cfg);
         Self {
             cfg,
@@ -593,6 +634,8 @@ impl CarTools {
             pending: Mutex::new(None),
             turn: AtomicU64::new(0),
             deferred: Mutex::new(Vec::new()),
+            in_session,
+            stop: watch::Sender::new(()),
         }
     }
 
@@ -605,6 +648,13 @@ impl CarTools {
     /// Drops a pending phone read-back (barge-in, cancel, end of session).
     pub fn clear_pending(&self) {
         *lock(&self.pending) = None;
+    }
+
+    /// Gives up every call in progress (a press, the end of the session). Dropping the client's
+    /// side of a call does not do that: the MCP server would finish it, and an action would still
+    /// happen, or a phone read-back be left behind, after the user had interrupted.
+    pub fn cancel_running(&self) {
+        self.stop.send_replace(());
     }
 
     /// The tools of this configuration, as validated and advertised.
@@ -667,18 +717,32 @@ impl CarTools {
                 "video is blocked while the car is moving",
             ));
         }
-        if DEFERRED_TOOLS.contains(&def.name) {
+        if self.in_session && DEFERRED_TOOLS.contains(&def.name) {
             if let Err(e) = self.check_media_args(def.name, args) {
                 return fail(&e);
             }
-            lock(&self.deferred).push((def.name, args.clone()));
+            let mut deferred = lock(&self.deferred);
+            if deferred.len() >= MAX_DEFERRED {
+                return fail(&ServiceError::denied("too many media actions in one turn"));
+            }
+            deferred.push((def.name, args.clone()));
+            drop(deferred);
             return ok_with(json!({
                 "deferred": true,
                 "note": "the media starts after the reply has been spoken"
             }));
         }
         let limit = Duration::from_millis(self.cfg.assistant.tools.timeout_ms(def.name));
-        match tokio::time::timeout(limit, self.dispatch(name, args)).await {
+        let mut stop = self.stop.subscribe();
+        let work = tokio::time::timeout(limit, self.dispatch(name, args));
+        let done = tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                return json!({"ok": false, "kind": "cancelled", "error": "interrupted"});
+            }
+            done = work => done,
+        };
+        match done {
             Err(_) => json!({"ok": false, "kind": "timeout", "error": "the tool took too long"}),
             Ok(Ok(v)) => v,
             Ok(Err(e)) => fail(&e),
@@ -780,6 +844,7 @@ impl CarTools {
                     "status": st.status,
                     "name": st.name,
                     "muted": st.muted,
+                    "waiting": st.waiting.map(|w| w.name.unwrap_or_else(|| "unknown caller".into())),
                 })))
             }
             "get_vehicle_state" => {
@@ -1044,6 +1109,11 @@ impl CarTools {
     }
 
     async fn phone_call(&self, args: &Value) -> ServiceResult<Value> {
+        if !self.in_session && self.cfg.assistant.tools.confirm_calls {
+            return Err(ServiceError::denied(
+                "calls need a spoken confirmation in a voice session",
+            ));
+        }
         let contact = opt_str(args, "contact");
         let number_arg = opt_str(args, "number");
         if contact.is_none() && number_arg.is_none() {
@@ -1229,6 +1299,7 @@ pub async fn serve_in_process(
 
 /// Serves the tools over streamable HTTP at `/mcp` on the configured loopback address, until
 /// `shutdown`. Refuses any address that is not loopback: the endpoint has no authentication.
+/// `tools` must be a [`CarTools::immediate`] instance.
 pub async fn serve_http(
     tools: Arc<CarTools>,
     cfg: &McpConfig,
@@ -1243,6 +1314,7 @@ pub async fn serve_http(
             "mcp.http_bind must be a loopback address".into(),
         ));
     }
+    require_immediate(&tools)?;
     let name = cfg.server_name.clone();
     let factory_tools = Arc::clone(&tools);
     let service = StreamableHttpService::new(
@@ -1266,8 +1338,20 @@ pub async fn serve_http(
         .map_err(|e| AssistantError::Network(format!("MCP endpoint stopped: {e}")))
 }
 
-/// Serves the tools over stdin and stdout until the client disconnects.
+/// The tools of a voice session would tell an external client "ok" for media that never starts.
+fn require_immediate(tools: &CarTools) -> Result<(), AssistantError> {
+    if tools.in_session {
+        return Err(AssistantError::Config(
+            "external MCP transports need CarTools::immediate".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serves the tools over stdin and stdout until the client disconnects. `tools` must be a
+/// [`CarTools::immediate`] instance.
 pub async fn serve_stdio(tools: Arc<CarTools>, server_name: &str) -> Result<(), AssistantError> {
+    require_immediate(&tools)?;
     let server = McpServer::with_name(tools, server_name.to_string());
     let running = server
         .serve(rmcp::transport::stdio())
@@ -1505,6 +1589,17 @@ mod tests {
             );
             assert_eq!(d.input_schema["type"], json!("object"), "{}", d.name);
             assert!(d.description.len() > 10, "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn read_only_tools_exist_and_never_start_media() {
+        for name in READ_ONLY_TOOLS {
+            assert!(definition(name).is_some(), "{name}");
+            assert!(!DEFERRED_TOOLS.contains(name), "{name}");
+        }
+        for name in ["youtube_search", "navigate", "phone_call", "no_such_tool"] {
+            assert!(!is_read_only(name), "{name}");
         }
     }
 

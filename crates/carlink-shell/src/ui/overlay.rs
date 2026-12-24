@@ -14,9 +14,11 @@
 
 use egui::{Align2, Rect, Ui, pos2, vec2};
 
-use carlink_core::{AssistantPhase, CallStatus, ShellCommand, ToastLevel};
+use carlink_core::ipc::CallCommand;
+use carlink_core::{AssistantPhase, ShellCommand, ToastLevel, WaitingCall};
 
-use crate::app::{ShellApp, UiAction};
+use crate::app::{ShellApp, UiAction, ringing_call};
+use crate::dictation::Target;
 use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::theme::Palette;
@@ -46,8 +48,8 @@ impl ShellApp {
         if self.state.arrival.is_some() {
             self.draw_arrival(ui, l, p, a, screen, now_ms);
         }
-        if self.state.call.status == CallStatus::Incoming {
-            self.draw_incoming_call(ui, l, p, a, screen);
+        if let Some((caller, second)) = ringing_call(&self.state.call) {
+            self.draw_incoming_call(ui, l, p, a, screen, &caller, second);
         }
         self.draw_toasts(ui, l, p, screen, now_ms);
     }
@@ -57,6 +59,14 @@ impl ShellApp {
         let screen = l.screen();
         let painter = ui.painter();
         painter.rect_filled(screen, egui::CornerRadius::ZERO, p.background);
+        widgets::text(
+            painter,
+            screen.center() - vec2(0.0, l.body_text + l.title_text * 1.6),
+            Align2::CENTER_CENTER,
+            &self.config.shell.title,
+            l.title_text,
+            p.accent,
+        );
         widgets::text(
             painter,
             screen.center() - vec2(0.0, l.body_text),
@@ -412,6 +422,10 @@ impl ShellApp {
     /// app: the window is full size while it rings, and over an external app the
     /// card is all that is painted in the centre (no backdrop), so the map stays
     /// visible around it.
+    ///
+    /// The same card shows a call that waits while another one is up (`second`).
+    /// Decline then rejects only the waiting call.
+    #[allow(clippy::too_many_arguments)]
     fn draw_incoming_call(
         &mut self,
         ui: &mut Ui,
@@ -419,22 +433,18 @@ impl ShellApp {
         p: &Palette,
         a: &mut Vec<UiAction>,
         screen: Rect,
+        caller: &WaitingCall,
+        second: bool,
     ) {
-        let area = Rect::from_min_max(
-            pos2(screen.left() + l.dock_w + l.gap, screen.top() + l.gap),
-            pos2(screen.right() - l.gap, screen.bottom() - l.gap),
-        );
-        let width = (area.width() * 0.6).clamp(l.touch_px * 4.0, area.width());
-        let card = Rect::from_center_size(area.center(), vec2(width, l.touch_px * 3.4));
+        let card = call_card_rect(l, screen);
         let painter = ui.painter().clone();
         let _ = widgets::hit(ui, card, "call-backdrop");
         widgets::card(&painter, card, p.surface_hi);
 
-        let call = self.state.call.clone();
-        let who = call
+        let who = caller
             .name
             .clone()
-            .or_else(|| call.number.clone())
+            .or_else(|| caller.number.clone())
             .unwrap_or_else(|| "Unknown caller".to_owned());
         widgets::text(
             &painter,
@@ -448,15 +458,15 @@ impl ShellApp {
             &painter,
             pos2(card.center().x, card.top() + l.gap * 2.0 + l.title_text),
             Align2::CENTER_TOP,
-            "Incoming call",
+            if second {
+                "Second call: Answer holds this one"
+            } else {
+                "Incoming call"
+            },
             l.body_text,
             p.text_dim,
         );
-        let button_h = l.touch_px * 0.9;
-        let w = (card.width() - l.gap * 3.0) / 2.0;
-        let y = card.bottom() - l.gap - button_h;
-        let answer = Rect::from_min_size(pos2(card.left() + l.gap, y), vec2(w, button_h));
-        let decline = Rect::from_min_size(pos2(answer.right() + l.gap, y), vec2(w, button_h));
+        let (answer, decline) = call_card_buttons(l, card);
         if widgets::button(
             ui,
             answer,
@@ -467,9 +477,7 @@ impl ShellApp {
             p,
             l.body_text,
         ) {
-            a.push(UiAction::Send(ShellCommand::Call(
-                carlink_core::ipc::CallCommand::Answer,
-            )));
+            a.push(UiAction::Send(ShellCommand::Call(CallCommand::Answer)));
         }
         if widgets::button(
             ui,
@@ -481,9 +489,13 @@ impl ShellApp {
             p,
             l.body_text,
         ) {
-            a.push(UiAction::Send(ShellCommand::Call(
-                carlink_core::ipc::CallCommand::HangUp,
-            )));
+            // HangUp would end the call that is up, not the one that waits.
+            let command = if second {
+                CallCommand::RejectWaiting
+            } else {
+                CallCommand::HangUp
+            };
+            a.push(UiAction::Send(ShellCommand::Call(command)));
         }
     }
 
@@ -491,7 +503,7 @@ impl ShellApp {
     /// keyboard, Go (types the text into the focused field) and Close.
     fn draw_type_sheet(&mut self, ui: &mut Ui, l: &Layout, p: &Palette, screen: Rect, now_ms: u64) {
         if !self.state.gates.keyboard_allowed {
-            self.type_sheet = None;
+            self.close_type_sheet();
             return;
         }
         let Some(mut text) = self.type_sheet.take() else {
@@ -507,22 +519,30 @@ impl ShellApp {
         widgets::card(&painter, area, p.surface);
 
         let close_w = l.touch_px * 1.6;
-        let field = Rect::from_min_max(
+        let mut field = Rect::from_min_max(
             geometry.field.left_top(),
             pos2(
                 geometry.field.right() - close_w - l.gap,
                 geometry.field.bottom(),
             ),
         );
-        widgets::text_field(
-            &painter,
-            field,
-            &text,
-            "Type into the app, then Go",
-            p,
-            l.body_text * 1.1,
-            true,
-        );
+        // A password is shown as dots and is never dictated.
+        let secret = self.sheet_field == Some(true);
+        if !secret {
+            self.draw_mic(ui, l, p, &mut field, Target::Sheet, &text, now_ms);
+        }
+        let shown = if secret {
+            "*".repeat(text.chars().count())
+        } else {
+            text.clone()
+        };
+        let hint = match self.sheet_field {
+            Some(true) => "Password",
+            _ if self.mic_on(Target::Sheet) => "Listening",
+            Some(false) => "Type or speak, then Go",
+            None => "Type into the app, then Go",
+        };
+        widgets::text_field(&painter, field, &shown, hint, p, l.body_text * 1.1, true);
         let close = Rect::from_min_max(
             pos2(geometry.field.right() - close_w, geometry.field.top()),
             geometry.field.right_bottom(),
@@ -550,6 +570,7 @@ impl ShellApp {
             now_ms,
         );
         if closed {
+            self.close_type_sheet();
             return;
         }
         self.type_sheet = Some(text);
@@ -572,6 +593,11 @@ impl ShellApp {
             return;
         }
         self.send(ShellCommand::TypeText { text: typed });
+        // The page shows the answer. `seen_field` stays until the page has let go
+        // of its field, so the sheet does not open again by itself.
+        if self.sheet_field.take().is_some() {
+            self.type_sheet = None;
+        }
     }
 
     /// Toasts: the newest three, at the top of the content area (under the arrival
@@ -623,6 +649,26 @@ impl ShellApp {
             self.state.dismiss_toast(index);
         }
     }
+}
+
+/// The incoming-call card, centred in the area right of the dock.
+fn call_card_rect(l: &Layout, screen: Rect) -> Rect {
+    let area = Rect::from_min_max(
+        pos2(screen.left() + l.dock_w + l.gap, screen.top() + l.gap),
+        pos2(screen.right() - l.gap, screen.bottom() - l.gap),
+    );
+    let width = (area.width() * 0.6).clamp(l.touch_px * 4.0, area.width().max(l.touch_px * 4.0));
+    Rect::from_center_size(area.center(), vec2(width, l.touch_px * 3.4))
+}
+
+/// Answer and Decline on the incoming-call card.
+fn call_card_buttons(l: &Layout, card: Rect) -> (Rect, Rect) {
+    let button_h = l.touch_px * 0.9;
+    let w = (card.width() - l.gap * 3.0) / 2.0;
+    let y = card.bottom() - l.gap - button_h;
+    let answer = Rect::from_min_size(pos2(card.left() + l.gap, y), vec2(w, button_h));
+    let decline = answer.translate(vec2(w + l.gap, 0.0));
+    (answer, decline)
 }
 
 /// Most toasts drawn at once.
@@ -688,6 +734,36 @@ pub fn toast_rect(l: &Layout, screen: Rect, banner: bool, slot: usize) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::testing::{demo, tap};
+    use carlink_core::{CallState, CallStatus};
+
+    #[test]
+    fn decline_rejects_the_call_that_rings_not_the_one_that_is_up() {
+        let waiting = Some(WaitingCall {
+            number: Some("2".into()),
+            name: None,
+        });
+        for (status, waiting, expected) in [
+            (CallStatus::Incoming, None, CallCommand::HangUp),
+            (CallStatus::Active, waiting, CallCommand::RejectWaiting),
+        ] {
+            let mut app = demo();
+            app.state.call = CallState {
+                status,
+                waiting,
+                ..CallState::default()
+            };
+            let l = app.layout(800, 480);
+            let palette = app.palette();
+            let (answer, decline) = call_card_buttons(&l, call_card_rect(&l, l.screen()));
+            for (rect, command) in [(answer, CallCommand::Answer), (decline, expected)] {
+                let actions = tap(&l, rect.center(), |ui, a| {
+                    app.draw_overlays(ui, &l, &palette, a, 0)
+                });
+                assert_eq!(actions, [UiAction::Send(ShellCommand::Call(command))]);
+            }
+        }
+    }
 
     #[test]
     fn toasts_stack_down_from_the_top_and_stay_off_the_keyboard() {

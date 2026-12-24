@@ -72,7 +72,8 @@ impl Resampler {
     }
 
     /// Resamples one block. The block's format must equal [`Resampler::input_format`];
-    /// any other block yields silence in the output format and is logged once.
+    /// any other block yields silence of the same duration in the output format and is
+    /// logged once.
     pub fn process(&mut self, input: &PcmChunk) -> PcmChunk {
         if input.format != self.from {
             if !self.warned_format {
@@ -83,7 +84,9 @@ impl Resampler {
                     "resampler received a block in the wrong format; emitting silence"
                 );
             }
-            return PcmChunk::silence(self.to, 0);
+            let frames = input.frames() as u64 * u64::from(self.to.sample_rate)
+                / u64::from(input.format.sample_rate.max(1));
+            return PcmChunk::silence(self.to, usize::try_from(frames).unwrap_or(0));
         }
         let mixed = remix(&input.samples, self.from.channels, self.to.channels);
         let out_ch = usize::from(self.to.channels);
@@ -303,9 +306,14 @@ mod tests {
     #[test]
     fn wrong_format_yields_silence_in_output_format() {
         let mut r = Resampler::new(AudioFormat::MEDIA, AudioFormat::SPEECH_24K).unwrap();
-        let out = r.process(&PcmChunk::new(AudioFormat::SPEECH_16K, vec![1, 2, 3]));
-        assert!(out.is_empty());
+        let out = r.process(&PcmChunk::new(AudioFormat::SPEECH_16K, vec![7; 160]));
         assert_eq!(out.format, AudioFormat::SPEECH_24K);
+        assert_eq!(out.frames(), 240, "10 ms in, 10 ms out");
+        assert!(out.samples.iter().all(|s| *s == 0));
+
+        let mut stereo = Resampler::new(AudioFormat::SPEECH_16K, AudioFormat::MEDIA).unwrap();
+        let out = stereo.process(&PcmChunk::new(AudioFormat::MEDIA, vec![7; 960]));
+        assert_eq!((out.frames(), out.samples.len()), (480, 960));
     }
 
     #[test]

@@ -10,8 +10,9 @@
 //!   (prompt `>` terminated replies, echo and framing noise tolerated).
 //! * [`ObdSource`]: the [`VehicleDataSource`]: opens the serial port, runs the
 //!   init script, probes supported PIDs, asks the adapter which protocol it
-//!   found, polls on two intervals, stops polling once the engine has been off
-//!   for about a minute ([`EngineWatch`]), and reconnects with a back-off.
+//!   found, polls on two intervals, polls less once the engine has been off for
+//!   about a minute ([`EngineWatch`]: RPM every 2 s, slow PIDs every
+//!   `engine_off_interval_ms`), and reconnects with a back-off.
 //!
 //! Custom request headers (`header` of a table entry, for mode 0x22) are only
 //! used on CAN protocols (`ATDPN` 6..=9), where the functional header that
@@ -59,6 +60,8 @@ const ENGINE_OFF_AFTER_MS: u64 = 60_000;
 const MIN_ENGINE_OFF_POLLS: u32 = 3;
 /// Interval at which RPM is probed while the engine is off.
 const ENGINE_OFF_PROBE: Duration = Duration::from_secs(2);
+/// Longest time a fuel level is repeated between two engine-off polls.
+const FUEL_HOLD: Duration = Duration::from_secs(60);
 /// Longest wait for the protocol search (`0100` after `ATSP`).
 const PROTOCOL_SEARCH_WAIT: Duration = Duration::from_secs(12);
 /// Functional broadcast request header on 11-bit CAN (ELM protocols 6 and 8).
@@ -69,7 +72,7 @@ const FUNCTIONAL_HEADER_29BIT: &str = "18DB33F1";
 static HEADER_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Consecutive zero or missing RPM readings, taken every `fast_interval_ms`,
-/// that span [`ENGINE_OFF_AFTER_MS`].
+/// that span one minute (`ENGINE_OFF_AFTER_MS`).
 pub fn engine_off_polls(fast_interval_ms: u64) -> u32 {
     let polls = ENGINE_OFF_AFTER_MS / fast_interval_ms.max(1);
     u32::try_from(polls)
@@ -429,7 +432,7 @@ fn check_fatal(lines: &[String]) -> Result<(), VehicleError> {
     for line in lines {
         let upper = line.to_ascii_uppercase();
         let fatal = upper.contains("UNABLE TO CONNECT")
-            || upper.contains("BUS INIT")
+            || (upper.contains("BUS INIT") && upper.contains("ERROR"))
             || upper.contains("CAN ERROR")
             || upper.contains("BUS ERROR")
             || upper.starts_with("ERR");
@@ -440,12 +443,20 @@ fn check_fatal(lines: &[String]) -> Result<(), VehicleError> {
     Ok(())
 }
 
-/// Splits the raw reply text into trimmed, non-empty lines.
+/// Progress text of the adapter that is not part of a reply. A failed
+/// `BUS INIT: ...ERROR` is kept, for [`check_fatal`].
+fn is_progress(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper == "SEARCHING..." || (upper.starts_with("BUS INIT") && !upper.contains("ERROR"))
+}
+
+/// Splits the raw reply text into trimmed, non-empty lines, without the progress
+/// messages (`SEARCHING...`, `BUS INIT: OK`).
 pub fn parse_lines(raw: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(raw)
         .split(['\r', '\n'])
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("SEARCHING..."))
+        .filter(|l| !l.is_empty() && !is_progress(l))
         .map(str::to_string)
         .collect()
 }
@@ -839,6 +850,13 @@ fn headers_refused(table: &PidTable, custom_headers: bool) -> Vec<&str> {
         .collect()
 }
 
+/// How often a slow PID is read while the engine is off; `None`: not at all.
+fn engine_off_slow_interval(cfg: &ObdConfig) -> Option<Duration> {
+    (cfg.engine_off_interval_ms > 0)
+        .then(|| Duration::from_millis(cfg.engine_off_interval_ms.max(cfg.slow_interval_ms)))
+}
+
+/// Opens the serial port and polls it until shutdown or an error.
 async fn run_session(
     cfg: &ObdConfig,
     table: &PidTable,
@@ -850,8 +868,38 @@ async fn run_session(
     let port = tokio_serial::new(device.as_str(), cfg.baud)
         .open_native_async()
         .map_err(|e| VehicleError::Obd(format!("open {device}: {e}")))?;
+    poll_adapter(port, cfg, table, sink, shutdown, ready).await
+}
+
+/// [`poll_until_error`], ended at once by shutdown: the protocol search alone may
+/// take [`PROTOCOL_SEARCH_WAIT`], longer than the hub waits for its sources. An
+/// exchange cut short is harmless, since the next session resets the adapter.
+async fn poll_adapter<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    cfg: &ObdConfig,
+    table: &PidTable,
+    sink: &mpsc::Sender<VehicleReading>,
+    shutdown: &mut Shutdown,
+    ready: &mut bool,
+) -> Result<(), VehicleError> {
+    tokio::select! {
+        _ = shutdown.wait() => Ok(()),
+        result = poll_until_error(io, cfg, table, sink, ready) => result,
+    }
+}
+
+/// One session over an open adapter stream: init, probe, then the poll loop.
+/// `ready` is set once the adapter and the ECU have answered. `Ok` means that
+/// nobody takes the readings any more.
+async fn poll_until_error<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    cfg: &ObdConfig,
+    table: &PidTable,
+    sink: &mpsc::Sender<VehicleReading>,
+    ready: &mut bool,
+) -> Result<(), VehicleError> {
     let timeout_wait = Duration::from_millis(cfg.timeout_ms.max(50));
-    let mut elm = Elm::new(port, timeout_wait, cfg.trace);
+    let mut elm = Elm::new(io, timeout_wait, cfg.trace);
     elm.init(cfg).await?;
     let supported = probe_supported(&mut elm, PROTOCOL_SEARCH_WAIT).await?;
     match &supported {
@@ -913,7 +961,10 @@ async fn run_session(
     let fast_ms = cfg.fast_interval_ms.max(50);
     let fast = Duration::from_millis(fast_ms);
     let slow = Duration::from_millis(cfg.slow_interval_ms.max(50));
+    let engine_off_slow = engine_off_slow_interval(cfg);
     let mut engine = EngineWatch::new(engine_off_polls(fast_ms));
+    // The last fuel level and when it was read; repeated while the engine is off.
+    let mut fuel: Option<(Instant, VehicleSample)> = None;
     let mut misaligned: u32 = 0;
 
     loop {
@@ -925,16 +976,14 @@ async fn run_session(
         else {
             return Ok(());
         };
-        tokio::select! {
-            _ = shutdown.wait() => return Ok(()),
-            _ = sleep_until(due) => {}
-        }
+        sleep_until(due).await;
         if sink.is_closed() {
             return Ok(());
         }
         let def = &table.pids[slots[pos].index];
         let is_rpm = def.sample == "engine_rpm";
-        if cfg.pause_when_engine_off && !engine.running() && !is_rpm {
+        let paused = cfg.pause_when_engine_off && !engine.running();
+        if paused && !is_rpm && (def.group == Group::Fast || engine_off_slow.is_none()) {
             slots[pos].next = Instant::now() + ENGINE_OFF_PROBE;
             continue;
         }
@@ -953,10 +1002,21 @@ async fn run_session(
         // counts as off only after about a minute of zero or missing readings.
         if is_rpm && let Some(running) = engine.observe(value) {
             info!(running, "engine state changed (from RPM)");
+            if running {
+                // The engine-off gaps are long: read everything again now.
+                let now = Instant::now();
+                for slot in &mut slots {
+                    slot.next = slot.next.min(now);
+                }
+            }
         }
+        let paused = cfg.pause_when_engine_off && !engine.running();
         if let Some(v) = value {
             match sample_for(&def.sample, v) {
                 Some(sample) => {
+                    if matches!(sample, VehicleSample::FuelLevelPct(_)) {
+                        fuel = Some((Instant::now(), sample.clone()));
+                    }
                     let reading = VehicleReading::now(DataSource::Obd2, sample);
                     if sink.send(reading).await.is_err() {
                         return Ok(());
@@ -966,15 +1026,28 @@ async fn run_session(
             }
         } else {
             debug!(name = def.name.as_str(), "no data");
+            if def.sample == "fuel_level_pct" {
+                fuel = None;
+            }
         }
-        let interval = match def.group {
+        // The fuel level hardly moves with the engine off, but it is then read less
+        // often than `vehicle.max_age_ms`. Repeating it with the RPM probe keeps
+        // the level and the derived range available while the truck is parked.
+        if is_rpm
+            && paused
+            && let Some((read_at, sample)) = &fuel
+            && read_at.elapsed() <= FUEL_HOLD
+        {
+            let reading = VehicleReading::now(DataSource::Obd2, sample.clone());
+            if sink.send(reading).await.is_err() {
+                return Ok(());
+            }
+        }
+        let next_gap = match def.group {
+            _ if paused && is_rpm => ENGINE_OFF_PROBE,
+            Group::Slow if paused => engine_off_slow.unwrap_or(ENGINE_OFF_PROBE),
             Group::Fast => fast,
             Group::Slow => slow,
-        };
-        let next_gap = if is_rpm && !engine.running() && cfg.pause_when_engine_off {
-            ENGINE_OFF_PROBE
-        } else {
-            interval
         };
         slots[pos].next = Instant::now() + next_gap;
     }
@@ -1160,10 +1233,17 @@ mod tests {
 
     /// [`fake_elm`] that also records every command it receives.
     async fn fake_elm_logged(
-        mut io: DuplexStream,
+        io: DuplexStream,
         answers: HashMap<&'static str, &'static str>,
         log: CommandLog,
     ) {
+        fake_elm_shared(io, Answers::new(answers.into()), log).await;
+    }
+
+    type Answers = std::sync::Arc<std::sync::Mutex<HashMap<&'static str, &'static str>>>;
+
+    /// [`fake_elm_logged`] with answers the test can change while it runs.
+    async fn fake_elm_shared(mut io: DuplexStream, answers: Answers, log: CommandLog) {
         let mut pending: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 64];
         loop {
@@ -1176,7 +1256,12 @@ mod tests {
                 let cmd: Vec<u8> = pending.drain(..=pos).collect();
                 let cmd = String::from_utf8_lossy(&cmd).trim().to_ascii_uppercase();
                 log.lock().unwrap().push(cmd.clone());
-                let reply = answers.get(cmd.as_str()).copied().unwrap_or("?");
+                let reply = answers
+                    .lock()
+                    .unwrap()
+                    .get(cmd.as_str())
+                    .copied()
+                    .unwrap_or("?");
                 if io
                     .write_all(format!("{reply}\r\r>").as_bytes())
                     .await
@@ -1266,6 +1351,210 @@ mod tests {
         tokio::spawn(fake_elm(server, answers));
         let mut elm = Elm::new(client, Duration::from_millis(500), false);
         assert!(elm.read_pid(&table_def("engine_rpm")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bus_init_ok_is_progress_and_bus_init_error_is_fatal() {
+        for (reply, want) in [
+            ("BUS INIT: OK\r41 0C 1A F8", Some(1726.0)),
+            ("BUS INIT: ...OK\r41 0C 1A F8", Some(1726.0)),
+            ("BUS INIT: ERROR", None),
+            ("BUS INIT: ...ERROR", None),
+        ] {
+            let mut answers = fake_answers();
+            answers.insert("010C", reply);
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(fake_elm(server, answers));
+            let mut elm = Elm::new(client, Duration::from_millis(500), false);
+            let got = elm.read_pid(&table_def("engine_rpm")).await;
+            match want {
+                Some(rpm) => assert_eq!(got.unwrap(), Some(rpm), "{reply}"),
+                None => assert!(got.is_err(), "{reply}"),
+            }
+        }
+        assert_eq!(parse_lines(b"BUS INIT: OK\r41 0C 1A F8\r"), ["41 0C 1A F8"]);
+    }
+
+    /// A session against the fake adapter under paused time.
+    struct Bench {
+        answers: Answers,
+        log: CommandLog,
+        readings: std::sync::Arc<std::sync::Mutex<Vec<VehicleSample>>>,
+        stop: carlink_core::ShutdownHandle,
+        session: tokio::task::JoinHandle<Result<(), VehicleError>>,
+    }
+
+    impl Bench {
+        fn start(cfg: ObdConfig, answers: HashMap<&'static str, &'static str>) -> Self {
+            let answers = Answers::new(answers.into());
+            let log = CommandLog::default();
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(fake_elm_shared(server, answers.clone(), log.clone()));
+            let (sink, mut rx) = mpsc::channel(64);
+            let readings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let store = readings.clone();
+            tokio::spawn(async move {
+                while let Some(r) = rx.recv().await {
+                    let r: VehicleReading = r;
+                    store.lock().unwrap().push(r.sample);
+                }
+            });
+            let (stop, mut shutdown) = carlink_core::ShutdownHandle::new();
+            let session = tokio::spawn(async move {
+                let table = PidTable::builtin().unwrap();
+                let mut ready = false;
+                poll_adapter(client, &cfg, &table, &sink, &mut shutdown, &mut ready).await
+            });
+            Self {
+                answers,
+                log,
+                readings,
+                stop,
+                session,
+            }
+        }
+
+        /// Lets `secs` pass and returns the commands and readings of that time.
+        async fn pass(&self, secs: u64) -> (Vec<String>, Vec<VehicleSample>) {
+            self.log.lock().unwrap().clear();
+            self.readings.lock().unwrap().clear();
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            (sent(&self.log), self.readings.lock().unwrap().clone())
+        }
+
+        async fn finish(self) {
+            self.stop.trigger();
+            self.session.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_the_protocol_search() {
+        let mut answers = fake_answers();
+        answers.remove("0100");
+        let (client, mut server) = tokio::io::duplex(4096);
+        // Answers the init script, then leaves the protocol search pending.
+        tokio::spawn(async move {
+            let mut pending = String::new();
+            let mut chunk = [0u8; 64];
+            while let Ok(n @ 1..) = server.read(&mut chunk).await {
+                pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                while let Some(end) = pending.find('\r') {
+                    let cmd: String = pending.drain(..=end).collect();
+                    if let Some(reply) = answers.get(cmd.trim()) {
+                        let reply = format!("{reply}\r\r>");
+                        server.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (sink, _rx) = mpsc::channel(4);
+        let (stop, mut shutdown) = carlink_core::ShutdownHandle::new();
+        let session = tokio::spawn(async move {
+            let table = PidTable::builtin().unwrap();
+            let mut ready = false;
+            let cfg = ObdConfig::default();
+            poll_adapter(client, &cfg, &table, &sink, &mut shutdown, &mut ready).await
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!session.is_finished(), "still searching");
+        stop.trigger();
+        timeout(Duration::from_millis(100), session)
+            .await
+            .expect("shutdown must not wait for the search")
+            .unwrap()
+            .unwrap();
+    }
+
+    fn count(commands: &[String], cmd: &str) -> usize {
+        commands.iter().filter(|c| *c == cmd).count()
+    }
+
+    fn fuel_readings(samples: &[VehicleSample]) -> usize {
+        samples
+            .iter()
+            .filter(|s| matches!(s, VehicleSample::FuelLevelPct(_)))
+            .count()
+    }
+
+    /// The fake truck with the ignition on and the engine off.
+    fn engine_off_answers() -> HashMap<&'static str, &'static str> {
+        let mut answers = fake_answers();
+        // lists fuel level (2F) too
+        answers.insert("0100", "41 00 BE 3F A8 13");
+        answers.insert("0120", "41 20 00 02 00 00");
+        answers.insert("010C", "41 0C 00 00");
+        answers
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_pids_are_polled_less_but_not_stopped_with_the_engine_off() {
+        let bench = Bench::start(ObdConfig::default(), engine_off_answers());
+        // the first 50 s still count as running: 5 s slow, 0.5 s fast
+        let (commands, _) = bench.pass(50).await;
+        assert!(count(&commands, "012F") >= 9, "{commands:?}");
+        assert!(count(&commands, "010D") >= 90);
+        bench.pass(30).await;
+        // engine off: fuel every 30 s, RPM every 2 s, no speed
+        let (commands, readings) = bench.pass(90).await;
+        let polls = count(&commands, "012F");
+        assert!((2..=4).contains(&polls), "{polls} fuel polls");
+        let probes = count(&commands, "010C");
+        assert!((44..=46).contains(&probes), "{probes} RPM probes");
+        assert_eq!(count(&commands, "010D"), 0);
+        // the fuel level is repeated with each RPM probe in between
+        assert!(fuel_readings(&readings) >= 44);
+
+        // engine started: everything is read again at once
+        bench.answers.lock().unwrap().insert("010C", "41 0C 1A F8");
+        let (commands, _) = bench.pass(3).await;
+        assert!(count(&commands, "012F") >= 1);
+        assert!(count(&commands, "010D") >= 1);
+        bench.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fuel_without_data_is_not_repeated_with_the_engine_off() {
+        let bench = Bench::start(ObdConfig::default(), engine_off_answers());
+        bench.pass(80).await;
+        bench.answers.lock().unwrap().insert("012F", "NO DATA");
+        bench.pass(35).await;
+        // well inside FUEL_HOLD of the last good reading
+        let (_, readings) = bench.pass(10).await;
+        assert_eq!(fuel_readings(&readings), 0);
+        bench.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_engine_off_interval_stops_the_slow_pids() {
+        let cfg = ObdConfig {
+            engine_off_interval_ms: 0,
+            ..ObdConfig::default()
+        };
+        let bench = Bench::start(cfg, engine_off_answers());
+        bench.pass(80).await;
+        let (commands, readings) = bench.pass(60).await;
+        assert_eq!(count(&commands, "012F"), 0);
+        assert!(count(&commands, "010C") >= 29);
+        // the last level is repeated for a while, then no more
+        assert!(fuel_readings(&readings) > 0);
+        let (_, late) = bench.pass(30).await;
+        assert_eq!(fuel_readings(&late), 0);
+        bench.finish().await;
+    }
+
+    #[test]
+    fn engine_off_interval_is_never_faster_than_the_slow_one() {
+        let interval = |off, slow| {
+            engine_off_slow_interval(&ObdConfig {
+                engine_off_interval_ms: off,
+                slow_interval_ms: slow,
+                ..ObdConfig::default()
+            })
+        };
+        assert_eq!(interval(30_000, 5_000), Some(Duration::from_secs(30)));
+        assert_eq!(interval(1_000, 45_000), Some(Duration::from_secs(45)));
+        assert_eq!(interval(0, 5_000), None);
     }
 
     #[tokio::test]

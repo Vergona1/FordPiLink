@@ -64,6 +64,9 @@ fn build(s: &EncoderSettings) -> Result<Encoder, MediaError> {
         .profile(Profile::Baseline)
         .level(level)
         .complexity(Complexity::Low)
+        // Every picture is encoded: the USB link has room (spec 03 section 8.4), and a
+        // skipped picture would only be shown late.
+        .skip_frames(false)
         .intra_frame_period(IntraFramePeriod::from_num_frames(period))
         // One thread: OpenH264 uses one slice per picture when it runs single-threaded.
         // More threads would split each picture into slices, which the car decoder is not
@@ -175,6 +178,38 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn no_picture_is_skipped_at_a_starved_bitrate() {
+        let (w, h) = (320u32, 240u32);
+        let settings = EncoderSettings {
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_kbps: 100,
+            keyframe_interval: 0,
+            threads: 1,
+        };
+        let mut enc = OpenH264Encoder::new(settings).unwrap();
+        let mut data = gray_frame(w, h);
+        let mut noise = 1u32;
+        let mut frames = 0;
+        for n in 0..30u64 {
+            // Noise cannot be predicted, so the rate control is far over its budget.
+            for byte in &mut data[..(w * h) as usize] {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (noise >> 24) as u8;
+            }
+            let frame = VideoFrame::new(PixelFormat::I420, w, h, w as usize, &data, n).unwrap();
+            let mut out = Vec::new();
+            enc.encode(&frame, false, &mut out).unwrap();
+            frames += out
+                .iter()
+                .filter(|u| matches!(u, EncodedVideo::Frame { .. }))
+                .count();
+        }
+        assert_eq!(frames, 30);
     }
 
     #[test]

@@ -1,0 +1,335 @@
+//! What the car screen shows: the latest of every state, and its changes.
+//!
+//! The hub turns [`CoreEvent`]s into [`ShellEvent`]s, keeps the newest of each
+//! and hands a connecting shell all of them, so a restarted shell needs no
+//! history. An unchanged state is not sent again.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use carlink_core::ipc::{PairingState, SettingsSnapshot};
+use carlink_core::{
+    AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination, DisplayInfo, EventBus,
+    LinkStatus, MotionState, NavStatus, NowPlaying, ShellEvent, SpotifyStatus, TextField,
+    VehicleState, VideoStatus,
+};
+use tokio::sync::broadcast;
+
+/// Events a slow shell may fall behind before it gets the whole state again.
+const DEPTH: usize = 256;
+
+/// The latest of every state.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub link: LinkStatus,
+    pub display: Option<DisplayInfo>,
+    pub night: Option<bool>,
+    pub vehicle: Option<(Box<VehicleState>, MotionState)>,
+    /// Keyboard, video.
+    pub gates: Option<(bool, bool)>,
+    pub foreground: Option<AppId>,
+    pub nav: NavStatus,
+    pub now: Option<NowPlaying>,
+    pub video: VideoStatus,
+    pub sign_in_field: Option<TextField>,
+    pub call: CallState,
+    pub assistant: AssistantUiState,
+    pub spotify: SpotifyStatus,
+    pub pairing: PairingState,
+    pub settings: Option<SettingsSnapshot>,
+    pub apps: Vec<AppInfo>,
+    pub arrival: Option<(Destination, Instant)>,
+}
+
+impl Snapshot {
+    /// The app in front.
+    pub fn front(&self) -> AppId {
+        self.foreground.clone().unwrap_or(AppId::Home)
+    }
+
+    /// The keyboard and the video gate; open while nothing is known.
+    pub fn gates(&self) -> (bool, bool) {
+        self.gates.unwrap_or((true, true))
+    }
+
+    fn replay(&self, banner: Duration) -> Vec<ShellEvent> {
+        let mut out = vec![ShellEvent::Link(self.link.clone())];
+        if let Some(display) = self.display {
+            out.push(ShellEvent::Display { display });
+        }
+        if let Some(night) = self.night {
+            out.push(ShellEvent::NightMode { night });
+        }
+        if let Some((keyboard_allowed, video_allowed)) = self.gates {
+            out.push(ShellEvent::Gates {
+                keyboard_allowed,
+                video_allowed,
+            });
+        }
+        if let Some((state, motion)) = &self.vehicle {
+            out.push(ShellEvent::Vehicle {
+                state: state.clone(),
+                motion: *motion,
+            });
+        }
+        out.push(ShellEvent::Foreground { app: self.front() });
+        if !self.apps.is_empty() {
+            out.push(ShellEvent::Apps {
+                apps: self.apps.clone(),
+            });
+        }
+        out.push(ShellEvent::Nav(self.nav.clone()));
+        out.push(ShellEvent::NowPlaying {
+            now: self.now.clone(),
+        });
+        out.push(ShellEvent::Video(self.video.clone()));
+        if let Some(field) = &self.sign_in_field {
+            out.push(ShellEvent::SignInField {
+                field: Some(field.clone()),
+            });
+        }
+        out.push(ShellEvent::Call(self.call.clone()));
+        out.push(ShellEvent::Assistant(self.assistant.clone()));
+        out.push(ShellEvent::Spotify(self.spotify.clone()));
+        out.push(ShellEvent::Pairing(self.pairing.clone()));
+        if let Some(settings) = &self.settings {
+            out.push(ShellEvent::Settings(settings.clone()));
+        }
+        if let Some((destination, since)) = &self.arrival {
+            let left = banner.saturating_sub(since.elapsed());
+            if left >= Duration::from_secs(1) {
+                out.push(ShellEvent::Arrival {
+                    destination: destination.clone(),
+                    timeout_s: left.as_secs() as u32,
+                });
+            }
+        }
+        out
+    }
+}
+
+struct Inner {
+    now: Snapshot,
+    /// Screens the shell opened itself: their events are not echoed, because
+    /// an echo that arrives late would pull the shell back to an older screen.
+    own_screens: VecDeque<AppId>,
+}
+
+/// See the module documentation.
+pub struct Hub {
+    inner: Mutex<Inner>,
+    out: broadcast::Sender<Arc<ShellEvent>>,
+    banner_s: u32,
+}
+
+/// Replaces `slot`; `true` when that changed it.
+fn put<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
+}
+
+impl Hub {
+    /// An empty state; arrival banners stay for `banner_s`.
+    pub fn new(banner_s: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                now: Snapshot::default(),
+                own_screens: VecDeque::new(),
+            }),
+            out: broadcast::channel(DEPTH).0,
+            banner_s,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the state.
+    pub fn read<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {
+        f(&self.lock().now)
+    }
+
+    /// The whole state and every change after it, with nothing in between.
+    pub fn attach(&self) -> (Vec<ShellEvent>, broadcast::Receiver<Arc<ShellEvent>>) {
+        let inner = self.lock();
+        let banner = Duration::from_secs(u64::from(self.banner_s));
+        (inner.now.replay(banner), self.out.subscribe())
+    }
+
+    /// The shell switched to one of its own screens.
+    pub fn own_screen(&self, app: AppId, events: &EventBus) {
+        // Under the lock, so the bus carries the events in the order noted here.
+        let mut inner = self.lock();
+        inner.own_screens.push_back(app.clone());
+        events.publish(CoreEvent::Foreground(app));
+    }
+
+    /// The banner was answered.
+    pub fn arrival_done(&self) {
+        self.lock().now.arrival = None;
+    }
+
+    /// Events were lost: what was still expected may never come.
+    pub fn lagged(&self) {
+        self.lock().own_screens.clear();
+    }
+
+    /// Takes over a state and sends it to the shell when it changed.
+    pub fn show(&self, event: ShellEvent) {
+        self.show_locked(&mut self.lock(), event);
+    }
+
+    fn show_locked(&self, inner: &mut Inner, event: ShellEvent) {
+        let now = &mut inner.now;
+        let changed = match &event {
+            ShellEvent::Link(v) => put(&mut now.link, v.clone()),
+            ShellEvent::Display { display } => put(&mut now.display, Some(*display)),
+            ShellEvent::NightMode { night } => put(&mut now.night, Some(*night)),
+            ShellEvent::Vehicle { state, motion } => {
+                put(&mut now.vehicle, Some((state.clone(), *motion)))
+            }
+            ShellEvent::Gates {
+                keyboard_allowed,
+                video_allowed,
+            } => put(&mut now.gates, Some((*keyboard_allowed, *video_allowed))),
+            ShellEvent::Apps { apps } => put(&mut now.apps, apps.clone()),
+            ShellEvent::Foreground { app } => put(&mut now.foreground, Some(app.clone())),
+            ShellEvent::Nav(v) => put(&mut now.nav, v.clone()),
+            ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
+            ShellEvent::Video(v) => put(&mut now.video, v.clone()),
+            ShellEvent::SignInField { field } => put(&mut now.sign_in_field, field.clone()),
+            ShellEvent::Call(v) => put(&mut now.call, v.clone()),
+            ShellEvent::Assistant(v) => put(&mut now.assistant, v.clone()),
+            ShellEvent::Spotify(v) => put(&mut now.spotify, v.clone()),
+            ShellEvent::Pairing(v) => put(&mut now.pairing, v.clone()),
+            ShellEvent::Settings(v) => put(&mut now.settings, Some(v.clone())),
+            ShellEvent::Arrival { destination, .. } => {
+                now.arrival = Some((destination.clone(), Instant::now()));
+                true
+            }
+            _ => true,
+        };
+        if changed {
+            // No shell connected is not an error.
+            let _ = self.out.send(Arc::new(event));
+        }
+    }
+
+    /// Takes over an event of the daemon.
+    pub fn on_core(&self, event: CoreEvent) {
+        let event = match event {
+            CoreEvent::Link(v) => ShellEvent::Link(v),
+            CoreEvent::Display(display) => ShellEvent::Display { display },
+            CoreEvent::NightMode(night) => ShellEvent::NightMode { night },
+            CoreEvent::Call(v) => ShellEvent::Call(v),
+            CoreEvent::Nav(v) => ShellEvent::Nav(v),
+            CoreEvent::DestinationArrived(d) => ShellEvent::Arrival {
+                destination: Destination::clone(&d),
+                timeout_s: self.banner_s,
+            },
+            CoreEvent::NowPlaying(v) => ShellEvent::NowPlaying {
+                now: v.map(|n| NowPlaying::clone(&n)),
+            },
+            CoreEvent::Video(v) => ShellEvent::Video(v),
+            CoreEvent::Spotify(v) => ShellEvent::Spotify(v),
+            CoreEvent::Foreground(app) => {
+                let mut inner = self.lock();
+                if inner.own_screens.front() == Some(&app) {
+                    inner.own_screens.pop_front();
+                    inner.now.foreground = Some(app);
+                } else {
+                    self.show_locked(&mut inner, ShellEvent::Foreground { app });
+                }
+                return;
+            }
+            CoreEvent::Assistant(v) => ShellEvent::Assistant(AssistantUiState::clone(&v)),
+            CoreEvent::Dictation(v) => ShellEvent::Dictation((*v).clone()),
+            CoreEvent::Toast { level, text } => ShellEvent::Toast { level, text },
+            CoreEvent::ScreenOwned(_)
+            | CoreEvent::Button(_)
+            | CoreEvent::Knob(_)
+            | CoreEvent::Voice(_)
+            | CoreEvent::MediaInterrupted(_) => return,
+        };
+        self.show(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carlink_core::{DestinationSource, ToastLevel};
+
+    fn drain(rx: &mut broadcast::Receiver<Arc<ShellEvent>>) -> Vec<ShellEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| ShellEvent::clone(&e))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_shell_gets_the_whole_state() {
+        let hub = Hub::new(20);
+        hub.on_core(CoreEvent::Foreground(AppId::Waze));
+        hub.on_core(CoreEvent::NightMode(true));
+        hub.on_core(CoreEvent::DestinationArrived(Arc::new(
+            Destination::from_query("Home", DestinationSource::Shortcut),
+        )));
+        let (replay, _rx) = hub.attach();
+        assert!(replay.contains(&ShellEvent::Foreground { app: AppId::Waze }));
+        assert!(replay.contains(&ShellEvent::NightMode { night: true }));
+        assert!(
+            replay
+                .iter()
+                .any(|e| matches!(e, ShellEvent::Arrival { timeout_s, .. } if *timeout_s >= 18))
+        );
+        assert!(replay.iter().any(|e| matches!(e, ShellEvent::Spotify(_))));
+        assert!(!replay.iter().any(|e| matches!(e, ShellEvent::Dictation(_))));
+
+        hub.arrival_done();
+        let (replay, _rx) = hub.attach();
+        assert!(
+            !replay
+                .iter()
+                .any(|e| matches!(e, ShellEvent::Arrival { .. }))
+        );
+    }
+
+    #[test]
+    fn only_changes_are_sent_but_every_toast_is() {
+        let hub = Hub::new(20);
+        let (_, mut rx) = hub.attach();
+        hub.on_core(CoreEvent::Foreground(AppId::Waze));
+        hub.on_core(CoreEvent::Foreground(AppId::Waze));
+        for _ in 0..2 {
+            hub.on_core(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                text: "hello".into(),
+            });
+        }
+        assert_eq!(drain(&mut rx).len(), 3);
+    }
+
+    #[test]
+    fn a_screen_the_shell_opened_is_not_echoed() {
+        let hub = Hub::new(20);
+        let events = EventBus::new(16);
+        let mut bus = events.subscribe();
+        let (_, mut rx) = hub.attach();
+        hub.own_screen(AppId::Search, &events);
+        events.publish(CoreEvent::Foreground(AppId::Waze));
+        hub.own_screen(AppId::Settings, &events);
+        while let Ok(event) = bus.try_recv() {
+            hub.on_core(event);
+        }
+        assert_eq!(
+            drain(&mut rx),
+            [ShellEvent::Foreground { app: AppId::Waze }]
+        );
+        assert_eq!(hub.read(Snapshot::front), AppId::Settings);
+    }
+}

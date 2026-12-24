@@ -11,7 +11,9 @@
 //! NTH (header)  | NDP (index table: (index, length) pairs, zero terminated) | datagrams
 //! ```
 //!
-//! Datagrams start on 4-byte boundaries. The encoder writes the NDP after the
+//! Datagrams start on 4-byte boundaries, or where the device's `wNdpOutDivisor`
+//! and `wNdpOutPayloadRemainder` ask for them
+//! ([`NtbParameters::datagram_alignment`]). The encoder writes the NDP after the
 //! NTH, at the first offset that satisfies the device's `wNdpOutAlignment`
 //! (4 by default, which puts it directly after the NTH), so the datagram
 //! offsets are known once the frame count is.
@@ -114,8 +116,10 @@ impl NtbFormat {
     }
 }
 
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
+/// The first offset at or after `n` with `offset % divisor == remainder`.
+/// `divisor` is a power of two and `remainder` is below it.
+fn place(n: usize, divisor: usize, remainder: usize) -> usize {
+    n + (remainder.wrapping_sub(n) & (divisor - 1))
 }
 
 /// Rounds `n` up to a multiple of `alignment`, which is a power of two.
@@ -127,6 +131,16 @@ fn align_up(n: usize, alignment: usize) -> usize {
 pub const NDP_ALIGNMENT_DEFAULT: u16 = 4;
 /// Largest NDP alignment accepted from a device.
 pub const NDP_ALIGNMENT_MAX: u16 = 64;
+/// Length of an Ethernet header: the payload of a datagram starts this far in.
+const ETHERNET_HEADER_LEN: u16 = 14;
+/// Datagrams per block when the device gave no `wNtbOutMaxDatagrams`, and the
+/// most the bridge puts in one block (the limit of the Linux `cdc_ncm` driver).
+pub const MAX_DATAGRAMS: u16 = 40;
+
+/// Whether `divisor` is a power of two in the range the encoder accepts.
+fn usable_divisor(divisor: u16) -> bool {
+    divisor.is_power_of_two() && (NDP_ALIGNMENT_DEFAULT..=NDP_ALIGNMENT_MAX).contains(&divisor)
+}
 
 /// Packs Ethernet frames into one NTB, up to `max` bytes.
 #[derive(Debug)]
@@ -138,9 +152,15 @@ pub struct NcmEncoder {
     max_packet: usize,
     /// The device's `wNdpOutAlignment`: the NDP starts on a multiple of it.
     ndp_alignment: usize,
+    /// Every datagram starts at a block offset with
+    /// `offset % datagram_divisor == datagram_remainder`.
+    datagram_divisor: usize,
+    datagram_remainder: usize,
+    /// Most datagrams in one block (0 = no limit).
+    max_datagrams: usize,
     sequence: u16,
-    /// Datagram bytes; each frame starts on a 4-byte boundary relative to the
-    /// start of the datagram area.
+    /// Datagram bytes; each frame starts on a multiple of `datagram_divisor`
+    /// relative to the start of the datagram area, which carries the remainder.
     body: BytesMut,
     /// (offset in `body`, length) per frame.
     entries: Vec<(usize, usize)>,
@@ -159,6 +179,9 @@ impl NcmEncoder {
             max: (max as usize).min(cap),
             max_packet: 0,
             ndp_alignment: usize::from(NDP_ALIGNMENT_DEFAULT),
+            datagram_divisor: usize::from(NDP_ALIGNMENT_DEFAULT),
+            datagram_remainder: 0,
+            max_datagrams: 0,
             sequence: 0,
             body: BytesMut::new(),
             entries: Vec::new(),
@@ -174,15 +197,39 @@ impl NcmEncoder {
     /// `wNdpOutAlignment`). Powers of two from 4 to 64 are taken; anything
     /// else leaves the alignment at 4. Returns the alignment now in use.
     pub fn set_ndp_alignment(&mut self, alignment: u16) -> u16 {
-        let usable = alignment.is_power_of_two()
-            && (NDP_ALIGNMENT_DEFAULT..=NDP_ALIGNMENT_MAX).contains(&alignment);
-        let chosen = if usable {
+        let chosen = if usable_divisor(alignment) {
             alignment
         } else {
             NDP_ALIGNMENT_DEFAULT
         };
         self.ndp_alignment = usize::from(chosen);
         chosen
+    }
+
+    /// Sets where datagrams start: at block offsets with
+    /// `offset % divisor == remainder`. A power of two from 4 to 64 with a
+    /// remainder below it is taken; anything else means (4, 0). Returns the
+    /// pair now in use. Call it on an empty encoder.
+    pub fn set_datagram_alignment(&mut self, divisor: u16, remainder: u16) -> (u16, u16) {
+        let chosen = if usable_divisor(divisor) && remainder < divisor {
+            (divisor, remainder)
+        } else {
+            (NDP_ALIGNMENT_DEFAULT, 0)
+        };
+        self.datagram_divisor = usize::from(chosen.0);
+        self.datagram_remainder = usize::from(chosen.1);
+        chosen
+    }
+
+    /// Limits the datagrams per block (the device's `wNtbOutMaxDatagrams`;
+    /// 0 = no limit).
+    pub fn set_max_datagrams(&mut self, max: u16) {
+        self.max_datagrams = usize::from(max);
+    }
+
+    /// Start of the datagram area in a block whose NDP ends at `ndp_end`.
+    fn body_base(&self, ndp_end: usize) -> usize {
+        place(ndp_end, self.datagram_divisor, self.datagram_remainder)
     }
 
     /// Offset of the NDP: the first aligned offset after the NTH.
@@ -200,19 +247,21 @@ impl NcmEncoder {
     fn size_with(&self, frame_len: usize) -> usize {
         let count = self.entries.len() + 1;
         let ndp = self.format.ndp_header_len() + self.format.entry_len() * (count + 1);
-        let base = align4(self.ndp_index() + ndp);
-        let start = align4(self.body.len());
+        let base = self.body_base(self.ndp_index() + ndp);
+        let start = align_up(self.body.len(), self.datagram_divisor);
         let raw = base + start + frame_len;
         raw + usize::from(self.needs_pad(raw))
     }
 
     /// Appends one frame. Returns `false` (and adds nothing) when the frame is
-    /// empty, too large for one block, or would overflow the block.
+    /// empty, too large for one block, or would overflow the block (its size
+    /// or its datagram limit).
     pub fn push(&mut self, frame: &[u8]) -> bool {
-        if frame.is_empty() || self.size_with(frame.len()) > self.max {
+        let full = self.max_datagrams > 0 && self.entries.len() >= self.max_datagrams;
+        if frame.is_empty() || full || self.size_with(frame.len()) > self.max {
             return false;
         }
-        let start = align4(self.body.len());
+        let start = align_up(self.body.len(), self.datagram_divisor);
         self.body.resize(start, 0);
         self.entries.push((start, frame.len()));
         self.body.put_slice(frame);
@@ -232,7 +281,7 @@ impl NcmEncoder {
         let count = self.entries.len();
         let ndp_index = self.ndp_index();
         let ndp_len = self.format.ndp_header_len() + self.format.entry_len() * (count + 1);
-        let base = align4(ndp_index + ndp_len);
+        let base = self.body_base(ndp_index + ndp_len);
         let raw = base + self.body.len();
         let total = raw + usize::from(self.needs_pad(raw));
         let mut out = BytesMut::with_capacity(total);
@@ -283,6 +332,30 @@ impl NcmEncoder {
         self.entries.clear();
         Some(out.freeze())
     }
+}
+
+/// Queues the frame in `buf[..len]` and then every frame `next` has ready, up
+/// to a full block. `next` reads one frame into the buffer and returns its
+/// length, or `None` when no frame is waiting.
+///
+/// Returns the length of a frame that is left in `buf` because the block was
+/// full; it belongs at the start of the next block. A first frame that does
+/// not even fit an empty block is dropped (the encoder then stays empty).
+pub fn fill_block<E>(
+    encoder: &mut NcmEncoder,
+    buf: &mut [u8],
+    len: usize,
+    mut next: impl FnMut(&mut [u8]) -> Result<Option<usize>, E>,
+) -> Result<Option<usize>, E> {
+    if !encoder.push(&buf[..len]) {
+        return Ok(None);
+    }
+    while let Some(n) = next(buf)? {
+        if n > 0 && !encoder.push(&buf[..n]) {
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
 }
 
 /// Unpacks NTBs from the car. Keeps no state besides the reusable scratch
@@ -427,6 +500,10 @@ pub struct NtbParameters {
     pub out_max_size: u32,
     /// `wNdpInAlignment` of the device's NTBs.
     pub in_alignment: u16,
+    /// `wNdpOutDivisor`: modulus of the payload alignment of datagrams we send.
+    pub out_divisor: u16,
+    /// `wNdpOutPayloadRemainder`: remainder of that alignment.
+    pub out_payload_remainder: u16,
     /// `wNdpOutAlignment` the device requires.
     pub out_alignment: u16,
     /// `wNtbOutMaxDatagrams` (0 = no limit given).
@@ -449,9 +526,42 @@ impl NtbParameters {
             in_max_size: u32le(4),
             in_alignment: u16le(12),
             out_max_size: u32le(16),
+            out_divisor: u16le(20),
+            out_payload_remainder: u16le(22),
             out_alignment: u16le(24),
             out_max_datagrams: u16le(26),
         })
+    }
+
+    /// The (divisor, remainder) for [`NcmEncoder::set_datagram_alignment`].
+    ///
+    /// NCM 1.0 aligns the *payload* of the frame, which starts after the
+    /// 14-byte Ethernet header, so the start of the datagram is that much
+    /// earlier. The Linux `cdc_ncm` driver computes the same (it sends to a
+    /// device with divisor 4 and remainder 0 at offsets of 2 modulo 4). An
+    /// unusable divisor is returned as it is, for the encoder to refuse.
+    pub fn datagram_alignment(&self) -> (u16, u16) {
+        let divisor = self.out_divisor;
+        if !usable_divisor(divisor) {
+            return (divisor, self.out_payload_remainder);
+        }
+        let remainder = if self.out_payload_remainder < divisor {
+            self.out_payload_remainder
+        } else {
+            0
+        };
+        (
+            divisor,
+            remainder.wrapping_sub(ETHERNET_HEADER_LEN) & (divisor - 1),
+        )
+    }
+
+    /// Most datagrams to put in one block for this device.
+    pub fn datagram_limit(&self) -> u16 {
+        match self.out_max_datagrams {
+            0 => MAX_DATAGRAMS,
+            n => n.min(MAX_DATAGRAMS),
+        }
     }
 }
 
@@ -802,6 +912,8 @@ mod tests {
         r[4..8].copy_from_slice(&16_384u32.to_le_bytes());
         r[12..14].copy_from_slice(&4u16.to_le_bytes());
         r[16..20].copy_from_slice(&15_224u32.to_le_bytes());
+        r[20..22].copy_from_slice(&8u16.to_le_bytes());
+        r[22..24].copy_from_slice(&6u16.to_le_bytes());
         r[24..26].copy_from_slice(&4u16.to_le_bytes());
         r[26..28].copy_from_slice(&40u16.to_le_bytes());
         let p = NtbParameters::parse(&r).unwrap();
@@ -809,6 +921,7 @@ mod tests {
         assert_eq!(p.in_max_size, 16_384);
         assert_eq!(p.in_alignment, 4);
         assert_eq!(p.out_max_size, 15_224);
+        assert_eq!((p.out_divisor, p.out_payload_remainder), (8, 6));
         assert_eq!(p.out_alignment, 4);
         assert_eq!(p.out_max_datagrams, 40);
         assert_eq!(NtbParameters::parse(&r[..27]), None);
@@ -820,9 +933,146 @@ mod tests {
             in_max_size,
             out_max_size: 15_224,
             in_alignment: 4,
+            out_divisor: 4,
+            out_payload_remainder: 0,
             out_alignment: 4,
             out_max_datagrams: 0,
         }
+    }
+
+    /// The datagram offsets in the NDP of an NTB-16 block.
+    fn offsets16(ntb: &[u8]) -> Vec<usize> {
+        let ndp = u16_at(ntb, 10).unwrap() as usize;
+        let len = u16_at(ntb, ndp + 4).unwrap() as usize;
+        (ndp + 8..ndp + len - 4)
+            .step_by(4)
+            .map(|p| u16_at(ntb, p).unwrap() as usize)
+            .collect()
+    }
+
+    #[test]
+    fn datagram_alignment_round_trips() {
+        let frames = vec![vec![1u8; 61], vec![2; 7], vec![3; 100], vec![4; 1]];
+        for (divisor, remainder) in [(4u16, 0u16), (8, 0), (4, 2), (64, 50)] {
+            let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 4096);
+            enc.set_max_packet(512);
+            assert_eq!(
+                enc.set_datagram_alignment(divisor, remainder),
+                (divisor, remainder)
+            );
+            for f in &frames {
+                assert!(enc.push(f));
+            }
+            let ntb = enc.finish().unwrap();
+            for off in offsets16(&ntb) {
+                assert_eq!(off % divisor as usize, remainder as usize);
+            }
+            // The first datagram takes the first such offset after the NDP (12 + 28).
+            let first = (40..)
+                .find(|o| o % divisor as usize == remainder as usize)
+                .unwrap();
+            assert_eq!(offsets16(&ntb)[0], first);
+            assert_eq!(collect(&mut NcmDecoder::new(), &ntb).unwrap(), frames);
+        }
+    }
+
+    #[test]
+    fn datagram_alignment_is_counted_in_the_block_limit() {
+        // NTH 12 + NDP 16 = 28; remainder 2 moves the datagram to 30.
+        let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 64);
+        enc.set_datagram_alignment(4, 2);
+        assert!(!enc.push(&[1; 35]));
+        assert!(enc.push(&[1; 34]));
+        assert_eq!(enc.finish().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn unusable_datagram_alignments_fall_back() {
+        let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 512);
+        for (d, r) in [(0, 0), (2, 0), (12, 0), (128, 0), (8, 8), (4, 9)] {
+            assert_eq!(enc.set_datagram_alignment(d, r), (4, 0));
+        }
+    }
+
+    #[test]
+    fn payload_remainder_is_converted_to_the_datagram_start() {
+        let mut p = params_with_in_max(16_384);
+        for (d, r) in [(4u16, 0u16), (4, 2), (8, 0), (32, 5)] {
+            (p.out_divisor, p.out_payload_remainder) = (d, r);
+            let (divisor, start) = p.datagram_alignment();
+            assert_eq!(divisor, d);
+            assert!(start < d);
+            assert_eq!((start + 14) % d, r);
+        }
+        // A remainder outside the divisor counts as 0; a bad divisor is passed on.
+        (p.out_divisor, p.out_payload_remainder) = (4, 7);
+        assert_eq!(p.datagram_alignment(), (4, 2));
+        (p.out_divisor, p.out_payload_remainder) = (0, 0);
+        assert_eq!(p.datagram_alignment(), (0, 0));
+    }
+
+    #[test]
+    fn datagram_limit_is_the_devices_up_to_ours() {
+        let mut p = params_with_in_max(16_384);
+        assert_eq!(p.datagram_limit(), MAX_DATAGRAMS);
+        p.out_max_datagrams = 3;
+        assert_eq!(p.datagram_limit(), 3);
+        p.out_max_datagrams = 1_000;
+        assert_eq!(p.datagram_limit(), MAX_DATAGRAMS);
+    }
+
+    /// Runs the transmit loop of the bridge over `frames` and returns the blocks.
+    fn batches(enc: &mut NcmEncoder, frames: &[Vec<u8>]) -> Vec<Bytes> {
+        let mut queue = frames.iter();
+        let mut take = |buf: &mut [u8]| {
+            queue.next().map(|f| {
+                buf[..f.len()].copy_from_slice(f);
+                f.len()
+            })
+        };
+        let mut buf = [0u8; 2048];
+        let mut blocks = Vec::new();
+        let mut carried: Option<usize> = None;
+        while let Some(n) = carried.take().or_else(|| take(&mut buf)) {
+            carried = fill_block(enc, &mut buf, n, |b| Ok::<_, NcmError>(take(b))).unwrap();
+            blocks.extend(enc.finish());
+        }
+        blocks
+    }
+
+    #[test]
+    fn waiting_frames_share_a_block_and_none_is_lost() {
+        let frames: Vec<Vec<u8>> = (1..=9u8).map(|n| vec![n; 1_000]).collect();
+        let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 4_200);
+        let blocks = batches(&mut enc, &frames);
+        assert_eq!(blocks.len(), 3, "4 + 4 + 1 frames");
+        let mut got = Vec::new();
+        for b in &blocks {
+            assert!(b.len() <= 4_200);
+            got.extend(collect(&mut NcmDecoder::new(), b).unwrap());
+        }
+        assert_eq!(got, frames);
+    }
+
+    #[test]
+    fn a_batch_respects_the_datagram_limit() {
+        let frames: Vec<Vec<u8>> = (1..=5u8).map(|n| vec![n; 60]).collect();
+        let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 4_096);
+        enc.set_max_datagrams(2);
+        let blocks = batches(&mut enc, &frames);
+        let sizes: Vec<usize> = blocks.iter().map(|b| offsets16(b).len()).collect();
+        assert_eq!(sizes, [2, 2, 1]);
+    }
+
+    #[test]
+    fn a_frame_too_large_for_any_block_is_dropped_alone() {
+        let frames = vec![vec![1u8; 60], vec![2; 1_500], vec![3; 60]];
+        let mut enc = NcmEncoder::new(NtbFormat::Ntb16, 512);
+        let mut got = Vec::new();
+        for b in batches(&mut enc, &frames) {
+            got.extend(collect(&mut NcmDecoder::new(), &b).unwrap());
+        }
+        assert_eq!(got, vec![vec![1u8; 60], vec![3; 60]]);
     }
 
     #[test]

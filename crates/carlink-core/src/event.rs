@@ -10,7 +10,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::apps::{AppId, AssistantUiState, CallState, NowPlaying, VideoStatus};
+use crate::apps::{
+    AppId, AssistantUiState, CallState, DictationState, NowPlaying, SpotifyStatus, VideoStatus,
+};
 use crate::input::{ButtonEvent, KnobEvent, VoiceTrigger};
 use crate::media::DisplayInfo;
 use crate::nav::{Destination, NavStatus};
@@ -104,10 +106,14 @@ pub enum CoreEvent {
     NowPlaying(Option<Arc<NowPlaying>>),
     /// Video player status changed.
     Video(VideoStatus),
+    /// A Spotify sign-in changed state.
+    Spotify(SpotifyStatus),
     /// The app that owns the screen changed.
     Foreground(AppId),
     /// Assistant overlay state changed.
     Assistant(Arc<AssistantUiState>),
+    /// Dictation into a text field changed state.
+    Dictation(Arc<DictationState>),
     /// Show a toast on the car screen.
     Toast {
         /// Severity.

@@ -6,11 +6,17 @@
 //! Bronco is expected to answer: identification, certificate and challenge,
 //! subscriptions, vehicle status, and optionally the CarPlay start (0x4301).
 //! Bytes go in and come out; nothing touches a socket.
+//!
+//! Two ways to use it: [`bring_up`] and [`pump`] with an [`Iap2Session`] and an
+//! injected clock, or [`FakeCar::run`] on the far end of a
+//! [`BytePipe`] whose other end goes to [`crate::run`]. The
+//! second is what `carlinkd --simulate` needs.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use carlink_core::BytePipe;
 
 use crate::Iap2Event;
 use crate::csm::{ControlAssembler, Message, Param, id};
@@ -77,6 +83,8 @@ pub struct FakeCar {
     tx_next: u8,
     rx_last: u8,
     revised: bool,
+    location_on: bool,
+    vehicle_status_on: bool,
     /// Every control message the phone sent, in order.
     pub received: Vec<Message>,
     /// The phone's 0x4300 arrived.
@@ -107,6 +115,8 @@ impl FakeCar {
             tx_next: CAR_SYN_PSN,
             rx_last: 0,
             revised: false,
+            location_on: false,
+            vehicle_status_on: false,
             received: Vec::new(),
             saw_availability: false,
             authenticated: false,
@@ -124,7 +134,9 @@ impl FakeCar {
         0x01,
     ];
 
-    /// Power-on of the car: its detect and SYN, as the first transfers.
+    /// Power-on of the car: its detect and SYN, as the first transfers. On a
+    /// car that was connected before this is a new attachment: everything of
+    /// the old link is forgotten, [`received`](Self::received) is kept.
     pub fn connect(&mut self) -> Vec<Bytes> {
         self.connect_at(CAR_SYN_PSN)
     }
@@ -142,6 +154,14 @@ impl FakeCar {
             &Self::LSP,
         )
         .unwrap_or_default();
+        self.reader = FrameReader::new();
+        self.assembler = ControlAssembler::new();
+        self.out.clear();
+        self.revised = false;
+        self.location_on = false;
+        self.vehicle_status_on = false;
+        self.authenticated = false;
+        self.saw_availability = false;
         self.link = CarLink::SynSent;
         self.tx_next = psn.wrapping_add(1);
         vec![Bytes::from_static(&DETECT), syn]
@@ -174,7 +194,94 @@ impl FakeCar {
                 self.on_packet(header, &payload);
             }
         }
+        self.take_output()
+    }
+
+    /// What the car has to send now, for example after [`send`](Self::send).
+    pub fn take_output(&mut self) -> Vec<Bytes> {
         self.out.drain(..).collect()
+    }
+
+    /// The phone asked for location on this link.
+    pub const fn saw_location_request(&self) -> bool {
+        self.location_on
+    }
+
+    /// The phone asked for vehicle status on this link.
+    pub const fn saw_vehicle_status_request(&self) -> bool {
+        self.vehicle_status_on
+    }
+
+    /// One round of the samples the phone subscribed to, as a real car sends
+    /// them about once per second. Empty before the phone asked for any.
+    pub fn telemetry(&mut self) -> Vec<Bytes> {
+        if self.location_on {
+            self.send_location();
+        }
+        if self.vehicle_status_on {
+            self.send_vehicle_status();
+        }
+        self.take_output()
+    }
+
+    /// Plays the car on `pipe` until the phone closes it, then returns the car
+    /// for inspection. See [`drive`](Self::drive).
+    pub async fn run(mut self, pipe: BytePipe, telemetry_every: Option<Duration>) -> Self {
+        self.drive(pipe, telemetry_every).await;
+        self
+    }
+
+    /// Connects and answers the phone on `pipe` until the phone closes it.
+    /// With `telemetry_every` it also sends [`telemetry`](Self::telemetry) at
+    /// that interval. Dropping the future is the car leaving the bus; the same
+    /// car can then be driven on a new pipe.
+    pub async fn drive(&mut self, mut pipe: BytePipe, telemetry_every: Option<Duration>) {
+        // A zero interval is not a valid timer.
+        let period = telemetry_every.map(|every| every.max(Duration::from_millis(1)));
+        let mut next = period.map(|every| tokio::time::Instant::now() + every);
+        let mut blocks = self.connect();
+        loop {
+            for block in blocks {
+                if pipe.tx.send(block).await.is_err() {
+                    return;
+                }
+            }
+            let due = async {
+                match next {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            blocks = tokio::select! {
+                block = pipe.rx.recv() => match block {
+                    Some(block) => self.handle_bytes(&block),
+                    None => return,
+                },
+                () = due => {
+                    next = period.map(|every| tokio::time::Instant::now() + every);
+                    self.telemetry()
+                }
+            };
+        }
+    }
+
+    fn send_location(&mut self) {
+        let mut m = Message::new(id::LOCATION_INFORMATION);
+        for s in &self.opts.nmea_sentences {
+            m = m.text(0, s);
+        }
+        self.send(&m);
+    }
+
+    fn send_vehicle_status(&mut self) {
+        let m = Message::new(id::VEHICLE_STATUS_UPDATE)
+            .u16(3, 412)
+            .with(4, 12i16.to_be_bytes())
+            .with(5, 21i16.to_be_bytes())
+            .bool(6, false)
+            .u8(9, 1)
+            .u8(18, 2);
+        self.send(&m);
     }
 
     fn on_packet(&mut self, header: Header, payload: &[u8]) {
@@ -382,23 +489,14 @@ impl FakeCar {
             }
             id::START_LOCATION_INFORMATION => {
                 if self.opts.location {
-                    let mut m = Message::new(id::LOCATION_INFORMATION);
-                    for s in self.opts.nmea_sentences.clone() {
-                        m = m.text(0, &s);
-                    }
-                    self.send(&m);
+                    self.location_on = true;
+                    self.send_location();
                 }
             }
             id::START_VEHICLE_STATUS_UPDATES => {
                 if self.opts.vehicle_status {
-                    let m = Message::new(id::VEHICLE_STATUS_UPDATE)
-                        .u16(3, 412)
-                        .with(4, 12i16.to_be_bytes())
-                        .with(5, 21i16.to_be_bytes())
-                        .bool(6, false)
-                        .u8(9, 1)
-                        .u8(18, 2);
-                    self.send(&m);
+                    self.vehicle_status_on = true;
+                    self.send_vehicle_status();
                 }
             }
             id::POWER_UPDATE => {}
@@ -414,7 +512,10 @@ impl FakeCar {
         }
         let subs = [
             Message::new(id::START_BLUETOOTH_CONNECTION_UPDATES).u16(0, 1),
-            Message::new(id::START_NOW_PLAYING_UPDATES),
+            // The field sets of the Jaguar capture (spec 02 §6.5).
+            Message::new(id::START_NOW_PLAYING_UPDATES)
+                .with(0, flag_group([1, 4, 6, 12, 18, 26]))
+                .with(1, flag_group((0..=7).chain(12..=16))),
             power,
             Message::new(id::START_MEDIA_LIBRARY_INFORMATION),
             Message::new(id::START_COMMUNICATIONS_UPDATES)
@@ -436,6 +537,16 @@ impl FakeCar {
             self.send(&m);
         }
     }
+}
+
+/// Group data holding one empty parameter per id.
+fn flag_group(ids: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    ids.into_iter()
+        .flat_map(|id| {
+            let [hi, lo] = id.to_be_bytes();
+            [0x00, 0x04, hi, lo]
+        })
+        .collect()
 }
 
 /// Runs bytes between a session and a fake car until neither has anything
@@ -717,6 +828,49 @@ mod tests {
         }
         assert_eq!(reason, Some(crate::LinkDownReason::IdentificationTimeout));
     }
+
+    #[tokio::test]
+    async fn fake_car_on_a_pipe_sends_telemetry_until_the_phone_leaves() {
+        use tokio::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Iap2Config {
+            strategy_path: dir.path().join("strategy.json"),
+            device_uuid_path: dir.path().join("uuid"),
+            ..Iap2Config::default()
+        };
+        let (phone_end, car_end) = BytePipe::pair(carlink_core::transport::BYTE_PIPE_DEPTH);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_command_tx, command_rx) = mpsc::channel(16);
+        let (handle, shutdown) = carlink_core::ShutdownHandle::new();
+        let phone = tokio::spawn(crate::run(cfg, phone_end, event_tx, command_rx, shutdown));
+        // The options carlinkd --simulate uses.
+        let car = FakeCar::new(FakeCarOptions {
+            offer_carplay_start: true,
+            ..FakeCarOptions::default()
+        });
+        let car = tokio::spawn(car.run(car_end, Some(Duration::from_millis(20))));
+        let (mut ready, mut nmea_seen, mut status_seen) = (false, 0, 0);
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            // More than the first answers alone would give.
+            while !(ready && nmea_seen > 6 && status_seen > 2) {
+                match event_rx.recv().await.expect("the phone runs") {
+                    Iap2Event::Ready { .. } => ready = true,
+                    Iap2Event::Nmea(_) => nmea_seen += 1,
+                    Iap2Event::VehicleStatus(_) => status_seen += 1,
+                    _ => {}
+                }
+            }
+        });
+        waited.await.expect("ready and telemetry in time");
+        handle.trigger();
+        let _ = phone.await;
+        let car = tokio::time::timeout(Duration::from_secs(5), car)
+            .await
+            .expect("the car stops with the phone")
+            .expect("car joins");
+        assert!(car.authenticated && car.saw_location_request());
+    }
+
     #[test]
     fn nmea_helper_builds_valid_sentences() {
         assert!(crate::features::nmea_checksum_ok(&nmea("PASCD,1,2")));

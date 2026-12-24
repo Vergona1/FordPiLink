@@ -1,11 +1,22 @@
 //! Boot-loop guard and status vocabulary (spec 01 sections 5.5 and 6, spec 05
 //! section 1).
 //!
-//! The switch marker file is written before the controller flips to host and
-//! removed once the host phase is up. If the marker is still there at the next
-//! start, the last boot ended inside the role switch: the car cut VBUS at the
-//! flip. The marker holds the number of consecutive such boots. Pure logic
-//! here; the file I/O is in `UsbLink`.
+//! The switch marker file is written before the ACK of `40 51` goes out (the car
+//! may cut VBUS as soon as it sees the ACK) and removed once the host phase is
+//! up. If the marker is still there at the next start, the last boot ended
+//! inside the role switch: the car cut VBUS at the flip. The marker holds the
+//! number of consecutive such boots. When the marker is written and removed is
+//! decided in `UsbLink`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use carlink_core::error::CoreError;
+use carlink_core::shutdown::Shutdown;
+
+/// How often [`wait_ready`] looks.
+const READY_POLL: Duration = Duration::from_millis(50);
 
 /// What the marker found at start-up says about the previous boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +66,88 @@ pub fn car_saw_failure(role_switch_acked: bool, represents: u32, host_was_up: bo
     !host_was_up && (role_switch_acked || represents > 0)
 }
 
-/// The text written into the switch marker before a flip.
+/// The text written into the switch marker before the ACK of `40 51`.
 pub fn marker_content(count: u32) -> String {
     format!("{count}\n")
+}
+
+/// Writes the switch marker durably (temporary file, fsync, rename, directory
+/// fsync). Returns how long that took: the car waits for its ACK meanwhile.
+pub fn arm_marker(path: &Path, count: u32) -> Result<Duration, CoreError> {
+    let started = Instant::now();
+    carlink_core::fsutil::write_atomic(path, marker_content(count).as_bytes())?;
+    Ok(started.elapsed())
+}
+
+/// Makes the removal of `path` durable (directory fsync). Without it the file
+/// can come back when the power goes before the file system commits.
+pub fn sync_removal(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        tracing::warn!("usb: could not sync {}: {e}", dir.display());
+    }
+    // A directory cannot be fsynced on the other hosts.
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The switch marker of one device phase.
+#[derive(Debug)]
+pub struct SwitchMarker {
+    path: PathBuf,
+    count: u32,
+    /// A write was attempted: a file of this device phase may exist.
+    touched: AtomicBool,
+    /// The marker is durable.
+    written: AtomicBool,
+}
+
+impl SwitchMarker {
+    /// A marker that will hold `count` at `path`. Writes nothing yet.
+    pub fn new(path: PathBuf, count: u32) -> Self {
+        Self {
+            path,
+            count,
+            touched: AtomicBool::new(false),
+            written: AtomicBool::new(false),
+        }
+    }
+
+    /// Where the marker is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Makes the marker durable and returns how long that took, or `None` when
+    /// it already was. The second case matters: a car that gave up waiting for
+    /// its ACK asks again, and that request must be answered at once.
+    pub fn arm(&self) -> Result<Option<Duration>, CoreError> {
+        if self.written.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.touched.store(true, Ordering::Relaxed);
+        let took = arm_marker(&self.path, self.count)?;
+        self.written.store(true, Ordering::Relaxed);
+        Ok(Some(took))
+    }
+
+    /// Removes the marker if this device phase wrote it. A marker of an earlier
+    /// start is left alone.
+    pub fn disarm(&self) -> std::io::Result<()> {
+        if !self.touched.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.written.store(false, Ordering::Relaxed);
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => sync_removal(&self.path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.touched.store(false, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// Status strings published for the UI and the status endpoint, mirroring the
@@ -108,9 +198,49 @@ pub fn represent_delay_ms(grace_ms: u64, attempt: u32) -> u64 {
     grace_ms.saturating_mul(factor).min(60_000)
 }
 
+/// Waits until `ready` holds, at most `budget`. `false` when shutdown fired.
+///
+/// The daemon starts as early in the boot as it can, possibly before the kernel
+/// has set up the USB controller. Without this wait that would count as a failed
+/// attempt, and the phone would appear a whole attempt spacing (20 s) later.
+pub async fn wait_ready(
+    ready: impl Fn() -> bool,
+    budget: Duration,
+    shutdown: &mut Shutdown,
+) -> bool {
+    let started = Instant::now();
+    while !ready() {
+        if started.elapsed() >= budget {
+            tracing::warn!("usb: no USB device controller after {budget:?}");
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(READY_POLL) => {}
+            () = shutdown.wait() => return false,
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_early_start_waits_for_the_controller_but_not_for_ever() {
+        let (stop, mut shutdown) = carlink_core::shutdown::ShutdownHandle::new();
+        let looks = std::cell::Cell::new(0);
+        let third = || {
+            looks.set(looks.get() + 1);
+            looks.get() >= 3
+        };
+        assert!(wait_ready(third, Duration::from_secs(10), &mut shutdown).await);
+        assert_eq!(looks.get(), 3);
+        // Nothing there: the attempts start all the same and report it.
+        assert!(wait_ready(|| false, Duration::ZERO, &mut shutdown).await);
+        stop.trigger();
+        assert!(!wait_ready(|| false, Duration::from_secs(10), &mut shutdown).await);
+    }
 
     #[test]
     fn local_failures_do_not_count_as_seen_by_the_car() {
@@ -174,8 +304,42 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_request_does_not_write_the_marker_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker");
+        let marker = SwitchMarker::new(path.clone(), 1);
+        assert!(marker.arm().unwrap().is_some());
+        assert!(marker.arm().unwrap().is_none(), "already durable");
+        marker.disarm().unwrap();
+        assert!(!path.exists());
+        // After the removal the next request writes it again.
+        assert!(marker.arm().unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn a_failed_marker_write_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state");
+        std::fs::write(&parent, "a file, not a directory").unwrap();
+        let marker = SwitchMarker::new(parent.join("marker"), 0);
+        assert!(marker.arm().is_err());
+        std::fs::remove_file(&parent).unwrap();
+        assert!(marker.arm().unwrap().is_some());
+    }
+
+    #[test]
+    fn disarm_keeps_the_marker_of_an_earlier_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker");
+        std::fs::write(&path, "1\n").unwrap();
+        SwitchMarker::new(path.clone(), 2).disarm().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+    }
+
+    #[test]
     fn three_brownouts_in_a_row_walk_retry_retry_loop() {
-        // The driver writes marker_content(startup_count) before each flip, where
+        // The driver writes marker_content(startup_count) before each ACK, where
         // startup_count is 0 after a clean start and the Retry count otherwise.
         // Boot 1 flips and dies; boots 2 to 4 each die inside the flip too.
         let limit = 3;

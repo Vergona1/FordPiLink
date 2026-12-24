@@ -6,6 +6,7 @@
 //! identified by interface class codes, never by its strings.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// Descriptor type: configuration.
 const DT_CONFIG: u8 = 0x02;
@@ -65,13 +66,39 @@ pub struct Interface {
     pub endpoints: Vec<Endpoint>,
 }
 
+/// The active configuration from the text of sysfs `bConfigurationValue`. The
+/// file is empty, and this returns `None`, until the kernel has configured the
+/// device; before that it has no interface nodes and cannot be claimed.
+pub fn parse_configuration_value(text: &str) -> Option<u8> {
+    text.trim().parse::<u8>().ok().filter(|&v| v > 0)
+}
+
+/// The sysfs directory of one interface of a device: `1-1.2` in configuration
+/// 1 gives `1-1.2:1.<interface>`.
+pub fn interface_dir(device_sysfs: &Path, config_value: u8, interface: u8) -> PathBuf {
+    let name = device_sysfs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    device_sysfs.with_file_name(format!("{name}:{config_value}.{interface}"))
+}
+
 /// Parses the interface and endpoint descriptors of the first configuration
 /// in a raw `descriptors` blob. Malformed lengths stop the parse; what was
 /// read so far is returned. Never panics on car input.
 pub fn parse_interfaces(blob: &[u8]) -> Vec<Interface> {
+    parse_configuration(blob, None)
+}
+
+/// Like [`parse_interfaces`], for the configuration whose
+/// `bConfigurationValue` is `config_value` (`None`: the first one).
+pub fn parse_configuration(blob: &[u8], config_value: Option<u8>) -> Vec<Interface> {
     let mut out: Vec<Interface> = Vec::new();
     let mut pos = 0usize;
-    let mut seen_config = false;
+    // Interfaces ahead of any configuration descriptor count as wanted only
+    // when no particular configuration was asked for.
+    let mut wanted = config_value.is_none();
+    let mut seen_wanted = false;
     while pos + 2 <= blob.len() {
         let len = blob[pos] as usize;
         let kind = blob[pos + 1];
@@ -81,18 +108,19 @@ pub fn parse_interfaces(blob: &[u8]) -> Vec<Interface> {
         let d = &blob[pos..pos + len];
         match kind {
             DT_CONFIG => {
-                if seen_config {
-                    break; // only the first configuration
+                if seen_wanted {
+                    break; // the wanted configuration ends here
                 }
-                seen_config = true;
+                wanted = config_value.is_none_or(|v| d.get(5) == Some(&v));
+                seen_wanted = wanted;
             }
-            DT_INTERFACE if len >= 9 => out.push(Interface {
+            DT_INTERFACE if len >= 9 && wanted => out.push(Interface {
                 number: d[2],
                 alt: d[3],
                 class: (d[5], d[6], d[7]),
                 endpoints: Vec::new(),
             }),
-            DT_ENDPOINT if len >= 7 => {
+            DT_ENDPOINT if len >= 7 && wanted => {
                 if let Some(last) = out.last_mut() {
                     last.endpoints.push(Endpoint {
                         address: d[2],
@@ -339,6 +367,47 @@ fn parse_quirk_entry(entry: &str) -> Option<(u16, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unconfigured_device_has_no_configuration_value() {
+        assert_eq!(parse_configuration_value(""), None);
+        assert_eq!(parse_configuration_value("0\n"), None);
+        assert_eq!(parse_configuration_value("1\n"), Some(1));
+        assert_eq!(parse_configuration_value("300"), None);
+    }
+
+    #[test]
+    fn interface_directories_follow_the_active_configuration() {
+        let dev = Path::new("/sys/bus/usb/devices/1-1.2");
+        assert_eq!(
+            interface_dir(dev, 1, 1),
+            PathBuf::from("/sys/bus/usb/devices/1-1.2:1.1")
+        );
+        assert_eq!(
+            interface_dir(dev, 2, 0),
+            PathBuf::from("/sys/bus/usb/devices/1-1.2:2.0")
+        );
+    }
+
+    #[test]
+    fn interfaces_come_from_the_active_configuration() {
+        let config = |value: u8, class: u8| {
+            let mut b = vec![9, DT_CONFIG, 18, 0, 1, value, 0, 0x80, 50];
+            b.extend([9, DT_INTERFACE, value, 0, 0, class, 0, 0, 0]);
+            b
+        };
+        let blob = [config(1, 0x03), config(2, 0xFF), config(3, 0x08)].concat();
+        let numbers = |v: Option<u8>| -> Vec<u8> {
+            parse_configuration(&blob, v)
+                .iter()
+                .map(|i| i.number)
+                .collect()
+        };
+        assert_eq!(numbers(Some(2)), [2]);
+        assert_eq!(numbers(Some(1)), [1]);
+        assert_eq!(numbers(None), [1]);
+        assert!(numbers(Some(9)).is_empty());
+    }
 
     /// A configuration with the Jaguar-style layout: FF/F0/00 iAP2 plus NCM.
     fn sample_blob() -> Vec<u8> {

@@ -22,8 +22,15 @@ pub struct MediaConfig {
     pub encoder: EncoderBackend,
     /// Pin the encoder thread to this CPU core.
     pub encoder_core: Option<usize>,
-    /// Encoder threads (1 gives one slice per frame, the safest for car decoders).
+    /// Encoder threads. Keep 1 for the lowest delay: the external encoder always
+    /// writes one slice per frame, so more threads hold back whole frames.
     pub encoder_threads: u8,
+    /// `ffmpeg` executable of the external encoder.
+    pub ffmpeg_path: PathBuf,
+    /// x264 preset of the external encoder (`ultrafast` to `medium`).
+    pub x264_preset: String,
+    /// Name of the compositor's headless output that is captured.
+    pub output_name: String,
     /// Name of the uinput touch device.
     pub touch_device_name: String,
     /// Contacts advertised by the uinput device.
@@ -60,6 +67,9 @@ impl Default for MediaConfig {
             encoder: EncoderBackend::Auto,
             encoder_core: Some(3),
             encoder_threads: 1,
+            ffmpeg_path: PathBuf::from("ffmpeg"),
+            x264_preset: "superfast".into(),
+            output_name: "HEADLESS-1".into(),
             touch_device_name: "carlink-touch".into(),
             touch_max_contacts: 5,
             pw_cat_path: PathBuf::from("pw-cat"),
@@ -107,6 +117,8 @@ pub enum EncoderBackend {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
+    /// Title of the UI window.
+    pub title: String,
     /// Loopback address the daemon listens on for the shell.
     pub ipc_addr: String,
     /// Start the shell from the daemon (false when systemd starts it).
@@ -125,11 +137,52 @@ pub struct ShellConfig {
     pub min_touch_target_mm: f32,
     /// Show the arrival banner this long, s.
     pub arrival_banner_s: u32,
+    /// Let the landscape behind the home screen move.
+    pub moving_background: bool,
+    /// Plain fades in place of movement, and a still background.
+    pub reduce_motion: bool,
+    /// The arranged launcher. Not a key of the file: the daemon keeps it with the
+    /// other choices made on the car screen.
+    #[serde(skip)]
+    pub home: crate::apps::HomeLayout,
+}
+
+impl ShellConfig {
+    /// The part that is shown and changed on the car screen.
+    pub fn look(&self) -> ShellLook {
+        ShellLook {
+            theme: self.theme,
+            moving_background: self.moving_background,
+            reduce_motion: self.reduce_motion,
+            home: self.home.clone(),
+        }
+    }
+}
+
+/// What the user chose for the look of the car screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellLook {
+    /// `shell.theme`.
+    pub theme: ThemeMode,
+    /// `shell.moving_background`.
+    pub moving_background: bool,
+    /// `shell.reduce_motion`.
+    pub reduce_motion: bool,
+    /// The arranged launcher.
+    pub home: crate::apps::HomeLayout,
+}
+
+impl Default for ShellLook {
+    fn default() -> Self {
+        ShellConfig::default().look()
+    }
 }
 
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
+            title: crate::PRODUCT_NAME.into(),
             ipc_addr: "127.0.0.1:8790".into(),
             spawn: true,
             command: PathBuf::from("/usr/local/bin/carlink-shell"),
@@ -139,6 +192,9 @@ impl Default for ShellConfig {
             scale: None,
             min_touch_target_mm: 12.0,
             arrival_banner_s: 20,
+            moving_background: true,
+            reduce_motion: false,
+            home: crate::apps::HomeLayout::default(),
         }
     }
 }
@@ -186,6 +242,10 @@ pub struct WaydroidConfig {
     pub extra_apps: Vec<(String, String)>,
     /// Feed our position to Android as mock location.
     pub mock_location: bool,
+    /// How the mock location reaches Android.
+    pub mock_location_method: MockLocationMethod,
+    /// Android package of the companion location service.
+    pub companion_package: String,
 }
 
 impl Default for WaydroidConfig {
@@ -198,8 +258,22 @@ impl Default for WaydroidConfig {
             use_am_start: true,
             extra_apps: Vec::new(),
             mock_location: true,
+            mock_location_method: MockLocationMethod::Auto,
+            companion_package: "org.fordpilink.location".into(),
         }
     }
+}
+
+/// How the car's position reaches Android (spec 06 §1.3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MockLocationMethod {
+    /// The companion service when it is installed, else the shell commands.
+    Auto,
+    /// Our companion Android service (speed and bearing included).
+    Companion,
+    /// `cmd location` through the root helper; its syntax is UNCONFIRMED.
+    Shell,
 }
 
 /// `[apps.youtube]`.
@@ -220,6 +294,11 @@ pub struct YouTubeConfig {
     pub home_url: String,
     /// Hosts the player may navigate to.
     pub allowed_hosts: Vec<String>,
+    /// Show the site in its dark theme, day and night.
+    pub dark: bool,
+    /// Size of the page in percent, so that its controls suit a finger. 150 fits
+    /// the 1920x720 screen; use 100 on an 800x480 one.
+    pub page_scale_pct: u16,
     /// Cap playback quality at this height in pixels (software decode budget).
     pub max_height: u32,
     /// DevTools command timeout, ms.
@@ -243,6 +322,8 @@ impl Default for YouTubeConfig {
                 "music.youtube.com".into(),
                 "accounts.google.com".into(),
             ],
+            dark: true,
+            page_scale_pct: 150,
             max_height: 720,
             command_timeout_ms: 4_000,
         }
@@ -381,6 +462,8 @@ pub struct GeocoderConfig {
     pub mapbox_base: String,
     /// Photon base URL.
     pub photon_base: String,
+    /// Nominatim base URL: the last resort for typed addresses.
+    pub nominatim_base: String,
 }
 
 impl Default for GeocoderConfig {
@@ -401,6 +484,7 @@ impl Default for GeocoderConfig {
             mapbox_key_file: PathBuf::from("mapbox_token"),
             mapbox_base: "https://api.mapbox.com".into(),
             photon_base: "https://photon.komoot.io".into(),
+            nominatim_base: "https://nominatim.openstreetmap.org".into(),
         }
     }
 }
@@ -524,7 +608,8 @@ pub struct PhoneConfig {
     pub pbap_enabled: bool,
     /// Where the downloaded phone book is cached.
     pub contacts_cache_path: PathBuf,
-    /// Refresh the phone book at most this often, minutes.
+    /// While the phone stays connected, download the phone book again after
+    /// this long, minutes (0: only when the phone connects).
     pub contacts_refresh_min: u32,
     /// Play a ringtone through the car on incoming calls (when the phone does
     /// not send an in-band ring).
@@ -532,6 +617,12 @@ pub struct PhoneConfig {
     /// Bridge call audio to the CarPlay telephony stream. Off leaves audio on
     /// the phone (control only).
     pub bridge_audio: bool,
+    /// PipeWire node that carries the caller's voice (phone to Pi): the first
+    /// node whose name contains this text. Empty: found automatically.
+    pub hfp_input_node_pattern: String,
+    /// PipeWire node that takes our voice (Pi to phone), like
+    /// `hfp_input_node_pattern`.
+    pub hfp_output_node_pattern: String,
 }
 
 impl Default for PhoneConfig {
@@ -540,7 +631,7 @@ impl Default for PhoneConfig {
             enabled: true,
             backend: TelephonyBackend::Auto,
             adapter: "hci0".into(),
-            alias: "Bronco".into(),
+            alias: crate::PRODUCT_NAME.into(),
             pairing_timeout_s: 180,
             auto_accept_pairing: false,
             auto_connect: true,
@@ -550,6 +641,8 @@ impl Default for PhoneConfig {
             contacts_refresh_min: 720,
             ringtone: true,
             bridge_audio: true,
+            hfp_input_node_pattern: String::new(),
+            hfp_output_node_pattern: String::new(),
         }
     }
 }
@@ -590,9 +683,11 @@ pub struct VehicleConfig {
     pub clock_step_threshold_s: u32,
     /// Unit of the iAP2 vehicle-status range value.
     pub iap2_range_unit: DistanceUnit,
-    /// The iAP2 temperatures are divided by this to get °C (1 when the car
-    /// sends whole degrees, 10 for tenths).
+    /// The iAP2 temperatures are divided by this to get degrees (1 when the
+    /// car sends whole degrees, 10 for tenths).
     pub iap2_temperature_divisor: f32,
+    /// Unit of the iAP2 temperatures after the divisor.
+    pub iap2_temperature_unit: TemperatureUnit,
     /// Write the car's NMEA to this FIFO for gpsd (`None`: off).
     pub nmea_fifo: Option<PathBuf>,
     /// OBD-II adapter.
@@ -613,6 +708,7 @@ impl Default for VehicleConfig {
             clock_step_threshold_s: 30,
             iap2_range_unit: DistanceUnit::Kilometres,
             iap2_temperature_divisor: 1.0,
+            iap2_temperature_unit: TemperatureUnit::Celsius,
             nmea_fifo: Some(PathBuf::from("/run/carlink/nmea")),
             obd: ObdConfig::default(),
             gpsd: GpsdConfig::default(),
@@ -640,6 +736,26 @@ impl DistanceUnit {
     }
 }
 
+/// A temperature unit for raw values whose unit is car specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemperatureUnit {
+    /// Degrees Celsius.
+    Celsius,
+    /// Degrees Fahrenheit.
+    Fahrenheit,
+}
+
+impl TemperatureUnit {
+    /// Converts a value in this unit to degrees Celsius.
+    pub fn to_celsius(self, value: f32) -> f32 {
+        match self {
+            Self::Celsius => value,
+            Self::Fahrenheit => (value - 32.0) * 5.0 / 9.0,
+        }
+    }
+}
+
 /// `[vehicle.obd]`: optional ELM327 adapter on a USB-A port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -660,8 +776,12 @@ pub struct ObdConfig {
     pub timeout_ms: u64,
     /// Extra mode-01 PIDs to poll slowly, published as `extra` values.
     pub extra_pids: Vec<u8>,
-    /// Stop polling when the engine is off, to let the car's modules sleep.
+    /// Poll less when the engine is off, to let the car's modules sleep: no
+    /// fast PIDs except RPM, and slow PIDs only every `engine_off_interval_ms`.
     pub pause_when_engine_off: bool,
+    /// Slow PID interval while the engine is off, ms (0: do not poll slow PIDs
+    /// at all then). Never faster than `slow_interval_ms`.
+    pub engine_off_interval_ms: u64,
     /// Log raw adapter traffic.
     pub trace: bool,
 }
@@ -678,6 +798,7 @@ impl Default for ObdConfig {
             timeout_ms: 1_000,
             extra_pids: Vec::new(),
             pause_when_engine_off: true,
+            engine_off_interval_ms: 30_000,
             trace: false,
         }
     }

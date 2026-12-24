@@ -8,7 +8,7 @@
 //! * the value must be plausible (2025 or later, less than 30 years on);
 //! * the age of the reading is added, because the sentence time is old by then;
 //! * the clock only ever moves forward, and a clock ahead of GNSS is left alone;
-//! * two consecutive ticks must agree on the offset (within [`AGREE_MS`]).
+//! * two consecutive readings must agree on the offset (within [`AGREE_MS`]).
 //!
 //! The decision is pure and compiled on every platform; only the `clock_settime`
 //! call is Linux-only. It needs `CAP_SYS_TIME` (the systemd unit grants it); without
@@ -60,11 +60,13 @@ pub enum GateVerdict {
     Step(u64),
 }
 
-/// Two-tick confirmation of [`clock_step_decision`]. Holds one offset between
+/// Two-reading confirmation of [`clock_step_decision`]. Holds one offset between
 /// observations, and stops for good once a step was requested.
 #[derive(Debug, Default)]
 pub struct StepGate {
     previous_offset_ms: Option<i64>,
+    /// Monotonic ms of the reading considered last.
+    last_reading_ms: Option<u64>,
     warned_ahead: bool,
     done: bool,
 }
@@ -78,6 +80,13 @@ impl StepGate {
     /// Forgets the pending offset, for example when no GNSS time is fresh.
     pub fn forget(&mut self) {
         self.previous_offset_ms = None;
+    }
+
+    /// Whether the reading taken at `mono_ms` is another one than the last, and
+    /// remembers it. Only new readings may go to [`StepGate::observe`]: the same
+    /// one always agrees with itself.
+    pub fn is_new_reading(&mut self, mono_ms: u64) -> bool {
+        self.last_reading_ms.replace(mono_ms) != Some(mono_ms)
     }
 
     /// Considers one fresh GNSS reading against the local clock.

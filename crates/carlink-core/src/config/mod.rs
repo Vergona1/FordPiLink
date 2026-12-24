@@ -18,20 +18,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use assistant::{
-    AssistantBackend, AssistantConfig, LiveConfig, McpConfig, RealtimeConfig, ResponsesConfig,
-    ToolPolicyConfig, TranscriptionConfig, TtsConfig, TtsMode, VadConfig,
+    AssistantBackend, AssistantConfig, LiveConfig, McpConfig, PricingConfig, RealtimeConfig,
+    ResponsesConfig, ToolPolicyConfig, TranscriptionConfig, TtsConfig, TtsMode, VadConfig,
 };
 pub use link::{
-    CarPlayAudioConfig, CarPlayConfig, CarPlayIdentityConfig, CarPlayVideoConfig, Iap2Config,
-    Iap2LinkParams, Iap2StartStrategy, NcmMode, PowerSupply, RoleSwitchMethod, SecurityProfile,
-    SerialFormat, StartTrigger, Uac1Direction, UnknownRequestPolicy, UsbConfig, UsbIdentityConfig,
-    UsbPowerConfig, VoiceButtonConfig,
+    AckSessionMode, CarPlayAudioConfig, CarPlayConfig, CarPlayIdentityConfig, CarPlayVideoConfig,
+    Iap2Config, Iap2LinkParams, Iap2StartStrategy, NcmMode, PowerSupply, RoleSwitchMethod,
+    SecurityProfile, SerialFormat, StartTrigger, Uac1Direction, UnknownRequestPolicy, UsbConfig,
+    UsbIdentityConfig, UsbPowerConfig, VoiceButtonConfig,
 };
 pub use services::{
     AppsConfig, CaptureBackend, DistanceUnit, EncoderBackend, GeocoderConfig, GeocoderProvider,
-    GpsdConfig, HttpConfig, LinkExpansionConfig, MediaConfig, NavConfig, ObdConfig, PhoneConfig,
-    ShellConfig, SpotifyConfig, TelephonyBackend, ThemeMode, VehicleConfig, WaydroidConfig,
-    YouTubeConfig,
+    GpsdConfig, HttpConfig, LinkExpansionConfig, MediaConfig, MockLocationMethod, NavConfig,
+    ObdConfig, PhoneConfig, ShellConfig, ShellLook, SpotifyConfig, TelephonyBackend,
+    TemperatureUnit, ThemeMode, VehicleConfig, WaydroidConfig, YouTubeConfig,
 };
 
 use crate::error::CoreError;
@@ -44,6 +44,16 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/carlink/carlink.toml";
 
 /// Environment variable overriding the configuration path.
 pub const CONFIG_PATH_ENV: &str = "CARLINK_CONFIG";
+
+/// First lines of the reference file.
+const REFERENCE_HEADER: &str = "\
+# carlink reference configuration: every key with its default value.
+# Install as /etc/carlink/carlink.toml and keep only the keys you change.
+# Keys that default to \"unset\" are not listed; see docs/ARCHITECTURE.md.
+# Secrets never go in this file: *_file keys name files under
+# /etc/carlink/secrets (mode 0600) or systemd credentials.
+
+";
 
 /// The whole configuration.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -222,6 +232,12 @@ impl Config {
         toml::to_string_pretty(self).map_err(|e| CoreError::ConfigParse(e.to_string()))
     }
 
+    /// The text of `deploy/carlink.example.toml`: a header and every key of
+    /// this configuration.
+    pub fn to_reference_file(&self) -> Result<String, CoreError> {
+        Ok(format!("{REFERENCE_HEADER}{}", self.to_toml_string()?))
+    }
+
     /// Keys present in `text` that this build does not know, as dotted paths.
     /// Typos land here; callers log them as warnings.
     pub fn unknown_keys(text: &str) -> Result<Vec<String>, CoreError> {
@@ -242,6 +258,9 @@ impl Config {
         c.usb.udc = Some(String::new());
         c.usb.role_switch_path = Some(PathBuf::new());
         c.usb.identity.serial = Some(String::new());
+        c.iap2.usb_transport_identifier = Some(String::new());
+        c.iap2.bluetooth_address = Some(String::new());
+        c.iap2.device_uuid = Some(String::new());
         c.carplay.video.force_width = Some(0);
         c.carplay.video.force_height = Some(0);
         c.media.xdg_runtime_dir = Some(PathBuf::new());
@@ -315,6 +334,14 @@ impl Config {
             self.usb.power.probe_sample_ms >= 1,
             "usb.power.probe_sample_ms must be at least 1",
         );
+        check(
+            (100..=10_000).contains(&self.usb.reattach_wait_ms),
+            "usb.reattach_wait_ms must be 100 to 10000",
+        );
+        check(
+            self.usb.transfer_retries >= 1,
+            "usb.transfer_retries must be at least 1",
+        );
 
         check(
             self.iap2.fake_battery_percent <= 100,
@@ -328,6 +355,37 @@ impl Config {
             self.iap2.link.max_packet_len >= 24,
             "iap2.link.max_packet_len must be at least 24",
         );
+        check(
+            !self.iap2.device_name.trim().is_empty(),
+            "iap2.device_name must not be empty",
+        );
+        check(
+            self.iap2.advertised_window >= 1,
+            "iap2.advertised_window must be at least 1",
+        );
+        check(
+            self.iap2.advertised_max_len >= 24,
+            "iap2.advertised_max_len must be at least 24",
+        );
+        check(
+            (-720..=840).contains(&self.iap2.tz_offset_minutes),
+            "iap2.tz_offset_minutes must be -720 to 840",
+        );
+        check(
+            !self.iap2.challenge_ladder_rsa.is_empty()
+                && self
+                    .iap2
+                    .challenge_ladder_rsa
+                    .iter()
+                    .all(|len| (1..=128).contains(len)),
+            "iap2.challenge_ladder_rsa must list lengths from 1 to 128",
+        );
+        if let Some(uuid) = &self.iap2.device_uuid {
+            check(
+                uuid::Uuid::try_parse(uuid).is_ok(),
+                "iap2.device_uuid must be a UUID",
+            );
+        }
 
         check(
             !self.carplay.security_order.is_empty(),
@@ -340,6 +398,10 @@ impl Config {
         check(
             (1..=60).contains(&self.carplay.video.max_fps),
             "carplay.video.max_fps must be 1 to 60",
+        );
+        check(
+            !self.carplay.identity.name.trim().is_empty(),
+            "carplay.identity.name must not be empty",
         );
         check(
             self.carplay.video.bitrate_kbps >= 100,
@@ -371,6 +433,25 @@ impl Config {
             (1..=100).contains(&self.media.audio_block_ms),
             "media.audio_block_ms must be 1 to 100",
         );
+        check(
+            !self.media.ffmpeg_path.as_os_str().is_empty(),
+            "media.ffmpeg_path must not be empty",
+        );
+        check(
+            matches!(
+                self.media.x264_preset.as_str(),
+                "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium"
+            ),
+            "media.x264_preset must be ultrafast, superfast, veryfast, faster, fast or medium",
+        );
+        check(
+            !self.media.output_name.is_empty(),
+            "media.output_name must not be empty",
+        );
+        check(
+            is_android_package(&self.apps.waydroid.companion_package),
+            "apps.waydroid.companion_package must be an Android package name",
+        );
 
         check(
             is_loopback_addr(&self.shell.ipc_addr),
@@ -395,6 +476,10 @@ impl Config {
             "nav.recents_limit must be at least 1",
         );
         check(
+            matches!(url_host(&self.nav.geocoder.nominatim_base), Some((true, _))),
+            "nav.geocoder.nominatim_base must be an https URL",
+        );
+        check(
             self.nav.fuel_range_fraction > 0.0 && self.nav.fuel_range_fraction <= 1.0,
             "nav.fuel_range_fraction must be in (0, 1]",
         );
@@ -415,6 +500,15 @@ impl Config {
             self.vehicle.obd.fast_interval_ms >= 50,
             "vehicle.obd.fast_interval_ms must be at least 50",
         );
+        check(
+            matches!(self.vehicle.obd.engine_off_interval_ms, 0 | 1_000..),
+            "vehicle.obd.engine_off_interval_ms must be 0 or at least 1000",
+        );
+        check(
+            self.vehicle.iap2_temperature_divisor.is_finite()
+                && self.vehicle.iap2_temperature_divisor > 0.0,
+            "vehicle.iap2_temperature_divisor must be positive",
+        );
 
         check(
             matches!(self.assistant.sample_rate, 16_000 | 24_000),
@@ -423,6 +517,38 @@ impl Config {
         check(
             !self.assistant.allowed_hosts.is_empty(),
             "assistant.allowed_hosts must name at least one host",
+        );
+        check(
+            self.assistant.daily_budget_usd.is_finite() && self.assistant.daily_budget_usd >= 0.0,
+            "assistant.daily_budget_usd must be 0 or a positive amount",
+        );
+        let pricing = &self.assistant.pricing;
+        check(
+            [
+                pricing.live_usd_per_min,
+                pricing.responses_input_usd_per_mtok,
+                pricing.responses_output_usd_per_mtok,
+                pricing.transcription_usd_per_min,
+                pricing.speech_usd_per_min,
+            ]
+            .iter()
+            .all(|price| price.is_finite() && *price >= 0.0),
+            "assistant.pricing values must not be negative",
+        );
+        check(
+            matches!(
+                self.assistant.live.speech_eagerness.as_str(),
+                "low" | "medium" | "high"
+            ),
+            "assistant.live.speech_eagerness must be low, medium or high",
+        );
+        check(
+            (500..=30_000).contains(&self.assistant.live.start_timeout_ms),
+            "assistant.live.start_timeout_ms must be 500 to 30000",
+        );
+        check(
+            (200..=10_000).contains(&self.assistant.vad.end_silence_ms),
+            "assistant.vad.end_silence_ms must be 200 to 10000",
         );
         for (key, url) in [
             (
@@ -464,6 +590,8 @@ impl Config {
             ),
             ("assistant.responses.model", &self.assistant.responses.model),
             ("assistant.tts.voice", &self.assistant.tts.voice),
+            ("assistant.live.model", &self.assistant.live.model),
+            ("assistant.live.voice", &self.assistant.live.voice),
         ] {
             if value.trim().is_empty() {
                 issues.push(format!("{key} must not be empty"));
@@ -530,6 +658,14 @@ fn is_loopback_addr(text: &str) -> bool {
         .is_ok_and(|a| a.ip().is_loopback())
 }
 
+fn is_android_package(text: &str) -> bool {
+    text.contains('.')
+        && text.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 /// Splits `scheme://host[:port]/...` into (is the scheme TLS-protected, host).
 fn url_host(url: &str) -> Option<(bool, &str)> {
     let (scheme, rest) = url.split_once("://")?;
@@ -591,7 +727,15 @@ mod tests {
         assert_eq!(c.assistant.transcription.model, "gpt-live-transcribe");
         assert_eq!(c.assistant.responses.model, "gpt-6-luna");
         assert!(c.assistant.responses.web_search);
-        assert_eq!(c.assistant.backend, AssistantBackend::Pipeline);
+        assert_eq!(c.assistant.backend, AssistantBackend::Live);
+        assert!(c.assistant.live.fallback_to_pipeline);
+        assert!(c.assistant.live.hold_reply_until_quiet);
+        assert_eq!(c.assistant.vad.end_silence_ms, 2_000);
+        assert_eq!(c.iap2.device_name, "FordPiLink");
+        assert_eq!(c.carplay.identity.name, "FordPiLink");
+        assert_eq!(c.phone.alias, "FordPiLink");
+        assert_eq!(c.shell.title, "FordPiLink");
+        assert_eq!(c.usb.identity.product, "iPhone");
         assert_eq!(c.carplay.pairing_pin, "3939");
         assert_eq!(c.usb.identity.vendor_id, 0x05AC);
         assert_eq!(c.usb.identity.product_id, 0x12A8);
@@ -688,6 +832,123 @@ mod tests {
             }
             other => panic!("unexpected error {other}"),
         }
+    }
+
+    #[test]
+    fn new_knobs_are_validated() {
+        for (table, line, key) in [
+            ("usb", "reattach_wait_ms = 0", "usb.reattach_wait_ms"),
+            ("usb", "transfer_retries = 0", "usb.transfer_retries"),
+            ("iap2", "device_name = ' '", "iap2.device_name"),
+            ("iap2", "advertised_window = 0", "iap2.advertised_window"),
+            ("iap2", "advertised_max_len = 8", "iap2.advertised_max_len"),
+            ("iap2", "tz_offset_minutes = 900", "iap2.tz_offset_minutes"),
+            ("iap2", "device_uuid = 'abc'", "iap2.device_uuid"),
+            ("iap2", "challenge_ladder_rsa = []", "iap2.challenge_ladder"),
+            (
+                "iap2",
+                "challenge_ladder_rsa = [0]",
+                "iap2.challenge_ladder",
+            ),
+            ("carplay.identity", "name = ''", "carplay.identity.name"),
+            ("media", "ffmpeg_path = ''", "media.ffmpeg_path"),
+            ("media", "x264_preset = 'warp'", "media.x264_preset"),
+            ("media", "output_name = ''", "media.output_name"),
+            (
+                "apps.waydroid",
+                "companion_package = 'a; b.c'",
+                "apps.waydroid.companion_package",
+            ),
+            (
+                "nav.geocoder",
+                "nominatim_base = 'http://x.example'",
+                "nav.geocoder.nominatim_base",
+            ),
+            (
+                "vehicle.obd",
+                "engine_off_interval_ms = 10",
+                "vehicle.obd.engine_off_interval_ms",
+            ),
+            (
+                "vehicle",
+                "iap2_temperature_divisor = 0.0",
+                "vehicle.iap2_temperature_divisor",
+            ),
+            (
+                "assistant",
+                "daily_budget_usd = -1.0",
+                "assistant.daily_budget_usd",
+            ),
+            (
+                "assistant.pricing",
+                "live_usd_per_min = nan",
+                "assistant.pricing",
+            ),
+            (
+                "assistant.live",
+                "speech_eagerness = 'eager'",
+                "assistant.live.speech_eagerness",
+            ),
+            (
+                "assistant.live",
+                "start_timeout_ms = 10",
+                "assistant.live.start_timeout_ms",
+            ),
+            ("assistant.live", "voice = ''", "assistant.live.voice"),
+            (
+                "assistant.vad",
+                "end_silence_ms = 0",
+                "assistant.vad.end_silence_ms",
+            ),
+        ] {
+            let text = format!("[{table}]\n{line}\n");
+            match Config::from_toml_str(&text) {
+                Err(CoreError::ConfigInvalid(issues)) => {
+                    assert_eq!(issues.len(), 1, "{text}: {issues:?}");
+                    assert!(issues[0].starts_with(key), "{text}: {issues:?}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        // Zero switches these off.
+        for text in [
+            "[assistant]\ndaily_budget_usd = 0.0",
+            "[vehicle.obd]\nengine_off_interval_ms = 0",
+            "[phone]\ncontacts_refresh_min = 0",
+        ] {
+            Config::from_toml_str(text).unwrap();
+        }
+    }
+
+    #[test]
+    fn optional_iap2_keys_are_known() {
+        let text = r#"
+            [iap2]
+            ack_session_mode = "acked_session"
+            usb_transport_identifier = "u"
+            bluetooth_address = "b"
+            device_uuid = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
+        "#;
+        let c = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.iap2.ack_session_mode, AckSessionMode::AckedSession);
+        assert!(Config::unknown_keys(text).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_reference_file_is_up_to_date() {
+        // Regenerate it with
+        // `cargo run -p carlink-core --example default_config > deploy/carlink.example.toml`.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/carlink.example.toml");
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert_eq!(text, Config::default().to_reference_file().unwrap());
+        assert_eq!(Config::from_toml_str(&text).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn temperature_units() {
+        assert_eq!(TemperatureUnit::Celsius.to_celsius(21.0), 21.0);
+        assert_eq!(TemperatureUnit::Fahrenheit.to_celsius(212.0), 100.0);
+        assert_eq!(TemperatureUnit::Fahrenheit.to_celsius(-40.0), -40.0);
     }
 
     #[test]

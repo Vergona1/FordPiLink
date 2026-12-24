@@ -144,16 +144,34 @@ pause their players), and restores it afterwards with `MediaInterrupted(false)`.
 
 ### 3.4 Voice button to assistant
 
+Two routes serve the button. **Live** (`assistant.backend = "live"`, the default) is one
+speech-to-speech session that delegates thinking and tools to `gpt-6-luna`. **Pipeline** is the
+automatic fallback: transcription, Responses, text to speech. Preparing, Opening and Closing are the
+same for both.
+
 ```
 long press on the wheel ─► SYNC 4 ─► requestSiri 1/2/3 ─► VoiceTrigger::{Prewarm, Activate, Release}
 assistant::VoiceSession (spec 07 §7.3):
-  Preparing  guards (session up, no call, key present); pause media
+  Preparing  guards (session up, no call, key present, daily budget left); pause media
   Opening    SpeechAudio::open(Assistant) ─► airplay: TEARDOWN media, modesChanged (speech, MainAudio),
              SETUP type 100 audioType "speechRecognition" input:true ─► SpeechStream { mic, speaker }
+             live: meanwhile connect assistant.live.url and send session.start (spec 08 §3.3)
+
+  -- live -------------------------------------------------------------------------------------
+  Conversing earcon; mic PcmChunk ─► resample to assistant.sample_rate ─► the Live WebSocket
+             delegation {type: "responses"} runs assistant.responses.model with its reasoning effort,
+             instructions, web_search and our function tools; function_call ─► ToolBridge (policy,
+             timeout) ─► CarTools ─► function_call_output on the same socket. The model may talk
+             while a tool runs.
+             reply PCM is held until the user has been quiet for assistant.vad.end_silence_ms
+             (local energy VAD), then ─► resample ─► SpeechStream.speaker
+
+  -- pipeline ---------------------------------------------------------------------------------
   Listening  earcon; mic PcmChunk ─► resample to assistant.sample_rate ─► WebSocket
              wss://api.openai.com/v1/realtime?intent=transcription  (model gpt-live-transcribe)
              input_audio_buffer.append ... ; end of turn = button release (push to talk)
-             or local energy VAD (the model has no server VAD) ─► input_audio_buffer.commit
+             or assistant.vad.end_silence_ms of quiet by the local energy VAD (the model has no
+             server VAD) ─► input_audio_buffer.commit
              ─► ...input_audio_transcription.delta / .completed ─► user text
   Thinking   POST https://api.openai.com/v1/responses  (model gpt-6-luna, stream)
              tools = function tools generated from the MCP tool list + hosted web_search
@@ -161,8 +179,34 @@ assistant::VoiceSession (spec 07 §7.3):
              rmcp server CarTools ─► core service traits ─► function_call_output ─► next round
   Speaking   reply text, sentence by sentence ─► TTS ─► PCM 24 kHz ─► resample ─► SpeechStream.speaker
              ─► airplay RTP ─► car speakers; SpeechControl::set_direction(Speaking)
+
   Closing    SpeechControl::close ─► TEARDOWN, modesChanged back, media SETUP, resume media
 ```
+
+**Fallback rules** (`assistant.live.fallback_to_pipeline`, default on). The same button press is
+served by the pipeline, on the speech stream that is already open and with the microphone audio
+buffered since the earcon, when before the first reply audio:
+
+* the session is not started within `assistant.live.start_timeout_ms` (4 s), or the connection fails;
+* the server answers the start with an error (unknown model, `responses_validation_failed`,
+  no access, quota);
+* the session ends with an error.
+
+A rejected model or configuration (not a network failure) keeps the pipeline until the daemon
+restarts or the key file changes, so the owner does not wait for a known failure on every press. An
+error after the first reply audio ends the session with a spoken or shown message: replaying the turn
+could run a tool twice. For the same reason nothing falls back once a tool with an effect has run.
+With the switch off a failed start is reported and nothing else is tried.
+
+**Holding the reply** (`assistant.live.hold_reply_until_quiet`, default on). The owner wants 2 s of
+quiet before he counts as finished; GPT-Live has no such setting (`speech_eagerness` only biases it).
+So its audio is buffered, not played, until the local VAD has heard `end_silence_ms` of quiet. If the
+user goes on speaking while a reply is held, that reply is dropped. Cost: the first reply is never
+heard sooner than 2 s after the last word, and usually no later, because the model works meanwhile.
+
+**Budget.** The assistant estimates its cost from `[assistant.pricing]`, keeps the totals in
+`assistant.usage_path` and refuses new sessions, with a short notice, once
+`assistant.daily_budget_usd` (2.00) is reached; a running session is finished. 0 means no limit.
 
 `AssistantUiState` is published on the event bus at every step and shown by the shell overlay.
 The on-screen microphone button (`ShellCommand::Assistant`) produces the same triggers.
@@ -213,24 +257,25 @@ gpsd TPV (optional USB GNSS) ─────────────────
 
 ## 4. `carlink-core`: the shared contract
 
-Fully implemented and tested (`cargo test -p carlink-core`: 62 tests). Read the rustdoc of each
+Fully implemented and tested (`cargo test -p carlink-core`). Read the rustdoc of each
 module; the summary below is what other crates may rely on.
 
 | Module | Contents |
 |---|---|
-| `config` | `Config` and every section struct (section 8); `Config::load / load_or_default / from_toml_str / to_toml_string / validate / unknown_keys / load_secret / load_openai_key / motion`; `SafetyConfig::video_allowed / keyboard_allowed` |
+| (root) | `PRODUCT_NAME` = "FordPiLink": default of the CarPlay and iAP2 device names, the Bluetooth alias and the UI title |
+| `config` | `Config` and every section struct (section 8); `Config::load / load_or_default / from_toml_str / to_toml_string / to_reference_file / validate / unknown_keys / load_secret / load_openai_key / motion`; `SafetyConfig::video_allowed / keyboard_allowed` |
 | `secret` | `Secret` (no `Clone`, `Serialize` or `PartialEq`; `Debug`/`Display` print `[REDACTED]`; `expose()`, `hint()`, `from_file(path, enforce_mode)`), `SecretError`, `redact(&str) -> Cow<str>` |
 | `error` | `CoreError`; `ServiceError { Unavailable, NotFound, InvalidArgument, Timeout, Denied, NotSupported, Backend }` (`Clone + Serialize`), `ServiceResult<T>` |
 | `time` | `Stamp { mono_ms, unix_ms }`, `Stamp::now()`, `age_ms`, `is_stale`; `mono_ms()`, `unix_ms()` |
 | `vehicle` | `VehicleState`, `Sourced<T> { value, source, at }`, `DataSource` (+ `rank()`), `VehicleSample`, `VehicleReading`, `GeoFix`, `FixQuality`, `Gear`, `MotionState`, `CarInfo`, `Iap2VehicleStatus`, `VehicleBus` |
 | `media` | `PixelFormat`, `VideoFrame<'a>` (borrows pixels), `EncodedVideo { Config { sps, pps }, Frame { data, keyframe, pts_us } }`, `DisplayInfo`, `Rect`, `VideoRequest`, `AudioFormat`, `PcmChunk`, `AudioStreamKind` |
-| `input` | `TouchEvent { contacts: Vec<TouchContact>, time_ms }`, `TouchPhase`, `Button`, `ButtonEvent`, `KnobEvent`, `SiriAction`, `VoiceTrigger { Prewarm, PrewarmExpired, Activate, Release { held_ms }, Cancel }`, `InputEvent` |
+| `input` | `TouchEvent { contacts: Vec<TouchContact>, time_ms }`, `TouchPhase`, `Button`, `ButtonEvent`, `KnobEvent`, `SiriAction`, `CarCallCommand` and `CarHidMessage` (requests that arrive over iAP2), `VoiceTrigger { Prewarm, PrewarmExpired, Activate, Release { held_ms }, Cancel }`, `InputEvent` |
 | `nav` | `NavApp`, `GeoPoint` (+ `distance_m`, `bearing_deg`), `Destination`, `DestinationSource`, `NavAction`, `NavRequest`, `NavOutcome`, `NavDelivery`, `NavStatus`, `Place`, `PlaceSuggestion`, `PlaceQuery`, `FuelQuery` |
-| `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState`, `CallStatus`, `Contact`, `PhoneNumber`, `AssistantPhase`, `AssistantUiState` |
-| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason` |
-| `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
+| `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `Contact`, `PhoneNumber`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property` |
+| `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `SpotifyCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
-| `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `CarPlayStartHint` |
+| `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
 | `shutdown` | `ShutdownHandle::new() -> (ShutdownHandle, Shutdown)`, `Shutdown::wait()`, `is_triggered()`, `never()` |
 | `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced` |
 
@@ -274,7 +319,8 @@ pub struct Iap2Session { /* link layer + control session + features */ }
 
 impl Iap2Session {
     pub fn new(cfg: &carlink_core::config::Iap2Config) -> Self;
-    /// The transport is open: queues the detect sequence.
+    /// The transport is open: starts waiting for the car's detect sequence and SYN
+    /// (nothing is sent first) and arms the link-open deadline.
     pub fn start(&mut self, now: Instant);
     /// Bytes from the car's bulk IN endpoint, any fragmentation.
     pub fn handle_bytes(&mut self, data: &[u8], now: Instant);
@@ -303,9 +349,18 @@ pub enum Iap2Event {
     VehicleStatus(Iap2VehicleStatus),
     /// 0xAE03: informational.
     PowerOffered { max_current_ma: u16 },
-    /// A message we do not handle: id and raw payload (logged once per id).
+    /// 0x415A..=0x4161: call control from the car. Emitted every time, never deduplicated.
+    CallControl(CarCallCommand),
+    /// 0x5003: the car seeks in the current track (elapsed time; a queue index is not
+    /// supported, we announce no queue).
+    Seek(SeekTo),
+    /// 0x6800 / 0x6802 / 0x6803: HID from the car over iAP2.
+    Hid(CarHidMessage),
+    /// A message we do not handle: id and the whole encoded message (once per id).
     Unhandled { id: u16, payload: Bytes },
     LinkRestarted,
+    /// Exactly one, last. Reasons include `OversizedPacket`, `RejectionNotHonoured` and
+    /// `TransportClosed` (the pipe was closed: the car left the bus).
     Down(LinkDownReason),
 }
 
@@ -334,11 +389,22 @@ pub async fn run(
     shutdown: Shutdown,
 ) -> Result<LinkDownReason, Iap2Error>;
 
+/// Same, with explicit values for the switches the spec marks UNCONFIRMED. `run` takes them all
+/// from the config (`SessionTunables::from_config`).
+pub async fn run_with_tunables(cfg: Iap2Config, tunables: SessionTunables, pipe: BytePipe,
+    events: mpsc::Sender<Iap2Event>, commands: mpsc::Receiver<Iap2Command>, shutdown: Shutdown)
+    -> Result<LinkDownReason, Iap2Error>;
+
 pub mod packet;    // Header, Frame, FrameReader (resynchronising), checksum
 pub mod link;      // LinkLayer (sans-IO), Lsp, LinkEvent
 pub mod csm;       // Message, Param, typed readers, reassembly, message ids
 pub mod testing;   // FakeCar: an in-memory accessory for tests of this crate and of carlinkd
 ```
+
+The driver (`run`) owns the files of `[iap2]`: with `persist_strategy` it reads the start strategy
+from `strategy_path`, writes `used_strategy` there on `Ready`, and writes `modern` on
+`Down(RejectionNotHonoured)`; when `device_uuid` is unset it generates one once and keeps it in
+`device_uuid_path`. The daemon does nothing for either.
 
 ### 5.2 `carlink-usb`
 
@@ -365,6 +431,7 @@ pub struct HostSession {
     pub net: NetLink,                 // TAP (userspace NCM) or the kernel netdev
     pub car: CarUsbInfo,              // vid, pid, interface table, speed (first-contact log)
     pub ended: watch::Receiver<Option<HostEnd>>,   // Some(..) when the car's device is gone
+    pub reattached: mpsc::Receiver<HostReattach>,  // the car fell off the bus and is back
 }
 pub enum HostEnd { Disconnected, TransferError, Shutdown }
 
@@ -373,6 +440,55 @@ pub mod ncm {
     pub struct NcmEncoder;  // fn push(&mut self, frame: &[u8]) -> bool; fn finish(&mut self) -> Option<Bytes>
 }
 ```
+
+**Re-attach** (spec 01 §5.2: some cars detach and re-present 0.3 to 0.5 s after authentication). The
+type lives in `carlink_core::transport`, because two crates meet on it:
+
+```rust
+pub struct HostReattach {
+    pub generation: u32,   // 1, 2, ... within this HostSession
+    pub iap2: BytePipe,    // a new pipe for the new attachment
+    pub net: NetLink,      // same TAP with userspace NCM; possibly a new netdev with kernel NCM
+}
+```
+
+`HostSession::iap2` and `HostSession::net` describe the first attachment only. What `carlink-usb`
+guarantees:
+
+1. When the car leaves the bus it drops both ends it holds of the current `BytePipe` **at once**, before
+   it starts looking for the car again. `iap2::run` on that pipe therefore returns
+   `LinkDownReason::TransportClosed`. The role is not touched and `ended` stays `None`.
+2. When the car is claimed again within `usb.reattach_wait_ms`, it sends one `HostReattach` with a
+   **fresh** `BytePipe::pair`. No byte of the old attachment ever appears in the new pipe.
+3. The channel has capacity `max(usb.reattach_max, 1)`, so the send never blocks; `try_send` is used.
+4. When the car does not come back in time, or after `usb.reattach_max` re-claims, `ended` becomes
+   `Some(HostEnd::..)` and the sender is dropped. `ended` is set before the sender is dropped.
+5. A failed transfer that is cured by clearing the halt is not a re-attach and is not reported.
+
+What `carlinkd` does, per `HostSession`:
+
+```rust
+let (mut pipe, mut net) = (session.iap2, session.net);
+loop {
+    // Everything here is new for each attachment: event, command, hint and ended channels.
+    // links.send(LinkUp { net, hint, ended }); spawn iap2::run(cfg, pipe, ...); pump its events.
+    tokio::select! {
+        biased;
+        _ = session.ended.wait_for(Option::is_some) => break,
+        next = session.reattached.recv() => match next {
+            Some(r) => { /* set this attachment's `ended` watch to true, join iap2::run */
+                         pipe = r.iap2; net = r.net; }
+            None => break,
+        },
+    }
+}
+```
+
+`iap2::run` returning does not end the host phase by itself: after `TransportClosed` the daemon waits
+for one of the two arms above. After any other reason it drops the `HostSession`, which reverts the
+role and starts the next attempt. The CarPlay session is always restarted on a re-attach, because the
+car resets its NCM function with the rest of the device. `HostSession` must stay alive (not
+destructured away) for the whole loop: dropping it ends the host phase.
 
 `carlink-probe` (binary in this crate, `anyhow` + `clap`): presents the gadget, logs every ep0
 request with a monotonic millisecond stamp, ACKs `40 51`, then samples `vcgencmd get_throttled`
@@ -477,7 +593,7 @@ impl AudioGraph {
     pub async fn start(cfg: Arc<Config>, shutdown: Shutdown) -> Result<Arc<AudioGraph>, MediaError>;
     pub async fn link(&self, output_node: &str, input_node: &str) -> Result<(), MediaError>;
 }
-#[async_trait] impl LocalAudio for AudioGraph { /* capture, playback, find_nodes */ }
+#[async_trait] impl LocalAudio for AudioGraph { /* capture, playback, find_nodes, find_nodes_by_property */ }
 
 pub struct Resampler;   // new(from: AudioFormat, to: AudioFormat); process(&PcmChunk) -> PcmChunk
 pub mod convert;        // xrgb_to_i420, channel up/down-mix (pure, unit tested)
@@ -500,10 +616,19 @@ pub struct Apps {
     pub launcher: Arc<dyn AppLauncher>,
     pub pairing: PairingManager,
     pub router: DestinationRouter,
+    pub spotify: SpotifyAccounts,
 }
 /// Starts the actors (lazy: Waydroid and Chromium start on first use unless configured
 /// otherwise) and, when http.enabled, the phone-facing HTTP server.
 pub async fn start(cfg: Arc<Config>, deps: AppsDeps, shutdown: Shutdown) -> Result<Apps, AppsError>;
+
+#[derive(Clone)] pub struct SpotifyAccounts;
+impl SpotifyAccounts {
+    /// Opens the sign-in page of one account in the kiosk browser (AppLauncher::open_sign_in_page)
+    /// and returns; progress arrives as CoreEvent::Spotify. Replaces a sign-in still waiting.
+    pub async fn sign_in(&self, account: SpotifyAccount) -> ServiceResult<()>;
+    pub fn status(&self) -> SpotifyStatus;
+}
 
 #[derive(Clone)] pub struct PairingManager;
 impl PairingManager {
@@ -525,6 +650,17 @@ impl DestinationRouter {
 pub mod uri;     // nav intent URIs, shared-text / share-URL parsing (pure, unit tested)
 pub mod cdp;     // minimal Chrome DevTools Protocol client (JSON over WebSocket)
 ```
+
+**Spotify sign-in.** There are two: the Web API (search, library, transport) and the Connect device on
+this Pi (librespot). Both redirect to 127.0.0.1, so the page must open in the browser on the Pi, not
+on the iPhone. The Settings screen sends `ShellCommand::Spotify(SignIn { account })`; the apps open
+the page as `AppId::Browser`, publish `InProgress`, and on the redirect publish `SignedIn` and go
+home. A sign-in that is not finished within 5 minutes goes back to `SignedOut` with a `detail`. The
+login URL is never logged or sent to the shell. The page opens in its own browser window; the YouTube
+host allow-list is not widened for it.
+
+**YouTube open / bring back** is `ShellCommand::Launch { app: AppId::YouTube }`: the launcher starts
+Chromium when it is missing and otherwise only raises its window. There is no second command.
 
 HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, else the IPv4
 address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
@@ -554,6 +690,11 @@ impl BluetoothPairing {
 }
 pub mod vcard;   // PBAP vCard parsing, name matching (pure, unit tested)
 ```
+
+The HFP audio nodes are found in this order: `phone.hfp_input_node_pattern` /
+`hfp_output_node_pattern` when set, then `LocalAudio::find_nodes_by_property("api.bluez5.address",
+<phone address>)` split by `media_class`, then the built-in name patterns. The phone book is
+downloaded on connect and again every `phone.contacts_refresh_min` while the phone stays connected.
 
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.
@@ -608,10 +749,12 @@ impl Assistant {
 }
 /// "configured (ends in abcd)" or None. For SettingsSnapshot.openai_key.
 pub fn key_status(cfg: &Config) -> Option<String>;
+/// Estimated cost so far, from assistant.usage_path. For SettingsSnapshot.assistant_spend.
+pub fn spend(cfg: &Config) -> Option<AssistantSpend>;
 
 pub mod tools;      // CarTools: the rmcp ServerHandler; serve_in_process(), serve_http(), serve_stdio()
 pub mod bridge;     // ToolBridge: rmcp client -> OpenAI function tools, policy gate, timeouts
-pub mod openai;     // transcription (WebSocket), responses (HTTP + SSE), tts (realtime | speech endpoint)
+pub mod openai;     // live (WebSocket), transcription (WebSocket), responses (HTTP + SSE), tts
 pub mod session;    // VoiceSession state machine (pure core + async shell), earcons, energy VAD
 ```
 
@@ -646,7 +789,33 @@ nothing, per layout) so Waydroid or Chromium shows through labwc's stacking.
 
 ### 5.10 `carlinkd`
 
-Binary. `carlinkd [--config PATH] [--check-config] [--print-default-config]`. Section 6.
+Binary. `carlinkd [--config PATH] [--check-config] [--print-default-config] [--simulate]
+[--simulate-for SECONDS]`. Section 6.
+
+**`--simulate`** (bench mode) runs the whole daemon without a car, on Windows too. Everything of
+section 6 starts as usual except `usb::UsbLink`; in its place a simulated host session feeds the same
+code path:
+
+* iAP2: `BytePipe::pair()`; one end goes to `iap2::run` exactly like `HostSession::iap2`, a task pumps
+  the other end through `iap2::testing::FakeCar` (`connect()` once, then `handle_bytes()` for every
+  block), with `FakeCarOptions { offer_carplay_start: true, location: true, vehicle_status: true, .. }`.
+* CarPlay: `airplay::testing::FakeCar::start_with(FakeCarOptions::default())` on loopback. The daemon
+  sends `LinkUp { net: NetLink { ifname: "sim0", ifindex: 0, mac: 02:00:00:00:00:01 }, .. }` and fills
+  the `hint` with `addresses: ["127.0.0.1"]`, `port: Some(handle.control_port)` when iAP2 reports
+  `Ready`. (With the default start strategy the car's 0x4301 is rejected on purpose, so the fake never
+  sends one; a hint it does send with `modern` is replaced by this one.)
+* Config overrides, applied in memory after loading and logged: `media.capture = "test_pattern"` when
+  there is no Wayland socket; `general.data_dir`, `general.log_dir` and every configured file under
+  `/var/lib/carlink` move to `<temp>/carlink-sim`, so a simulation never touches the state of the real
+  car.
+* Subsystems that need Linux or hardware degrade as in section 6. The assistant is live only when a key
+  is installed; `--simulate` never needs one.
+* `--simulate-for N` stops after N seconds with exit code 0 when the session reached streaming, iAP2
+  reached `Ready` and at least one `Nmea` and one `VehicleStatus` event arrived, else 1. The last log
+  line says which of them is missing. This is what an integration test and CI run.
+
+The daemon links the two `testing` modules for this in every build; they open no socket unless the flag
+is given. The re-attach path has its own daemon test with a hand-made `HostSession`.
 
 ---
 
@@ -655,25 +824,36 @@ Binary. `carlinkd [--config PATH] [--check-config] [--print-default-config]`. Se
 Start-up order (each step logs one line; failure of an optional subsystem degrades, it does not
 exit):
 
-1. Load `Config` (`Config::default_path()`), log `unknown_keys` as warnings, init `tracing`.
+1. Load `Config` (`Config::default_path()`), log `unknown_keys` as warnings, init `tracing`, and put
+   the choices saved in `<data_dir>/settings.json` on top (four keys only, see `settings.rs`).
 2. Install the rustls crypto provider (section 9). Create `EventBus`, `VehicleBus`,
    `ShutdownHandle` (SIGTERM / SIGINT trigger it).
-3. `vehicle::VehicleHub::new` + spawn `run`.
+3. `usb::UsbLink::new` + spawn `run`, as early as possible: the car may give up on a phone that
+   appears late. A `HostSession` waits in its channel until step 9. Then `vehicle::VehicleHub`.
 4. `media::AudioGraph::start`; spawn `media::run_video` and `media::run_input` (idle until a
    display exists).
 5. `airplay::CarPlayService::new(io)` and spawn `run`; keep the `CarPlayHandle`.
 6. `apps::start`, `phone::start` (given `CarPlayHandle` as `SpeechAudio`, `AudioGraph` as
    `LocalAudio`), `Assistant::new` + spawn `run`.
 7. Shell IPC server on `shell.ipc_addr`; spawn the shell if `shell.spawn`.
-8. `usb::UsbLink::new` + spawn `run`. For each `HostSession`: spawn `iap2::run` on its
-   `BytePipe`, send `LinkUp { net, hint, ended }` to the CarPlay service, pump `Iap2Event`s.
+8. (USB was started in step 3.)
+9. For each `HostSession`: spawn `iap2::run` on its
+   `BytePipe`, send `LinkUp { net, hint, ended }` to the CarPlay service, pump `Iap2Event`s, and
+   start all three again on `HostSession::reattached` (section 5.2). With `--simulate` the session
+   comes from the fakes (section 5.10).
+
+Also at start: `assistant::tools::serve_http` when `mcp.http_enabled`.
+
+**Logging.** The filter never lets the `tungstenite` and `tokio_tungstenite` targets below DEBUG
+(their TRACE handshake dump contains the `Authorization` header), whatever `general.log_level` says;
+the `log` bridge of `tracing` stays off; and every line passes through `secret::redact`.
 
 Channels created by the daemon:
 
 | Channel | Type, depth | From | To |
 |---|---|---|---|
 | host sessions | `mpsc<HostSession>`, 1 | usb | daemon |
-| iAP2 events | `mpsc<Iap2Event>`, 64 | iap2 driver | daemon: `Nmea` -> `VehicleHub::ingest_nmea(.., Iap2Location)`; `VehicleStatus` -> `ingest_iap2_status`; `Identified` -> `VehicleBus::set_car_info`; `CarPlayStart` -> the `hint` watch; `Down` -> `source_lost` |
+| iAP2 events | `mpsc<Iap2Event>`, 64 | iap2 driver | daemon: `Nmea` -> `VehicleHub::ingest_nmea(.., Iap2Location)`; `VehicleStatus` -> `ingest_iap2_status`; `Identified` -> `VehicleBus::set_car_info`; `CarPlayStart` -> the `hint` watch; `CallControl` -> `Telephony` (table below); `Seek` -> the foreground media owner; `Hid` -> `airplay::hid` decoder -> `input passthrough` handling; `Down` -> `source_lost` |
 | iAP2 commands | `mpsc<Iap2Command>`, 16 | daemon (NowPlaying and Call events, rate limited to 2/s) | iap2 driver |
 | links | `mpsc<LinkUp>`, 1 | daemon | airplay |
 | video | `mpsc<EncodedVideo>`, `carplay.video.queue_frames` | media | airplay |
@@ -685,16 +865,38 @@ Channels created by the daemon:
 | events | `EventBus`, 256 | everyone | everyone |
 | vehicle | `VehicleBus` | vehicle hub | everyone |
 
-Shell IPC handler: one task per connection. `ShellCommand`s map one-to-one onto the service
+Shell IPC handler: one task per connection. The first line must be `Hello`; anything else, such as an
+HTTP request from a web page, is closed without an answer. Each kind of command has its own queue, so
+a slow player never delays the next phone or navigation command; searches, answering and hanging up
+run beside the queues. The state that a new or lagging shell gets is kept in one place (`hub.rs`).
+Typed text goes to the app in front and is never logged. `ShellCommand`s map one-to-one onto the service
 traits (`Music(..)` -> `MusicPlayer`, `Video(..)` -> `VideoPlayer`, `Call(..)` -> `Telephony`,
 `Launch` / `GoHome` -> `AppLauncher`, `Suggest` / `Navigate` / `FindFuel` / `GetRecents` ->
-`Navigator`, `Pairing(..)` -> `PairingManager` / `BluetoothPairing`, `Assistant { start }` ->
+`Navigator`, `Spotify(..)` -> `Apps::spotify`, `Pairing(..)` -> `PairingManager` / `BluetoothPairing`, `Assistant { start }` ->
 trigger `Activate` / `Cancel`). `CoreEvent`s map onto `ShellEvent`s; `VehicleState` is forwarded
 at most once per second plus on every `MotionState` change, together with `Gates`. Failures
-without a dedicated answer become `ShellEvent::CommandFailed`.
+without a dedicated answer become `ShellEvent::CommandFailed`. After `Hello` the daemon replays every
+state event (including `Spotify` and, within 500 ms, `Foreground`). `Arrival.timeout_s` is
+`shell.arrival_banner_s`.
 
 Button policy in the daemon: `PlayPause` / `Next` / `Previous` go to the foreground media owner
 (Spotify or YouTube); `PhoneAccept` / `PhoneEnd` go to `Telephony`; `Home` -> `AppLauncher::go_home`.
+
+Car call control (`Iap2Event::CallControl`) onto `Telephony`:
+
+| `CarCallCommand` | Action |
+|---|---|
+| `Dial(n)` | `dial(n)` |
+| `Accept { end_current: false }` | `answer()` (a waiting call: the backend holds the current one) |
+| `Accept { end_current: true }` | `hang_up()`, then `answer()` |
+| `End { all: false }` / `End { all: true }` | `reject_waiting()` when a call waits, else `hang_up()` / `hang_up_all()`, on `NotSupported` `hang_up()` |
+| `Swap`, `Hold(_)` | `swap_calls()` |
+| `Mute(m)` / `Dtmf(c)` | `set_muted(m)` / `send_dtmf(c)` |
+| `Voicemail`, `Redial`, `Merge` | no backend offers them: log and show a toast |
+
+When the call audio does not go through the car stream (`phone.bridge_audio = false`, or the car has no
+telephony format) nothing preempts media, so the daemon pauses the active player itself while
+`CallState::status` is not `Idle` and resumes it afterwards.
 
 ---
 
@@ -719,7 +921,8 @@ which then resynchronises from state getters.
 | frame damage -> bytes on the wire | <= 45 ms at 30 fps (capture <= 8, convert <= 3, encode <= 25, packetize <= 2) |
 | `requestSiri` reply | <= 50 ms |
 | voice button -> listening earcon | 0.5 - 1.2 s (TEARDOWN + modesChanged + SETUP on the car) |
-| end of speech -> first reply audio | <= 2.5 s on Starlink (transcript final <= 0.5, model first sentence <= 1.2, TTS first audio <= 0.6) |
+| last word -> first reply audio, live | about 2.0 s: the `end_silence_ms` the owner asked for; the model works meanwhile. Up to about 1.5 s more when a tool or a web search is needed |
+| end of turn (after those 2 s) -> first reply audio, pipeline | <= 2.5 s on Starlink (transcript final <= 0.5, model first sentence <= 1.2, TTS first audio <= 0.6) |
 | media audio added latency | <= 60 ms (pw-cat block 10 ms + RTP packet 7.3 ms + queue) |
 | power on -> gadget presented | <= 12 s (the car may give up on a slow "phone"; measure) |
 
@@ -746,23 +949,23 @@ at 1 MiB, iAP2 reassembly at the negotiated maximum, IPC lines at 256 KiB, HTTP 
 
 One file, `/etc/carlink/carlink.toml` (override with `$CARLINK_CONFIG` or `--config`). Every key
 is optional. The generated reference with all defaults is `deploy/carlink.example.toml`
-(`cargo run -p carlink-core --example default_config`). Unknown keys are warned about, not fatal.
+(`cargo run -p carlink-core --example default_config`; a core test fails when the file is stale). Unknown keys are warned about, not fatal.
 
 | Section | Owner crate | What it holds |
 |---|---|---|
 | `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale` |
 | `[safety]` | daemon, shell, assistant, apps | `allow_video_in_motion = true`, `allow_keyboard_in_motion = true`, `moving_threshold_mps` |
-| `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
-| `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, device name, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
-| `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, forced size / fps / bitrate / keyframe interval / `extended_video_config`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
-| `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
-| `[shell]` | shell, daemon | `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
-| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
-| `[nav]`, `.geocoder`, `.link_expansion` | apps | default app, arrival policy, recents, home / work, provider order and key files, short-link allow-list and limits, fuel radius rules |
+| `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, `reattach_wait_ms`, `reattach_max`, `transfer_retries`, `known_cars_path`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
+| `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
+| `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
+| `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name`, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
+| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
+| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[nav]`, `.geocoder`, `.link_expansion` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
-| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, alias, pairing timeout, auto-connect, PBAP, ringtone, `bridge_audio` |
-| `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs, NMEA FIFO, ELM327 device / baud / protocol / intervals / extra PIDs, gpsd address |
-| `[assistant]`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "pipeline"`, `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD; Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; alternative Live and Realtime back ends; tool timeouts, call confirmation, disabled tools |
+| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, auto-connect, PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
+| `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs (`iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`), NMEA FIFO, ELM327 device / baud / protocol / intervals (`engine_off_interval_ms`) / extra PIDs, gpsd address |
+| `[assistant]`, `.pricing`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "live"` (or `pipeline`), `daily_budget_usd`, `usage_path` and the prices behind the estimate, `.live`: URL, model, voice, `speech_eagerness`, `start_timeout_ms`, `fallback_to_pipeline`, `hold_reply_until_quiet`; `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD (`end_silence_ms = 2000`); Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; Realtime back end (not implemented); tool timeouts, call confirmation, disabled tools |
 | `[mcp]` | assistant | optional loopback HTTP transport for the tool server |
 
 Secrets: `assistant.api_key_file`, `apps.spotify.refresh_token_file`, `nav.geocoder.*_key_file`.
@@ -817,7 +1020,7 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 
 | # | Where | Test | Pass criterion | If it fails |
 |---|---|---|---|---|
-| 0 | bench | `carlinkd` against `iap2::testing::FakeCar` + `airplay::testing::FakeCar` over a `BytePipe` and loopback; shell on the bench | picture, touch, audio, voice turn, call bridge in the fakes | fix before the truck |
+| 0 | bench | `carlinkd --simulate` (section 5.10): the whole daemon against `iap2::testing::FakeCar` + `airplay::testing::FakeCar`; shell on the bench | picture, touch, audio, voice turn, call bridge in the fakes | fix before the truck |
 | 1 | bench | custom overlay: role switch device -> host -> device by sysfs with VBUS supplied externally (spec 05 §1.6) | the `usb_role` knob exists, a USB stick enumerates in host mode, Pi stays up | `usb.role_switch = "path"` with the dwc2 knob; otherwise the project needs a different USB controller |
 | 2 | truck | car port current: meter + Pi idle and under load (spec 05 §2) | >= 1.5 A without droop below 4.8 V | `supply = "separate5v"` hardware |
 | 3 | truck | `carlink-probe --no-switch`: enumeration and ep0 log | car reads 4 configs, sends `C0 53`, `40 40`, `40 51 wValue=1` | A/B identity knobs one at a time: `uac1_direction`, `bcd_device`, `serial_format`, `rotate_serial_on_failure` |
@@ -829,11 +1032,11 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 | 9 | truck | touch and buttons | taps land within 3 mm at all four corners; HID descriptors logged | per-device quirks in `airplay::hid` |
 | 10 | truck | media audio; then borrow / return by the car (FM, reverse camera) | audio plays, pauses and resumes correctly | `audio_sync_packets`, `frames_per_packet` |
 | 11 | truck | voice: long press; `requestSiri` actions and the `speechRecognition` formats in `/info` | actions 2 and 3 arrive, mic packets arrive within 2 s, reply audible | on-screen mic button; `single_speech_mode`; telephony-type stream as mic fallback |
-| 12 | truck | location and vehicle status over iAP2 | NMEA at 1 Hz, gear in `$PASCD`, range and temperature plausible | `iap2_range_unit`, `iap2_temperature_divisor`; gpsd dongle; OBD for fuel |
+| 12 | truck | location and vehicle status over iAP2 | NMEA at 1 Hz, gear in `$PASCD`, range and temperature plausible | `iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`; gpsd dongle; OBD for fuel |
 | 13 | truck | HFP call through the car speakers and microphone | both directions clear, no echo complaint from the far end | `phone.backend = "ofono"`; `bridge_audio = false` (audio stays on the phone) |
 | 14 | truck | engine crank, auto start-stop, ignition off and on | session recovers within 30 s each time, no file corruption | read-only root, hold-up hardware |
 | 15 | truck | Starlink: assistant latency, Waze routing, YouTube 720p, send-from-iPhone over `car.local` | budgets of section 7; phone reaches the Pi | DHCP reservation + fixed IP in the shortcut |
-| 16 | truck | ELM327 on USB-A (optional) | fuel level, speed, RPM, coolant decoded; no warning lights; bus sleeps after ignition off | `protocol`, `baud`, `pause_when_engine_off` |
+| 16 | truck | ELM327 on USB-A (optional) | fuel level, speed, RPM, coolant decoded; no warning lights; bus sleeps after ignition off | `protocol`, `baud`, `pause_when_engine_off`, `engine_off_interval_ms` |
 
 ---
 
@@ -844,10 +1047,13 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   cable is enough or a hold-up stage / separate 5 V feed is required. The software tolerates all
   three (`usb.power.supply`).
 * **The Pi 5 role switch is unproven** (spec 05 §1.6): it needs the custom overlay in `deploy/`.
-* **Text to speech**: OpenAI's `/v1/audio/speech` models are announced to shut down on
+* **Assistant route**: GPT-Live has not been tried with the owner's account; if the project has no
+  access to `gpt-live-1.2`, every press is served by the pipeline (section 3.4). The spend shown is an
+  estimate from list prices, and the transcription price in it is an assumption; set a hard limit on the OpenAI project too.
+* **Text to speech** (pipeline only): OpenAI's `/v1/audio/speech` models are announced to shut down on
   2027-01-06 and new integrations are pointed at the Realtime API, so `assistant.tts.mode`
   defaults to `realtime` with `speech_endpoint` as a knob. `gpt-live-transcribe` has no server
-  VAD: end of speech is the button release or the local energy VAD.
+  VAD: end of speech is the button release or 2 s of quiet by the local energy VAD.
 * **Motion gates are off by default** at the owner's request. They are one config line away
   (`[safety]`), and the driver remains responsible for not using the keyboard or video while
   driving.

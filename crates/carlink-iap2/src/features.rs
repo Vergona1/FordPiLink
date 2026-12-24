@@ -5,8 +5,12 @@
 //! performs I/O.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
-use carlink_core::{CallStatus, CarPlayStartHint, Iap2VehicleStatus};
+use carlink_core::{
+    CallStatus, CarCallCommand, CarHidMessage, CarPlayStartHint, Iap2VehicleStatus, SeekTo,
+};
+use tracing::warn;
 
 use crate::Iap2Error;
 use crate::csm::{Message, Param, id};
@@ -92,15 +96,22 @@ pub fn parse_vehicle_status(msg: &Message) -> Iap2VehicleStatus {
     status
 }
 
-/// Parses `CarPlayStartSession` (0x4301).
+/// Longest part of a refused address that is logged.
+const LOGGED_ADDRESS_CHARS: usize = 64;
+
+/// Parses `CarPlayStartSession` (0x4301). Only text that is an IP address is
+/// kept; a `%zone` suffix is removed.
 pub fn parse_carplay_start(msg: &Message) -> CarPlayStartHint {
     let mut addresses = Vec::new();
     if let Some(group) = msg.group_value(0) {
         for m in group.iter().filter(|m| m.id == 0) {
             let text = m.as_text();
             let bare = text.split('%').next().unwrap_or("").trim().to_string();
-            if !bare.is_empty() {
+            if bare.parse::<IpAddr>().is_ok() {
                 addresses.push(bare);
+            } else {
+                let shown: String = text.chars().take(LOGGED_ADDRESS_CHARS).collect();
+                warn!(address = ?shown, "iap2: CarPlayStartSession address is not an IP address; dropped");
             }
         }
     }
@@ -118,16 +129,102 @@ pub fn parse_carplay_start(msg: &Message) -> CarPlayStartHint {
     }
 }
 
+/// A telephone number out of `InitiateCall`: a `tel:` prefix and the usual
+/// separators are removed. Anything that is not a number (a FaceTime address,
+/// control characters) gives `None`, because the text ends up in a dial command.
+fn dial_number(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = match text.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("tel:") => &text[4..],
+        _ => text,
+    };
+    let number: String = text
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '(' | ')'))
+        .collect();
+    let dialable = number
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#' | ','));
+    (dialable && number.contains(|c: char| c.is_ascii_digit())).then_some(number)
+}
+
+/// Parses the car's call control, 0x415A to 0x4161 (spec 02 §6.4). `None`
+/// when the message is malformed or asks for something without a meaning here.
+/// `AcceptCall` and `EndCall` without their action parameter mean the plain
+/// action (value 0): the driver pressed the button.
+pub fn parse_call_control(msg: &Message) -> Option<CarCallCommand> {
+    // Absent is 0; present but malformed is `None`.
+    let action = || msg.param(0).map_or(Some(0), Param::as_u8);
+    Some(match msg.id {
+        id::INITIATE_CALL => match msg.u8_value(0)? {
+            0 => CarCallCommand::Dial(dial_number(&msg.text_value(1)?)?),
+            1 => CarCallCommand::Voicemail,
+            2 => CarCallCommand::Redial,
+            _ => return None,
+        },
+        id::ACCEPT_CALL => match action()? {
+            0 => CarCallCommand::Accept { end_current: false },
+            1 => CarCallCommand::Accept { end_current: true },
+            _ => return None,
+        },
+        id::END_CALL => match action()? {
+            0 => CarCallCommand::End { all: false },
+            1 => CarCallCommand::End { all: true },
+            _ => return None,
+        },
+        id::SWAP_CALLS => CarCallCommand::Swap,
+        id::MERGE_CALLS => CarCallCommand::Merge,
+        id::HOLD_STATUS_UPDATE => CarCallCommand::Hold(msg.bool_value(0)?),
+        id::MUTE_STATUS_UPDATE => CarCallCommand::Mute(msg.bool_value(0)?),
+        id::SEND_DTMF => CarCallCommand::Dtmf(match msg.u8_value(0)? {
+            digit @ 0..=9 => char::from(b'0' + digit),
+            10 => '*',
+            11 => '#',
+            _ => return None,
+        }),
+        _ => return None,
+    })
+}
+
+/// Parses `SetNowPlayingInformation` (0x5003): the elapsed time in
+/// milliseconds, the unit of the field we report it with (spec 02 §6.5). A
+/// queue index alone gives `None`; we announce no queue.
+pub fn parse_seek(msg: &Message) -> Option<SeekTo> {
+    let elapsed_ms = msg.param(0).and_then(Param::as_u32)?;
+    Some(SeekTo::Absolute {
+        seconds: f64::from(elapsed_ms) / 1000.0,
+    })
+}
+
+/// Parses `StartHID`, `AccessoryHIDReport` and `StopHID` (spec 02 §6.7).
+/// `None` when a required parameter is missing.
+pub fn parse_hid(msg: &Message) -> Option<CarHidMessage> {
+    let component = msg.u16_value(0)?;
+    Some(match msg.id {
+        id::START_HID => CarHidMessage::Start {
+            component,
+            descriptor: msg.param(4)?.data.clone(),
+        },
+        id::ACCESSORY_HID_REPORT => CarHidMessage::Report {
+            component,
+            report: msg.param(1)?.data.clone(),
+        },
+        id::STOP_HID => CarHidMessage::Stop { component },
+        _ => return None,
+    })
+}
+
 /// `NowPlayingUpdate` (0x5001). Each field is sent only when the car asked
 /// for it in `StartNowPlayingUpdates` (spec 02 §6.5): `media_fields` for group
-/// 0 and `playback_fields` for group 1. An empty set means no filter. A group
-/// with no fields is left out.
+/// 0 and `playback_fields` for group 1. An empty set means the car asked for
+/// nothing in that group. A group with no fields is left out, so the message
+/// may have no parameters; such a message is not worth sending.
 pub fn now_playing_message(
     np: &NowPlayingUpdate,
     media_fields: &BTreeSet<u16>,
     playback_fields: &BTreeSet<u16>,
 ) -> Result<Message, Iap2Error> {
-    let wanted = |set: &BTreeSet<u16>, field: u16| set.is_empty() || set.contains(&field);
+    let wanted = |set: &BTreeSet<u16>, field: u16| set.contains(&field);
     let mut media = Vec::new();
     if wanted(media_fields, 1) {
         media.push(Param::text(1, &np.title));
@@ -247,9 +344,10 @@ pub fn call_state_message(
 }
 
 /// `CommunicationsUpdate` (0x4158) answering the requested fields only.
-/// The answers are fixed: five bars, registered at home, carrier "Mobile",
-/// cellular and telephony enabled (spec 02 §6.4).
-pub fn communications_message(requested: &BTreeSet<u16>) -> Message {
+/// Field 10 carries `call_count`. The other answers are fixed: five bars,
+/// registered at home, carrier "Mobile", cellular and telephony enabled
+/// (spec 02 §6.4).
+pub fn communications_message(requested: &BTreeSet<u16>, call_count: u8) -> Message {
     let mut m = Message::new(id::COMMUNICATIONS_UPDATE);
     for field in requested.iter().copied() {
         m = match field {
@@ -258,7 +356,8 @@ pub fn communications_message(requested: &BTreeSet<u16>) -> Message {
             2 | 7..=9 | 12..=17 => m.bool(field, false),
             4 => m.text(4, "Mobile"),
             5 | 6 => m.bool(field, true),
-            10 | 11 => m.u8(field, 0),
+            10 => m.u8(10, call_count),
+            11 => m.u8(11, 0),
             _ => m,
         };
     }
@@ -380,7 +479,7 @@ mod tests {
     #[test]
     fn communications_only_requested_fields() {
         let req: BTreeSet<u16> = [0, 4, 5].into_iter().collect();
-        let m = communications_message(&req);
+        let m = communications_message(&req, 0);
         assert_eq!(m.params.len(), 3);
         assert_eq!(m.u8_value(0), Some(5));
         assert_eq!(m.text_value(4).as_deref(), Some("Mobile"));
@@ -436,8 +535,7 @@ mod tests {
             position_ms: Some(1_000),
             playing: true,
         };
-        let none = BTreeSet::new();
-        let m = now_playing_message(&np, &none, &none).unwrap();
+        let m = now_playing_message(&np, &fields(&[1, 4, 6, 12]), &fields(&[0, 1, 12])).unwrap();
         assert_eq!(m.group_value(0).unwrap().len(), 3);
         assert_eq!(m.group_value(1).unwrap().len(), 3);
     }
@@ -494,6 +592,127 @@ mod tests {
         let m = now_playing_message(&np, &fields(&[9]), &fields(&[0])).unwrap();
         assert!(m.group_value(0).is_none());
         assert_eq!(m.group_value(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn now_playing_sends_nothing_for_an_empty_request() {
+        let np = NowPlayingUpdate {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let m = now_playing_message(&np, &fields(&[]), &fields(&[0])).unwrap();
+        assert!(m.group_value(0).is_none());
+        assert_eq!(m.group_value(1).unwrap().len(), 1);
+        let m = now_playing_message(&np, &fields(&[]), &fields(&[])).unwrap();
+        assert!(m.params.is_empty());
+    }
+
+    #[test]
+    fn carplay_start_keeps_only_ip_addresses() {
+        let group = [
+            Param::text(0, "fe80::1"),
+            Param::text(0, "fe80::2%en3"),
+            Param::text(0, "evil.example/../x"),
+            Param::text(0, ""),
+            Param::text(0, "192.168.1.2"),
+        ];
+        let msg = Message::new(id::CARPLAY_START_SESSION)
+            .group(0, &group)
+            .unwrap();
+        assert_eq!(
+            parse_carplay_start(&msg).addresses,
+            vec!["fe80::1", "fe80::2", "192.168.1.2"]
+        );
+    }
+
+    #[test]
+    fn call_control_maps_every_message() {
+        use CarCallCommand as C;
+        let dial = |t: &str| Message::new(id::INITIATE_CALL).u8(0, 0).text(1, t);
+        let end_current = true;
+        let cases = [
+            (
+                dial("tel:+1 (555) 123-4567"),
+                Some(C::Dial("+15551234567".into())),
+            ),
+            (dial("*69#"), Some(C::Dial("*69#".into()))),
+            (dial("me@example.com"), None),
+            (dial("555;\rAT+CHUP"), None),
+            (dial(""), None),
+            (Message::new(id::INITIATE_CALL).u8(0, 0), None),
+            (Message::new(id::INITIATE_CALL).u8(0, 1), Some(C::Voicemail)),
+            (Message::new(id::INITIATE_CALL).u8(0, 2), Some(C::Redial)),
+            (Message::new(id::INITIATE_CALL).u8(0, 9), None),
+            (
+                Message::new(id::ACCEPT_CALL).u8(0, 0),
+                Some(C::Accept {
+                    end_current: !end_current,
+                }),
+            ),
+            (
+                Message::new(id::ACCEPT_CALL).u8(0, 1),
+                Some(C::Accept { end_current }),
+            ),
+            (Message::new(id::ACCEPT_CALL).u8(0, 7), None),
+            (Message::new(id::END_CALL), Some(C::End { all: false })),
+            (
+                Message::new(id::END_CALL).u8(0, 1),
+                Some(C::End { all: true }),
+            ),
+            (Message::new(id::END_CALL).u16(0, 1), None),
+            (Message::new(id::SWAP_CALLS), Some(C::Swap)),
+            (Message::new(id::MERGE_CALLS), Some(C::Merge)),
+            (
+                Message::new(id::HOLD_STATUS_UPDATE).bool(0, true),
+                Some(C::Hold(true)),
+            ),
+            (Message::new(id::HOLD_STATUS_UPDATE), None),
+            (
+                Message::new(id::MUTE_STATUS_UPDATE).bool(0, false),
+                Some(C::Mute(false)),
+            ),
+            (Message::new(id::SEND_DTMF).u8(0, 7), Some(C::Dtmf('7'))),
+            (Message::new(id::SEND_DTMF).u8(0, 10), Some(C::Dtmf('*'))),
+            (Message::new(id::SEND_DTMF).u8(0, 11), Some(C::Dtmf('#'))),
+            (Message::new(id::SEND_DTMF).u8(0, 12), None),
+        ];
+        for (msg, want) in cases {
+            assert_eq!(parse_call_control(&msg), want, "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn seek_and_hid_messages_parse() {
+        let seek = Message::new(id::SET_NOW_PLAYING_INFORMATION).u32(0, 92_500);
+        assert_eq!(parse_seek(&seek), Some(SeekTo::Absolute { seconds: 92.5 }));
+        let queue = Message::new(id::SET_NOW_PLAYING_INFORMATION).u32(1, 3);
+        assert_eq!(parse_seek(&queue), None);
+
+        let start = Message::new(id::START_HID).u16(0, 5).with(4, [0x05, 0x0C]);
+        assert_eq!(
+            parse_hid(&start),
+            Some(CarHidMessage::Start {
+                component: 5,
+                descriptor: bytes::Bytes::from_static(&[0x05, 0x0C]),
+            })
+        );
+        let report = Message::new(id::ACCESSORY_HID_REPORT)
+            .u16(0, 5)
+            .with(1, [0xCD]);
+        assert_eq!(
+            parse_hid(&report),
+            Some(CarHidMessage::Report {
+                component: 5,
+                report: bytes::Bytes::from_static(&[0xCD]),
+            })
+        );
+        assert_eq!(
+            parse_hid(&Message::new(id::STOP_HID).u16(0, 5)),
+            Some(CarHidMessage::Stop { component: 5 })
+        );
+        assert_eq!(parse_hid(&Message::new(id::START_HID).u16(0, 5)), None);
+        assert_eq!(parse_hid(&Message::new(id::STOP_HID)), None);
     }
 
     #[test]

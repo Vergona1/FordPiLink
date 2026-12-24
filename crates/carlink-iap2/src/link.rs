@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+pub use carlink_core::config::AckSessionMode;
 use carlink_core::config::Iap2Config;
 use tracing::{debug, info, trace, warn};
 
@@ -29,16 +30,6 @@ pub const MIN_RETRANSMIT_MS: u16 = 20;
 pub const MAX_OUT_OF_ORDER: usize = 32;
 /// Packets queued for the car before [`LinkLayer::send`] refuses with `Iap2Error::Busy`.
 pub const TX_QUEUE_CAP: usize = 64;
-
-/// Session id carried by the ACK-only packets we send (spec 02 §12 item 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AckSessionMode {
-    /// Session 0, as the Jaguar capture shows.
-    #[default]
-    Zero,
-    /// The session id of the last data packet received.
-    AckedSession,
-}
 
 /// Session types of the session table (spec 02 §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,8 +148,7 @@ pub struct LinkTuning {
 }
 
 impl LinkTuning {
-    /// Derives the tuning from the `[iap2]` configuration, with the spec
-    /// defaults for the values the configuration does not carry.
+    /// Derives the tuning from the `[iap2]` configuration.
     pub fn from_config(cfg: &Iap2Config) -> Self {
         Self {
             initial_retransmit: Duration::from_millis(cfg.initial_retransmit_ms),
@@ -166,11 +156,11 @@ impl LinkTuning {
             send_window_cap: cfg.link.max_outstanding.max(1),
             send_max_len: usize::from(cfg.link.max_packet_len).max(24),
             trace_packets: cfg.trace_packets,
-            advertised_window: ADVERTISED_WINDOW,
-            advertised_max_len: ADVERTISED_MAX_LEN,
-            ack_session: AckSessionMode::Zero,
-            echo_detect_when_open: true,
-            eak_without_unacked_is_fatal: true,
+            advertised_window: cfg.advertised_window,
+            advertised_max_len: cfg.advertised_max_len,
+            ack_session: cfg.ack_session_mode,
+            echo_detect_when_open: cfg.echo_detect_when_open,
+            eak_without_unacked_is_fatal: cfg.eak_without_unacked_is_fatal,
         }
     }
 }
@@ -246,7 +236,11 @@ pub struct LinkLayer {
     peer: Option<Lsp>,
     peer_psn0: u8,
     our_psn0: u8,
-    rounds: u8,
+    /// Offers answered in this negotiation. Wider than the configured limit,
+    /// so a limit of 255 can still be exceeded.
+    rounds: u16,
+    /// Payload of the last SYN answered, to tell a repeat from a new offer.
+    last_syn: Bytes,
     synack: Option<Bytes>,
     neg_retries: u8,
     neg_deadline: Option<Instant>,
@@ -287,6 +281,7 @@ impl LinkLayer {
             peer_psn0: 0,
             our_psn0: OUR_INITIAL_PSN,
             rounds: 0,
+            last_syn: Bytes::new(),
             synack: None,
             neg_retries: 0,
             neg_deadline: None,
@@ -625,10 +620,15 @@ impl LinkLayer {
     }
 
     fn on_packet(&mut self, header: Header, payload: Bytes, now: Instant) {
-        // Before a SYN nothing but a SYN counts: stale packets from an earlier
-        // session are ignored, including resets and sleeps (spec 02 §2.6 rule 1).
-        if self.state == LinkState::Detecting && !header.has(control::SYN) {
-            debug!("iap2 link: ignoring packet before SYN");
+        // Before a SYN nothing but a SYN or SYN+ACK counts: stale packets from
+        // an earlier session are ignored, including resets (0xA0 too) and
+        // sleeps (spec 02 §2.6 rule 1).
+        const SYN_ACK: u8 = control::SYN | control::ACK;
+        if self.state == LinkState::Detecting && !matches!(header.control, control::SYN | SYN_ACK) {
+            debug!(
+                control = format_args!("{:#04x}", header.control),
+                "iap2 link: ignoring packet before SYN"
+            );
             return;
         }
         self.last_rx = Some(now);
@@ -715,23 +715,33 @@ impl LinkLayer {
             return;
         }
         if self.state == LinkState::Open {
-            if header.psn == self.peer_psn0 {
+            // The same PSN is a late duplicate only while nothing has happened
+            // on the link. Later it is a car that restarted its iAP2 stack and
+            // always starts at the same PSN (spec 02 §2.10).
+            let untouched = !self.first_data_seen && self.tx_next == self.our_psn0.wrapping_add(1);
+            if header.psn == self.peer_psn0 && untouched {
                 debug!("iap2 link: duplicate SYN in open state ignored");
                 return;
             }
             self.restart();
         }
-        if self.state == LinkState::AwaitFinalAck && header.psn == self.peer_psn0 {
+        // A repeat of the SYN we answered gets the same answer. The same PSN
+        // with other parameters is a counter-offer (spec 02 §2.6 rule 5).
+        if self.state == LinkState::AwaitFinalAck
+            && header.psn == self.peer_psn0
+            && self.last_syn == payload
+        {
             if let Some(synack) = self.synack.clone() {
                 self.out.push_back(synack);
             }
             return;
         }
-        self.rounds += 1;
-        if self.rounds > self.tuning.max_negotiation_rounds {
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds > u16::from(self.tuning.max_negotiation_rounds) {
             self.down(LinkDownReason::NegotiationRoundsExceeded);
             return;
         }
+        self.last_syn = Bytes::copy_from_slice(payload);
         self.peer_psn0 = header.psn;
         self.rx_last = header.psn;
         self.our_psn0 = OUR_INITIAL_PSN;
@@ -776,7 +786,9 @@ impl LinkLayer {
         self.unacked.clear();
         self.tx_queue.clear();
         self.out_of_order.clear();
-        self.out.clear();
+        // The detect that announced the new link may have come in the same
+        // transfer as its SYN; it still gets its echo.
+        self.out.retain(|block| block[..] == DETECT);
         self.ack_pending = false;
         self.rounds = 0;
         self.final_ack_psn = None;
@@ -1603,8 +1615,13 @@ mod tests {
         let mut link = LinkLayer::new(tuning());
         link.handle_bytes(&packet_bytes(control::RST, 0x05, 0, 0, &[]), now);
         link.handle_bytes(&packet_bytes(control::SLP, 0x06, 0, 0, &[]), now);
+        for stale in [0xA0, 0x90, 0xE0] {
+            link.handle_bytes(&packet_bytes(stale, 0x07, 0, 0, &[]), now);
+            link.handle_bytes(&packet_bytes(stale, 0x07, 0, 0, &SYN_JAG[9..25]), now);
+        }
         assert_eq!(link.state(), LinkState::Detecting);
         assert!(events(&mut link).is_empty());
+        assert!(drain(&mut link, now).is_empty());
         // A real SYN still works afterwards.
         link.handle_bytes(SYN_JAG, now);
         assert_eq!(link.state(), LinkState::AwaitFinalAck);
@@ -1839,6 +1856,100 @@ mod tests {
         let ev = events(&mut link);
         assert!(ev.iter().any(|e| matches!(e, LinkEvent::Restarted)));
         assert_eq!(link.state(), LinkState::AwaitFinalAck);
+    }
+
+    #[test]
+    fn duplicate_syn_right_after_open_is_ignored() {
+        let now = t0();
+        let mut link = open_link(now);
+        let _ = events(&mut link);
+        link.handle_bytes(SYN_JAG, now);
+        assert_eq!(link.state(), LinkState::Open);
+        assert!(events(&mut link).is_empty());
+        assert!(drain(&mut link, now).is_empty());
+    }
+
+    #[test]
+    fn same_syn_after_traffic_restarts_the_link() {
+        let now = t0();
+        let mut link = open_link(now);
+        link.send(SessionType::Control, Bytes::from_static(&[1]))
+            .unwrap();
+        assert_eq!(drain(&mut link, now).len(), 1);
+        link.handle_bytes(&packet_bytes(control::ACK, 0x19, 0x01, 1, &[2]), now);
+        let _ = drain(&mut link, now);
+        let _ = events(&mut link);
+        // The car restarted its stack and uses the same first PSN again.
+        link.handle_bytes(SYN_JAG, now);
+        assert_eq!(events(&mut link), vec![LinkEvent::Restarted]);
+        assert_eq!(link.state(), LinkState::AwaitFinalAck);
+        let out = drain(&mut link, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].as_ref(), SYNACK_EXPECTED);
+        // The new link carries data from the first PSN again.
+        link.handle_bytes(&packet_bytes(control::ACK, 0x18, 0x00, 0, &[]), now);
+        link.handle_bytes(&packet_bytes(control::ACK, 0x19, 0x00, 1, &[3]), now);
+        assert!(events(&mut link).iter().any(|e| matches!(
+            e,
+            LinkEvent::Data { payload, .. } if payload.as_ref() == [3]
+        )));
+    }
+
+    #[test]
+    fn detect_and_syn_in_one_transfer_on_an_open_link_are_both_answered() {
+        let now = t0();
+        let mut link = open_link(now);
+        link.send(SessionType::Control, Bytes::from_static(&[1]))
+            .unwrap();
+        let _ = drain(&mut link, now);
+        // A retransmission of the old link is queued and must not go out.
+        link.handle_timeout(now + Duration::from_millis(600));
+        let mut transfer = DETECT.to_vec();
+        transfer.extend_from_slice(SYN_JAG);
+        link.handle_bytes(&transfer, now + Duration::from_millis(600));
+        assert_eq!(
+            drain(&mut link, now + Duration::from_millis(600)),
+            vec![
+                Bytes::from_static(&DETECT),
+                Bytes::from_static(SYNACK_EXPECTED)
+            ]
+        );
+    }
+
+    #[test]
+    fn counter_offer_with_the_same_psn_is_answered_with_its_own_parameters() {
+        let now = t0();
+        let mut link = LinkLayer::new(tuning());
+        link.handle_bytes(SYN_JAG, now);
+        let first = drain(&mut link, now);
+        // A plain repeat gets the stored answer and counts no round.
+        link.handle_bytes(SYN_JAG, now);
+        assert_eq!(drain(&mut link, now), first);
+        assert_eq!(link.rounds, 1);
+
+        let mut lsp = SYN_JAG[9..25].to_vec();
+        lsp[4..10].copy_from_slice(&[0x03, 0xE8, 0x00, 0x40, 0x05, 0x02]);
+        link.handle_bytes(&packet_bytes(0xC0, 0x18, 0x00, 0, &lsp), now);
+        assert_eq!(link.rounds, 2);
+        let out = drain(&mut link, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(&out[0][13..19], &lsp[4..10]);
+        assert_eq!(link.state(), LinkState::AwaitFinalAck);
+    }
+
+    #[test]
+    fn the_largest_round_limit_neither_overflows_nor_disables_the_limit() {
+        let now = t0();
+        let mut link = LinkLayer::new(LinkTuning {
+            max_negotiation_rounds: u8::MAX,
+            ..tuning()
+        });
+        for i in 0..=255u8 {
+            assert_ne!(link.state(), LinkState::Down, "round {i}");
+            let syn = packet_bytes(control::SYN, i.wrapping_mul(3), 0, 0, &SYN_JAG[9..25]);
+            link.handle_bytes(&syn, now);
+        }
+        assert_eq!(link.state(), LinkState::Down);
     }
 
     #[test]

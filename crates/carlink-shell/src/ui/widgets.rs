@@ -116,6 +116,8 @@ pub fn paint_button(
             icons::paint(painter, kind, icon_rect, fg);
             let text_x = icon_rect.right() + rect.height() * 0.2;
             let text_rect_center = pos2((text_x + rect.right()) / 2.0, rect.center().y);
+            let room = rect.right() - rect.height() * 0.1 - text_x;
+            let text_size = fit_size(painter, label, text_size, room);
             painter.text(
                 text_rect_center,
                 Align2::CENTER_CENTER,
@@ -125,6 +127,8 @@ pub fn paint_button(
             );
         }
         (None, _) => {
+            let room = rect.width() - rect.height() * 0.2;
+            let text_size = fit_size(painter, label, text_size, room);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -165,14 +169,36 @@ pub fn button(
     enabled && response.clicked()
 }
 
-/// Draws text at a position.
+/// Draws text at a position. A size worked out from too little room is raised to one
+/// pixel: egui panics on a size that is not positive.
 pub fn text(painter: &Painter, pos: Pos2, align: Align2, value: &str, size: f32, color: Color32) {
+    let size = size.max(1.0);
     painter.text(pos, align, value, FontId::proportional(size), color);
+}
+
+/// `size`, or the smaller text size at which `value` is no wider than `max_w`. Never
+/// below 55 percent, where the text could no longer be read at arm's length.
+pub fn fit_size(painter: &Painter, value: &str, size: f32, max_w: f32) -> f32 {
+    let width = painter
+        .layout_no_wrap(
+            value.to_owned(),
+            FontId::proportional(size),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    if width <= max_w || width <= 0.0 {
+        size
+    } else {
+        // Glyph widths are rounded, so leave a little room.
+        (size * max_w / width * 0.98).max(size * 0.55)
+    }
 }
 
 /// Draws a card (a plain rounded rectangle).
 pub fn card(painter: &Painter, rect: Rect, fill: Color32) {
-    painter.rect_filled(rect, corner(rect.height().min(rect.width())), fill);
+    let radius = (rect.height().min(rect.width()) * 0.2).clamp(4.0, 24.0);
+    painter.rect_filled(rect, CornerRadius::same(radius as u8), fill);
 }
 
 /// Draws a text field: the text (or the placeholder) with a caret when `caret` is set.
@@ -588,6 +614,27 @@ mod tests {
             0.2,
         );
         assert_eq!(typed, "");
+    }
+
+    #[test]
+    fn text_that_is_too_wide_gets_smaller() {
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_ui(RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let width = |size| {
+                painter
+                    .layout_no_wrap("10:12 PM".into(), FontId::proportional(size), Color32::RED)
+                    .size()
+                    .x
+            };
+            // The dock clock on the 8 inch panel.
+            assert!(width(29.6) > 73.0);
+            let size = fit_size(painter, "10:12 PM", 29.6, 73.0);
+            assert!(size < 29.6 && width(size) <= 73.0, "{size}");
+            assert_eq!(fit_size(painter, "10:12 PM", 29.6, 500.0), 29.6);
+            assert_eq!(fit_size(painter, "", 20.0, 0.0), 20.0);
+        });
+        full.textures_delta.clear();
     }
 
     #[test]

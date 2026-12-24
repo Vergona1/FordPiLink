@@ -21,9 +21,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{
-    AppId, AppInfo, AssistantUiState, CallState, Contact, MusicItem, MusicTarget, NowPlaying,
-    SeekTo, VideoItem, VideoStatus, VideoTarget,
+    AppId, AppInfo, AssistantSpend, AssistantUiState, CallState, Contact, DictationState,
+    MusicItem, MusicTarget, NowPlaying, SeekTo, SpotifyAccount, SpotifyStatus, TextField,
+    VideoItem, VideoStatus, VideoTarget,
 };
+use crate::config::ShellLook;
 use crate::error::{CoreError, ServiceError};
 use crate::event::{LinkStatus, ToastLevel};
 use crate::media::DisplayInfo;
@@ -121,6 +123,13 @@ pub enum VideoCommand {
     Next,
     /// Previous video.
     Previous,
+    /// One page back on the site (first out of fullscreen); a list keeps its
+    /// place. On the first page the daemon goes to the launcher instead.
+    Back,
+    /// The keyboard was closed without typing: take the focus off the text
+    /// field of the page in front (YouTube or a sign-in page), so the next tap
+    /// on it is noticed again.
+    LeaveField,
     /// Fullscreen on or off.
     SetFullscreen {
         /// New state.
@@ -128,6 +137,18 @@ pub enum VideoCommand {
     },
     /// Close the player.
     Close,
+}
+
+/// The microphone button beside a text field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationCommand {
+    /// Start listening; answered by [`ShellEvent::Dictation`].
+    Start,
+    /// Stop listening and keep the text.
+    Stop,
+    /// Stop listening and drop the text.
+    Cancel,
 }
 
 /// Phone commands from the call screen and keypad.
@@ -143,6 +164,12 @@ pub enum CallCommand {
     Answer,
     /// End or reject.
     HangUp,
+    /// Reject the waiting call and keep the current one.
+    RejectWaiting,
+    /// Swap the active and the held call.
+    Swap,
+    /// End every call.
+    HangUpAll,
     /// Send DTMF digits.
     Dtmf {
         /// Digits 0-9, `*`, `#`.
@@ -160,6 +187,22 @@ pub enum CallCommand {
         /// Name fragment.
         query: String,
     },
+}
+
+/// Spotify sign-in commands from Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SpotifyCommand {
+    /// Start a sign-in. The daemon opens the sign-in page in the kiosk browser
+    /// on the Pi (the redirect goes to 127.0.0.1, so no other device can
+    /// finish it) and reports progress with [`ShellEvent::Spotify`]. Starting
+    /// again cancels a sign-in that still waits.
+    SignIn {
+        /// Which of the two.
+        account: SpotifyAccount,
+    },
+    /// Ask for a fresh [`ShellEvent::Spotify`].
+    GetStatus,
 }
 
 /// Pairing commands from Settings.
@@ -228,7 +271,9 @@ pub enum ShellCommand {
         /// [`IPC_VERSION`] of the sender.
         version: u32,
     },
-    /// Bring an app to the front.
+    /// Bring an app to the front, starting it when it is not running. For
+    /// YouTube this opens the player, or brings its window back over the shell
+    /// without touching playback.
     Launch {
         /// Which app.
         app: AppId,
@@ -279,7 +324,10 @@ pub enum ShellCommand {
         /// `true` for Go, `false` for Dismiss.
         accept: bool,
     },
-    /// Type into the focused Android text field (keyboard fallback, spec 09 §4.5).
+    /// Type into the focused text field of the app in front. In Android the
+    /// text is inserted (keyboard fallback, spec 09 §4.5). On the YouTube site
+    /// it replaces the field's text and is submitted; on a sign-in page it is
+    /// submitted when no other field of the form is empty.
     TypeText {
         /// Text to insert.
         text: String,
@@ -290,12 +338,20 @@ pub enum ShellCommand {
     Video(VideoCommand),
     /// Phone.
     Call(CallCommand),
+    /// Spotify sign-in.
+    Spotify(SpotifyCommand),
     /// Pairing.
     Pairing(PairingCommand),
     /// The on-screen microphone button, or the overlay's close button.
     Assistant {
         /// `true` to open or barge in, `false` to close.
         start: bool,
+    },
+    /// Speech into a text field of the shell. The daemon never types it
+    /// anywhere: the shell shows it and the user decides.
+    Dictate {
+        /// What to do.
+        op: DictationCommand,
     },
     /// Change a runtime setting; the daemon validates and persists it.
     SetSetting {
@@ -363,6 +419,8 @@ pub struct SettingsSnapshot {
     /// OpenAI key status: `None` when missing, otherwise a hint such as
     /// "configured (ends in abcd)".
     pub openai_key: Option<String>,
+    /// Estimated assistant cost; `None` when nothing is known yet.
+    pub assistant_spend: Option<AssistantSpend>,
     /// Spotify account status text.
     pub spotify_account: Option<String>,
     /// Wi-Fi network name when connected.
@@ -371,6 +429,8 @@ pub struct SettingsSnapshot {
     pub online: bool,
     /// Software version.
     pub version: String,
+    /// Theme, movement and the arranged launcher.
+    pub look: ShellLook,
 }
 
 /// Daemon -> shell.
@@ -468,6 +528,11 @@ pub enum ShellEvent {
     },
     /// Video player status.
     Video(VideoStatus),
+    /// The text field the user tapped on the sign-in page.
+    SignInField {
+        /// The field; `None` when none has the focus.
+        field: Option<TextField>,
+    },
     /// Answer to [`VideoCommand::Search`].
     VideoResults {
         /// Echo.
@@ -486,6 +551,10 @@ pub enum ShellEvent {
     },
     /// Assistant overlay.
     Assistant(AssistantUiState),
+    /// Dictation. Not part of the replay after `Hello`.
+    Dictation(DictationState),
+    /// Spotify sign-ins. Part of the replay after `Hello`.
+    Spotify(SpotifyStatus),
     /// Pairing state.
     Pairing(PairingState),
     /// Settings summary.
@@ -611,6 +680,7 @@ impl LineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::{SignInState, WaitingCall};
     use crate::nav::{DestinationSource, GeoPoint, NavDelivery};
 
     #[test]
@@ -624,6 +694,14 @@ mod tests {
         assert_eq!(line, "{\"cmd\":\"music\",\"op\":\"pause\"}\n");
         let line = encode_line(&ShellCommand::Launch { app: AppId::Waze }).unwrap();
         assert_eq!(line, "{\"cmd\":\"launch\",\"app\":{\"app\":\"waze\"}}\n");
+        let line = encode_line(&ShellCommand::Spotify(SpotifyCommand::SignIn {
+            account: SpotifyAccount::ConnectDevice,
+        }))
+        .unwrap();
+        assert_eq!(
+            line.trim_end(),
+            r#"{"cmd":"spotify","op":"sign_in","account":"connect_device"}"#
+        );
         let parsed: ShellCommand = decode_line(r#"{"cmd":"assistant","start":true}"#)
             .unwrap()
             .unwrap();
@@ -680,6 +758,16 @@ mod tests {
             ShellCommand::Call(CallCommand::Dial {
                 number: "+15125550100".into(),
             }),
+            ShellCommand::Call(CallCommand::RejectWaiting),
+            ShellCommand::Call(CallCommand::Swap),
+            ShellCommand::Call(CallCommand::HangUpAll),
+            ShellCommand::Spotify(SpotifyCommand::SignIn {
+                account: SpotifyAccount::WebApi,
+            }),
+            ShellCommand::Spotify(SpotifyCommand::GetStatus),
+            ShellCommand::Launch {
+                app: AppId::YouTube,
+            },
             ShellCommand::Pairing(PairingCommand::ConfirmBluetoothPasskey { accept: true }),
             ShellCommand::SetSetting {
                 key: "nav.default_app".into(),
@@ -737,9 +825,28 @@ mod tests {
             },
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),
+            ShellEvent::Call(CallState {
+                waiting: Some(WaitingCall {
+                    number: Some("+15125550101".into()),
+                    name: None,
+                }),
+                ..CallState::default()
+            }),
+            ShellEvent::Spotify(SpotifyStatus {
+                web_api: SignInState::SignedIn,
+                connect_device: SignInState::InProgress,
+                detail: None,
+            }),
             ShellEvent::Assistant(AssistantUiState::default()),
             ShellEvent::Pairing(PairingState::default()),
-            ShellEvent::Settings(SettingsSnapshot::default()),
+            ShellEvent::Settings(SettingsSnapshot {
+                assistant_spend: Some(AssistantSpend {
+                    today_usd: 0.25,
+                    month_usd: 3.5,
+                    daily_budget_usd: 2.0,
+                }),
+                ..SettingsSnapshot::default()
+            }),
             ShellEvent::Toast {
                 level: ToastLevel::Warning,
                 text: "x".into(),

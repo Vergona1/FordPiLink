@@ -35,14 +35,28 @@ impl ChildEnv {
 
     /// The session environment of the car's compositor: `WAYLAND_DISPLAY`
     /// always, `XDG_RUNTIME_DIR` when the configuration names one (otherwise
-    /// the inherited value stays).
+    /// the inherited value stays). A daemon started as a system service has no
+    /// D-Bus session address either, and Waydroid does not start a session
+    /// without one: it is then the standard socket in that runtime directory.
     pub fn session(media: &MediaConfig) -> Self {
+        Self::session_with(
+            media,
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+        )
+    }
+
+    fn session_with(media: &MediaConfig, has_bus_address: bool) -> Self {
         let mut vars = vec![(
             "WAYLAND_DISPLAY",
             OsString::from(media.wayland_display.as_str()),
         )];
         if let Some(dir) = media.xdg_runtime_dir.as_ref() {
             vars.push(("XDG_RUNTIME_DIR", dir.clone().into_os_string()));
+            if !has_bus_address {
+                let mut address = OsString::from("unix:path=");
+                address.push(dir.join("bus"));
+                vars.push(("DBUS_SESSION_BUS_ADDRESS", address));
+            }
         }
         Self { vars }
     }
@@ -144,13 +158,27 @@ pub async fn run_capped(
 
 /// Starts `program` and leaves it running (sessions and windows).
 pub fn spawn_detached(program: &str, args: &[&str], env: &ChildEnv) -> Result<Child, ServiceError> {
+    spawn(program, args, env, false)
+}
+
+/// Starts `program`; it is killed when the returned handle is dropped.
+pub fn spawn_owned(program: &str, args: &[&str], env: &ChildEnv) -> Result<Child, ServiceError> {
+    spawn(program, args, env, true)
+}
+
+fn spawn(
+    program: &str,
+    args: &[&str],
+    env: &ChildEnv,
+    kill_on_drop: bool,
+) -> Result<Child, ServiceError> {
     Command::new(program)
         .args(args)
         .envs(env.pairs())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(false)
+        .kill_on_drop(kill_on_drop)
         .spawn()
         .map_err(|e| spawn_error(program, &e))
 }
@@ -175,7 +203,7 @@ mod tests {
             xdg_runtime_dir: Some(PathBuf::from("/run/user/1000")),
             ..MediaConfig::default()
         };
-        let env = ChildEnv::session(&media);
+        let env = ChildEnv::session_with(&media, true);
         let pairs: Vec<(&str, &OsStr)> = env.pairs().collect();
         assert_eq!(
             pairs,
@@ -183,6 +211,15 @@ mod tests {
                 ("WAYLAND_DISPLAY", OsStr::new("wayland-carlink")),
                 ("XDG_RUNTIME_DIR", OsStr::new("/run/user/1000")),
             ]
+        );
+        // Without an inherited session bus the standard socket is named.
+        let env = ChildEnv::session_with(&media, false);
+        let (name, value) = env.pairs().last().unwrap();
+        assert_eq!(name, "DBUS_SESSION_BUS_ADDRESS");
+        let bus = PathBuf::from("/run/user/1000").join("bus");
+        assert_eq!(
+            value.to_string_lossy(),
+            format!("unix:path={}", bus.display())
         );
     }
 

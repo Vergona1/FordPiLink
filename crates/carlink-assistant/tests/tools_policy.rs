@@ -9,10 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carlink_assistant::AssistantError;
 use carlink_assistant::bridge::ToolBridge;
-use carlink_assistant::tools::{CarTools, ToolDeps, serve_http, serve_in_process};
+use carlink_assistant::tools::{CarTools, ToolDeps, serve_http, serve_in_process, serve_stdio};
 use carlink_core::apps::{
     AppInfo, CallState, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, PhoneNumber,
-    SeekTo, VideoItem, VideoStatus, VideoTarget,
+    SeekTo, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 use carlink_core::config::Config;
 use carlink_core::nav::{
@@ -176,6 +176,7 @@ impl VideoPlayer for FakeVideo {
 struct FakePhone {
     calls: Arc<watch::Sender<CallState>>,
     dialed: Mutex<Vec<String>>,
+    state: Mutex<CallState>,
 }
 
 impl FakePhone {
@@ -183,6 +184,7 @@ impl FakePhone {
         Self {
             calls: Arc::new(watch::channel(CallState::default()).0),
             dialed: Mutex::new(Vec::new()),
+            state: Mutex::default(),
         }
     }
     fn dialed(&self) -> Vec<String> {
@@ -220,7 +222,7 @@ impl Telephony for FakePhone {
         unavailable()
     }
     async fn call_state(&self) -> ServiceResult<CallState> {
-        Ok(CallState::default())
+        Ok(self.state.lock().unwrap().clone())
     }
     fn watch_calls(&self) -> watch::Receiver<CallState> {
         self.calls.subscribe()
@@ -262,6 +264,8 @@ impl AppLauncher for FakeLauncher {
 
 struct Rig {
     tools: Arc<CarTools>,
+    /// The same services behind the tool set for external MCP clients.
+    immediate: Arc<CarTools>,
     music: Arc<FakeMusic>,
     video: Arc<FakeVideo>,
     phone: Arc<FakePhone>,
@@ -295,7 +299,8 @@ fn rig_with(cfg: Config, music: FakeMusic) -> Rig {
         vehicle: vehicle.clone(),
     };
     Rig {
-        tools: Arc::new(CarTools::new(cfg, deps)),
+        tools: Arc::new(CarTools::new(Arc::clone(&cfg), deps.clone())),
+        immediate: Arc::new(CarTools::immediate(cfg, deps)),
         music,
         video,
         phone,
@@ -566,10 +571,13 @@ async fn the_http_endpoint_refuses_non_loopback_addresses() {
     let mcp = cfg.mcp.clone();
     let r = rig(cfg, false);
     let (_handle, shutdown) = ShutdownHandle::new();
-    let err = serve_http(Arc::clone(&r.tools), &mcp, shutdown)
+    let err = serve_http(Arc::clone(&r.immediate), &mcp, shutdown)
         .await
         .expect_err("refused");
-    assert!(matches!(err, AssistantError::Config(_)), "{err}");
+    assert!(
+        matches!(&err, AssistantError::Config(m) if m.contains("loopback")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -698,4 +706,81 @@ async fn open_app_takes_its_apps_from_the_configuration() {
         .invoke("open_app", &json!({"app": "Gaia GPS"}))
         .await;
     assert_eq!(v["ok"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn external_transports_refuse_the_tools_of_a_voice_session() {
+    let mut cfg = Config::default();
+    cfg.mcp.http_bind = "127.0.0.1:0".into();
+    let mcp = cfg.mcp.clone();
+    let r = rig(cfg, false);
+    let (_handle, shutdown) = ShutdownHandle::new();
+    let limit = Duration::from_secs(5);
+    let http = tokio::time::timeout(limit, serve_http(Arc::clone(&r.tools), &mcp, shutdown));
+    let stdio = tokio::time::timeout(limit, serve_stdio(Arc::clone(&r.tools), "test"));
+    for result in [http.await, stdio.await] {
+        let err = result.expect("answered at once").expect_err("refused");
+        assert!(err.to_string().contains("CarTools::immediate"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn outside_a_session_media_starts_at_once() {
+    let r = rig(Config::default(), false);
+    let v = r
+        .immediate
+        .invoke("spotify_play", &json!({ "uri": TRACK }))
+        .await;
+    assert_eq!(r.music.plays.load(Ordering::SeqCst), 1);
+    assert!(v.get("deferred").is_none(), "{v}");
+    // The fake cannot play, and the client is told so instead of a hollow "ok".
+    assert_eq!(kind_of(&v), "unavailable", "{v}");
+    assert!(!r.immediate.has_deferred());
+}
+
+#[tokio::test]
+async fn outside_a_session_calls_need_confirmation_to_be_off() {
+    for confirmed in [false, true] {
+        let r = rig(Config::default(), false);
+        let args = json!({"contact": "Alice", "confirmed": confirmed});
+        let v = r.immediate.invoke("phone_call", &args).await;
+        assert_eq!(kind_of(&v), "denied", "{v}");
+        assert!(r.phone.dialed().is_empty());
+    }
+    let mut cfg = Config::default();
+    cfg.assistant.tools.confirm_calls = false;
+    let r = rig(cfg, false);
+    let v = r
+        .immediate
+        .invoke("phone_call", &json!({"contact": "Alice"}))
+        .await;
+    assert_eq!(v["dialed"], json!(true), "{v}");
+}
+
+#[tokio::test]
+async fn one_turn_collects_a_bounded_number_of_media_actions() {
+    let r = rig(Config::default(), false);
+    for i in 0..8 {
+        let v = r.tools.invoke("spotify_next", &json!({})).await;
+        assert_eq!(v["deferred"], json!(true), "{i}: {v}");
+    }
+    let v = r.tools.invoke("spotify_next", &json!({})).await;
+    assert_eq!(kind_of(&v), "denied", "{v}");
+    assert_eq!(r.tools.clear_deferred(), 8);
+}
+
+#[tokio::test]
+async fn phone_status_names_the_waiting_caller() {
+    let r = rig(Config::default(), false);
+    let v = r.tools.invoke("phone_status", &json!({})).await;
+    assert_eq!(v["waiting"], Value::Null, "{v}");
+    *r.phone.state.lock().unwrap() = CallState {
+        waiting: Some(WaitingCall {
+            number: Some("+1 512 555 9000".into()),
+            name: Some("Bob".into()),
+        }),
+        ..CallState::default()
+    };
+    let v = r.tools.invoke("phone_status", &json!({})).await;
+    assert_eq!(v["waiting"], json!("Bob"), "{v}");
 }

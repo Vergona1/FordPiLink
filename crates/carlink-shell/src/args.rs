@@ -1,11 +1,13 @@
 //! Command line: `carlink-shell [--ipc ADDR] [--config PATH] [--size WxH] [--demo]
 //! [--external-mode strip|transparent] [--fullscreen] [--tap-slop-px PX]
-//! [--tap-max-s SECONDS]`.
+//! [--tap-max-s SECONDS] [--screen NAME]`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
+
+use crate::screen::Screen;
 
 /// Smallest and largest window edge accepted by `--size`.
 pub const SIZE_RANGE: std::ops::RangeInclusive<u32> = 320..=4096;
@@ -33,7 +35,7 @@ pub enum ExternalMode {
 #[command(
     name = "carlink-shell",
     version,
-    about = "carlink on-screen UI (talks to carlinkd over loopback IPC)"
+    about = "FordPiLink on-screen UI (talks to carlinkd over loopback IPC)"
 )]
 pub struct Cli {
     /// Daemon IPC address, loopback only. Defaults to `shell.ipc_addr` in the
@@ -63,6 +65,9 @@ pub struct Cli {
     /// (0.2 to 60). Default: 5.
     #[arg(long, value_name = "SECONDS")]
     pub tap_max_s: Option<f32>,
+    /// Screen to start on, to look at one screen on the bench. Only with --demo.
+    #[arg(long, value_enum, value_name = "NAME", requires = "demo")]
+    pub screen: Option<Screen>,
 }
 
 /// Validated options.
@@ -84,6 +89,8 @@ pub struct Options {
     pub tap_slop_px: Option<f32>,
     /// Longest tap in seconds, when given (range checked).
     pub tap_max_s: Option<f32>,
+    /// First screen of the demo, when given.
+    pub screen: Option<Screen>,
 }
 
 /// Why the command line or the configuration was refused.
@@ -160,6 +167,7 @@ impl Options {
             external_mode: cli.external_mode,
             tap_slop_px,
             tap_max_s,
+            screen: cli.screen,
         })
     }
 
@@ -290,6 +298,13 @@ mod tests {
             ArgError::BadTapMax(_)
         ));
         assert!(parse(&["--tap-max-s", "soon"]).is_err());
+    }
+
+    #[test]
+    fn a_first_screen_is_for_the_demo_only() {
+        let opts = parse(&["--demo", "--screen", "now-playing"]).unwrap();
+        assert_eq!(opts.screen, Some(Screen::NowPlaying));
+        assert!(parse(&["--screen", "settings"]).is_err());
     }
 
     #[test]

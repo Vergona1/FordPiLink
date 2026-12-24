@@ -5,9 +5,10 @@ iPhone toward the car over the USB link. The crate covers link framing and
 sequencing, the control session, identification, car authentication, the
 post-authentication burst, and typed events for car data.
 
-The protocol code is platform neutral and sans-IO. Only `driver::run` and
-`driver::run_with_tunables` touch tokio, and they do no protocol work
-themselves.
+The protocol code is platform neutral and sans-IO. Only `run`,
+`run_with_tunables` and `testing::FakeCar::{run, drive}` touch tokio, and they
+do no protocol work themselves. `run` also reads and writes the two files of
+`[iap2]` (see "Files").
 
 ## Usage
 
@@ -20,33 +21,35 @@ let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(16);
 let reason = run(iap2_config, byte_pipe, events_tx, commands_rx, shutdown).await?;
 ```
 
-`run_with_tunables(cfg, tunables, ...)` takes explicit values for the
-UNCONFIRMED switches (see "Tunables" below). `run` uses the spec defaults.
+`run` takes everything from the configuration. `run_with_tunables(cfg,
+tunables, ...)` takes explicit values for the UNCONFIRMED switches instead.
 
 Events the daemon should handle:
 
 - `LinkUp { max_payload }`: the link is open.
 - `Identified(Box<CarIdentification>)`: the car's self-description. Logged raw
   on first contact. `to_car_info()` gives a `CarInfo`.
-- `Ready { used_strategy }`: bring-up finished. Persist `used_strategy` so
-  the next start can use the path that worked.
+- `Ready { used_strategy }`: bring-up finished. The driver remembers
+  `used_strategy`; the daemon has nothing to store.
 - `CarPlayStart(CarPlayStartHint)`: the car asked for CarPlay (0x4301).
 - `Nmea(String)`: checksum-verified location sentence. May be dropped when
   the consumer is behind.
 - `VehicleStatus(Iap2VehicleStatus)`: range, temperatures and status fields.
   May be dropped when the consumer is behind.
 - `PowerOffered { max_current_ma }`, `LinkRestarted`.
-- `Unhandled { id, payload }`: a message this crate does not act on. Action
-  messages from the car arrive every time, so the daemon can act on each:
-  call control 0x415A..=0x4161 (InitiateCall, AcceptCall, EndCall, SwapCalls,
-  MergeCalls, HoldStatusUpdate, MuteStatusUpdate, SendDTMF), 0x5003 (seek and
-  queue), HID 0x6800/0x6802/0x6803 and USB host mode 0x7E00/0x7E02. `payload`
-  is the whole encoded message; decode it with `csm::Message::decode`. Any
-  other id is reported once per session.
+- `CallControl(CarCallCommand)`: 0x415A..=0x4161, every time it arrives. The
+  number of a `Dial` has only digits, `+`, `*`, `#` and `,`; other
+  destinations (a FaceTime address) are reported as `Unhandled`.
+- `Seek(SeekTo)`: 0x5003 with an elapsed time, always `Absolute`.
+- `Hid(CarHidMessage)`: 0x6800, 0x6802 and 0x6803, the raw descriptor and
+  reports. Decoding is up to `carlink-airplay`.
+- `Unhandled { id, payload }`: a message this crate does not act on, or one of
+  the three kinds above that could not be decoded. Once per id and session.
+  `payload` is the whole encoded message; decode it with
+  `csm::Message::decode`.
 - `Down(LinkDownReason)`: the last event, sent exactly once, with the reason
-  `run` returns. `RejectionNotHonoured` means the car ignored our
-  IdentificationRejected; the daemon should persist `Modern` as the start
-  strategy for the next attempt on this car.
+  `run` returns. After `RejectionNotHonoured` (the car ignored our
+  IdentificationRejected) the next `run` starts with `Modern`.
 
 The driver never waits without bound on its peers. A consumer that does not
 take a non-telemetry event within 1 s, or a transport that does not take a
@@ -62,6 +65,19 @@ session is Ready and the car does not list 0x4300, the call returns
 burst. Other messages the car does not list are logged once and dropped.
 `Iap2Error::Busy` means the send queue (64 packets) is full.
 
+### Re-attach
+
+A car that leaves the bus and comes back gets a new `BytePipe`
+(`HostReattach`). The old `run` returns `TransportClosed`; call `run` again
+with the same configuration and the new pipe. The device UUID and the start
+strategy stay the same because both are stored.
+
+A car that starts its link again on the same pipe is also served: a SYN on an
+open link restarts it, with the same first PSN too once data has flowed, and
+the event is `LinkRestarted` followed by a complete new bring-up. A packet that
+was cut off by the car leaving is dropped when a transfer starts with the
+detect sequence or a valid SYN.
+
 When driving `Iap2Session` directly, call `handle_bytes` or `handle_timeout`
 with the current time before `send`: `send` and `poll_transmit` take no time
 and use the time of the last such call. `run` does this for every command.
@@ -73,7 +89,9 @@ From `carlink_core::config::Iap2Config`:
 | Key | Use |
 | --- | --- |
 | `start_strategy` | `RejectStartSession` (default) or `Modern` (0x4300/0x4301 path). |
-| `persist_strategy`, `strategy_path` | Remember the strategy that worked. |
+| `persist_strategy`, `strategy_path` | Remember the strategy that worked (see "Files"). |
+| `device_uuid`, `device_uuid_path` | Device UUID, or the file of the generated one (see "Files"). |
+| `tz_offset_minutes`, `dst_offset_minutes` | Offsets of DeviceTimeUpdate. |
 | `device_name` | Name sent in 0x4E09. |
 | `request_location`, `location_sentences` | Ask for NMEA and filter sentences. |
 | `request_vehicle_status` | Ask for vehicle status (0xA100). Requests the ids the car declares in component 21 (3..=6 and 9..=20). |
@@ -83,12 +101,30 @@ From `carlink_core::config::Iap2Config`:
 | `link.max_outstanding`, `link.max_packet_len` | Send-side caps. |
 | `trace_packets`, `trace_messages` | Packet (with hex dump) and message tracing. |
 
+The remaining keys are the switches under "Tunables".
+
+### Files
+
+- `strategy_path` holds, for example,
+  `{"strategy":"modern","configured":"reject_start_session"}`. It is written on
+  `Ready` and, with `modern`, after `RejectionNotHonoured`, before `Down` is
+  delivered. `configured` is the value of `start_strategy` at that time. When
+  the owner changes `start_strategy`, the record no longer counts. Deleting the
+  file or `persist_strategy = false` returns to the configured strategy. A car
+  that does not list 0x4301 is recorded as `reject_start_session` even with
+  `start_strategy = "modern"`; set `persist_strategy = false` to pin `modern`.
+- `device_uuid_path` holds the generated UUID. It is written once; a damaged
+  file is replaced.
+
+A file that cannot be read or written costs a warning, never the link. A UUID
+that cannot be stored is not used: the session then derives one from the device
+name, which is also what `Iap2Session` does without the driver.
+
 ## Tunables
 
-`SessionTunables` holds the values spec 02 marks UNCONFIRMED for SYNC 4. Its
-`Default` is the spec default. `SessionTunables::from_config` is the one place
-that maps `[iap2]` to these values; until `carlink-core` carries the fields,
-it returns the defaults.
+`SessionTunables` holds the values spec 02 marks UNCONFIRMED for SYNC 4.
+`SessionTunables::from_config` takes each one from the `[iap2]` key of the same
+name (`ack_session` from `ack_session_mode`).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -99,9 +135,10 @@ it returns the defaults.
 | `ack_session` | `Zero` | Session id of ACK-only packets: `Zero` or `AckedSession` (§12 item 6). |
 | `echo_detect_when_open` | `true` | Echo the car's detect sequence while open (§2.1). |
 | `eak_without_unacked_is_fatal` | `true` | An EAK asking for packets we no longer hold ends the link (§2.8); off answers with a plain ACK. |
-| `send_time_update` | `false` | Send DeviceTimeUpdate (§4.6, item 7). `run_with_tunables` takes the system clock (UTC, zero zone and DST offsets) when it is later than 2024-01-01. |
-| `usb_transport_identifier`, `bluetooth_address` | unset | Transport identifiers (§4.6). |
-| `device_uuid` | generated per session | Announce a stored UUID (§4.6 says generate once, persist). |
+| `send_time_update` | `false` | Send DeviceTimeUpdate (§4.6, item 7). The driver takes the system clock when it is later than 2024-01-01. |
+| `tz_offset_minutes`, `dst_offset_minutes` | `0` | Offsets in DeviceTimeUpdate. |
+| `usb_transport_identifier`, `bluetooth_address` | unset | Transport identifiers (§4.6). Spec 02 infers that the USB one equals the gadget's serial number. |
+| `device_uuid` | unset | UUID to announce, sent in the upper-case 8-4-4-4-12 form. Unset: the stored one. |
 | `challenge_ladder_rsa` | `[20, 32, 16]` | Challenge lengths for certificates other than 607..=609 bytes (§4.5). |
 
 ## Testing
@@ -109,8 +146,24 @@ it returns the defaults.
 `cargo test -p carlink-iap2` runs the unit tests, which include the spec test
 vectors, plus the fake car harness in `testing.rs`. The fake car drives the
 phone through detect, SYN, final ACK, identification, authentication and
-subscriptions, for both start strategies, with and without the send gate and
-with authentication first.
+subscriptions, for both start strategies, with and without the send gate, with
+authentication first, and through a re-attach on a new and on the same pipe.
+
+`testing` is part of every build, for `carlinkd --simulate`:
+
+```rust,ignore
+let (phone_end, car_end) = BytePipe::pair(BYTE_PIPE_DEPTH);
+let car = FakeCar::new(FakeCarOptions { offer_carplay_start: true, ..Default::default() });
+tokio::spawn(car.run(car_end, Some(Duration::from_secs(1))));
+let reason = carlink_iap2::run(cfg, phone_end, events, commands, shutdown).await?;
+```
+
+`run` connects, answers every block and repeats the location and vehicle status
+samples at the given interval until the phone closes the pipe. `connect`,
+`handle_bytes`, `send`, `telemetry` and `take_output` do the same steps by hand.
+Dropping the future of `drive` is the car leaving the bus; the same `FakeCar`
+can then be driven on a new pipe. The fake car does not lose, reorder or
+retransmit packets.
 
 ## Needs truck testing
 
@@ -141,53 +194,41 @@ Each one is a tunable or a first-contact log if the car disagrees:
   (`echo_detect_when_open`).
 - Legacy vs modern start: the car may send 0x4301 even when not listed.
   An ignored rejection is reported as `RejectionNotHonoured`.
-- DeviceTimeUpdate (0x4E0B) is off by default (`send_time_update`). When on
-  it carries UTC with zero zone and DST offsets until the configuration has
-  them.
+- DeviceTimeUpdate (0x4E0B) is off by default (`send_time_update`).
 - DeviceTransportIdentifier (0x4E0E) is sent only when the transport
   identifiers are set.
-- Device UUID: generated per session unless `device_uuid` is set.
 - Send gate: on by default; a car that rejects unlisted messages keeps the
   gate on.
-- Call control (0x415A..=0x4161), 0x5003 seek, HID and USB host messages are
-  reported as `Unhandled` every time; the daemon has to decode and act.
+- Whether SYNC 4 uses call control (0x415A..=0x4161), 0x5003 or HID over iAP2
+  at all during CarPlay. The elapsed time of 0x5003 is taken as milliseconds,
+  like the field we report; the spec gives no unit.
+- A SYN on an open wired link (restart, §2.10), with a new or the same PSN.
 - Call UUID in 0x4155 is a random version-4 UUID per call, upper case.
 - Power: after an answered 0xAE00, a 0xAE03 sends nothing more; 0xAE02 lets a
   later 0xAE00 be answered again.
 - Vehicle status units are unconfirmed; the integers are passed through.
 
+## Not implemented
+
+- File transfer (artwork), external accessory, route guidance (0x5200) and iAP1.
+- Signal strength, registration and carrier in CommunicationsUpdate are fixed
+  values: `Iap2Command` carries no phone indicators. The call count (field 10)
+  follows `Iap2Command::CallState` and is 0 or 1.
+- One call at a time in CallStateUpdate: a waiting call is not reported to the
+  car.
+- We do not announce "set elapsed time available" (now playing field 13), so a
+  car that looks at it may not offer seeking.
+
 ## REQUESTS
 
 Changes needed in other crates. This crate does not edit them.
 
-- `carlink-core`, `[iap2]` (`Iap2Config`): add the fields below and map them in
-  `SessionTunables::from_config`, one line each:
-  - `send_gate: bool = true`
-  - `auth_first: bool = false`
-  - `advertised_window: u8 = 0x7F`
-  - `advertised_max_len: u16 = 0xFFFF`
-  - `ack_session_mode: "zero" | "acked_session"`, default `zero`
-  - `echo_detect_when_open: bool = true`
-  - `eak_without_unacked_is_fatal: bool = true`
-  - `send_time_update: bool = false`
-  - `tz_offset_minutes: i16 = 0` and `dst_offset_minutes: i8 = 0`, for
-    DeviceTimeUpdate (the driver passes 0 for both today)
-  - `usb_transport_identifier: Option<String>`
-  - `bluetooth_address: Option<String>`
-  - `device_uuid: Option<String>`, plus `device_uuid_path` so the UUID is
-    generated once and persisted
-  - `challenge_ladder_rsa: Vec<usize> = [20, 32, 16]`
-- `carlink-core` / `docs/ARCHITECTURE.md` §5.1: add typed events for the car's
-  call control (spec 02 §6.4: InitiateCall, AcceptCall, EndCall, SwapCalls,
-  MergeCalls, HoldStatusUpdate, MuteStatusUpdate, SendDTMF) and for HID
-  reports (§6.7). Today they reach the daemon as `Iap2Event::Unhandled` with
-  the raw message, every time they arrive.
-- `docs/ARCHITECTURE.md` §5.1: `LinkDownReason` gained `OversizedPacket`.
-- `carlinkd`: act on `Unhandled` for ids 0x415A..=0x4161 (translate to HFP)
-  and 0x6802 (media keys).
-- `carlinkd`: pass `SessionTunables` through `run_with_tunables` until the core
-  fields exist. Persist `Modern` as the start strategy when `Down` carries
-  `RejectionNotHonoured`.
-- `docs/ARCHITECTURE.md` §5.1: `start()` "queues the detect sequence" is
-  wrong. The phone never originates the detect on wired USB (spec 02 §2.1).
-  `start()` only begins waiting for the car's detect and SYN.
+- `carlinkd`: handle `CallControl`, `Seek` and `Hid` as in
+  `docs/ARCHITECTURE.md` section 6, call `run` again for each `HostReattach`,
+  and use `testing::FakeCar::run` for `--simulate`. It must not store the start
+  strategy itself.
+- `docs/ARCHITECTURE.md` section 5.1 has `used_strategy` written on every
+  `Ready`. When the car does not list 0x4301 no choice was made, so the write
+  replaces `modern` for no reason. Storing nothing in that case would be better.
+- `docs/ARCHITECTURE.md` section 5.10 describes pumping the fake car by hand;
+  `FakeCar::run` does it.

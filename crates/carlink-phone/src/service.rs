@@ -8,10 +8,10 @@
 //! Flow (spec 06 section 4.5 and 4.6):
 //! * backend events -> [`CallTracker`] -> [`CoreEvent::Call`] on the bus and
 //!   the `watch` channel behind `Telephony::watch_calls`;
-//! * incoming ring (and `ringtone = true`, no call audio yet) -> ringtone on a
-//!   car telephony stream;
+//! * incoming ring (and `ringtone = true`, no call audio yet) -> ringtone on the
+//!   local alert sink;
 //! * a call that is dialing, alerting, active or held -> the bridge task opens
-//!   the car stream and links the HFP nodes to it;
+//!   the HFP nodes, then the car stream, and links them;
 //! * the bridge and ringtone run in their own tasks and report back through a
 //!   channel; the actor never waits for them.
 //!
@@ -44,6 +44,9 @@ use crate::number;
 
 /// Longest any single call to the phone may take.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest the reject of a waiting call may hold up ending the other calls.
+/// Well inside [`COMMAND_TIMEOUT`], which covers both steps.
+const REJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// After this long without a phone audio link the call stays on the phone.
 const CAR_AUDIO_DEADLINE: Duration = Duration::from_secs(5);
 /// Pause between attempts to open the call audio bridge.
@@ -77,8 +80,27 @@ pub trait CallBackend: Send + Sync + 'static {
     /// Answers the waiting call `waiting_id` after releasing or holding the
     /// connected call.
     async fn answer_waiting(&self, waiting_id: &str) -> ServiceResult<()>;
+    /// Swaps the active and the held call; with one call, holds or resumes it.
+    async fn swap_calls(&self) -> ServiceResult<()>;
+    /// Ends every call, including the waiting call `waiting_id`.
+    async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()>;
     /// Sends DTMF tones (validated digits).
     async fn send_tones(&self, digits: &str) -> ServiceResult<()>;
+}
+
+/// Rejects a waiting call and then ends the others, for the backends whose
+/// "hang up all" leaves a call behind. The others end even when the reject
+/// fails or never answers; its error is reported if they ended.
+pub async fn reject_then_end(
+    reject: impl Future<Output = ServiceResult<()>>,
+    end_others: impl Future<Output = ServiceResult<()>>,
+) -> ServiceResult<()> {
+    let rejected = timeout(REJECT_TIMEOUT, reject).await.unwrap_or_else(|_| {
+        Err(ServiceError::timeout(
+            "the phone did not confirm the rejected call",
+        ))
+    });
+    end_others.await.and(rejected)
 }
 
 /// Commands from the [`Telephony`] handle to the actor.
@@ -91,6 +113,15 @@ enum Command {
         reply: oneshot::Sender<ServiceResult<()>>,
     },
     HangUp {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    RejectWaiting {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    Swap {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
+    HangUpAll {
         reply: oneshot::Sender<ServiceResult<()>>,
     },
     Dtmf {
@@ -161,6 +192,18 @@ impl Telephony for PhoneTelephony {
 
     async fn hang_up(&self) -> ServiceResult<()> {
         self.request(|reply| Command::HangUp { reply }).await
+    }
+
+    async fn reject_waiting(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::RejectWaiting { reply }).await
+    }
+
+    async fn swap_calls(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::Swap { reply }).await
+    }
+
+    async fn hang_up_all(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::HangUpAll { reply }).await
     }
 
     async fn send_dtmf(&self, digits: &str) -> ServiceResult<()> {
@@ -375,12 +418,35 @@ impl Actor {
                     self.call_backend(reply, move |b| async move { b.answer(&target).await });
                 }
             }
-            Command::HangUp { reply } => {
-                let Some(id) = self.tracker.primary_id().map(str::to_owned) else {
-                    let _ = reply.send(Err(ServiceError::not_found("no call")));
+            Command::HangUp { reply } => self.hang_up(reply),
+            Command::RejectWaiting { reply } => {
+                let Some(id) = self.tracker.waiting_id().map(str::to_owned) else {
+                    let _ = reply.send(Err(ServiceError::not_found("no waiting call")));
                     return;
                 };
                 self.call_backend(reply, move |b| async move { b.hang_up(&id).await });
+            }
+            Command::Swap { reply } => {
+                if !self.tracker.has_active_or_held() {
+                    let _ = reply.send(Err(ServiceError::not_found("no connected call")));
+                } else if self.tracker.waiting_id().is_some() {
+                    // On the phone link a swap would answer the waiting call.
+                    let _ = reply.send(Err(ServiceError::denied(
+                        "a call is waiting: answer or reject it first",
+                    )));
+                } else {
+                    self.call_backend(reply, |b| async move { b.swap_calls().await });
+                }
+            }
+            Command::HangUpAll { reply } => {
+                if self.tracker.call_count() <= 1 {
+                    self.hang_up(reply);
+                    return;
+                }
+                let waiting = self.tracker.waiting_id().map(str::to_owned);
+                self.call_backend(reply, move |b| async move {
+                    b.hang_up_all(waiting.as_deref()).await
+                });
             }
             Command::Dtmf { digits, reply } => {
                 if !self.tracker.has_active_or_held() {
@@ -403,6 +469,20 @@ impl Actor {
             } => {
                 let _ = reply.send(Ok(self.book.find(&query, limit)));
             }
+        }
+    }
+
+    /// Ends the foreground call.
+    fn hang_up(&self, reply: oneshot::Sender<ServiceResult<()>>) {
+        let Some(id) = self.tracker.hang_up_id().map(str::to_owned) else {
+            let _ = reply.send(Err(ServiceError::not_found("no call")));
+            return;
+        };
+        if self.tracker.only_held() {
+            // PipeWire refuses to end a held call through the call itself.
+            self.call_backend(reply, |b| async move { b.hang_up_all(None).await });
+        } else {
+            self.call_backend(reply, move |b| async move { b.hang_up(&id).await });
         }
     }
 
@@ -628,13 +708,18 @@ impl Actor {
             running: false,
             stopping: false,
         });
+        let lookup = NodeLookup {
+            address,
+            input_pattern: self.cfg.hfp_input_node_pattern.clone(),
+            output_pattern: self.cfg.hfp_output_node_pattern.clone(),
+            dumped: Arc::clone(&self.node_dump_logged),
+        };
         tokio::spawn(run_call_audio(
             Arc::clone(&self.speech),
             Arc::clone(&self.audio),
-            address,
+            lookup,
             stop_rx,
             muted_rx,
-            Arc::clone(&self.node_dump_logged),
             self.task_tx.clone(),
         ));
     }
@@ -662,24 +747,94 @@ fn has_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| text.contains(w))
 }
 
-/// The HFP input (phone to Pi) and output (Pi to phone) nodes of the phone at
-/// `address`, as `(input, output)`.
+/// PipeWire property that carries the phone's Bluetooth address on its nodes.
+const ADDRESS_PROPERTY: &str = "api.bluez5.address";
+
+/// What the search for the phone's HFP nodes needs.
+struct NodeLookup {
+    /// Bluetooth address of the phone.
+    address: String,
+    /// `phone.hfp_input_node_pattern`; empty when not configured.
+    input_pattern: String,
+    /// `phone.hfp_output_node_pattern`; empty when not configured.
+    output_pattern: String,
+    /// The node list of the current call has been logged.
+    dumped: Arc<AtomicBool>,
+}
+
+/// The node a configured name pattern selects; `None` when the pattern is
+/// empty or matches nothing (the automatic search then goes on).
+async fn configured_node(
+    audio: &Arc<dyn LocalAudio>,
+    pattern: &str,
+    side: &'static str,
+) -> Result<Option<String>, String> {
+    if pattern.is_empty() {
+        return Ok(None);
+    }
+    let node = first_node(audio, pattern).await?;
+    if node.is_none() {
+        tracing::debug!(
+            side,
+            "no node matches the configured HFP pattern; searching"
+        );
+    }
+    Ok(node)
+}
+
+/// `true` for the media class of a node that produces the caller's voice.
+fn is_input_class(class: &str) -> bool {
+    class.starts_with("Audio/Source") || class.starts_with("Stream/Output/Audio")
+}
+
+/// `true` for the media class of a node that takes our voice.
+fn is_output_class(class: &str) -> bool {
+    class.starts_with("Audio/Sink") || class.starts_with("Stream/Input/Audio")
+}
+
+/// The HFP input (phone to Pi) and output (Pi to phone) nodes of the phone, as
+/// `(input, output)`. Each side is taken from the first step that finds it:
 ///
-/// The BlueZ node names are not confirmed for this stack, so the lookup is
-/// tolerant: the BlueZ naming with the address in upper case, then lower case,
-/// then any `bluez` node that carries the address and says input or output in
-/// some form. When that also finds nothing, the names PipeWire reports are
-/// logged once per call (for tuning on the truck); later misses log at debug.
-/// The returned reason never contains the address.
+/// 1. the configured name pattern;
+/// 2. the nodes whose `api.bluez5.address` is the phone's, split by media class;
+/// 3. the names: the BlueZ naming with the address in upper case, then lower
+///    case, then any `bluez` node that carries the address and says input or
+///    output in some form.
+///
+/// None of this is confirmed for this stack. When nothing is found, the names
+/// PipeWire reports are logged once per call (for tuning on the truck); later
+/// misses log at debug. The returned reason never contains the address.
 async fn find_hfp_nodes(
     audio: &Arc<dyn LocalAudio>,
-    address: &str,
-    dumped: &AtomicBool,
+    lookup: &NodeLookup,
 ) -> Result<(String, String), String> {
-    let upper = address.replace(':', "_").to_ascii_uppercase();
+    let mut input = configured_node(audio, &lookup.input_pattern, "input").await?;
+    let mut output = configured_node(audio, &lookup.output_pattern, "output").await?;
+
+    if input.is_none() || output.is_none() {
+        match audio
+            .find_nodes_by_property(ADDRESS_PROPERTY, &lookup.address)
+            .await
+        {
+            Ok(nodes) => {
+                for node in nodes {
+                    if input.is_none() && is_input_class(&node.media_class) {
+                        input = Some(node.name);
+                    } else if output.is_none() && is_output_class(&node.media_class) {
+                        output = Some(node.name);
+                    }
+                }
+            }
+            // Not every implementation reads properties; the names remain.
+            Err(e) => tracing::debug!(error = %e, "node properties not read"),
+        }
+    }
+    if let (Some(i), Some(o)) = (&input, &output) {
+        return Ok((i.clone(), o.clone()));
+    }
+
+    let upper = lookup.address.replace(':', "_").to_ascii_uppercase();
     let lower = upper.to_ascii_lowercase();
-    let mut input = None;
-    let mut output = None;
     for form in [&upper, &lower] {
         if input.is_none() {
             input = first_node(audio, &format!("bluez_input.{form}")).await?;
@@ -707,7 +862,7 @@ async fn find_hfp_nodes(
     match (input, output) {
         (Some(i), Some(o)) => Ok((i, o)),
         _ => {
-            if dumped.swap(true, Ordering::SeqCst) {
+            if lookup.dumped.swap(true, Ordering::SeqCst) {
                 tracing::debug!(nodes = bluez.len(), "no HFP audio node for the phone");
             } else {
                 tracing::info!(
@@ -720,50 +875,65 @@ async fn find_hfp_nodes(
     }
 }
 
-/// Opens the car stream, links the HFP nodes to it and bridges until the call
+/// Opens the HFP nodes and then the car stream, and bridges them until the call
 /// audio ends. Reports through `done`; exactly one terminal message is sent.
+///
+/// The car stream comes last: opening it switches the car into phone mode and
+/// interrupts media, which must not happen on every retry while the phone's
+/// side cannot be opened, nor for a call that ended while it was opening.
 async fn run_call_audio(
     speech: Arc<dyn SpeechAudio>,
     audio: Arc<dyn LocalAudio>,
-    address: String,
+    lookup: NodeLookup,
     stop: watch::Receiver<bool>,
     muted: watch::Receiver<bool>,
-    dumped: Arc<AtomicBool>,
     done: mpsc::Sender<TaskMsg>,
 ) {
-    let (in_node, out_node) = match find_hfp_nodes(&audio, &address, &dumped).await {
-        Ok(pair) => pair,
+    let phone_side = async {
+        let (in_node, out_node) = find_hfp_nodes(&audio, &lookup).await?;
+        let hfp_in = audio
+            .capture(&in_node, AudioFormat::SPEECH_16K)
+            .await
+            .map_err(|e| e.to_string())?;
+        let hfp_out = audio
+            .playback(&out_node, AudioFormat::SPEECH_16K)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((hfp_in, hfp_out))
+    };
+    let mut stopped = stop.clone();
+    let phone_side = tokio::select! {
+        biased;
+        // Also when the actor is gone.
+        _ = stopped.wait_for(|stop| *stop) => None,
+        side = phone_side => Some(side),
+    };
+    let Some(phone_side) = phone_side else {
+        let _ = done.send(TaskMsg::BridgeEnded(BridgeEnd::Stopped)).await;
+        return;
+    };
+    // Not cancelled by a stop: the bridge below ends at once and closes the
+    // stream in the regular way.
+    let opened = async {
+        let (mut hfp_in, hfp_out) = phone_side?;
+        // On failure the local streams end here, as their channels are dropped.
+        let stream = speech
+            .open(SpeechRequest {
+                kind: SpeechKind::Telephony,
+                preferred_rate: HFP_RATE,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        // What the caller said while the car stream opened is stale: played
+        // now, it would delay the whole call by that much.
+        while hfp_in.try_recv().is_ok() {}
+        Ok::<_, String>((hfp_in, hfp_out, stream))
+    }
+    .await;
+    let (hfp_in, hfp_out, stream) = match opened {
+        Ok(parts) => parts,
         Err(reason) => {
             let _ = done.send(TaskMsg::BridgeFailed(reason)).await;
-            return;
-        }
-    };
-    let stream = match speech
-        .open(SpeechRequest {
-            kind: SpeechKind::Telephony,
-            preferred_rate: HFP_RATE,
-        })
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
-            return;
-        }
-    };
-    let hfp_in = match audio.capture(&in_node, AudioFormat::SPEECH_16K).await {
-        Ok(rx) => rx,
-        Err(e) => {
-            let _ = stream.control.close().await;
-            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
-            return;
-        }
-    };
-    let hfp_out = match audio.playback(&out_node, AudioFormat::SPEECH_16K).await {
-        Ok(tx) => tx,
-        Err(e) => {
-            let _ = stream.control.close().await;
-            let _ = done.send(TaskMsg::BridgeFailed(e.to_string())).await;
             return;
         }
     };
@@ -841,7 +1011,7 @@ mod tests {
     use super::*;
     use crate::hfp::RemoteState;
     use carlink_core::{
-        AudioFormat, CallStatus, PcmChunk, PhoneNumber, ShutdownHandle, SpeechControl,
+        AudioFormat, AudioNode, CallStatus, PcmChunk, PhoneNumber, ShutdownHandle, SpeechControl,
     };
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -903,6 +1073,14 @@ mod tests {
 
         async fn answer_waiting(&self, waiting_id: &str) -> ServiceResult<()> {
             self.record(format!("answer_waiting:{waiting_id}"))
+        }
+
+        async fn swap_calls(&self) -> ServiceResult<()> {
+            self.record("swap".to_owned())
+        }
+
+        async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {
+            self.record(format!("hangup_all:{}", waiting_id.unwrap_or("-")))
         }
 
         async fn send_tones(&self, digits: &str) -> ServiceResult<()> {
@@ -987,7 +1165,18 @@ mod tests {
     #[derive(Default)]
     struct FakeAudio {
         names: StdMutex<Vec<String>>,
+        /// Nodes as `(name, media class, api.bluez5.address)`; empty answers
+        /// `NotSupported` to a property lookup.
+        nodes: StdMutex<Vec<(String, String, String)>>,
         find_calls: AtomicUsize,
+        /// `capture` fails while set, counting the attempts.
+        capture_fails: AtomicBool,
+        capture_calls: AtomicUsize,
+        /// How long opening a capture takes, ms.
+        capture_delay_ms: AtomicUsize,
+        /// Chunks every new capture already holds.
+        stale_chunks: AtomicUsize,
+        captures: StdMutex<Vec<String>>,
         playbacks: StdMutex<Vec<String>>,
         keep: StdMutex<Vec<mpsc::Sender<PcmChunk>>>,
         keep_rx: StdMutex<Vec<mpsc::Receiver<PcmChunk>>>,
@@ -1003,10 +1192,22 @@ mod tests {
     impl LocalAudio for FakeAudio {
         async fn capture(
             &self,
-            _node: &str,
-            _format: AudioFormat,
+            node: &str,
+            format: AudioFormat,
         ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
+            self.capture_calls.fetch_add(1, Ordering::SeqCst);
+            if self.capture_fails.load(Ordering::SeqCst) {
+                return Err(ServiceError::backend("pw-cat did not start"));
+            }
+            let delay = self.capture_delay_ms.load(Ordering::SeqCst) as u64;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.captures.lock().unwrap().push(node.to_owned());
             let (tx, rx) = mpsc::channel(16);
+            for _ in 0..self.stale_chunks.load(Ordering::SeqCst) {
+                tx.try_send(PcmChunk::new(format, vec![1; 160])).unwrap();
+            }
             self.keep.lock().unwrap().push(tx);
             Ok(rx)
         }
@@ -1031,6 +1232,26 @@ mod tests {
                 .iter()
                 .filter(|n| n.contains(pattern))
                 .cloned()
+                .collect())
+        }
+
+        async fn find_nodes_by_property(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> ServiceResult<Vec<AudioNode>> {
+            assert_eq!(key, "api.bluez5.address");
+            let nodes = self.nodes.lock().unwrap();
+            if nodes.is_empty() {
+                return Err(ServiceError::not_supported("no properties"));
+            }
+            Ok(nodes
+                .iter()
+                .filter(|(_, _, address)| address.eq_ignore_ascii_case(value))
+                .map(|(name, class, _)| AudioNode {
+                    name: name.clone(),
+                    media_class: class.clone(),
+                })
                 .collect())
         }
     }
@@ -1250,6 +1471,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_call_is_rejected_and_the_current_one_kept() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        active_call(&h).await;
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        let err = h.telephony.reject_waiting().await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+
+        h.events
+            .send(added("/ag0/call1", RemoteState::Waiting, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.waiting.is_some()).await;
+        h.telephony.reject_waiting().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["hangup:/ag0/call1"]);
+    }
+
+    #[tokio::test]
+    async fn swap_needs_a_connected_call_and_none_waiting() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        let err = h.telephony.swap_calls().await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+
+        active_call(&h).await;
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        h.telephony.swap_calls().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["swap"]);
+
+        // A swap would answer the waiting call on the phone link.
+        h.events
+            .send(added("/ag0/call1", RemoteState::Waiting, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.waiting.is_some()).await;
+        let err = h.telephony.swap_calls().await.unwrap_err();
+        assert_eq!(err.kind(), "denied");
+        assert_eq!(h.log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hang_up_all_ends_the_waiting_call_too() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        let err = h.telephony.hang_up_all().await.unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+
+        active_call(&h).await;
+        wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        h.telephony.hang_up_all().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["hangup:/ag0/call0"]);
+
+        h.log.lock().unwrap().clear();
+        h.events
+            .send(added("/ag0/call1", RemoteState::Waiting, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.waiting.is_some()).await;
+        h.telephony.hang_up_all().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["hangup_all:/ag0/call1"]);
+    }
+
+    #[tokio::test]
+    async fn a_lone_held_call_can_be_ended() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Held, Some("1")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Held).await;
+        // The call's own hang-up is refused by PipeWire while it is held.
+        h.telephony.hang_up().await.unwrap();
+        h.telephony.hang_up_all().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["hangup_all:-", "hangup_all:-"]);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_call_left_alone_is_answered_as_a_normal_call() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call1", RemoteState::Waiting, Some("2")))
+            .await
+            .unwrap();
+        wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+        h.telephony.answer().await.unwrap();
+        assert_eq!(*h.log.lock().unwrap(), ["answer:/ag0/call1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_other_calls_end_although_the_reject_never_answers() {
+        let ended = AtomicBool::new(false);
+        let end_others = async {
+            ended.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let started = Instant::now();
+        let err = reject_then_end(std::future::pending(), end_others)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "timeout");
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(started.elapsed() < COMMAND_TIMEOUT);
+    }
+
+    #[tokio::test]
     async fn dial_is_validated_and_refused_while_busy() {
         let h = harness(|_| {}, ContactBook::new());
         let mut calls = h.telephony.watch_calls();
@@ -1336,6 +1666,96 @@ mod tests {
             .await
             .unwrap();
         until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    /// Nodes no name rule matches, tagged with addresses.
+    fn tagged_nodes() -> Vec<(String, String, String)> {
+        [
+            ("other.src", "Stream/Output/Audio", "11:22:33:44:55:66"),
+            ("phone.sink", "Stream/Input/Audio", "aa:bb:cc:dd:ee:01"),
+            ("phone.src", "Stream/Output/Audio", "aa:bb:cc:dd:ee:01"),
+        ]
+        .map(|(n, c, a)| (n.to_owned(), c.to_owned(), a.to_owned()))
+        .to_vec()
+    }
+
+    async fn active_call(h: &Harness) {
+        h.events.send(phone()).await.unwrap();
+        h.events
+            .send(added("/ag0/call0", RemoteState::Active, Some("1")))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_audio_finds_nodes_by_the_address_property() {
+        let h = harness(|_| {}, ContactBook::new());
+        // The names would match too; the property comes first.
+        h.audio.set_names(&HFP_NAMES);
+        *h.audio.nodes.lock().unwrap() = tagged_nodes();
+        active_call(&h).await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(*h.audio.captures.lock().unwrap(), ["phone.src"]);
+        assert_eq!(*h.audio.playbacks.lock().unwrap(), ["phone.sink"]);
+    }
+
+    #[tokio::test]
+    async fn configured_node_patterns_win_and_a_miss_falls_back() {
+        let h = harness(
+            |cfg| {
+                cfg.hfp_input_node_pattern = "my_mic".into();
+                cfg.hfp_output_node_pattern = "not_there".into();
+            },
+            ContactBook::new(),
+        );
+        h.audio.set_names(&["the_my_mic_node"]);
+        *h.audio.nodes.lock().unwrap() = tagged_nodes();
+        active_call(&h).await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(*h.audio.captures.lock().unwrap(), ["the_my_mic_node"]);
+        assert_eq!(*h.audio.playbacks.lock().unwrap(), ["phone.sink"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_car_stream_stays_closed_while_the_phone_side_fails() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.audio.capture_fails.store(true, Ordering::SeqCst);
+        active_call(&h).await;
+        until(|| h.audio.capture_calls.load(Ordering::SeqCst) >= 3).await;
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+
+        h.audio.capture_fails.store(false, Ordering::SeqCst);
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_ends_while_the_phone_side_opens_never_reaches_the_car() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.audio.capture_delay_ms.store(3_000, Ordering::SeqCst);
+        active_call(&h).await;
+        until(|| h.audio.capture_calls.load(Ordering::SeqCst) == 1).await;
+        h.events.send(removed("/ag0/call0")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(h.speech.opens.load(Ordering::SeqCst), 0);
+
+        // The aborted attempt does not delay the next call.
+        h.audio.capture_delay_ms.store(0, Ordering::SeqCst);
+        active_call(&h).await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_from_before_the_car_stream_is_not_played() {
+        let h = harness(|_| {}, ContactBook::new());
+        h.audio.set_names(&HFP_NAMES);
+        h.audio.stale_chunks.store(8, Ordering::SeqCst);
+        active_call(&h).await;
+        until(|| h.speech.opens.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut keep = h.speech.keep.lock().unwrap();
+        assert!(keep[0].0.try_recv().is_err(), "stale audio reached the car");
     }
 
     #[tokio::test]

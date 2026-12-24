@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>FordPiLink style guide</title>
+<meta name="claude:search" content="A style guide and tappable prototype for a car touchscreen home screen. Open apps, hold and drag icons to rearrange them, pin apps to the dock, and switch between day, night and a moving mountain background, and search, scroll and watch in a sample dark video page with a microphone button. Below it are the colours, icons, type, sizes, motion and gesture rules. Similar to a CarPlay-style launcher.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@500;600;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b1b24);--ink:light-dark(#10242c,#f2f7f8);--soft:light-dark(#45606a,#a9c0c8);--line:light-dark(#c9dadd,#2d5565);--field:light-dark(#d5e5e8,#16313d);--mark:light-dark(#b33f0c,#ff8a4c);--onmark:light-dark(#fff,#24100a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 17px/1.5 Barlow,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0}
+:focus-visible{outline:3px solid var(--mark);outline-offset:3px}
+.band{padding:clamp(28px,4vw,60px) max(5vw,16px)}.band>*{max-width:1240px;margin-inline:auto}
+.field{background:var(--field)}
+h1{font:600 clamp(32px,4.4vw,50px)/1.05 Barlow,sans-serif;margin-block:0 8px}
+h2{font:600 clamp(26px,3vw,36px)/1.1 Barlow,sans-serif;margin-block:0 14px;text-wrap:balance}
+h3{font:600 19px/1.25 Barlow,sans-serif;margin:0 0 4px}
+p{max-width:68ch}.band>p{margin-block:0 22px}.wide{margin-inline:0}
+.top{padding-block:24px 34px}
+.ctl{display:flex;flex-wrap:wrap;gap:10px 18px;margin-block:18px 0}
+.seg{display:flex;flex-wrap:wrap;align-items:center;gap:4px;border:0;padding:0;margin:0}
+.seg span{color:var(--soft);font-size:15px;margin-right:4px}
+.seg button{min-height:44px;padding:0 14px;border-radius:22px;background:var(--bg);font-size:16px}
+.seg button[aria-pressed=true]{background:var(--mark);color:var(--onmark)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:28px 48px}
+.sw{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));border-radius:14px;overflow:hidden}
+.sw div{padding:44px 14px 12px;font-size:15px;line-height:1.3}
+.icons{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:24px 12px}
+.icons div{font-size:15px;line-height:1.35}.icons i{display:block;width:84px;height:84px;margin-bottom:8px}.icons svg{width:100%;height:100%;display:block}
+.type div{display:grid;grid-template-columns:130px 1fr;gap:16px;align-items:baseline;padding:12px 0;border-top:1px solid var(--line)}
+.type b{font-weight:600;line-height:1.1}
+dl{margin:0;display:grid;grid-template-columns:minmax(0,11rem) minmax(0,1fr)}dt,dd{margin:0;padding:11px 0;border-top:1px solid var(--line)}dt{font-weight:600;padding-right:16px}
+.bar{display:grid;grid-template-columns:130px 1fr 64px;gap:12px;align-items:center;padding:6px 0}.bar i{height:22px;border-radius:5px;background:var(--mark)}
+ul{padding-left:20px;margin:0;max-width:68ch}li{margin-bottom:8px}
+@media(max-width:520px){dl{grid-template-columns:1fr}dd{border:0;padding-top:0}.type div{grid-template-columns:1fr;gap:2px}.bar{grid-template-columns:104px 1fr 58px}}
+
+/* car screen: drawn in real screen pixels, scaled to fit */
+#fit{position:relative;width:100%;overflow:hidden;border-radius:clamp(10px,1.6vw,22px);background:#05090b}
+#car{position:absolute;left:0;top:0;transform-origin:0 0;overflow:hidden;color:var(--text);font:500 calc(var(--t)*.36)/1.25 Barlow,sans-serif;user-select:none;touch-action:none;background:linear-gradient(var(--sky_top),var(--sky_bottom))}
+#car *{touch-action:none}
+#car :focus-visible{outline-color:var(--accent)}
+#land{position:absolute;inset:0;width:100%;height:100%}
+#dock{position:absolute;z-index:5;inset:0 auto 0 0;width:calc(var(--t)*1.45);background:var(--dock);display:flex;flex-direction:column;align-items:center;gap:calc(var(--t)*.18);padding:calc(var(--t)*.2) 0}
+#clock{font-size:calc(var(--t)*.46);font-weight:600;font-variant-numeric:tabular-nums;line-height:1}
+#stat{font-size:calc(var(--t)*.27);color:var(--text_dim);margin-top:calc(var(--t)*-.1)}
+.pin{position:relative;width:calc(var(--t)*1);height:calc(var(--t)*1);padding:calc(var(--t)*.04)}
+.pin.drop{outline:4px solid var(--accent);border-radius:calc(var(--t)*.28)}
+#home{margin-top:auto;width:calc(var(--t)*1.1);height:calc(var(--t)*1);border-radius:calc(var(--t)*.28);background:var(--surface);display:grid;place-items:center}
+#home svg{width:46%}
+#grid{position:absolute;overflow:hidden}
+.app{position:absolute;left:0;top:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--t)*.1);font-size:calc(var(--t)*.3);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+.ic{position:relative;display:block;width:calc(var(--t)*1.35);height:calc(var(--t)*1.35);transition:scale .09s,filter .09s}
+.ic svg,.pin svg{width:100%;height:100%;display:block}
+.app:active .ic{scale:.94;filter:brightness(.8)}
+.app.run>span:last-child{box-shadow:0 calc(var(--t)*.07) 0 calc(var(--t)*-.02) var(--accent)}
+.app.drag{z-index:4;transition:none;pointer-events:none}.app.drag .ic{scale:1.1}
+.edit .app .ic{outline:3px solid var(--text);outline-offset:4px;border-radius:calc(var(--t)*.32)}
+.min{display:none;position:absolute;z-index:2;right:calc(var(--t)*-.3);top:calc(var(--t)*-.3);width:calc(var(--t)*.62);height:calc(var(--t)*.62);border-radius:50%;background:var(--text);color:var(--surface);font:600 calc(var(--t)*.5)/calc(var(--t)*.56) Barlow;text-align:center}
+.edit .min{display:block}
+#side{position:absolute;display:flex;flex-direction:column;gap:calc(var(--t)*.14)}
+.card{background:var(--surface);border-radius:calc(var(--t)*.28);padding:calc(var(--t)*.24) calc(var(--t)*.3);flex:1;display:flex;flex-direction:column;justify-content:center;text-align:left}
+.card b,.ttl{font-size:calc(var(--t)*.54);font-weight:600;line-height:1.1}.card small,.dim{font-size:calc(var(--t)*.32);color:var(--text_dim)}
+#bar{position:absolute;display:none;align-items:center;gap:calc(var(--t)*.14);overflow:hidden}
+.edit #bar{display:flex}#bar span{flex:1}
+.b{min-height:var(--t);min-width:var(--t);padding:0 calc(var(--t)*.36);border-radius:calc(var(--t)*.5);background:var(--surface);white-space:nowrap}
+.b:active{background:var(--surface_hi)}.b.go,.b[aria-pressed=true]{background:var(--accent);color:var(--on_accent)}
+#view{position:absolute;z-index:3;visibility:hidden;opacity:0;scale:.3;background:linear-gradient(var(--sky_top),var(--sky_bottom));transition:scale .24s cubic-bezier(.2,.8,.2,1),opacity .16s,visibility 0s .24s;padding:calc(var(--t)*.36);display:flex;flex-direction:column;gap:calc(var(--t)*.2);overflow:hidden}
+#view.on{visibility:visible;opacity:1;scale:1;transition-delay:0s}
+.mid{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:calc(var(--t)*.2);text-align:center}
+.row{display:flex;gap:calc(var(--t)*.16);align-items:center;flex-wrap:wrap}
+.line{display:flex;align-items:center;gap:calc(var(--t)*.24);width:100%;min-height:var(--t);padding:0 calc(var(--t)*.3);border-radius:calc(var(--t)*.28);background:var(--surface);text-align:left}
+.line span{flex:1}
+.keys{display:grid;grid-template-columns:repeat(6,calc(var(--t)*1.5));gap:calc(var(--t)*.12)}.keys .b{padding:0;font-size:calc(var(--t)*.46)}
+#talk{position:absolute;z-index:6;bottom:0;right:0;background:var(--surface);border-radius:calc(var(--t)*.4) calc(var(--t)*.4) 0 0;padding:calc(var(--t)*.3) calc(var(--t)*.5);translate:0 105%;visibility:hidden;transition:translate .18s,visibility 0s .18s;display:flex;align-items:center;gap:calc(var(--t)*.4)}
+#talk.on{translate:0 0;visibility:visible;transition-delay:0s}#talk div{flex:1}
+#wave{display:flex;align-items:center;gap:6px;height:calc(var(--t)*.9)}#wave i{width:8px;height:20%;border-radius:4px;background:var(--accent);transition:height .1s}
+#quiet{height:6px;border-radius:3px;background:var(--surface_hi);margin-top:8px;overflow:hidden}#quiet i{display:block;height:100%;width:0;background:var(--accent)}
+
+.tool{display:none;width:calc(var(--t)*1.1);height:var(--t);border-radius:calc(var(--t)*.28);background:var(--surface);place-items:center}
+.tool svg{width:46%;fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+#car.yt .tool{display:grid}#car.yt .pin{display:none!important}
+#car.yt #dock{--dock:#0B1B24;--surface:#1D3A47;--text:#F2F7F8;--text_dim:#A9C0C8;color:var(--text)}
+#car .hear{background:#FF8A4C;color:#24100A}
+#view.vid{background:#0f0f0f;color:#f1f1f1;padding:0;gap:0}
+.yh{display:flex;align-items:center;justify-content:space-between;gap:calc(var(--t)*.2);padding:calc(var(--t)*.14) calc(var(--t)*.3)}
+.yh b{display:flex;align-items:center;gap:.35em;font-weight:600;white-space:nowrap}.yh b svg{width:1.5em;height:1.5em}
+.yh form{flex:0 1 calc(var(--t)*10);display:flex;height:calc(var(--t)*.9);border:1px solid #3a3a3a;border-radius:999px;overflow:hidden}
+.yh input{flex:1;border:0;background:#121212;color:#f1f1f1;font:inherit;padding:0 calc(var(--t)*.32);outline-offset:-4px!important}
+.yh form button{width:calc(var(--t)*1.2);background:#272727;display:grid;place-items:center}.yh form svg{width:42%;fill:none;stroke:#f1f1f1;stroke-width:2.2}
+#yl{flex:1;overflow:hidden auto;scrollbar-width:none;padding:0 calc(var(--t)*.3) calc(var(--t)*.3);cursor:grab}
+#view #yl,#view #yl *{touch-action:pan-y}
+.vg{display:grid;grid-template-columns:repeat(auto-fill,minmax(calc(var(--t)*4.1),1fr));gap:calc(var(--t)*.3) calc(var(--t)*.24)}
+.vc{display:block;width:100%;text-align:left;line-height:1.2;font-size:calc(var(--t)*.32)}.vc small,.meta{color:#aaa;font-size:calc(var(--t)*.27)}
+.th{position:relative;display:block;aspect-ratio:16/9;border-radius:calc(var(--t)*.16);overflow:hidden;margin-bottom:calc(var(--t)*.1)}.th svg{width:100%;height:100%;display:block}
+.th em{position:absolute;right:6px;bottom:6px;background:#000c;border-radius:4px;padding:0 6px;font:600 calc(var(--t)*.25)/1.4 Barlow,sans-serif}
+.wt{display:grid;grid-template-columns:minmax(0,2.1fr) minmax(0,1fr);gap:calc(var(--t)*.3);padding-top:calc(var(--t)*.1)}.wt .vc{margin-bottom:calc(var(--t)*.24)}
+.pl{position:relative;display:block;width:100%}.pl .th{margin:0;aspect-ratio:auto;height:calc(var(--t)*5.5)}.pl .big{position:absolute;inset:0;margin:auto;width:calc(var(--t)*1.2);height:calc(var(--t)*1.2);border-radius:50%;background:#000a;display:grid;place-items:center}.big svg{width:46%;fill:#fff}
+.pl u{position:absolute;left:0;bottom:0;height:5px;background:#f03;width:0}
+#say{position:absolute;z-index:4;right:calc(var(--t)*.3);bottom:calc(var(--t)*.3);left:calc(var(--t)*1.75);background:#1D3A47;color:#F2F7F8;border-radius:calc(var(--t)*.4);padding:calc(var(--t)*.22) calc(var(--t)*.36);display:none;align-items:center;gap:calc(var(--t)*.3)}
+#say.on{display:flex}#say span{flex:1}#say .b{background:#2D5565}
+@media(prefers-reduced-motion:reduce){#car *{transition:none!important}}
+</style></head><body>
+<header class="band field top">
+<h1>FordPiLink on the truck screen</h1>
+<p>Tap an app to open it. Hold one for half a second to rearrange, then drag it around the grid or onto the dock. Open YouTube to try searching, swiping and the microphone.</p>
+<div id="fit"><div id="car">
+<svg id="land" preserveAspectRatio="none" aria-hidden="true"></svg>
+<div id="side"></div><div id="grid"></div>
+<div id="bar"><span id="hint">Drag apps to arrange</span><button class="b" id="undo">Undo</button><button class="b go" id="done">Done</button></div>
+<section id="view" aria-live="polite"></section>
+<nav id="dock" aria-label="Dock"><div id="clock">9:41</div><div id="stat">72°F</div><div id="p0" class="pin"></div><div id="p1" class="pin"></div><div id="p2" class="pin"></div><button id="yb" class="tool" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M20 12H5M11 5l-7 7 7 7"/></svg></button><button id="ym" class="tool" aria-label="Speak to type"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button id="yk" class="tool" aria-label="Keyboard"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg></button><button id="home" aria-label="Home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"><path d="M3 11 12 3l9 8v10h-6v-6H9v6H3z"/></svg></button></nav>
+<div id="say" role="status"><span></span><button class="b">Stop</button></div>
+<div id="talk" role="status"><span id="wave"></span><div><b class="ttl" id="tt"></b><div class="dim" id="ts"></div><div id="quiet"><i></i></div></div><button class="b" id="tx">Close</button></div>
+</div></div>
+<div class="ctl" id="ctl"></div>
+<p class="wide" style="margin:14px auto 0;color:var(--soft);font-size:15px">Songs, names, places and truck readings are samples.</p>
+</header>
+
+<section class="band"><h2>Colour belongs to the apps</h2><p>The home screen stays calm so familiar app colours are what you see first. Trail-marker orange is ours: it means selected, or ready to act. Night is the same landscape after dark, not a colour flip.</p>
+<div class="two" id="pal"></div></section>
+
+<section class="band field"><h2>Icons you already recognise</h2><p>Installed Android apps show their real icons on the Pi. You can also supply your own image for any app. These drawn versions are the fallback, in each app's usual colour.</p>
+<div class="icons" id="icons"></div></section>
+
+<section class="band"><h2>Lettering from road signs</h2><p>Barlow takes its shapes from highway signs and number plates. Sizes follow the touch target, so text grows with the screen. These are the 12-inch screen sizes.</p>
+<div class="type" id="type"></div></section>
+
+<section class="band field"><h2>Arranging apps</h2>
+<dl><dt>Tap</dt><dd>Opens the app from its icon. The press shows straight away.</dd><dt>Hold for 0.55 s</dt><dd>Starts arranging, with that icon already picked up. Sliding earlier counts as a page swipe.</dd><dt>Drag in the grid</dt><dd>The other icons move aside. Drop to place it.</dd><dt>Drop on the dock</dt><dd>Pins it there, replacing that pin. It also stays in the grid.</dd><dt>Minus badge</dt><dd>Hides the app. Hidden apps wait in the top bar; tap one to bring it back. Phone and Settings can't be hidden.</dd><dt>Undo and Done</dt><dd>Undo steps back one change. Done saves, and so does Home.</dd></dl>
+<p style="margin-top:20px">Icons get an outline instead of shaking. Shaking makes the labels hard to read.</p></section>
+
+<section class="band"><h2>YouTube is the normal YouTube site</h2><p>The prototype shows a sample page, and its microphone types a sample phrase. On the Pi, tapping YouTube opens the real website, always dark, sized for fingers.</p>
+<dl><dt>Find something</dt><dd>Type in YouTube's own search box, or press the microphone and say it.</dd><dt>Browse</dt><dd>Swipe to scroll. Tap a video to watch it.</dd><dt>Back</dt><dd>Returns to the list at the same place. From the first page, it goes to the home screen.</dd><dt>Microphone</dt><dd>Your words appear in the box as you speak. It stops after 2 seconds of quiet, or when you press it again. Then you can fix the text or search.</dd><dt>Other text boxes</dt><dd>The same microphone works wherever the keyboard does, including Destination, Waze and contacts.</dd></dl></section>
+
+<section class="band field"><h2>Motion is quick, then it stops</h2><div class="two"><div id="bars"></div><div><h3>Ridgeline background</h3><ul><li>Three ridges drift at different speeds under a sun or moon.</li><li>It keeps moving on the home screen, parked or driving. You can turn it off in Settings.</li><li>It draws 8 frames a second to save power and heat.</li><li>It pauses only when an app covers it, or if the Pi is too hot or low on power.</li><li>Reduce motion turns everything into simple fades.</li></ul></div></div></section>
+
+<section class="band"><h2>Built from the size of a fingertip</h2><p>One touch is 12 mm on the glass. Every control is at least that big, and everything else is measured from it.</p>
+<div class="two"><dl><dt>App icon</dt><dd>1.35 touches, corner 0.32</dd><dt>Dock</dt><dd>1.45 touches wide, on the driver's side</dd><dt>Grid</dt><dd>Four across, two down, then more pages</dd></dl><dl><dt>Buttons and rows</dt><dd>1 touch high; the whole row can be tapped</dd><dt>Side cards</dt><dd>Wide screens only. A card with nothing to say is left out</dd><dt>Always in place</dt><dd>Clock, dock and Home never move</dd></dl></div></section>
+
+<section class="band field"><h2>What the assistant shows</h2><dl><dt>Listening</dt><dd>Bars follow your voice, with the words heard so far.</dd><dt>Letting you finish</dt><dd>A line fills during the 2 seconds of quiet. Start talking again and it resets.</dd><dt>Working</dt><dd>Says what it is doing, such as "Finding fuel nearby".</dd><dt>Speaking</dt><dd>The reply, in two lines at most.</dd><dt>Problem</dt><dd>What happened and what to do next. Colour is never the only sign.</dd></dl></section>
+
+<script>
+{
+const $=i=>document.getElementById(i),car=$('car');
+const TOK={day:{sky_top:'#B7D5DC',sky_bottom:'#EDF4F2',ridge_far:'#C3DADD',ridge_mid:'#ADCBCF',ridge_near:'#96BABF',celestial:'#FFF6DC',dock:'#E4EFF0',surface:'#FFFFFF',surface_hi:'#D5E5E8',text:'#10242C',text_dim:'#45606A',accent:'#B33F0C',on_accent:'#FFFFFF',warning:'#7A5200',danger:'#B3261E',ok:'#1B6E43'},
+night:{sky_top:'#091A24',sky_bottom:'#1B3C4A',ridge_far:'#1D3D4A',ridge_mid:'#16313D',ridge_near:'#0F2530',celestial:'#D9E8EA',dock:'#0B1B24',surface:'#1D3A47',surface_hi:'#2D5565',text:'#F2F7F8',text_dim:'#A9C0C8',accent:'#FF8A4C',on_accent:'#24100A',warning:'#FFD25E',danger:'#FF8585',ok:'#6FDDA0'}};
+const s='fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="5"';
+const APP={
+dest:['Destination','#B33F0C',`<path d="M23 50V15" stroke="#fff" ${s}/><path d="M25 15c8-5 14 5 23 0v19c-9 5-15-5-23 0z" fill="#fff"/>`],
+waze:['Waze','#33CCFF',`<path d="M32 13c12 0 20 8 20 18S44 49 32 49c-3 0-6 0-8-1l-10 4 3-10c-3-3-5-7-5-11 0-10 8-18 20-18z" fill="#fff"/><path d="m32 21 9 19-9-4-9 4z" fill="#0B2A36"/>`],
+maps:['Google Maps','#FFFFFF',`<path d="M12 18l13-5v33l-13 5z" fill="#34A853"/><path d="M25 13l14 5v33l-14-5z" fill="#FBBC04"/><path d="M39 18l13-5v33l-13 5z" fill="#4285F4"/><path d="M32 42C25 33 22 29 22 24a10 10 0 0 1 20 0c0 5-3 9-10 18z" fill="#EA4335"/><circle cx="32" cy="24" r="4" fill="#fff"/>`],
+spotify:['Spotify','#1ED760',`<path d="M16 27v10M24 19v26M32 13v38M40 22v20M48 28v8" stroke="#08140C" ${s}/>`],
+youtube:['YouTube','#FF0033',`<path d="M24 17.500 48 32 24 46.500z" fill="#fff" stroke="#fff" stroke-width="4" stroke-linejoin="round"/>`],
+phone:['Phone','#12803F',`<path d="M22 14l7 10-5 5c2 5 6 9 11 11l5-5 10 7c0 6-4 9-9 8C27 48 16 37 14 23c-1-5 2-9 8-9z" fill="#fff"/>`],
+assist:['Assistant','#4B3B8F',`<rect x="25" y="12" width="14" height="25" rx="7" fill="#fff"/><path d="M17 31a15 15 0 0 0 30 0M32 46v7" stroke="#fff" ${s}/>`],
+settings:['Settings','#5B6B73',`<path d="M14 21h36M14 32h36M14 43h36" stroke="#fff" ${s}/><g fill="#5B6B73" stroke="#fff" stroke-width="4"><circle cx="40" cy="21" r="5"/><circle cx="24" cy="32" r="5"/><circle cx="37" cy="43" r="5"/></g>`]};
+const svg=k=>`<svg viewBox="0 0 64 64" aria-hidden="true"><rect x=".5" y=".5" width="63" height="63" rx="15" fill="${APP[k][1]}" ${k=='maps'?'stroke="#D5E5E8"':''}/>${APP[k][2]}</svg>`;
+const FIX=['phone','settings'],DEF={order:Object.keys(APP),dock:['waze','spotify','phone'],hidden:[]};
+const copy=o=>JSON.parse(JSON.stringify(o));
+let lay=copy(DEF);
+try{const v=JSON.parse(localStorage.getItem('fpl-layout'));if(v){const ok=a=>[...new Set((a||[]).filter(k=>APP[k]))];lay={order:ok(v.order),hidden:ok(v.hidden).filter(k=>!FIX.includes(k)),dock:[0,1,2].map(i=>APP[v.dock?.[i]]?v.dock[i]:null)};lay.order=lay.order.filter(k=>!lay.hidden.includes(k));for(const k in APP)if(!lay.order.includes(k)&&!lay.hidden.includes(k))lay.order.push(k)}}catch{}
+const save=()=>{try{localStorage.setItem('fpl-layout',JSON.stringify(lay))}catch{}};
+const still=matchMedia('(prefers-reduced-motion:reduce)');
+const st={theme:'night',bg:'on',size:innerWidth<900?'800x480':'1920x720'};
+let edit=false,past=[],open=null,run=new Set(['waze']),playing=true,scale=1,G={},lastTouch=performance.now(),num='',talkT=[];
+
+function geo(){const[w,h]=st.size.split('x').map(Number),t=w>1000?80:55,d=t*1.45,m=t*.3,wide=(w-d)/h>2.2,sw=wide?t*5.2:0,bar=edit?t*1.25:0;
+G={w,h,t,d,x:d+m,y:m+bar,cw:w-d-m*2-(wide?sw+m:0),ch:h-m*2-bar,cols:4,rows:2,wide};
+car.style.cssText+=`;width:${w}px;height:${h}px;--t:${t}px`;
+const put=(e,x,y,W,H)=>{e.style.left=x+'px';e.style.top=y+'px';e.style.width=W+'px';e.style.height=H+'px'};
+put($('grid'),G.x,G.y,G.cw,G.ch);put($('bar'),G.x,m,G.cw,t);put($('view'),d,0,w-d,h);
+$('side').style.display=wide&&!0?'flex':'none';put($('side'),w-m-sw,m,sw,h-m*2);
+$('talk').style.left=d+'px';fit()}
+function fit(){scale=$('fit').clientWidth/G.w;$('fit').style.height=G.h*scale+'px';car.style.transform=`scale(${scale})`}
+const cell=i=>({x:(i%4)*G.cw/4,y:Math.floor(i/4)*G.ch/2});
+const els={};
+for(const k in APP){const e=document.createElement('div');e.className='app';e.tabIndex=0;e.setAttribute('role','button');e.setAttribute('aria-label',APP[k][0]);e.innerHTML=`<span class="ic">${svg(k)}${FIX.includes(k)?'':`<button class="min" aria-label="Hide ${APP[k][0]}">−</button>`}</span><span>${APP[k][0]}</span>`;els[k]=e;$('grid').append(e);
+e.addEventListener('pointerdown',v=>down(v,k,e));
+e.addEventListener('keydown',v=>{if(v.target!==e)return;if(v.key=='Enter'||v.key==' '){v.preventDefault();edit||launch(k,e)}
+if(edit&&v.key.startsWith('Arrow')){v.preventDefault();const i=lay.order.indexOf(k),j=i+({ArrowLeft:-1,ArrowRight:1,ArrowUp:-4,ArrowDown:4}[v.key]);if(j>=0&&j<lay.order.length){mark();lay.order.splice(j,0,lay.order.splice(i,1)[0]);place()}}
+if(!edit&&v.key=='e')setEdit(true)});
+const m=e.querySelector('.min');if(m){m.addEventListener('pointerdown',v=>v.stopPropagation());m.onclick=v=>{v.stopPropagation();mark();lay.order=lay.order.filter(x=>x!=k);lay.hidden.push(k);place()}}}
+function place(skip){for(const k in els){const i=lay.order.indexOf(k),e=els[k];e.style.display=i<0?'none':'flex';e.style.width=G.cw/4+'px';e.style.height=G.ch/2+'px';e.classList.toggle('run',run.has(k));if(i>=0&&k!=skip){const c=cell(i);e.style.transform=`translate(${c.x}px,${c.y}px)`}}
+[0,1,2].forEach(i=>{const p=$('p'+i),k=lay.dock[i];p.innerHTML=k?`<button aria-label="Open ${APP[k][0]}" style="width:100%;height:100%">${svg(k)}</button>${edit?`<button class="min" aria-label="Unpin ${APP[k][0]}">−</button>`:''}`:'';p.style.display=st.size=='800x480'&&i==2?'none':'block';
+if(k){const[b,m]=p.children;b.onclick=()=>edit||launch(k,p);if(m)m.onclick=()=>{mark();lay.dock[i]=null;place()}}});
+$('hint').innerHTML=lay.hidden.length?'':'Drag apps to arrange';
+lay.hidden.forEach(k=>{const b=document.createElement('button');b.className='b';b.style.marginRight='8px';b.textContent='Add '+APP[k][0];b.onclick=()=>{mark();lay.hidden=lay.hidden.filter(x=>x!=k);lay.order.push(k);place()};$('hint').append(b)});
+$('undo').style.opacity=past.length?1:.45;save()}
+const mark=()=>{past.push(copy(lay));if(past.length>30)past.shift()};
+function setEdit(v){edit=v;if(!v)past=[];car.classList.toggle('edit',v);geo();place()}
+const pt=v=>{const r=car.getBoundingClientRect();return{x:(v.clientX-r.left)/scale,y:(v.clientY-r.top)/scale}};
+function down(v,k,e){if(v.button)return;lastTouch=performance.now();const a=pt(v);let drag=false,moved=false,before=null,slot=-1,c0,last=a;
+const lift=()=>{drag=true;before=copy(lay);if(!edit)setEdit(true);const c=cell(lay.order.indexOf(k));c0={x:last.x-G.x-c.x,y:last.y-G.y-c.y};c0.x=Math.max(0,Math.min(G.cw/4,c0.x));c0.y=Math.max(0,Math.min(G.ch/2,c0.y));e.classList.add('drag');$('grid').style.overflow='visible';$('grid').style.zIndex=6;move(last)};
+const timer=edit?0:setTimeout(lift,550);
+const move=p=>{e.style.transform=`translate(${p.x-G.x-c0.x}px,${p.y-G.y-c0.y}px)`;slot=-1;[0,1,2].forEach(i=>{const q=$('p'+i),r=q.offsetTop,on=q.offsetParent&&p.x<G.d&&p.y>r-8&&p.y<r+q.offsetHeight+8;q.classList.toggle('drop',!!on);if(on)slot=i});
+if(p.x>G.d&&p.x<G.x+G.cw){const cx=Math.max(0,Math.min(3,Math.floor((p.x-G.x)/(G.cw/4)))),cy=Math.max(0,Math.min(1,Math.floor((p.y-G.y)/(G.ch/2)))),j=Math.min(lay.order.length-1,cy*4+cx),i=lay.order.indexOf(k);if(i!=j){lay.order.splice(j,0,lay.order.splice(i,1)[0]);place(k)}}};
+const mv=w=>{if(w.pointerId!=v.pointerId)return;const p=last=pt(w);if(!drag&&Math.hypot(p.x-a.x,p.y-a.y)>G.t*.35){moved=true;clearTimeout(timer);if(edit)lift()}if(drag)move(p)};
+const up=w=>{if(w.pointerId!=v.pointerId)return;clearTimeout(timer);removeEventListener('pointermove',mv);removeEventListener('pointerup',up);removeEventListener('pointercancel',up);
+if(drag){e.classList.remove('drag');$('grid').style.overflow='';$('grid').style.zIndex='';[0,1,2].forEach(i=>$('p'+i).classList.remove('drop'));if(slot>=0){lay.order=before.order;const o=lay.dock.indexOf(k);if(o>=0)lay.dock[o]=lay.dock[slot];lay.dock[slot]=k}
+if(JSON.stringify(lay)!=JSON.stringify(before))past.push(before);place()}else if(!moved&&!edit&&w.type=='pointerup')launch(k,e)};
+addEventListener('pointermove',mv);addEventListener('pointerup',up);addEventListener('pointercancel',up)}
+$('undo').onclick=()=>{if(past.length){lay=past.pop();place()}};$('done').onclick=()=>setEdit(false);
+$('home').onclick=()=>{hush();if(edit)setEdit(false);$('view').classList.remove('on');open=null;ytMode(false)};
+
+const btn=(t,a='',c='')=>`<button class="b ${c}" ${a}>${t}</button>`;
+const seg=(n,o)=>o.map(([v,t])=>btn(t,`data-s="${n}:${v}" aria-pressed="${st[n]==v}"`)).join('');
+const line=(k,t,d,a)=>`<button class="line" ${a||''}><span style="flex:none;width:calc(var(--t)*.7);height:calc(var(--t)*.7)">${svg(k)}</span><span>${t}</span><span class="dim" style="flex:none">${d}</span></button>`;
+const V={
+dest:()=>`<div class="ttl">Where to?</div>`+[['Home','24 min'],['Work','11 min'],['Trailhead parking','1 hr 5 min'],['Fuel along the way','4 stops']].map(([a,b])=>line('dest',a,b,'data-go')).join(''),
+spotify:()=>`<div class="mid"><div class="ttl">Long Way Up</div><div class="dim">The Switchbacks</div><div class="row">${btn('Back')}${btn(playing?'Pause':'Play','data-play style="background:#1ED760;color:#08140C"')}${btn('Next')}</div></div>`,
+phone:()=>`<div class="mid"><div class="ttl" id="num" style="min-height:1.2em">${num||'Enter a number'}</div><div class="keys">${[1,2,3,4,5,6,7,8,9,'*',0,'#'].map(n=>btn(n,`data-n="${n}"`)).join('')}</div><div class="row">${btn('Delete','data-del')}${btn('Call','data-call style="background:#12803F;color:#fff"')}</div></div>`,
+settings:()=>`<div class="ttl">Settings</div><div class="line"><span>Appearance</span>${seg('theme',[['day','Day'],['night','Night']])}</div><div class="line"><span>Background</span>${seg('bg',[['on','Moving'],['off','Still']])}</div><div class="line"><span>App layout</span>${btn('Reset','data-reset')}</div><div class="line"><span>Truck</span><span class="dim" style="flex:none">Connected</span></div>`};
+const full=k=>`<div class="mid"><span class="ic">${svg(k)}</span><div class="ttl">${APP[k][0]}</div><div class="dim">The real app fills this space on the Pi.</div></div>`;
+const VID=[['Trail repair basics','Dirt & Drainage','12:40'],['Winching, step by step','Slow Recovery','21:03'],['Desert camp cooking','Tailgate Kitchen','8:15'],['Reading a topo map','Lost on Purpose','15:22'],['Airing down: how low to go','Slow Recovery','9:48'],['Fixing water pooling on a trail','Dirt & Drainage','17:30'],['A quiet night above the treeline','Long Exposure','42:10'],['Packing a small fridge','Tailgate Kitchen','6:57'],['Crossing a creek safely','Slow Recovery','11:19'],['Snow driving for beginners','Lost on Purpose','18:05'],['Trail bread in a skillet','Tailgate Kitchen','10:33'],['Mountain storms, seen from camp','Long Exposure','31:44']];
+const yt={q:'',ran:'',v:-1,top:0,play:true,t:0};let hearT=[];
+const thumb=i=>{const a=(i*47+15)%360,y=n=>50+((i*n*13)%24);return`<svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><path fill="hsl(${a} 45% 62%)" d="M0 0h160v90H0z"/><circle cx="${30+(i*37)%100}" cy="26" r="11" fill="hsl(${a} 80% 88%)"/><path fill="hsl(${a} 35% 42%)" d="M0 ${y(3)}L${40+i*3} 34 ${80+i*2} ${y(5)} 125 38l35 24v28H0z"/><path fill="hsl(${a} 40% 22%)" d="M0 ${y(2)+16}l50-14 40 12 70-20v96H0z"/></svg>`};
+const card=i=>`<button class="vc" data-v="${i}"><span class="th">${thumb(i)}<em>${VID[i][2]}</em></span>${VID[i][0]}<br><small>${VID[i][1]}</small></button>`;
+const find=()=>{const w=yt.ran.toLowerCase().split(/\s+/).filter(Boolean);return VID.map((v,i)=>[i,w.filter(x=>(v[0]+' '+v[1]).toLowerCase().includes(x)).length]).filter(x=>!w.length||x[1]).sort((a,b)=>b[1]-a[1]).map(x=>x[0])};
+V.youtube=()=>{const r=find();return`<div class="yh"><b>${svg('youtube')}YouTube</b><form><input id="yq" aria-label="Search" placeholder="Search" autocomplete="off"><button aria-label="Search"><svg viewBox="0 0 24 24"><circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.500 15.500 5 5"/></svg></button></form><span></span></div><div id="yl">${yt.v<0?(r.length?`<div class="vg">${r.map(card).join('')}</div>`:'<p>No videos match. Try fewer words.</p>'):`<div class="wt"><div><button class="pl" data-pp aria-label="Play or pause"><span class="th">${thumb(yt.v)}</span><span class="big" style="opacity:${yt.play?0:1}"><svg viewBox="0 0 24 24"><path d="M7 4l14 8-14 8z"/></svg></span><u style="width:${yt.t}%"></u></button><div class="ttl" style="margin-top:.2em">${VID[yt.v][0]}</div><div class="meta">${VID[yt.v][1]}</div></div><div>${VID.map((_,i)=>i).filter(i=>i!=yt.v).slice(0,6).map(card).join('')}</div></div>`}</div>`};
+const ytDraw=()=>{draw();$('yq').value=yt.q;$('yl').scrollTop=yt.v<0?yt.top:0};
+const quiet2=()=>{hearT.forEach(clearTimeout);hearT=[];$('say').classList.remove('on');$('ym').classList.remove('hear')};
+const ytMode=v=>{car.classList.toggle('yt',v);$('view').classList.toggle('vid',v);if(!v)quiet2()};
+$('view').addEventListener('submit',e=>{e.preventDefault();quiet2();yt.q=yt.ran=$('yq').value;yt.v=-1;yt.top=0;ytDraw()});
+$('view').addEventListener('input',e=>{if(e.target.id=='yq')yt.q=e.target.value});
+$('yb').onclick=()=>{quiet2();if(yt.v>=0){yt.v=-1;ytDraw()}else if(yt.ran){yt.q=yt.ran='';yt.top=0;ytDraw()}else $('home').click()};
+$('yk').onclick=()=>$('yq').focus();
+$('ym').onclick=()=>{if(hearT.length)return quiet2();if(yt.v>=0){yt.v=-1;ytDraw()}const s=$('say').firstChild,q=['winching','winching step','winching step by step'];yt.q='';$('yq').value='';$('say').classList.add('on');$('ym').classList.add('hear');s.textContent='Listening';q.forEach((w,i)=>hearT.push(setTimeout(()=>{yt.q=$('yq').value=w},900+i*600)));hearT.push(setTimeout(()=>s.textContent="Go ahead, I'm still listening",2700));hearT.push(setTimeout(quiet2,4100))};
+$('say').lastChild.onclick=quiet2;
+let slid=0;$('view').addEventListener('pointerdown',e=>{const l=e.target.closest('#yl');slid=0;if(!l||e.pointerType!='mouse')return;const y=e.clientY,t=l.scrollTop,m=w=>{const d=(w.clientY-y)/scale;if(Math.abs(d)>12)slid=1;if(slid)l.scrollTop=t-d},u=()=>{removeEventListener('pointermove',m);removeEventListener('pointerup',u)};addEventListener('pointermove',m);addEventListener('pointerup',u)});
+$('view').addEventListener('click',e=>{if(open!='youtube')return;const c=e.target.closest('[data-v]');if(slid){slid=0;return}if(c){if(yt.v<0)yt.top=$('yl').scrollTop;quiet2();yt.v=+c.dataset.v;yt.play=true;yt.t=0;ytDraw()}else if(e.target.closest('[data-pp]')){yt.play=!yt.play;$('view').querySelector('.big').style.opacity=yt.play?0:1}});
+setInterval(()=>{const u=$('view').querySelector('.pl u');if(open=='youtube'&&u&&yt.play)u.style.width=(yt.t=Math.min(100,yt.t+.4))+'%'},400);
+
+function draw(){$('view').innerHTML=(V[open]||(()=>full(open)))()}
+function launch(k,e){lastTouch=performance.now();run.add(k);place();if(k=='assist')return talk();hush();const r=e.getBoundingClientRect(),c=car.getBoundingClientRect();$('view').style.transformOrigin=`${(r.left+r.width/2-c.left)/scale-G.d}px ${(r.top+r.height/2-c.top)/scale}px`;open=k;ytMode(k=='youtube');k=='youtube'?ytDraw():draw();void $('view').offsetWidth;$('view').classList.add('on')}
+$('view').onclick=v=>{const b=v.target.closest('button');if(!b)return;const d=b.dataset;if(d.s){const[n,x]=d.s.split(':');set(n,x)}if('play'in d){playing=!playing;draw();side()}if(d.n&&num.length<14){num+=d.n;draw()}if('del'in d){num=num.slice(0,-1);draw()}if('call'in d&&num){$('num').textContent='Calling '+num}if('go'in d)launch('waze',$('p0'));if('reset'in d){lay=copy(DEF);place();b.textContent='Done'}};
+function side(){$('side').innerHTML=`<button class="card" data-o="waze"><small>In 0.8 miles</small><b>Turn right</b><small>Canyon Road</small></button><button class="card" data-o="spotify"><small>${playing?'Playing':'Paused'}</small><b>Long Way Up</b><small>The Switchbacks</small></button><div class="card"><small>Range</small><b>284 miles</b></div>`}
+$('side').onclick=v=>{const b=v.target.closest('[data-o]');if(b&&!edit)launch(b.dataset.o,b)};
+$('wave').innerHTML='<i></i>'.repeat(9);const bars=[...$('wave').children];let wave=0;
+function hush(){talkT.forEach(clearTimeout);talkT=[];wave=0;$('talk').classList.remove('on')}
+function talk(){hush();$('talk').classList.add('on');const q=$('quiet').firstChild,say=(m,a,b,w)=>talkT.push(setTimeout(()=>{$('tt').textContent=a;$('ts').textContent=b;wave=w},m));q.style.transition='none';q.style.width=0;
+say(0,'Listening','',1);say(1200,'Find gas on the way','Listening',1);say(2200,'Find gas on the way',"Go ahead, I'm still listening",.1);talkT.push(setTimeout(()=>{q.style.transition='width 2s linear';q.style.width='100%'},2200));say(4300,'Finding fuel nearby','4 stations on your route',.3);say(6000,'The closest is 3 miles ahead, on your right.','Want me to take you there?',.8);talkT.push(setTimeout(hush,11000))}
+$('tx').onclick=hush;setInterval(()=>{if(wave)bars.forEach(b=>b.style.height=12+Math.random()*88*wave+'%')},130);
+
+const NS=[['ridge_far',.5,60,2,1],['ridge_mid',.64,52,5,2],['ridge_near',.79,44,9,3]];let off=0;
+function land(){const W=1000,H=400;$('land').setAttribute('viewBox',`0 0 ${W} ${H}`);$('land').innerHTML=`<ellipse cx="${(G.x+G.cw/2)/G.w*W}" cy="186" rx="${30*(G.h/G.w)*2.5}" ry="30" fill="var(--celestial)"/>`+NS.map(([c,y,a,,n])=>{let d='';for(let x=0;x<=W*2;x+=10){const u=x/W*2*Math.PI,v=Math.sin(u*n+n)*.5+Math.sin(u*(n*2+1)+n*2)*.28+Math.abs(Math.sin(u*(n+3)))*.34;d+=`L${x} ${(H*y-v*a).toFixed(1)}`}return`<path fill="var(--${c})" d="M0 ${H}${d}L${W*2} ${H}z"/>`}).join('');shift()}
+function shift(){[...$('land').querySelectorAll('path')].forEach((p,i)=>p.setAttribute('transform',`translate(${-(off*NS[i][3])%1000} 0)`))}
+setInterval(()=>{if(st.bg=='off'||open||still.matches||document.hidden)return;off+=.125;shift()},125);
+car.addEventListener('pointerdown',()=>lastTouch=performance.now(),true);
+
+const C=[['theme','Light',[['day','Day'],['night','Night']]],['bg','Background',[['on','Moving'],['off','Still']]],['size','Screen',[['1920x720','12 inch'],['800x480','8 inch']]]];
+$('ctl').innerHTML=C.map(([n,l,o])=>`<div class="seg" role="group" aria-label="${l}"><span>${l}</span>${o.map(([v,t])=>`<button id="c-${n}-${v}" data-s="${n}:${v}">${t}</button>`).join('')}</div>`).join('');
+$('ctl').onclick=v=>{const d=v.target.dataset.s;if(d)set(...d.split(':'))};
+function set(n,v){st[n]=v;lastTouch=performance.now();for(const k in TOK[st.theme])car.style.setProperty('--'+k,TOK[st.theme][k]);if(n=='size'||!n){geo();place();land()}for(const[a,,o]of C)for(const[x]of o)$(`c-${a}-${x}`).setAttribute('aria-pressed',st[a]==x);if(open)open=='youtube'?ytDraw():draw()}
+side();set();const ro=new ResizeObserver(fit);ro.observe($('fit'));
+const tick=()=>{$('clock').textContent=new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit',hour12:true}).replace(/\s?[AP]M/i,'')};tick();setInterval(tick,10000);
+
+const lum=h=>{const c=[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255).map(v=>v<=.03928?v/12.92:((v+.055)/1.055)**2.4);return .2126*c[0]+.7152*c[1]+.0722*c[2]},con=(a,b)=>{const[x,y]=[lum(a),lum(b)].sort((p,q)=>q-p);return(x+.05)/(y+.05)};
+$('pal').innerHTML=['day','night'].map(m=>{const t=TOK[m];return`<div><h3>${m=='day'?'Day':'Night'}</h3><div class="sw">${[['sky_top','Sky'],['ridge_far','Far ridge'],['ridge_near','Near ridge'],['dock','Dock'],['surface','Card'],['surface_hi','Pressed'],['text','Text'],['text_dim','Quiet text'],['accent','Trail marker'],['warning','Warning'],['danger','Problem'],['ok','Healthy']].map(([k,n])=>`<div style="background:${t[k]};color:${con(t[k],'#10242C')>con(t[k],'#FFFFFF')?'#10242C':'#FFFFFF'}">${n}<br>${t[k]}</div>`).join('')}</div><p>Text on a card is ${con(t.text,t.surface).toFixed(1)}:1, text on the near ridge ${con(t.text,t.ridge_near).toFixed(1)}:1, quiet text on a card ${con(t.text_dim,t.surface).toFixed(1)}:1.</p></div>`}).join('');
+$('icons').innerHTML=Object.keys(APP).map(k=>`<div><i>${svg(k)}</i>${APP[k][0]}<br><span style="color:var(--soft)">${APP[k][1]}</span></div>`).join('');
+$('type').innerHTML=[['Clock',37,600,'9:41'],['Title',43,600,'Turn right on Canyon Road'],['Body and buttons',29,500,'Trailhead parking'],['App label',24,500,'Google Maps']].map(([n,z,w,t])=>`<div><span>${n}<br><span style="color:var(--soft)">${z} px</span></span><b style="font-size:clamp(${Math.round(z*.7)}px,${z/12}vw,${z}px);font-weight:${w}">${t}</b></div>`).join('');
+$('bars').innerHTML=[['Press',90],['Icons move',180],['Panel',180],['Close app',200],['Open app',240],['Day to night',400],['Hold to arrange',550]].map(([n,m])=>`<div class="bar"><span>${n}</span><span><i style="display:block;width:${m/5.5}%"></i></span><span>${m} ms</span></div>`).join('');
+}
+</script></body></html>

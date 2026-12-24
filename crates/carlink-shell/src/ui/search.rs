@@ -6,6 +6,7 @@ use carlink_core::ipc::DestinationInput;
 use carlink_core::{Destination, Place, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
+use crate::dictation::Target;
 use crate::format;
 use crate::icons::IconKind;
 use crate::layout::Layout;
@@ -115,9 +116,10 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
-        let geometry = l.search(l.content_rect());
+        let mut geometry = l.search(l.content_rect());
         let text = self.search.text().to_owned();
         let painter = ui.painter().clone();
+        self.draw_mic(ui, l, p, &mut geometry.field, Target::Search, &text, now_ms);
 
         // Field, with a clear button at its right end.
         widgets::text_field(
@@ -444,13 +446,15 @@ pub(crate) fn row(
         fill,
     );
     let x = rect.left() + l.gap * 1.5;
+    // As much text as the row is wide.
+    let chars = |size: f32| ((rect.right() - l.gap - x) / (size * 0.52)).max(6.0) as usize;
     match detail {
         Some(d) => {
             widgets::text(
                 painter,
                 pos2(x, rect.top() + rect.height() * 0.35),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(title, 40),
+                &widgets::truncate(title, chars(l.body_text)),
                 l.body_text,
                 p.text,
             );
@@ -458,7 +462,7 @@ pub(crate) fn row(
                 painter,
                 pos2(x, rect.top() + rect.height() * 0.75),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(d, 52),
+                &widgets::truncate(d, chars(l.body_text * 0.8)),
                 l.body_text * 0.8,
                 p.text_dim,
             );
@@ -468,7 +472,7 @@ pub(crate) fn row(
                 painter,
                 pos2(x, rect.center().y),
                 Align2::LEFT_CENTER,
-                &widgets::truncate(title, 48),
+                &widgets::truncate(title, chars(l.body_text)),
                 l.body_text,
                 p.text,
             );

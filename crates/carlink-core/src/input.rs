@@ -5,6 +5,7 @@
 //! into these types; `carlink-media` injects touch through uinput; the voice
 //! triggers go to the assistant.
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 /// Most simultaneous contacts we track. Head units report one to five.
@@ -128,6 +129,65 @@ pub struct KnobEvent {
     pub time_ms: u64,
 }
 
+/// A call-control request the car sends over iAP2 (spec 02 §6.4, messages
+/// 0x415A to 0x4161), for example from the cluster or a wheel button.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CarCallCommand {
+    /// Call this number.
+    Dial(String),
+    /// Call the voice mailbox.
+    Voicemail,
+    /// Call the last number again.
+    Redial,
+    /// Accept the ringing or waiting call.
+    Accept {
+        /// End the current call first (`true`) or hold it (`false`).
+        end_current: bool,
+    },
+    /// End or decline.
+    End {
+        /// Every call, not only the current one.
+        all: bool,
+    },
+    /// Swap the active and the held call.
+    Swap,
+    /// Join the active and the held call.
+    Merge,
+    /// Hold (`true`) or resume (`false`) the current call.
+    Hold(bool),
+    /// Mute (`true`) or unmute (`false`) our microphone.
+    Mute(bool),
+    /// One DTMF digit: `0` to `9`, `*` or `#`.
+    Dtmf(char),
+}
+
+/// A HID message the car sends over iAP2 (spec 02 §6.7): media keys and wheel
+/// buttons of cars that do not use the CarPlay event channel for them. The
+/// report is raw; the `hid` module of `carlink-airplay` decodes it with the
+/// descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CarHidMessage {
+    /// 0x6800: a component appeared.
+    Start {
+        /// HID component id.
+        component: u16,
+        /// Its report descriptor.
+        descriptor: Bytes,
+    },
+    /// 0x6802: an input report.
+    Report {
+        /// HID component id.
+        component: u16,
+        /// The report bytes.
+        report: Bytes,
+    },
+    /// 0x6803: the component is gone.
+    Stop {
+        /// HID component id.
+        component: u16,
+    },
+}
+
 /// `params.siriAction` of the CarPlay `requestSiri` command (spec 07 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,7 +240,13 @@ pub enum VoiceTrigger {
         held_ms: u32,
     },
     /// Close the assistant session now (on-screen close, long cancel press).
+    /// Also ends a dictation and drops its text.
     Cancel,
+    /// Microphone button beside a text field: turn speech into text, without
+    /// the assistant.
+    Dictate,
+    /// End the dictation and keep what was said. Ignored when none runs.
+    DictateStop,
 }
 
 /// Anything the car sends as input.

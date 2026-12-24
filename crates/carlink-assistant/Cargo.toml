@@ -15,6 +15,7 @@ carlink-core.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -32,7 +33,7 @@ url.workspace = true
 [dev-dependencies]
 rustls-rustcrypto.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "rt", "sync", "time", "macros", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "rt", "sync", "time", "macros", "io-util", "net", "test-util"] }
 
 [lints]
 workspace = true

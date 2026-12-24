@@ -1,0 +1,7 @@
+# usb.ncm = "kernel" only: no late rename of an interface that is already in use.
+[Match]
+Driver=cdc_ncm
+
+[Link]
+NamePolicy=kernel
+MACAddressPolicy=none

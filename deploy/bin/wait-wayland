@@ -1,0 +1,14 @@
+#!/bin/sh
+# Holds carlink-compositor.service in "starting" until clients can connect.
+i=0
+while [ $i -lt 100 ]; do
+    [ -S "$XDG_RUNTIME_DIR/wayland-carlink" ] && exit 0
+    if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
+        ln -s wayland-0 "$XDG_RUNTIME_DIR/wayland-carlink"
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+echo "labwc opened no Wayland socket within 10 s" >&2
+exit 1

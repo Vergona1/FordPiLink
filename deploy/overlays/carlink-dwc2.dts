@@ -13,14 +13,12 @@
  *   - role-switch-default-mode = "peripheral":
  *                             with role "none" the controller comes up as a device
  *                             with B-session valid.
- *   - g-tx-fifo-size:         the 7 TX FIFOs of the stock overlay.
+ *   - g-*-fifo-size:          the FIFO sizes of the stock overlay, unchanged.
  *
- * Build and install on the Pi (as root):
- *   dtc -@ -I dts -O dtb -o /boot/firmware/overlays/carlink-dwc2.dtbo carlink-dwc2.dts
- *   echo "dtoverlay=carlink-dwc2" >> /boot/firmware/config.txt   (under [all])
- *   reboot
+ * deploy/install.sh (step usb-overlay) builds this file with dtc, tests it
+ * against the Pi's own device tree and adds dtoverlay=carlink-dwc2 to config.txt.
  *
- * Then check: ls /sys/class/usb_role/ (expect <udc>-role-switch) and
+ * After a reboot: ls /sys/class/usb_role/ (expect <udc>-role-switch) and
  *             cat /sys/class/udc/*/state.
  *
  * UNCONFIRMED on hardware: the UDC name (expected 1000480000.usb) and whether
@@ -37,7 +35,7 @@
 			dr_mode = "otg";
 			usb-role-switch;
 			role-switch-default-mode = "peripheral";
-			g-rx-fifo-size = <256>;
+			g-rx-fifo-size = <558>;
 			g-np-tx-fifo-size = <32>;
 			g-tx-fifo-size = <512 512 512 512 512 256 256>;
 			status = "okay";

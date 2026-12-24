@@ -1,15 +1,17 @@
 //! Tokio driver: pumps an [`Iap2Session`] over a [`BytePipe`] until the link
 //! goes down or shutdown is requested. All protocol logic lives in the
-//! session; this file only moves bytes, events and timers.
+//! session; this file only moves bytes, events and timers, and keeps the
+//! files of `[iap2]` (see `persist.rs`).
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use carlink_core::BytePipe;
 use carlink_core::Shutdown;
-use carlink_core::config::Iap2Config;
+use carlink_core::config::{Iap2Config, Iap2StartStrategy};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{info, warn};
 
+use crate::persist::{self, StrategyStore};
 use crate::session::{Iap2Session, SessionTunables};
 use crate::{Iap2Command, Iap2Error, Iap2Event, LinkDownReason};
 
@@ -23,8 +25,12 @@ const TRANSMIT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// 2024-01-01T00:00:00Z. A system clock before this has not been set.
 const CLOCK_PLAUSIBLE_AFTER_UNIX: u64 = 1_704_067_200;
 
-/// Pumps a session over `pipe` until the link ends. Uses the spec defaults for
-/// the switches the configuration does not carry; see [`run_with_tunables`].
+/// Pumps a session over `pipe` until the link ends.
+///
+/// With `iap2.persist_strategy` the start strategy that worked last time is
+/// used, and the one that works now (or `Modern`, when the car ignores our
+/// rejection) is stored. Without `iap2.device_uuid` the UUID is generated once
+/// and kept in `iap2.device_uuid_path`.
 ///
 /// Returns the reason the link ended. Events are sent on `events`, and the
 /// last one is `Iap2Event::Down(reason)` with the same reason, exactly once
@@ -46,23 +52,32 @@ pub async fn run(
 /// Like [`run`], with explicit values for the UNCONFIRMED switches (send gate,
 /// authentication first, advertised window, device UUID and so on).
 ///
-/// With `send_time_update` on, the system clock (UTC, no zone or DST offset)
-/// is given to the session for DeviceTimeUpdate, unless the clock is
+/// With `send_time_update` on, the system clock (UTC, with the offsets of the
+/// tunables) is given to the session for DeviceTimeUpdate, unless the clock is
 /// plainly unset (before 2024).
 pub async fn run_with_tunables(
-    cfg: Iap2Config,
-    tunables: SessionTunables,
+    mut cfg: Iap2Config,
+    mut tunables: SessionTunables,
     mut pipe: BytePipe,
     events: mpsc::Sender<Iap2Event>,
     mut commands: mpsc::Receiver<Iap2Command>,
     mut shutdown: Shutdown,
 ) -> Result<LinkDownReason, Iap2Error> {
-    let clock = device_clock(&tunables, SystemTime::now());
-    let mut session = Iap2Session::with_tunables(&cfg, tunables);
-    if let Some(unix_seconds) = clock {
-        session.set_device_clock(unix_seconds, 0, 0);
+    let loaded = persist::load(&cfg, tunables.needs_device_uuid()).await;
+    let mut store = StrategyStore::new(&cfg, loaded.strategy);
+    if let Some(strategy) = loaded.strategy {
+        cfg.start_strategy = strategy;
     }
+    if loaded.device_uuid.is_some() {
+        tunables.device_uuid = loaded.device_uuid;
+    }
+    let clock = device_clock(&tunables, SystemTime::now());
+    let (tz, dst) = (tunables.tz_offset_minutes, tunables.dst_offset_minutes);
+    let mut session = Iap2Session::with_tunables(&cfg, tunables);
     session.start(Instant::now());
+    if let Some(unix_seconds) = clock {
+        session.set_device_clock(unix_seconds, tz, dst);
+    }
     let mut dropped = 0u64;
     let mut commands_open = true;
     let reason = loop {
@@ -72,6 +87,7 @@ pub async fn run_with_tunables(
             &events,
             &mut shutdown,
             &mut dropped,
+            &mut store,
         )
         .await
         {
@@ -102,6 +118,11 @@ pub async fn run_with_tunables(
     if reason == LinkDownReason::Shutdown {
         stop_session(&mut session, &pipe);
     }
+    if reason == LinkDownReason::RejectionNotHonoured {
+        store.record(Iap2StartStrategy::Modern);
+    }
+    // Before Down: the next attempt may start as soon as the daemon sees it.
+    store.settle().await;
     Ok(finish(&events, reason).await)
 }
 
@@ -151,6 +172,7 @@ async fn flush(
     events: &mpsc::Sender<Iap2Event>,
     shutdown: &mut Shutdown,
     dropped: &mut u64,
+    store: &mut StrategyStore,
 ) -> Option<LinkDownReason> {
     while let Some(block) = session.poll_transmit() {
         tokio::select! {
@@ -188,6 +210,9 @@ async fn flush(
                 Err(TrySendError::Closed(_)) => return Some(LinkDownReason::Shutdown),
             },
             other => {
+                if let Iap2Event::Ready { used_strategy } = &other {
+                    store.record(*used_strategy);
+                }
                 tokio::select! {
                     biased;
                     () = shutdown.wait() => return Some(LinkDownReason::Shutdown),
@@ -231,17 +256,26 @@ mod tests {
     use super::*;
     use crate::testing::{FakeCar, FakeCarOptions};
     use carlink_core::ShutdownHandle;
-    use carlink_core::config::Iap2StartStrategy;
+
+    /// The default configuration with its files in `dir`.
+    fn cfg_in(dir: &tempfile::TempDir) -> Iap2Config {
+        Iap2Config {
+            strategy_path: dir.path().join("strategy.json"),
+            device_uuid_path: dir.path().join("uuid"),
+            ..Iap2Config::default()
+        }
+    }
 
     #[tokio::test]
     async fn driver_brings_up_a_fake_car_and_honours_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, mut car_end) = BytePipe::pair(64);
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let (_command_tx, command_rx) = mpsc::channel(16);
         let (handle, shutdown) = ShutdownHandle::new();
         let cfg = Iap2Config {
             start_strategy: Iap2StartStrategy::Modern,
-            ..Iap2Config::default()
+            ..cfg_in(&dir)
         };
         let driver = tokio::spawn(run(cfg, phone_end, event_tx, command_rx, shutdown));
 
@@ -302,38 +336,184 @@ mod tests {
     }
 
     /// Runs a fake car against the far end of the pipe.
-    fn spawn_car(mut car: FakeCar, mut car_end: BytePipe) -> tokio::task::JoinHandle<FakeCar> {
-        tokio::spawn(async move {
-            for block in car.connect() {
-                if car_end.tx.send(block).await.is_err() {
-                    return car;
-                }
+    fn spawn_car(car: FakeCar, car_end: BytePipe) -> tokio::task::JoinHandle<FakeCar> {
+        tokio::spawn(car.run(car_end, None))
+    }
+
+    /// Runs one attachment until `until` matches an event (then the car
+    /// leaves the bus) or the run ends. Returns the events, the reason and
+    /// the car.
+    async fn attach(
+        cfg: Iap2Config,
+        car: FakeCar,
+        until: fn(&Iap2Event) -> bool,
+    ) -> (Vec<Iap2Event>, LinkDownReason, FakeCar) {
+        let (phone_end, car_end) = BytePipe::pair(64);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_command_tx, command_rx) = mpsc::channel(4);
+        let (_handle, shutdown) = ShutdownHandle::new();
+        let driver = tokio::spawn(run(cfg, phone_end, event_tx, command_rx, shutdown));
+        let (gone_tx, gone_rx) = tokio::sync::oneshot::channel::<()>();
+        let car_task = tokio::spawn(async move {
+            let mut car = car;
+            tokio::select! {
+                () = car.drive(car_end, None) => {}
+                _ = gone_rx => {}
             }
-            while let Some(block) = car_end.rx.recv().await {
-                for reply in car.handle_bytes(&block) {
-                    if car_end.tx.send(reply).await.is_err() {
-                        return car;
+            car
+        });
+        let mut gone_tx = Some(gone_tx);
+        let mut seen = Vec::new();
+        let done = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                if until(&event)
+                    && let Some(tx) = gone_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                seen.push(event);
+            }
+        });
+        done.await.expect("the run ends");
+        let reason = driver.await.expect("joins").expect("a reason");
+        (seen, reason, car_task.await.expect("car joins"))
+    }
+
+    fn is_ready(event: &Iap2Event) -> bool {
+        matches!(event, Iap2Event::Ready { .. })
+    }
+
+    fn announced_uuid(car: &FakeCar) -> Option<String> {
+        car.received
+            .iter()
+            .rev()
+            .find(|m| m.id == crate::csm::id::DEVICE_UUID_UPDATE)
+            .and_then(|m| m.text_value(0))
+    }
+
+    #[tokio::test]
+    async fn a_fresh_pipe_after_a_reattach_is_brought_up_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let car = FakeCar::new(FakeCarOptions::default());
+        let (events, reason, car) = attach(cfg_in(&dir), car, is_ready).await;
+        assert_eq!(reason, LinkDownReason::TransportClosed);
+        assert_eq!(
+            events.last(),
+            Some(&Iap2Event::Down(LinkDownReason::TransportClosed))
+        );
+        let first = announced_uuid(&car).expect("UUID announced");
+        let stored = std::fs::read_to_string(dir.path().join("uuid")).unwrap();
+        assert_eq!(first, stored, "the generated UUID, not a derived one");
+        // The same car, the same configuration, the new pipe of a HostReattach.
+        let (events, _, car) = attach(cfg_in(&dir), car, is_ready).await;
+        assert!(events.iter().any(is_ready));
+        assert!(!events.contains(&Iap2Event::LinkRestarted));
+        assert_eq!(announced_uuid(&car), Some(first), "the same phone");
+    }
+
+    #[tokio::test]
+    async fn a_link_restarted_on_the_same_pipe_is_brought_up_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (phone_end, mut car_end) = BytePipe::pair(64);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_command_tx, command_rx) = mpsc::channel(4);
+        let (handle, shutdown) = ShutdownHandle::new();
+        let driver = tokio::spawn(run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown));
+        let car_task = tokio::spawn(async move {
+            let mut car = FakeCar::new(FakeCarOptions::default());
+            for _ in 0..2 {
+                for block in car.connect() {
+                    car_end.tx.send(block).await.expect("driver runs");
+                }
+                while !car.saw_vehicle_status_request() {
+                    let block = car_end.rx.recv().await.expect("driver runs");
+                    for reply in car.handle_bytes(&block) {
+                        car_end.tx.send(reply).await.expect("driver runs");
                     }
                 }
             }
-            car
-        })
+            car_end
+        });
+        let mut order = Vec::new();
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            while order != ["ready", "restarted", "ready"] {
+                match event_rx.recv().await.expect("driver runs") {
+                    Iap2Event::Ready { .. } => order.push("ready"),
+                    Iap2Event::LinkRestarted => order.push("restarted"),
+                    Iap2Event::Down(reason) => panic!("link went down: {reason:?}"),
+                    _ => {}
+                }
+            }
+        });
+        waited.await.expect("the second bring-up finishes");
+        handle.trigger();
+        let _ = driver.await;
+        drop(car_task.await);
+    }
+
+    #[tokio::test]
+    async fn an_ignored_rejection_makes_the_next_attempt_modern() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Iap2Config {
+            identification_deadline_ms: 200,
+            ..cfg_in(&dir)
+        };
+        let options = FakeCarOptions {
+            offer_carplay_start: true,
+            ignore_rejection: true,
+            ..FakeCarOptions::default()
+        };
+        let car = FakeCar::new(options.clone());
+        let (_, reason, _) = attach(cfg.clone(), car, |_| false).await;
+        assert_eq!(reason, LinkDownReason::RejectionNotHonoured);
+
+        let car = FakeCar::new(options.clone());
+        let (events, _, car) = attach(cfg.clone(), car, is_ready).await;
+        assert!(events.contains(&Iap2Event::Ready {
+            used_strategy: Iap2StartStrategy::Modern
+        }));
+        let rejected = |car: &FakeCar| {
+            car.received
+                .iter()
+                .any(|m| m.id == crate::csm::id::IDENTIFICATION_REJECTED)
+        };
+        assert!(!rejected(&car), "accepted on the first 0x1D01");
+
+        // With persistence off the file is neither used nor changed.
+        let cfg = Iap2Config {
+            persist_strategy: false,
+            ..cfg
+        };
+        let before = std::fs::read(&cfg.strategy_path).unwrap();
+        let car = FakeCar::new(options);
+        let (_, reason, car) = attach(cfg.clone(), car, |_| false).await;
+        assert_eq!(reason, LinkDownReason::RejectionNotHonoured);
+        assert!(rejected(&car));
+        assert_eq!(std::fs::read(&cfg.strategy_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_strategy_that_worked_is_stored_on_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(&dir);
+        let car = FakeCar::new(FakeCarOptions::default());
+        let _ = attach(cfg.clone(), car, is_ready).await;
+        let text = std::fs::read_to_string(&cfg.strategy_path).unwrap();
+        assert!(
+            text.contains(r#""strategy":"reject_start_session""#),
+            "{text}"
+        );
     }
 
     #[tokio::test]
     async fn stalled_event_consumer_does_not_block_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, car_end) = BytePipe::pair(64);
         // One slot and nobody reading: the second event cannot be delivered.
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (_command_tx, command_rx) = mpsc::channel(4);
         let (handle, shutdown) = ShutdownHandle::new();
-        let driver = tokio::spawn(run(
-            Iap2Config::default(),
-            phone_end,
-            event_tx,
-            command_rx,
-            shutdown,
-        ));
+        let driver = tokio::spawn(run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown));
         let car_task = spawn_car(FakeCar::new(FakeCarOptions::default()), car_end);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let asked = Instant::now();
@@ -351,17 +531,12 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_event_consumer_ends_the_run_without_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, car_end) = BytePipe::pair(64);
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (_command_tx, command_rx) = mpsc::channel(4);
         let (_handle, shutdown) = ShutdownHandle::new();
-        let driver = tokio::spawn(run(
-            Iap2Config::default(),
-            phone_end,
-            event_tx,
-            command_rx,
-            shutdown,
-        ));
+        let driver = tokio::spawn(run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown));
         let car_task = spawn_car(FakeCar::new(FakeCarOptions::default()), car_end);
         let reason = tokio::time::timeout(Duration::from_secs(10), driver)
             .await
@@ -374,18 +549,13 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_transport_writer_does_not_block_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
         // One slot toward the car and nobody draining it.
         let (phone_end, car_end) = BytePipe::pair(1);
         let (event_tx, mut event_rx) = mpsc::channel(16);
         let (_command_tx, command_rx) = mpsc::channel(4);
         let (handle, shutdown) = ShutdownHandle::new();
-        let driver = tokio::spawn(run(
-            Iap2Config::default(),
-            phone_end,
-            event_tx,
-            command_rx,
-            shutdown,
-        ));
+        let driver = tokio::spawn(run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown));
         let mut car = FakeCar::new(FakeCarOptions::default());
         // Detect and SYN: the phone answers with two blocks, the second waits.
         for block in car.connect() {
@@ -409,17 +579,12 @@ mod tests {
 
     #[tokio::test]
     async fn command_after_a_quiet_period_reaches_the_car() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, car_end) = BytePipe::pair(64);
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let (command_tx, command_rx) = mpsc::channel(4);
         let (handle, shutdown) = ShutdownHandle::new();
-        let driver = tokio::spawn(run(
-            Iap2Config::default(),
-            phone_end,
-            event_tx,
-            command_rx,
-            shutdown,
-        ));
+        let driver = tokio::spawn(run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown));
         let car_task = spawn_car(FakeCar::new(FakeCarOptions::default()), car_end);
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = event_rx.recv().await {
@@ -476,16 +641,19 @@ mod tests {
 
     #[tokio::test]
     async fn time_update_is_sent_when_switched_on() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, car_end) = BytePipe::pair(64);
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let (_command_tx, command_rx) = mpsc::channel(4);
         let (handle, shutdown) = ShutdownHandle::new();
         let tunables = SessionTunables {
             send_time_update: true,
+            tz_offset_minutes: -300,
+            dst_offset_minutes: 60,
             ..SessionTunables::default()
         };
         let driver = tokio::spawn(run_with_tunables(
-            Iap2Config::default(),
+            cfg_in(&dir),
             tunables,
             phone_end,
             event_tx,
@@ -510,30 +678,30 @@ mod tests {
             .await
             .expect("the car side ends when the pipe closes")
             .expect("car task joins");
-        let times = car
+        let times: Vec<_> = car
             .received
             .iter()
             .filter(|m| m.id == crate::csm::id::DEVICE_TIME_UPDATE)
-            .count();
-        assert_eq!(times, 1);
+            .collect();
+        assert_eq!(times.len(), 1);
+        assert_eq!(
+            times[0].param(1).and_then(crate::csm::Param::as_i16),
+            Some(-300)
+        );
+        assert_eq!(times[0].u8_value(2), Some(60));
     }
 
     #[tokio::test]
     async fn driver_reports_transport_closed() {
+        let dir = tempfile::tempdir().unwrap();
         let (phone_end, car_end) = BytePipe::pair(8);
         let (event_tx, mut event_rx) = mpsc::channel(8);
         let (_command_tx, command_rx) = mpsc::channel(8);
         let (_handle, shutdown) = ShutdownHandle::new();
         drop(car_end);
-        let reason = run(
-            Iap2Config::default(),
-            phone_end,
-            event_tx,
-            command_rx,
-            shutdown,
-        )
-        .await
-        .expect("no protocol error");
+        let reason = run(cfg_in(&dir), phone_end, event_tx, command_rx, shutdown)
+            .await
+            .expect("no protocol error");
         assert_eq!(reason, LinkDownReason::TransportClosed);
         let mut downs = Vec::new();
         while let Ok(event) = event_rx.try_recv() {

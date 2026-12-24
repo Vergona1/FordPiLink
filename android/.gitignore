@@ -1,0 +1,8 @@
+# Build output and the locally generated signing key: never commit these.
+/location-helper/build/
+/location-helper/signing/
+*.keystore
+*.jks
+*.apk
+*.dex
+*.class

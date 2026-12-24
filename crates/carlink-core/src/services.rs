@@ -9,7 +9,7 @@
 //! so implementations use interior mutability (usually a command channel to
 //! an actor task). Methods must return within a few seconds: long work is
 //! bounded by the implementation's own timeouts and reported as
-//! [`ServiceError::Timeout`](crate::error::ServiceError::Timeout).
+//! [`ServiceError::Timeout`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -19,9 +19,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::apps::{
     AppId, AppInfo, CallState, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo,
-    VideoItem, VideoStatus, VideoTarget,
+    TextField, VideoItem, VideoStatus, VideoTarget,
 };
-use crate::error::ServiceResult;
+use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
 use crate::nav::{
     Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
@@ -119,6 +119,22 @@ pub trait VideoPlayer: Send + Sync {
     async fn next(&self) -> ServiceResult<()>;
     /// Previous video.
     async fn previous(&self) -> ServiceResult<()>;
+    /// Leaves fullscreen, or goes one page back on the site. `false` when there is
+    /// no page to go back to: the caller then shows the launcher.
+    async fn back(&self) -> ServiceResult<bool> {
+        Err(ServiceError::not_supported(
+            "this player has no page history",
+        ))
+    }
+    /// Replaces the text of the page's focused field and submits it (a field
+    /// with several lines is only filled). `NotFound` when no field has the focus.
+    async fn type_text(&self, _text: &str) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("typing is not supported"))
+    }
+    /// Takes the focus off the page's text field.
+    async fn leave_field(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("typing is not supported"))
+    }
     /// Enters or leaves fullscreen.
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()>;
     /// Stops playback and closes the player.
@@ -136,6 +152,26 @@ pub trait Telephony: Send + Sync {
     async fn answer(&self) -> ServiceResult<()>;
     /// Ends or rejects the current call.
     async fn hang_up(&self) -> ServiceResult<()>;
+    /// Rejects the waiting call ([`CallState::waiting`]) and keeps the current
+    /// one. `NotSupported` when the backend cannot.
+    async fn reject_waiting(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link cannot reject a waiting call",
+        ))
+    }
+    /// Swaps the active and the held call; with one call, holds or resumes it.
+    /// `NotSupported` when the backend cannot.
+    async fn swap_calls(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link cannot swap calls",
+        ))
+    }
+    /// Ends every call. `NotSupported` when the backend cannot.
+    async fn hang_up_all(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link cannot end all calls at once",
+        ))
+    }
     /// Sends DTMF digits during a call.
     async fn send_dtmf(&self, digits: &str) -> ServiceResult<()>;
     /// Mutes or unmutes our microphone in the call.
@@ -151,8 +187,31 @@ pub trait Telephony: Send + Sync {
 /// App launching and screen ownership on the Pi.
 #[async_trait]
 pub trait AppLauncher: Send + Sync {
-    /// Brings an app to the front, starting it if needed.
+    /// Brings an app to the front, starting it if needed. An app that already
+    /// runs keeps its state: YouTube goes on playing.
     async fn launch(&self, app: AppId) -> ServiceResult<()>;
+    /// Opens a sign-in page in the kiosk browser and brings it to the front as
+    /// [`AppId::Browser`]. `url` must be https on a host the implementation
+    /// knows as a sign-in host; anything else is `Denied`. `NotSupported` when
+    /// there is no browser.
+    async fn open_sign_in_page(&self, url: &str) -> ServiceResult<()> {
+        let _ = url;
+        Err(ServiceError::not_supported("there is no browser here"))
+    }
+    /// The text field the user tapped on the sign-in page, if any.
+    async fn sign_in_field(&self) -> ServiceResult<Option<TextField>> {
+        Ok(None)
+    }
+    /// Replaces the text of that field, and sends the form when no field of it
+    /// is left empty. `NotFound` when no field has the focus. The text may be a
+    /// password: it is never logged.
+    async fn type_into_sign_in(&self, _text: &str) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("there is no browser here"))
+    }
+    /// Takes the focus off that field.
+    async fn leave_sign_in_field(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("there is no browser here"))
+    }
     /// Closes an app (no effect on shell screens).
     async fn close(&self, app: AppId) -> ServiceResult<()>;
     /// Returns to the launcher.
@@ -277,6 +336,17 @@ pub trait SpeechAudio: Send + Sync {
     async fn open(&self, request: SpeechRequest) -> ServiceResult<SpeechStream>;
 }
 
+/// A node of the local audio graph.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AudioNode {
+    /// `node.name`: what [`LocalAudio::capture`] and
+    /// [`LocalAudio::playback`] take.
+    pub name: String,
+    /// `media.class` (`Audio/Source`, `Audio/Sink`, `Stream/Input/Audio`, ...),
+    /// empty when the node has none.
+    pub media_class: String,
+}
+
 /// PCM access to the local PipeWire graph. Implemented by `carlink-media`
 /// (it spawns `pw-cat`); used by the phone call bridge and by `carlinkd`.
 #[async_trait]
@@ -297,6 +367,20 @@ pub trait LocalAudio: Send + Sync {
     /// Names of nodes whose name contains `pattern` (finding the BlueZ HFP
     /// source and sink of the connected phone).
     async fn find_nodes(&self, pattern: &str) -> ServiceResult<Vec<String>>;
+    /// Nodes whose property `key` equals `value`, ignoring ASCII case, for
+    /// example `api.bluez5.address`. `NotSupported` when the implementation
+    /// cannot read properties; callers then fall back to
+    /// [`LocalAudio::find_nodes`].
+    async fn find_nodes_by_property(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> ServiceResult<Vec<AudioNode>> {
+        let _ = (key, value);
+        Err(ServiceError::not_supported(
+            "node properties are not readable here",
+        ))
+    }
 }
 
 /// Compile-time proof that every trait stays object safe and `Send + Sync`.
@@ -328,7 +412,6 @@ fn assert_object_safe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ServiceError;
     use crate::vehicle::VehicleSample;
 
     struct FakeObd;
@@ -404,6 +487,42 @@ mod tests {
                 control: Arc::new(FakeControl { closed }),
             })
         }
+    }
+
+    struct OldAudio;
+
+    #[async_trait]
+    impl LocalAudio for OldAudio {
+        async fn capture(
+            &self,
+            _node: &str,
+            _format: AudioFormat,
+        ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
+            Err(ServiceError::not_found("no node"))
+        }
+        async fn playback(
+            &self,
+            _node: &str,
+            _format: AudioFormat,
+        ) -> ServiceResult<mpsc::Sender<PcmChunk>> {
+            Err(ServiceError::not_found("no node"))
+        }
+        async fn find_nodes(&self, _pattern: &str) -> ServiceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_implementation_without_property_lookup_says_so() {
+        // "Not supported" and "no such node" must differ: callers fall back
+        // to the name patterns only on the first.
+        let audio: Box<dyn LocalAudio> = Box::new(OldAudio);
+        assert!(matches!(
+            audio
+                .find_nodes_by_property("api.bluez5.address", "x")
+                .await,
+            Err(ServiceError::NotSupported(_))
+        ));
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ pub mod contacts;
 pub mod error;
 pub mod hfp;
 pub mod number;
+pub mod once;
 pub mod pairing;
 pub mod pbap;
 pub mod service;
@@ -159,7 +160,7 @@ impl BluetoothPairing {
             .map_err(|_| ServiceError::unavailable("Bluetooth service stopped"))?
     }
 
-    /// Makes the Pi discoverable and pairable for `bluetooth.pairing_timeout_s`.
+    /// Makes the Pi discoverable and pairable for `phone.pairing_timeout_s`.
     pub async fn start_pairing(&self) -> ServiceResult<()> {
         self.request(|reply| PairingCommand::Start { reply }).await
     }
@@ -230,6 +231,14 @@ impl CallBackend for Unavailable {
     }
 
     async fn answer_waiting(&self, _waiting_id: &str) -> ServiceResult<()> {
+        Err(self.err())
+    }
+
+    async fn swap_calls(&self) -> ServiceResult<()> {
+        Err(self.err())
+    }
+
+    async fn hang_up_all(&self, _waiting_id: Option<&str>) -> ServiceResult<()> {
         Err(self.err())
     }
 

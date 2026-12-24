@@ -48,6 +48,10 @@ ncm_settle_timeout_ms = 1500
 ncm_alt_setting_delay_ms = 220
 ncm_rx_ntb_max = 12288
 ncm_tx_ntb_max = 15224
+reattach_wait_ms = 1500
+reattach_max = 3
+transfer_retries = 3
+known_cars_path = "/var/lib/carlink/known_cars"
 car_device_ids = []
 trace = true
 
@@ -76,7 +80,7 @@ defer_heavy_work = true
 start_strategy = "reject_start_session"
 persist_strategy = true
 strategy_path = "/var/lib/carlink/iap2_strategy.json"
-device_name = "iPhone"
+device_name = "FordPiLink"
 request_location = true
 location_sentences = [
     "GPGGA",
@@ -92,6 +96,22 @@ link_open_deadline_ms = 8000
 identification_deadline_ms = 5000
 authentication_deadline_ms = 15000
 max_negotiation_rounds = 10
+send_gate = true
+auth_first = false
+advertised_window = 127
+advertised_max_len = 65535
+ack_session_mode = "zero"
+echo_detect_when_open = true
+eak_without_unacked_is_fatal = true
+send_time_update = false
+tz_offset_minutes = 0
+dst_offset_minutes = 0
+device_uuid_path = "/var/lib/carlink/iap2_device_uuid"
+challenge_ladder_rsa = [
+    20,
+    32,
+    16,
+]
 trace_packets = false
 trace_messages = true
 
@@ -117,6 +137,7 @@ setup_path = "/setup"
 record_before_streams = true
 initial_screen_sync = true
 audio_sync_packets = false
+always_content_length = false
 request_timeout_ms = 1500
 feedback_interval_ms = 1000
 keepalive_interval_ms = 1000
@@ -132,7 +153,7 @@ os_version = "15.0.2"
 os_build = "19A404"
 model = "iPhone8.1"
 device_info_model = "D84AP"
-name = "iPhone"
+name = "FordPiLink"
 identity_path = "/var/lib/carlink/carplay_identity.json"
 
 [carplay.video]
@@ -140,7 +161,7 @@ max_fps = 30
 bitrate_kbps = 4000
 keyframe_interval = 0
 latency_ms = 25
-extended_video_config = true
+extended_video_config = false
 queue_frames = 4
 idle_frame_interval_ms = 1000
 
@@ -179,6 +200,9 @@ capture = "auto"
 encoder = "auto"
 encoder_core = 3
 encoder_threads = 1
+ffmpeg_path = "ffmpeg"
+x264_preset = "superfast"
+output_name = "HEADLESS-1"
 touch_device_name = "carlink-touch"
 touch_max_contacts = 5
 pw_cat_path = "pw-cat"
@@ -193,6 +217,7 @@ audio_block_ms = 10
 silence_gate_ms = 3000
 
 [shell]
+title = "FordPiLink"
 ipc_addr = "127.0.0.1:8790"
 spawn = true
 command = "/usr/local/bin/carlink-shell"
@@ -201,6 +226,8 @@ dev_height = 720
 theme = "auto"
 min_touch_target_mm = 12.0
 arrival_banner_s = 20
+moving_background = true
+reduce_motion = false
 
 [apps.waydroid]
 enabled = true
@@ -210,6 +237,8 @@ ready_timeout_s = 60
 use_am_start = true
 extra_apps = []
 mock_location = true
+mock_location_method = "auto"
+companion_package = "org.fordpilink.location"
 
 [apps.youtube]
 enabled = true
@@ -226,6 +255,8 @@ allowed_hosts = [
     "music.youtube.com",
     "accounts.google.com",
 ]
+dark = true
+page_scale_pct = 150
 max_height = 720
 command_timeout_ms = 4000
 
@@ -267,6 +298,7 @@ google_base = "https://places.googleapis.com/v1"
 mapbox_key_file = "mapbox_token"
 mapbox_base = "https://api.mapbox.com"
 photon_base = "https://photon.komoot.io"
+nominatim_base = "https://nominatim.openstreetmap.org"
 
 [nav.link_expansion]
 enabled = true
@@ -304,7 +336,7 @@ max_input_chars = 2048
 enabled = true
 backend = "auto"
 adapter = "hci0"
-alias = "Bronco"
+alias = "FordPiLink"
 pairing_timeout_s = 180
 auto_accept_pairing = false
 auto_connect = true
@@ -314,6 +346,8 @@ contacts_cache_path = "/var/lib/carlink/contacts.json"
 contacts_refresh_min = 720
 ringtone = true
 bridge_audio = true
+hfp_input_node_pattern = ""
+hfp_output_node_pattern = ""
 
 [vehicle]
 stale_after_ms = 5000
@@ -325,6 +359,7 @@ low_range_km = 80.0
 clock_step_threshold_s = 30
 iap2_range_unit = "kilometres"
 iap2_temperature_divisor = 1.0
+iap2_temperature_unit = "celsius"
 nmea_fifo = "/run/carlink/nmea"
 
 [vehicle.obd]
@@ -337,6 +372,7 @@ slow_interval_ms = 5000
 timeout_ms = 1000
 extra_pids = []
 pause_when_engine_off = true
+engine_off_interval_ms = 30000
 trace = false
 
 [vehicle.gpsd]
@@ -346,7 +382,7 @@ reconnect_s = 5
 
 [assistant]
 enabled = true
-backend = "pipeline"
+backend = "live"
 api_key_file = "openai_api_key"
 allowed_hosts = ["api.openai.com"]
 sample_rate = 24000
@@ -359,6 +395,15 @@ max_listen_ms = 30000
 think_timeout_ms = 20000
 earcons = true
 log_transcripts = false
+daily_budget_usd = 2.0
+usage_path = "/var/lib/carlink/assistant_usage.json"
+
+[assistant.pricing]
+live_usd_per_min = 0.05
+responses_input_usd_per_mtok = 0.1
+responses_output_usd_per_mtok = 0.5
+transcription_usd_per_min = 0.02
+speech_usd_per_min = 0.024
 
 [assistant.transcription]
 model = "gpt-live-transcribe"
@@ -382,7 +427,7 @@ end_threshold = 0.012
 adaptive = true
 noise_margin = 2.5
 min_speech_ms = 200
-end_silence_ms = 800
+end_silence_ms = 2000
 preroll_ms = 300
 
 [assistant.responses]
@@ -414,7 +459,11 @@ timeout_ms = 15000
 [assistant.live]
 url = "wss://api.openai.com/v1/live/sessions"
 model = "gpt-live-1.2"
+voice = "marin"
 speech_eagerness = "medium"
+start_timeout_ms = 4000
+fallback_to_pipeline = true
+hold_reply_until_quiet = true
 instructions = "You are the voice assistant of a car. Keep replies to one or two short sentences. For anything that needs information or an action, delegate. Never claim an action happened until a tool result says so."
 
 [assistant.realtime]

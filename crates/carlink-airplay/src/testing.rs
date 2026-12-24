@@ -5,10 +5,12 @@
 //! encrypted channels), `GET /info`, the event channel with commands sent
 //! from the test, `RECORD`, `POST /command`, `POST /feedback`, the screen
 //! stream (decrypted per §8.3), audio streams over UDP in both directions and
-//! timing pings. Everything it sees is kept in [`Observed`].
+//! timing pings. What it sees is kept in [`Observed`], bounded, so it can also
+//! run for hours behind `carlinkd --simulate`.
 //!
 //! It is a test double, not a receiver: one phone at a time, PCM only.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -92,6 +94,17 @@ pub struct FakeCarOptions {
     pub refuse_audio: bool,
     /// `/info.modes` asks for MainScreen Take with `takeConstraint 100`.
     pub screen_take_in_info: bool,
+    /// Width of the display in `/info`, in pixels.
+    pub width_px: u32,
+    /// Height of the display in `/info`, in pixels.
+    pub height_px: u32,
+    /// Highest frame rate in `/info`.
+    pub max_fps: u32,
+    /// Give a `keepAlivePort` in the first `SETUP` reply and count what
+    /// arrives there.
+    pub keepalive_port: bool,
+    /// Answer the screen `SETUP` only after this long, as a slow head unit.
+    pub screen_setup_delay: Duration,
 }
 
 impl Default for FakeCarOptions {
@@ -102,6 +115,11 @@ impl Default for FakeCarOptions {
             require_pairing: false,
             refuse_audio: false,
             screen_take_in_info: false,
+            width_px: 800,
+            height_px: 480,
+            max_fps: 30,
+            keepalive_port: true,
+            screen_setup_delay: Duration::ZERO,
         }
     }
 }
@@ -141,7 +159,10 @@ pub struct AudioSeen {
     pub last_payload_len: usize,
 }
 
-/// Everything the car has seen so far.
+/// Everything the car has seen so far. The lists that grow with time are
+/// bounded: the oldest and the newest entries stay, those in between go first.
+/// `audio` gets one small entry per `SETUP` and `first_setup_keys` one per
+/// connection. The counters count all.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observed {
     /// Control connections accepted.
@@ -156,8 +177,19 @@ pub struct Observed {
     pub order: Vec<String>,
     /// Screen messages, decrypted.
     pub screen: Vec<ScreenMessage>,
-    /// Audio streams by SETUP order.
+    /// VideoFrames received.
+    pub video_frames: u64,
+    /// VideoFrames that failed authentication or hold no valid NAL unit.
+    pub bad_video_frames: u64,
+    /// Audio streams by SETUP order. Samples are kept for the newest
+    /// [`AUDIO_STREAMS_WITH_SAMPLES`] streams only.
     pub audio: Vec<AudioSeen>,
+    /// Datagrams on the UDP `keepAlivePort`.
+    pub udp_keepalives: u64,
+    /// Control requests without a body that still carried `Content-Length: 0`.
+    pub zero_content_lengths: u64,
+    /// Things a real car would object to, in words. Empty in a good session.
+    pub violations: Vec<String>,
     /// The last `modesChanged` params.
     pub last_modes: Option<Value>,
     /// The body of the `GET /info` request, when it had one.
@@ -176,6 +208,14 @@ pub const TOUCH_UUID: &str = "FAKE-TOUCH-1";
 pub const KEYS_UUID: &str = "FAKE-KEYS-1";
 /// uuid of the fake display.
 pub const DISPLAY_UUID: &str = "FAKE-DISPLAY-1";
+/// Audio streams whose samples are kept.
+pub const AUDIO_STREAMS_WITH_SAMPLES: usize = 8;
+/// Screen messages kept, and how many of them from the start.
+const SCREEN_KEEP: (usize, usize) = (256, 32);
+/// Requests kept in `order` and `user_agents`, and how many from the start.
+const ORDER_KEEP: (usize, usize) = (4_096, 512);
+/// Violations kept.
+const VIOLATIONS_KEEP: usize = 64;
 /// Samples kept per audio stream.
 const AUDIO_KEEP: usize = 96_000;
 
@@ -191,6 +231,33 @@ const KEYS_DESCRIPTOR: &[u8] = &[
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x09, 0xCF, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01,
     0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x03, 0xC0,
 ];
+
+/// Pushes, keeping at most `keep.0` entries of which the first `keep.1` stay.
+fn push_bounded<T>(list: &mut Vec<T>, item: T, keep: (usize, usize)) {
+    if list.len() >= keep.0 {
+        list.remove(keep.1);
+    }
+    list.push(item);
+}
+
+impl Observed {
+    fn violation(&mut self, what: String) {
+        tracing::warn!(%what, "fake car: the phone broke the protocol");
+        if self.violations.len() < VIOLATIONS_KEEP {
+            self.violations.push(what);
+        }
+    }
+
+    /// The last `modesChanged` gives this resource to the car.
+    fn car_holds(&self, resource: i64) -> bool {
+        self.last_modes
+            .as_ref()
+            .and_then(|m| m.dict_array("resources"))
+            .unwrap_or(&[])
+            .iter()
+            .any(|r| r.dict_i64("resourceID") == Some(resource) && r.dict_i64("entity") == Some(2))
+    }
+}
 
 enum CarCmd {
     /// Send this plist as a request on the event channel; reply with the
@@ -221,6 +288,7 @@ pub struct FakeCarHandle {
     pub reports: mpsc::Receiver<CarReport>,
     cmds: mpsc::Sender<CarCmd>,
     observed: Arc<Mutex<Observed>>,
+    display: (u32, u32),
     task: JoinHandle<()>,
 }
 
@@ -293,6 +361,22 @@ impl FakeCarHandle {
         ]))
         .await
         .map(|(status, _)| status)
+    }
+
+    /// One finger on the fake touch screen, in display pixels; `down = false`
+    /// lifts it. Returns the phone's status.
+    pub async fn touch(&self, x_px: u32, y_px: u32, down: bool) -> Result<u16, AirPlayError> {
+        // The inverse of the phone's scaling, rounded up so it lands on the
+        // same pixel again.
+        let raw = |px: u32, size: u32| {
+            let size = u64::from(size.max(1));
+            let px = u64::from(px).min(size - 1);
+            u16::try_from((px * 32_768).div_ceil(size).min(32_767)).unwrap_or(32_767)
+        };
+        let mut report = vec![u8::from(down)];
+        report.extend_from_slice(&raw(x_px, self.display.0).to_le_bytes());
+        report.extend_from_slice(&raw(y_px, self.display.1).to_le_bytes());
+        self.hid_report(TOUCH_UUID, &report).await
     }
 
     /// `requestSiri` with this action (1 prewarm, 2 button down, 3 button up).
@@ -371,6 +455,7 @@ impl FakeCar {
         let (report_tx, report_rx) = mpsc::channel(4096);
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let observed = Arc::new(Mutex::new(Observed::default()));
+        let display = (options.width_px, options.height_px);
         let car = Car {
             options,
             phone_key: None,
@@ -383,6 +468,7 @@ impl FakeCar {
             reports: report_rx,
             cmds: cmd_tx,
             observed,
+            display,
             task,
         })
     }
@@ -404,6 +490,13 @@ struct Wire {
     sealer: Option<Sealer>,
     opener: Option<Opener>,
     buf: Vec<u8>,
+    /// `Content-Length: 0` headers read.
+    zero_lengths: u64,
+}
+
+fn count_zero_lengths(plain: &[u8]) -> u64 {
+    const HEADER: &[u8] = b"\r\nContent-Length: 0\r\n";
+    plain.windows(HEADER.len()).filter(|w| *w == HEADER).count() as u64
 }
 
 impl Wire {
@@ -414,6 +507,7 @@ impl Wire {
             sealer: None,
             opener: None,
             buf: vec![0u8; 16 * 1024],
+            zero_lengths: 0,
         }
     }
 
@@ -431,9 +525,13 @@ impl Wire {
                 Some(opener) => {
                     opener.push(&self.buf[..n]);
                     let plain = opener.open_available()?;
+                    self.zero_lengths += count_zero_lengths(&plain);
                     self.parser.push(&plain);
                 }
-                None => self.parser.push(&self.buf[..n]),
+                None => {
+                    self.zero_lengths += count_zero_lengths(&self.buf[..n]);
+                    self.parser.push(&self.buf[..n]);
+                }
             }
         }
     }
@@ -476,8 +574,8 @@ struct CarAudio {
     sink: JoinHandle<()>,
 }
 
-/// An event-channel request the test waits on: CSeq, command type, reply slot.
-type Waiting = (u32, String, oneshot::Sender<Result<Response, AirPlayError>>);
+/// An event-channel request somebody waits on: command type and reply slot.
+type Waiting = (String, oneshot::Sender<Result<Response, AirPlayError>>);
 
 /// State of one control connection.
 struct Conn {
@@ -492,7 +590,8 @@ struct Conn {
     events_listener: Option<TcpListener>,
     events: Option<Wire>,
     event_cseq: u32,
-    waiting: Option<Waiting>,
+    /// By CSeq: several commands may be on their way at once.
+    waiting: HashMap<u32, Waiting>,
     timing_port: Option<u16>,
     tasks: Vec<JoinHandle<()>>,
     audio: Vec<CarAudio>,
@@ -559,7 +658,7 @@ impl Car {
                 events_listener: None,
                 events: None,
                 event_cseq: 0,
-                waiting: None,
+                waiting: HashMap::new(),
                 timing_port: None,
                 tasks: Vec::new(),
                 audio: Vec::new(),
@@ -567,7 +666,7 @@ impl Car {
             if let Err(error) = self.serve_connection(&mut conn, &mut cmds).await {
                 tracing::debug!(%error, "fake car: connection over");
             }
-            if let Some((_, _, reply)) = conn.waiting.take() {
+            for (_, reply) in std::mem::take(&mut conn.waiting).into_values() {
                 let _ = reply.send(Err(AirPlayError::Closed));
             }
             drop(conn);
@@ -617,14 +716,13 @@ impl Car {
     }
 
     fn on_event_reply(&self, conn: &mut Conn, response: Response) {
-        match conn.waiting.take() {
-            Some((cseq, kind, reply)) if response.cseq() == Some(cseq) => {
-                lock(&self.observed)
-                    .order
-                    .push(format!("event-reply {kind}"));
+        let mut seen = lock(&self.observed);
+        match response.cseq().and_then(|c| conn.waiting.remove(&c)) {
+            Some((kind, reply)) => {
+                push_bounded(&mut seen.order, format!("event-reply {kind}"), ORDER_KEEP);
                 let _ = reply.send(Ok(response));
             }
-            other => conn.waiting = other,
+            None => seen.violation("a reply on the event channel with an unknown CSeq".into()),
         }
     }
 
@@ -643,7 +741,9 @@ impl Car {
                 request.content_type = Some(PLIST.to_owned());
                 request.body = bplist::encode(&body).unwrap_or_default();
                 match events.write(request.encode(false)).await {
-                    Ok(()) => conn.waiting = Some((conn.event_cseq, kind, reply)),
+                    Ok(()) => {
+                        conn.waiting.insert(conn.event_cseq, (kind, reply));
+                    }
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
@@ -669,7 +769,12 @@ impl Car {
         let body = bplist::decode(&request.body).ok();
         {
             let mut seen = lock(&self.observed);
-            seen.user_agents.push(request.user_agent.clone());
+            seen.zero_content_lengths += std::mem::take(&mut conn.wire.zero_lengths);
+            push_bounded(
+                &mut seen.user_agents,
+                request.user_agent.clone(),
+                ORDER_KEEP,
+            );
             let kind = if request.path == "/command" {
                 format!(
                     " {}",
@@ -680,8 +785,8 @@ impl Car {
             } else {
                 String::new()
             };
-            seen.order
-                .push(format!("{} {}{kind}", request.method, request.path));
+            let entry = format!("{} {}{kind}", request.method, request.path);
+            push_bounded(&mut seen.order, entry, ORDER_KEEP);
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/pair-setup") => self.pair_setup(conn, &request).await,
@@ -692,6 +797,13 @@ impl Car {
                 conn.wire.reply_plist(cseq, &self.info()).await?;
                 self.report(CarReport::Info);
                 Ok(())
+            }
+            // The first SETUP of a phone configured with `setup_path = "/"`.
+            ("SETUP", "/")
+                if conn.events_listener.is_none()
+                    && body.as_ref().is_none_or(|b| b.get("streams").is_none()) =>
+            {
+                self.session_setup(conn, cseq, body).await
             }
             ("SETUP", "/") => {
                 let reply = self.stream_setup(conn, body).await?;
@@ -784,10 +896,23 @@ impl Car {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let event_port = listener.local_addr()?.port();
         conn.events_listener = Some(listener);
-        let reply = Value::dict([
+        let mut pairs = vec![
             ("eventPort", Value::Int(i64::from(event_port))),
             ("enabledFeatures", Value::Array(Vec::new())),
-        ]);
+        ];
+        if self.options.keepalive_port {
+            let socket = UdpSocket::bind("127.0.0.1:0").await?;
+            let port = socket.local_addr()?.port();
+            pairs.push(("keepAlivePort", Value::Int(i64::from(port))));
+            let observed = Arc::clone(&self.observed);
+            conn.tasks.push(tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while socket.recv_from(&mut buf).await.is_ok() {
+                    lock(&observed).udp_keepalives += 1;
+                }
+            }));
+        }
+        let reply = Value::dict(pairs);
         conn.wire.reply_plist(cseq, &reply).await?;
         self.report(CarReport::Setup { unpaired });
         Ok(())
@@ -795,9 +920,12 @@ impl Car {
 
     fn info(&self) -> Value {
         let display = Value::dict([
-            ("widthPixels", Value::Int(800)),
-            ("heightPixels", Value::Int(480)),
-            ("maxFPS", Value::Int(30)),
+            ("widthPixels", Value::Int(i64::from(self.options.width_px))),
+            (
+                "heightPixels",
+                Value::Int(i64::from(self.options.height_px)),
+            ),
+            ("maxFPS", Value::Int(i64::from(self.options.max_fps))),
             ("uuid", Value::text(DISPLAY_UUID)),
         ]);
         let hid = |uuid: &str, descriptor: &[u8]| {
@@ -884,6 +1012,7 @@ impl Car {
             .and_then(|v| u64::try_from(v).ok())
             .unwrap_or(0);
         if stream_type == 110 {
+            tokio::time::sleep(self.options.screen_setup_delay).await;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
             let decoder = match &conn.shared {
@@ -913,6 +1042,15 @@ impl Car {
         if !matches!(stream_type, 100 | 101) || self.options.refuse_audio {
             return Ok(empty());
         }
+        {
+            let mut seen = lock(&self.observed);
+            if stream_type == 100 && seen.car_holds(2) {
+                seen.violation("SETUP of MainAudio while the car holds it".into());
+            }
+            if conn.audio.iter().any(|a| a.stream_type == stream_type) {
+                seen.violation(format!("second SETUP of stream type {stream_type}"));
+            }
+        }
         let input = descriptor.dict_bool("input").unwrap_or(false);
         let audio_type = descriptor
             .dict_str("audioType")
@@ -940,7 +1078,14 @@ impl Car {
                 descriptor: Some(descriptor.clone()),
                 ..AudioSeen::default()
             });
-            seen.audio.len() - 1
+            let index = seen.audio.len() - 1;
+            if let Some(old) = index
+                .checked_sub(AUDIO_STREAMS_WITH_SAMPLES)
+                .and_then(|i| seen.audio.get_mut(i))
+            {
+                old.samples = Vec::new();
+            }
+            index
         };
         let sink = tokio::spawn(audio_sink(
             Arc::clone(&socket),
@@ -1262,12 +1407,22 @@ async fn screen_sink(
             }
             types = nal_types(&body);
         }
-        lock(&observed).screen.push(ScreenMessage {
-            header: header.to_vec(),
-            body,
-            nal_types: types,
-            authentic,
-        });
+        {
+            let mut seen = lock(&observed);
+            if opcode == 0 {
+                seen.video_frames += 1;
+                if !authentic || types.is_empty() {
+                    seen.bad_video_frames += 1;
+                }
+            }
+            let message = ScreenMessage {
+                header: header.to_vec(),
+                body,
+                nal_types: types,
+                authentic,
+            };
+            push_bounded(&mut seen.screen, message, SCREEN_KEEP);
+        }
         let _ = reports.try_send(CarReport::ScreenHeader { opcode, body_size });
     }
 }

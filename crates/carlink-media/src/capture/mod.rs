@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use carlink_core::config::CaptureBackend;
+use carlink_core::config::{CaptureBackend, MediaConfig};
 use carlink_core::media::{PixelFormat, VideoFrame};
 
 use crate::error::MediaError;
@@ -42,42 +42,44 @@ pub trait FrameSource: Send {
     ) -> Result<bool, MediaError>;
 }
 
-/// Opens the capture back end selected by `media.capture`.
+/// Picks the output to capture: the one called `wanted`, else the first (also when no
+/// output has a name, as on compositors with `wl_output` below version 4).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pick_output<'a, T>(outputs: &'a [(T, String)], wanted: &str) -> Option<&'a (T, String)> {
+    outputs
+        .iter()
+        .find(|(_, name)| name == wanted)
+        .or_else(|| outputs.first())
+}
+
+/// Opens the capture back end selected by `media.capture`, on the compositor output
+/// `media.output_name`.
 pub fn make_source(
-    backend: CaptureBackend,
+    media: &MediaConfig,
     output: OutputMode,
-    wayland_display: &str,
-    xdg_runtime_dir: Option<&std::path::Path>,
 ) -> Result<Box<dyn FrameSource>, MediaError> {
-    match backend {
+    match media.capture {
         CaptureBackend::TestPattern => {
             TestPattern::new(output.width, output.height).map(|s| Box::new(s) as _)
         }
         CaptureBackend::Auto
         | CaptureBackend::ExtImageCopyCapture
-        | CaptureBackend::WlrScreencopy => {
-            wayland_source(backend, output, wayland_display, xdg_runtime_dir)
-        }
+        | CaptureBackend::WlrScreencopy => wayland_source(media, output),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn wayland_source(
-    backend: CaptureBackend,
+    media: &MediaConfig,
     output: OutputMode,
-    wayland_display: &str,
-    xdg_runtime_dir: Option<&std::path::Path>,
 ) -> Result<Box<dyn FrameSource>, MediaError> {
-    wayland::WaylandCapture::connect(backend, output, wayland_display, xdg_runtime_dir)
-        .map(|s| Box::new(s) as _)
+    wayland::WaylandCapture::connect(media, output).map(|s| Box::new(s) as _)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn wayland_source(
-    _backend: CaptureBackend,
+    _media: &MediaConfig,
     _output: OutputMode,
-    _wayland_display: &str,
-    _xdg_runtime_dir: Option<&std::path::Path>,
 ) -> Result<Box<dyn FrameSource>, MediaError> {
     Err(MediaError::Unsupported("wayland screen capture"))
 }
@@ -208,7 +210,23 @@ mod tests {
             height: 64,
             fps: 30,
         };
-        let src = make_source(CaptureBackend::TestPattern, output, "wayland-x", None).unwrap();
+        let media = MediaConfig {
+            capture: CaptureBackend::TestPattern,
+            ..MediaConfig::default()
+        };
+        let src = make_source(&media, output).unwrap();
         assert_eq!(src.name(), "test-pattern");
+    }
+
+    #[test]
+    fn the_configured_output_is_captured() {
+        let outputs = [(1, "HDMI-A-1".to_string()), (2, "HEADLESS-2".to_string())];
+        assert_eq!(pick_output(&outputs, "HEADLESS-2").unwrap().0, 2);
+        assert_eq!(pick_output(&outputs, "HEADLESS-1").unwrap().0, 1);
+        assert_eq!(
+            pick_output(&[(7, String::new())], "HEADLESS-1").unwrap().0,
+            7
+        );
+        assert!(pick_output::<u8>(&[], "HEADLESS-1").is_none());
     }
 }

@@ -19,20 +19,20 @@
 //! first one); the ext session's buffer format is the first advertised one this crate can
 //! convert.
 //!
-//! Output geometry: at connect the output named [`HEADLESS_OUTPUT`] (or the only output) is
+//! Output geometry: at connect the output `media.output_name` (or the first output) is
 //! switched to the requested mode through `wlr-output-management-unstable-v1`, when its
-//! current mode differs. The video worker then refuses frames of any other size, with a
-//! warning that names both sizes.
+//! current mode differs. The video worker crops larger frames and pads smaller ones, the
+//! latter with a warning that names both sizes.
 
 #![allow(unsafe_code)]
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use carlink_core::config::CaptureBackend;
+use carlink_core::config::{CaptureBackend, MediaConfig};
 use carlink_core::media::{PixelFormat, VideoFrame};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -73,8 +73,6 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use super::{FrameSource, OutputMode};
 use crate::error::MediaError;
 
-/// The output the car's picture is taken from.
-pub const HEADLESS_OUTPUT: &str = "HEADLESS-1";
 /// How long a mode change may take to be acknowledged.
 const CONFIGURE_WAIT: Duration = Duration::from_secs(2);
 /// Consecutive failed captures (`failed` events) before a warning, repeated every this many.
@@ -95,6 +93,7 @@ struct HeadState {
     head: ZwlrOutputHeadV1,
     name: Option<String>,
     current_mode: Option<ZwlrOutputModeV1>,
+    enabled: bool,
 }
 
 /// A mode of a head: its size.
@@ -355,16 +354,6 @@ fn no_usable_format(advertised: &[WEnum<wl_shm::Format>]) -> MediaError {
     ))
 }
 
-/// Picks the output to capture: the one named [`HEADLESS_OUTPUT`], else the first (also
-/// when no output has a name, as on compositors with `wl_output` below version 4).
-fn pick_output(outputs: &[(WlOutput, String)]) -> Option<WlOutput> {
-    outputs
-        .iter()
-        .find(|(_, name)| name == HEADLESS_OUTPUT)
-        .or_else(|| outputs.first())
-        .map(|(output, _)| output.clone())
-}
-
 /// Screen capture over a Wayland socket.
 #[derive(Debug)]
 pub struct WaylandCapture {
@@ -389,22 +378,18 @@ pub struct WaylandCapture {
 }
 
 impl WaylandCapture {
-    /// Connects to the compositor at `runtime_dir/wayland_display` (the runtime directory
-    /// defaults to `$XDG_RUNTIME_DIR`), sets the output to `output`'s size and rate when it
+    /// Connects to the compositor at `media.wayland_display` in `media.xdg_runtime_dir`
+    /// (default `$XDG_RUNTIME_DIR`), sets the output to `output`'s size and rate when it
     /// differs, and picks the capture protocol.
-    pub fn connect(
-        backend: CaptureBackend,
-        output_mode: OutputMode,
-        wayland_display: &str,
-        runtime_dir: Option<&Path>,
-    ) -> Result<Self, MediaError> {
-        let dir: PathBuf = match runtime_dir {
-            Some(d) => d.to_path_buf(),
+    pub fn connect(media: &MediaConfig, output_mode: OutputMode) -> Result<Self, MediaError> {
+        let backend = media.capture;
+        let dir: PathBuf = match &media.xdg_runtime_dir {
+            Some(d) => d.clone(),
             None => std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .ok_or_else(|| MediaError::Capture("XDG_RUNTIME_DIR is not set".into()))?,
         };
-        let path = dir.join(wayland_display);
+        let path = dir.join(&media.wayland_display);
         let stream = UnixStream::connect(&path).map_err(|e| MediaError::Io {
             what: "connecting to the compositor",
             source: e,
@@ -448,8 +433,16 @@ impl WaylandCapture {
         queue
             .roundtrip(&mut events)
             .map_err(|e| MediaError::Capture(format!("roundtrip: {e}")))?;
-        let output = pick_output(&events.outputs)
+        let (output, picked) = super::pick_output(&events.outputs, &media.output_name)
+            .cloned()
             .ok_or_else(|| MediaError::Capture("compositor has no wl_output".into()))?;
+        if picked != media.output_name {
+            tracing::warn!(
+                wanted = %media.output_name,
+                captured = %picked,
+                "no output has the name in media.output_name; capturing the first one"
+            );
+        }
         tracing::info!(
             outputs = ?events.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
             "wl_output names"
@@ -457,7 +450,9 @@ impl WaylandCapture {
 
         if let Some(manager) = output_manager.as_ref() {
             match wait_until(&mut queue, &mut events, CONFIGURE_WAIT, |e| e.manager_done) {
-                Ok(()) => configure_output(&mut queue, &mut events, &qh, manager, output_mode)?,
+                Ok(()) => {
+                    configure_output(&mut queue, &mut events, &qh, manager, output_mode, &picked)?
+                }
                 Err(e) => tracing::error!(
                     error = %e,
                     wanted_width = output_mode.width,
@@ -882,15 +877,17 @@ fn wait_until(
     Ok(())
 }
 
-/// Sets the head of the captured output to the requested mode, unless it has it already.
+/// Sets the head of the captured output (`output_name`; the first head when the output has no
+/// name) to the requested mode, unless it has it already.
 /// A failure is logged with both sizes and is not fatal: the mismatch warning of the
-/// video worker then explains the black picture.
+/// video worker then explains the black border.
 fn configure_output(
     queue: &mut EventQueue<Events>,
     events: &mut Events,
     qh: &QueueHandle<Events>,
     manager: &ZwlrOutputManagerV1,
     wanted: OutputMode,
+    output_name: &str,
 ) -> Result<(), MediaError> {
     let Some(head) = events.heads.first().cloned() else {
         tracing::error!("no output head reported; the output stays at its current size");
@@ -899,7 +896,7 @@ fn configure_output(
     let head = events
         .heads
         .iter()
-        .find(|h| h.name.as_deref() == Some(HEADLESS_OUTPUT))
+        .find(|h| h.name.as_deref() == Some(output_name))
         .cloned()
         .unwrap_or(head);
     let current = head
@@ -924,6 +921,14 @@ fn configure_output(
         let config: ZwlrOutputConfigurationV1 = manager.create_configuration(serial, qh, ());
         let config_head: ZwlrOutputConfigurationHeadV1 = config.enable_head(&head.head, qh, ());
         config_head.set_custom_mode(wanted_size.0, wanted_size.1, mode_mhz);
+        // The protocol forbids leaving a head out; the others are named as they are.
+        for other in events.heads.iter().filter(|h| h.head != head.head) {
+            if other.enabled {
+                config.enable_head(&other.head, qh, ());
+            } else {
+                config.disable_head(&other.head);
+            }
+        }
         config.apply();
         let waited = wait_until(queue, events, CONFIGURE_WAIT, |e| e.config_result.is_some());
         config.destroy();
@@ -1066,6 +1071,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for Events {
                 head,
                 name: None,
                 current_mode: None,
+                enabled: false,
             }),
             zwlr_output_manager_v1::Event::Done { serial } => {
                 state.manager_serial = Some(serial);
@@ -1095,7 +1101,13 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for Events {
                     h.name = Some(name);
                 }
             }
-            zwlr_output_head_v1::Event::Mode { .. } => {}
+            zwlr_output_head_v1::Event::Enabled { enabled } => {
+                if let Some(h) = state.heads.iter_mut().find(|h| h.head == *proxy) {
+                    h.enabled = enabled != 0;
+                }
+            }
+            // The output was unplugged; its head must not appear in a configuration.
+            zwlr_output_head_v1::Event::Finished => state.heads.retain(|h| h.head != *proxy),
             zwlr_output_head_v1::Event::CurrentMode { mode } => {
                 if let Some(h) = state.heads.iter_mut().find(|h| h.head == *proxy) {
                     h.current_mode = Some(mode);

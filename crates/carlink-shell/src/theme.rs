@@ -1,11 +1,10 @@
-//! Colours of the two themes. Dark is the default; the car's night mode selects
-//! the theme when `shell.theme = "auto"`.
-//!
-//! The palette is original: a near-black base with a single bright accent, large
-//! rounded tiles and high-contrast text, which is what makes it read at a glance.
+//! Colours of the two themes and of the app icons. The values are those of
+//! `docs/design/tokens.json`. The car's night signal selects the theme when
+//! `shell.theme = "auto"`.
 
 use egui::Color32;
 
+use carlink_core::AppId;
 use carlink_core::config::ThemeMode;
 
 /// One colour set.
@@ -33,37 +32,105 @@ pub struct Palette {
     pub danger: Color32,
     /// Healthy connection.
     pub ok: Color32,
+    /// Top of the landscape's sky.
+    pub sky_top: Color32,
+    /// Bottom of the sky.
+    pub sky_bottom: Color32,
+    /// The ridges, far to near.
+    pub ridge_far: Color32,
+    /// See `ridge_far`.
+    pub ridge_mid: Color32,
+    /// See `ridge_far`.
+    pub ridge_near: Color32,
+    /// Sun or moon.
+    pub celestial: Color32,
+}
+
+/// How long day turns into night, ms.
+pub const FADE_MS: u64 = 400;
+
+/// Tile and glyph colour of an app's icon, the same by day and by night.
+pub fn app_colours(app: &AppId) -> (Color32, Color32) {
+    let rgb = Color32::from_rgb;
+    match app {
+        AppId::Search => (rgb(0xB3, 0x3F, 0x0C), Color32::WHITE),
+        AppId::Waze => (rgb(0x33, 0xCC, 0xFF), rgb(0x0B, 0x2A, 0x36)),
+        AppId::GoogleMaps => (Color32::WHITE, rgb(0x42, 0x85, 0xF4)),
+        AppId::Spotify | AppId::NowPlaying => (rgb(0x1E, 0xD7, 0x60), rgb(0x08, 0x14, 0x0C)),
+        AppId::YouTube => (rgb(0xFF, 0x00, 0x33), Color32::WHITE),
+        AppId::Phone => (rgb(0x12, 0x80, 0x3F), Color32::WHITE),
+        AppId::Assistant => (rgb(0x4B, 0x3B, 0x8F), Color32::WHITE),
+        AppId::Settings => (rgb(0x5B, 0x6B, 0x73), Color32::WHITE),
+        AppId::Home | AppId::Browser | AppId::Android(_) => (rgb(0x2D, 0x55, 0x65), Color32::WHITE),
+    }
 }
 
 impl Palette {
-    /// Dark theme.
+    /// The colours on the way from `self` to `to`, `t` in `0.0..=1.0`.
+    #[must_use]
+    pub fn mix(&self, to: &Palette, t: f32) -> Palette {
+        let m = |a: Color32, b: Color32| a.lerp_to_gamma(b, t);
+        Palette {
+            background: m(self.background, to.background),
+            dock: m(self.dock, to.dock),
+            surface: m(self.surface, to.surface),
+            surface_hi: m(self.surface_hi, to.surface_hi),
+            text: m(self.text, to.text),
+            text_dim: m(self.text_dim, to.text_dim),
+            accent: m(self.accent, to.accent),
+            on_accent: m(self.on_accent, to.on_accent),
+            warning: m(self.warning, to.warning),
+            danger: m(self.danger, to.danger),
+            ok: m(self.ok, to.ok),
+            sky_top: m(self.sky_top, to.sky_top),
+            sky_bottom: m(self.sky_bottom, to.sky_bottom),
+            ridge_far: m(self.ridge_far, to.ridge_far),
+            ridge_mid: m(self.ridge_mid, to.ridge_mid),
+            ridge_near: m(self.ridge_near, to.ridge_near),
+            celestial: m(self.celestial, to.celestial),
+        }
+    }
+
+    /// Night.
     pub const DARK: Palette = Palette {
-        background: Color32::from_rgb(10, 12, 16),
-        dock: Color32::from_rgb(18, 21, 27),
-        surface: Color32::from_rgb(34, 39, 48),
-        surface_hi: Color32::from_rgb(52, 60, 74),
-        text: Color32::from_rgb(244, 246, 250),
-        text_dim: Color32::from_rgb(164, 172, 186),
-        accent: Color32::from_rgb(64, 196, 255),
-        on_accent: Color32::from_rgb(6, 14, 22),
-        warning: Color32::from_rgb(255, 189, 72),
-        danger: Color32::from_rgb(255, 99, 99),
-        ok: Color32::from_rgb(92, 220, 140),
+        background: Color32::from_rgb(9, 26, 36),
+        dock: Color32::from_rgb(11, 27, 36),
+        surface: Color32::from_rgb(29, 58, 71),
+        surface_hi: Color32::from_rgb(45, 85, 101),
+        text: Color32::from_rgb(242, 247, 248),
+        text_dim: Color32::from_rgb(169, 192, 200),
+        accent: Color32::from_rgb(255, 138, 76),
+        on_accent: Color32::from_rgb(36, 16, 10),
+        warning: Color32::from_rgb(255, 210, 94),
+        danger: Color32::from_rgb(255, 133, 133),
+        ok: Color32::from_rgb(111, 221, 160),
+        sky_top: Color32::from_rgb(9, 26, 36),
+        sky_bottom: Color32::from_rgb(27, 60, 74),
+        ridge_far: Color32::from_rgb(29, 61, 74),
+        ridge_mid: Color32::from_rgb(22, 49, 61),
+        ridge_near: Color32::from_rgb(15, 37, 48),
+        celestial: Color32::from_rgb(217, 232, 234),
     };
 
-    /// Light theme.
+    /// Day.
     pub const LIGHT: Palette = Palette {
-        background: Color32::from_rgb(244, 246, 249),
-        dock: Color32::from_rgb(226, 231, 238),
+        background: Color32::from_rgb(237, 244, 242),
+        dock: Color32::from_rgb(228, 239, 240),
         surface: Color32::from_rgb(255, 255, 255),
-        surface_hi: Color32::from_rgb(214, 222, 233),
-        text: Color32::from_rgb(16, 20, 28),
-        text_dim: Color32::from_rgb(78, 88, 104),
-        accent: Color32::from_rgb(0, 109, 176),
+        surface_hi: Color32::from_rgb(213, 229, 232),
+        text: Color32::from_rgb(16, 36, 44),
+        text_dim: Color32::from_rgb(69, 96, 106),
+        accent: Color32::from_rgb(179, 63, 12),
         on_accent: Color32::from_rgb(255, 255, 255),
-        warning: Color32::from_rgb(150, 92, 0),
-        danger: Color32::from_rgb(176, 32, 32),
-        ok: Color32::from_rgb(20, 120, 60),
+        warning: Color32::from_rgb(122, 82, 0),
+        danger: Color32::from_rgb(179, 38, 30),
+        ok: Color32::from_rgb(27, 110, 67),
+        sky_top: Color32::from_rgb(183, 213, 220),
+        sky_bottom: Color32::from_rgb(237, 244, 242),
+        ridge_far: Color32::from_rgb(195, 218, 221),
+        ridge_mid: Color32::from_rgb(173, 203, 207),
+        ridge_near: Color32::from_rgb(150, 186, 191),
+        celestial: Color32::from_rgb(255, 246, 220),
     };
 
     /// The palette for a theme choice and the car's night flag.
@@ -104,7 +171,7 @@ pub fn contrast(a: Color32, b: Color32) -> f64 {
 
 /// Applies the palette to the egui style.
 pub fn apply(ctx: &egui::Context, palette: &Palette) {
-    let mut visuals = if palette == &Palette::LIGHT {
+    let mut visuals = if luminance(palette.background) > 0.5 {
         egui::Visuals::light()
     } else {
         egui::Visuals::dark()
@@ -139,8 +206,29 @@ mod tests {
                 "dim text on surface"
             );
             assert!(contrast(p.on_accent, p.accent) >= 4.5, "label on accent");
-            assert!(contrast(p.text, p.dock) >= 4.5, "text on dock");
+            assert!(contrast(p.text, p.dock) >= 7.0, "text on dock");
+            assert!(contrast(p.text_dim, p.dock) >= 4.5, "dim text on dock");
+            assert!(contrast(p.text_dim, p.background) >= 4.5, "dim text");
+            for behind in [
+                p.sky_top,
+                p.sky_bottom,
+                p.ridge_far,
+                p.ridge_mid,
+                p.ridge_near,
+            ] {
+                assert!(contrast(p.text, behind) >= 7.0, "labels on the landscape");
+            }
+            for status in [p.warning, p.danger, p.ok, p.accent] {
+                assert!(contrast(status, p.surface) >= 4.5, "status on surface");
+            }
         }
+    }
+
+    #[test]
+    fn a_fade_starts_and_ends_at_the_themes() {
+        let (day, night) = (Palette::LIGHT, Palette::DARK);
+        assert_eq!(day.mix(&night, 0.0), day);
+        assert_eq!(day.mix(&night, 1.0), night);
     }
 
     #[test]

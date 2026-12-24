@@ -1,6 +1,6 @@
 //! OpenAI clients: streaming transcription (WebSocket), the Responses API with
 //! function tools and hosted web search (HTTP server-sent events), and text to
-//! speech (Realtime WebSocket, or the speech endpoint as a fallback).
+//! speech (Realtime WebSocket, or the speech endpoint as a fallback). GPT-Live is in `live`.
 //!
 //! Every model id, URL and voice comes from [`AssistantConfig`]. The API key is
 //! sent only as the `Authorization` header, only to hosts in
@@ -8,25 +8,34 @@
 //! ([`HostPolicy::from_config`]). Nothing in this module logs the key or a
 //! request body.
 
+mod live;
+mod outbox;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use carlink_core::Secret;
 use carlink_core::config::assistant::{AssistantConfig, TtsMode};
 use carlink_core::media::{AudioFormat, PcmChunk};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 
 use crate::AssistantError;
 use crate::audio::{LinearResampler, decode_pcm_b64, encode_pcm_b64};
+use crate::budget::{SpendMeter, Usage};
+
+pub(crate) use live::{LiveEvent, LiveFailure, LiveSession};
+use outbox::Outbox;
+pub(crate) use outbox::Room;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
@@ -176,14 +185,25 @@ pub struct SseParser {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    /// Bytes in `data`.
+    data_len: usize,
     overflowed: bool,
 }
 
-/// Largest line the parser buffers while it waits for a newline.
-const SSE_MAX_LINE: usize = 1 << 20;
+/// Largest server-sent event, and largest line waiting for its newline.
+const SSE_MAX_EVENT: usize = 1 << 20;
+
+/// Most bytes accepted for one Responses answer.
+const MAX_RESPONSE: usize = 2 << 20;
+
+/// Largest WebSocket message accepted.
+const MAX_WS_MESSAGE: usize = 1 << 20;
+
+/// A socket that does not finish its closing handshake in this time is dropped.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl SseParser {
-    /// True once a line grew past the size limit. The stream is then unusable.
+    /// True once a line or an event grew past the size limit. The stream is then unusable.
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }
@@ -194,7 +214,7 @@ impl SseParser {
             return Vec::new();
         }
         self.buf.extend_from_slice(chunk);
-        if !self.buf.contains(&b'\n') && self.buf.len() > SSE_MAX_LINE {
+        if !self.buf.contains(&b'\n') && self.buf.len() > SSE_MAX_EVENT {
             self.buf = Vec::new();
             self.overflowed = true;
             return Vec::new();
@@ -205,6 +225,7 @@ impl SseParser {
             let line = String::from_utf8_lossy(&line_bytes);
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
+                self.data_len = 0;
                 if !self.data.is_empty() {
                     events.push(SseEvent {
                         event: self.event.take(),
@@ -213,8 +234,16 @@ impl SseParser {
                 }
                 self.event = None;
             } else if let Some(rest) = line.strip_prefix("data:") {
-                self.data
-                    .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                // The line break counts too, so endless empty lines are bounded as well.
+                self.data_len += rest.len() + 1;
+                if self.data_len > SSE_MAX_EVENT {
+                    self.buf = Vec::new();
+                    self.data = Vec::new();
+                    self.overflowed = true;
+                    break;
+                }
+                self.data.push(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("event:") {
                 self.event = Some(rest.trim().to_string());
             }
@@ -235,6 +264,7 @@ pub struct OpenAi {
     key: Arc<Secret>,
     cfg: Arc<AssistantConfig>,
     policy: HostPolicy,
+    meter: SpendMeter,
 }
 
 impl std::fmt::Debug for OpenAi {
@@ -259,12 +289,25 @@ impl OpenAi {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AssistantError::Config(format!("HTTP client: {}", e.without_url())))?;
+        let meter = SpendMeter::from_config(&cfg);
         Ok(Self {
             http,
             key: Arc::new(key),
             cfg,
             policy,
+            meter,
         })
+    }
+
+    /// Books the spend on `meter` instead of one of its own.
+    pub fn with_meter(mut self, meter: SpendMeter) -> Self {
+        self.meter = meter;
+        self
+    }
+
+    /// The estimated spend of everything this client does.
+    pub fn meter(&self) -> &SpendMeter {
+        &self.meter
     }
 
     /// The effective host policy.
@@ -330,27 +373,40 @@ impl OpenAi {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
 
-        let response = self
+        let body = body.to_string();
+        let mut charge = ResponseCharge {
+            meter: &self.meter,
+            input_bytes: body.len(),
+            output_bytes: 0,
+            settled: false,
+        };
+        let sent = self
             .authorized(self.http.post(url))?
+            .header(CONTENT_TYPE, "application/json")
             .timeout(Duration::from_millis(r.timeout_ms))
-            .json(&body)
+            .body(body)
             .send()
-            .await
-            .map_err(map_reqwest)?;
-        let response = check_status(response).await?;
+            .await;
+        let response = match sent {
+            Ok(response) => check_status(response).await,
+            Err(e) => Err(map_reqwest(e)),
+        };
+        // A request that was refused or never got through costs nothing; one that timed out may.
+        let mut response =
+            response.inspect_err(|e| charge.settled = !matches!(e, AssistantError::Timeout(_)))?;
 
+        let mut received = 0usize;
         let mut out = ResponsesOutput::default();
         if r.stream {
             let mut parser = SseParser::default();
-            let mut stream = response.bytes_stream();
             let mut done = false;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(map_reqwest)?;
+            while let Some(chunk) = capped_chunk(&mut response, &mut received).await? {
                 for ev in parser.push(&chunk) {
                     if handle_event(&ev.data, &mut out, on_text)? {
                         done = true;
                     }
                 }
+                charge.output_bytes = out.text.len();
                 if parser.overflowed() {
                     return Err(AssistantError::Protocol("event too large".into()));
                 }
@@ -361,7 +417,12 @@ impl OpenAi {
                 }
             }
         } else {
-            let value: Value = response.json().await.map_err(map_reqwest)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = capped_chunk(&mut response, &mut received).await? {
+                body.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&body)
+                .map_err(|_| AssistantError::Protocol("the answer is not JSON".into()))?;
             if let Some(items) = value.get("output").and_then(Value::as_array) {
                 for item in items {
                     handle_item(item, &mut out);
@@ -372,6 +433,8 @@ impl OpenAi {
             }
             out.usage = value.get("usage").cloned();
         }
+        charge.output_bytes = out.text.len();
+        charge.settle(out.usage.as_ref());
         tracing::info!(usage = ?out.usage, calls = out.calls.len(), "responses call finished");
         Ok(out)
     }
@@ -410,7 +473,13 @@ impl OpenAi {
         {
             request.headers_mut().insert("OpenAI-Project", v);
         }
-        let connect = tokio::time::timeout(Duration::from_secs(5), connect_async(request));
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_MESSAGE))
+            .max_frame_size(Some(MAX_WS_MESSAGE));
+        let connect = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_async_with_config(request, Some(limits), false),
+        );
         match connect.await {
             Err(_) => Err(AssistantError::Timeout("connect")),
             Ok(Err(e)) => Err(map_ws(&e)),
@@ -446,13 +515,12 @@ impl OpenAi {
                 }
             }
         });
-        sink.send(Message::Text(update.to_string().into()))
-            .await
-            .map_err(|e| map_ws(&e))?;
+        send_frame(&mut sink, Message::Text(update.to_string().into())).await?;
         Ok(TranscriptionSession {
-            sink,
+            out: Outbox::spawn(sink),
             read,
             rate: self.cfg.sample_rate,
+            meter: self.meter.clone(),
             log_transcripts: self.cfg.log_transcripts,
             liveness: Liveness::default(),
         })
@@ -478,13 +546,12 @@ impl OpenAi {
                 "instructions": t.instructions
             }
         });
-        sink.send(Message::Text(update.to_string().into()))
-            .await
-            .map_err(|e| map_ws(&e))?;
+        send_frame(&mut sink, Message::Text(update.to_string().into())).await?;
         let mut session = TtsSession {
             sink,
             read,
             rate: self.cfg.sample_rate,
+            meter: self.meter.clone(),
             timeout: Duration::from_millis(t.timeout_ms),
             liveness: Liveness::default(),
         };
@@ -553,6 +620,9 @@ impl OpenAi {
                 .iter()
                 .map(|p| i16::from_le_bytes([p[0], p[1]]))
                 .collect();
+            self.meter.charge(Usage::Speech {
+                seconds: seconds(samples.len(), self.cfg.sample_rate),
+            });
             send_pcm(speaker, resampler, &samples, target).await?;
         }
         Ok(())
@@ -562,9 +632,10 @@ impl OpenAi {
 /// A transcription WebSocket session. Feed audio with [`append`](Self::append), end the turn with
 /// [`commit`](Self::commit), and read events with [`next_event`](Self::next_event).
 pub struct TranscriptionSession {
-    sink: WsSink,
+    out: Outbox,
     read: WsRead,
     rate: u32,
+    meter: SpendMeter,
     log_transcripts: bool,
     liveness: Liveness,
 }
@@ -593,38 +664,48 @@ pub enum TranscriptEvent {
 }
 
 impl TranscriptionSession {
-    /// Sends one frame. A send that cannot make progress for [`PING_EVERY`] means the link is
-    /// dead with the socket buffer full: the turn must not hang on it.
-    async fn send(&mut self, frame: Message) -> Result<(), AssistantError> {
-        match tokio::time::timeout(PING_EVERY, self.sink.send(frame)).await {
-            Err(_) => Err(AssistantError::Network("connection lost".into())),
-            Ok(sent) => sent.map_err(|e| map_ws(&e)),
-        }
+    /// Never logs this session's text, whatever `assistant.log_transcripts` says.
+    pub(crate) fn keep_private(&mut self) {
+        self.log_transcripts = false;
     }
 
-    /// Sends PCM samples (at the session rate).
-    pub async fn append(&mut self, samples: &[i16]) -> Result<(), AssistantError> {
+    /// Queues PCM samples (at the session rate). Never waits for the network: a link that stopped
+    /// taking data is reported by [`next_event`](Self::next_event).
+    pub fn append(&mut self, samples: &[i16]) -> Result<(), AssistantError> {
         let msg = json!({"type": "input_audio_buffer.append", "audio": encode_pcm_b64(samples)});
-        self.send(Message::Text(msg.to_string().into())).await
+        self.out.send(Message::Text(msg.to_string().into()))?;
+        self.meter.charge(Usage::Transcription {
+            seconds: seconds(samples.len(), self.rate),
+        });
+        Ok(())
     }
 
     /// Ends the user turn; the final transcript follows.
-    pub async fn commit(&mut self) -> Result<(), AssistantError> {
+    pub fn commit(&mut self) -> Result<(), AssistantError> {
         let msg = json!({"type": "input_audio_buffer.commit"});
-        self.send(Message::Text(msg.to_string().into())).await
+        self.out.send(Message::Text(msg.to_string().into()))
+    }
+
+    /// Tells when more audio may be queued.
+    pub(crate) fn room(&self) -> Room {
+        self.out.room()
     }
 
     /// Sends a WebSocket ping. Call every [`PING_EVERY`] while listening. Fails with
     /// [`AssistantError::Network`] ("connection lost") when the earlier pings went unanswered.
-    pub async fn ping(&mut self) -> Result<(), AssistantError> {
+    pub fn ping(&mut self) -> Result<(), AssistantError> {
         self.liveness.before_ping()?;
-        self.send(Message::Ping(Vec::new().into())).await
+        self.out.send(Message::Ping(Vec::new().into()))
     }
 
     /// Waits for the next transcript event. Other service events are skipped.
     pub async fn next_event(&mut self) -> Result<TranscriptEvent, AssistantError> {
         loop {
-            let frame = self.read.next().await;
+            let frame = tokio::select! {
+                biased;
+                frame = self.read.next() => frame,
+                error = self.out.failed() => return Err(error),
+            };
             if let Some(Ok(frame)) = &frame {
                 self.liveness.on_frame(frame);
             }
@@ -680,9 +761,9 @@ impl TranscriptionSession {
         }
     }
 
-    /// Closes the socket.
-    pub async fn close(mut self) {
-        let _ = self.sink.close().await;
+    /// Closes the socket. Gives up after a second, so a dead link cannot hold the caller.
+    pub async fn close(self) {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.out.close()).await;
     }
 }
 
@@ -691,6 +772,7 @@ pub struct TtsSession {
     sink: WsSink,
     read: WsRead,
     rate: u32,
+    meter: SpendMeter,
     /// Longest silence allowed between two server events.
     timeout: Duration,
     liveness: Liveness,
@@ -751,10 +833,7 @@ impl TtsSession {
         speaker: &mpsc::Sender<PcmChunk>,
     ) -> Result<(), AssistantError> {
         let request = tts_request(text);
-        self.sink
-            .send(Message::Text(request.to_string().into()))
-            .await
-            .map_err(|e| map_ws(&e))?;
+        send_frame(&mut self.sink, Message::Text(request.to_string().into())).await?;
         // The stall timeout counts service events only; pongs keep the link check alive but
         // do not count as progress.
         let mut last_event = tokio::time::Instant::now();
@@ -766,10 +845,7 @@ impl TtsSession {
                     return Err(AssistantError::Timeout("speech"));
                 }
                 self.liveness.before_ping()?;
-                self.sink
-                    .send(Message::Ping(Vec::new().into()))
-                    .await
-                    .map_err(|e| map_ws(&e))?;
+                send_frame(&mut self.sink, Message::Ping(Vec::new().into())).await?;
                 continue;
             };
             let Some(frame) = next else {
@@ -787,6 +863,9 @@ impl TtsSession {
             match v["type"].as_str() {
                 Some("response.output_audio.delta") | Some("response.audio.delta") => {
                     if let Some(samples) = v["delta"].as_str().and_then(decode_pcm_b64) {
+                        self.meter.charge(Usage::Speech {
+                            seconds: seconds(samples.len(), self.rate),
+                        });
                         send_pcm(speaker, resampler, &samples, target).await?;
                     }
                 }
@@ -821,9 +900,75 @@ impl TtsSession {
         }
     }
 
-    /// Closes the socket.
+    /// Closes the socket. Gives up after a second, so a dead link cannot hold the caller.
     pub async fn close(mut self) {
-        let _ = self.sink.close().await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sink.close()).await;
+    }
+}
+
+/// Sends one frame. A send that cannot make progress for [`PING_EVERY`] means the link is dead
+/// with the socket buffer full: the turn must not hang on it.
+async fn send_frame<S>(sink: &mut S, frame: Message) -> Result<(), AssistantError>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(PING_EVERY, sink.send(frame)).await {
+        Err(_) => Err(AssistantError::Network("connection lost".into())),
+        Ok(sent) => sent.map_err(|e| map_ws(&e)),
+    }
+}
+
+fn seconds(samples: usize, rate: u32) -> f64 {
+    samples as f64 / f64::from(rate.max(1))
+}
+
+/// The next piece of a Responses answer, refusing one that grows past [`MAX_RESPONSE`].
+async fn capped_chunk(
+    response: &mut reqwest::Response,
+    received: &mut usize,
+) -> Result<Option<bytes::Bytes>, AssistantError> {
+    let chunk = response.chunk().await.map_err(map_reqwest)?;
+    *received += chunk.as_ref().map_or(0, bytes::Bytes::len);
+    if *received > MAX_RESPONSE {
+        return Err(AssistantError::Protocol("response too large".into()));
+    }
+    Ok(chunk)
+}
+
+/// Books one Responses request. Usage is only reported at the end of an answer, but an answer
+/// that is interrupted, times out or fails is billed as well: that one is estimated at four
+/// bytes per token when the charge is dropped.
+struct ResponseCharge<'a> {
+    meter: &'a SpendMeter,
+    input_bytes: usize,
+    output_bytes: usize,
+    settled: bool,
+}
+
+impl ResponseCharge<'_> {
+    /// Books the reported usage. Without a usable report the estimate stays in force.
+    fn settle(mut self, usage: Option<&Value>) {
+        let tokens = |key: &str| usage.and_then(|u| u[key].as_u64());
+        if let (Some(input_tokens), Some(output_tokens)) =
+            (tokens("input_tokens"), tokens("output_tokens"))
+        {
+            self.settled = true;
+            self.meter.charge(Usage::Responses {
+                input_tokens,
+                output_tokens,
+            });
+        }
+    }
+}
+
+impl Drop for ResponseCharge<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.meter.charge(Usage::Responses {
+                input_tokens: self.input_bytes as u64 / 4,
+                output_tokens: self.output_bytes as u64 / 4,
+            });
+        }
     }
 }
 
@@ -937,6 +1082,10 @@ fn map_ws(e: &tokio_tungstenite::tungstenite::Error) -> AssistantError {
             AssistantError::Unauthorized
         }
         WsError::Http(resp) if resp.status().as_u16() == 429 => AssistantError::RateLimited,
+        // The service answered and refused: not a connection problem.
+        WsError::Http(resp) if resp.status().is_client_error() => {
+            AssistantError::Protocol(format!("HTTP {}", resp.status().as_u16()))
+        }
         other => {
             AssistantError::Network(carlink_core::secret::redact(&other.to_string()).into_owned())
         }
@@ -1090,6 +1239,50 @@ mod tests {
         let flushed = p.finish();
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].data, "{\"a\":1}");
+    }
+
+    #[test]
+    fn an_event_of_many_lines_is_bounded() {
+        let mut p = SseParser::default();
+        let line = format!("data: {}\n", "x".repeat(1000));
+        for _ in 0..SSE_MAX_EVENT / 1000 + 1 {
+            assert!(p.push(line.as_bytes()).is_empty());
+        }
+        assert!(p.overflowed());
+        assert!(p.push(b"\n").is_empty(), "nothing is delivered any more");
+
+        // The limit is per event, not per stream.
+        let mut p = SseParser::default();
+        let event = format!("{line}\n");
+        for _ in 0..SSE_MAX_EVENT / 1000 + 1 {
+            assert_eq!(p.push(event.as_bytes()).len(), 1);
+        }
+        assert!(!p.overflowed());
+    }
+
+    #[test]
+    fn a_request_without_reported_usage_is_estimated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = AssistantConfig {
+            usage_path: dir.path().join("usage.json"),
+            ..AssistantConfig::default()
+        };
+        // One dollar per token.
+        cfg.pricing.responses_input_usd_per_mtok = 1_000_000.0;
+        cfg.pricing.responses_output_usd_per_mtok = 1_000_000.0;
+        let meter = SpendMeter::from_config(&cfg);
+        let charge = || ResponseCharge {
+            meter: &meter,
+            input_bytes: 40,
+            output_bytes: 8,
+            settled: false,
+        };
+        drop(charge());
+        assert_eq!(meter.spend().month_usd, 12.0, "interrupted");
+        charge().settle(None);
+        assert_eq!(meter.spend().month_usd, 24.0, "no report");
+        charge().settle(Some(&json!({"input_tokens": 100, "output_tokens": 3})));
+        assert_eq!(meter.spend().month_usd, 127.0, "reported");
     }
 
     #[test]

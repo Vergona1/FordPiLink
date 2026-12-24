@@ -17,13 +17,14 @@
 //! [`next_deadline`]: Iap2Session::next_deadline
 
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use carlink_core::CarPlayStartHint;
 use carlink_core::config::{Iap2Config, Iap2StartStrategy};
 use sha2::{Digest, Sha256};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::csm::{self, ControlAssembler, Message, Param, build, id};
 use crate::features;
@@ -67,7 +68,10 @@ impl Rng {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(0))
             .unwrap_or(0);
-        Self((nanos ^ 0x9E37_79B9_7F4A_7C15) | 1)
+        // The clock may not be set at boot, so mix in the per-process keys the
+        // standard library takes from the operating system.
+        let keys = RandomState::new().build_hasher().finish();
+        Self((nanos ^ keys) | 1)
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -91,9 +95,53 @@ impl Rng {
 fn random_uuid(rng: &mut Rng) -> String {
     let mut b = [0u8; 16];
     rng.fill(&mut b);
-    b[6] = (b[6] & 0x0F) | 0x40;
+    format_uuid(b, 4)
+}
+
+/// A new random UUID, for a device UUID that is stored.
+pub(crate) fn generate_uuid() -> String {
+    random_uuid(&mut Rng::seeded())
+}
+
+/// The device UUID when none is configured or stored: always the same for the
+/// same device name, so the car does not see a new phone at every plug-in.
+fn derived_device_uuid(device_name: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"carlink-iap2 device uuid");
+    hash.update(device_name.as_bytes());
+    let digest = hash.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    format_uuid(b, 8)
+}
+
+/// `text` in the upper-case 8-4-4-4-12 form, or `None` when it is no UUID.
+/// The other notations the configuration accepts (without hyphens, in braces,
+/// with `urn:uuid:`) are rewritten: the car expects only this form.
+pub(crate) fn normalize_uuid(text: &str) -> Option<String> {
+    let text = text.strip_prefix("urn:uuid:").unwrap_or(text);
+    let text = text
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(text);
+    let groups: Vec<&str> = text.split('-').collect();
+    let hyphenated = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]);
+    let simple = groups.len() == 1 && text.len() == 32;
+    let hex = groups.concat();
+    let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+    ((hyphenated || simple) && digits).then(|| hyphenate(&hex.to_ascii_uppercase()))
+}
+
+/// Upper-case 8-4-4-4-12 text of `b` with the version and variant bits set.
+fn format_uuid(mut b: [u8; 16], version: u8) -> String {
+    b[6] = (b[6] & 0x0F) | (version << 4);
     b[8] = (b[8] & 0x3F) | 0x80;
     let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
+    hyphenate(&hex)
+}
+
+/// 32 hexadecimal digits as 8-4-4-4-12.
+fn hyphenate(hex: &str) -> String {
     format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -121,14 +169,10 @@ fn group_ids(msg: &Message, group: u16) -> BTreeSet<u16> {
         .collect()
 }
 
-/// Values the car's IDENTIFICATION and the phone's start path depend on that
-/// configuration does not carry yet. Each one is a spec switch (spec 02 §4.1,
-/// §4.3, §4.6, §12); the defaults match the spec.
-///
-/// Wiring: `carlink-core` should carry these in `[iap2]`. Until then, the
-/// daemon passes a value through [`crate::run_with_tunables`] or
-/// [`Iap2Session::with_tunables`], and [`SessionTunables::from_config`] is the
-/// one place that maps configuration to these values.
+/// The switches the spec marks UNCONFIRMED (spec 02 §4.1, §4.3, §4.6, §12).
+/// The defaults match the spec. [`SessionTunables::from_config`] takes them
+/// from `[iap2]`; pass other values with [`crate::run_with_tunables`] or
+/// [`Iap2Session::with_tunables`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTunables {
     /// Refuse messages the car did not list as accepted (spec 02 §4.3).
@@ -148,12 +192,17 @@ pub struct SessionTunables {
     pub eak_without_unacked_is_fatal: bool,
     /// Send DeviceTimeUpdate once a clock is set (spec 02 §4.6, item 7).
     pub send_time_update: bool,
+    /// Time zone offset the driver gives DeviceTimeUpdate, minutes east of UTC.
+    pub tz_offset_minutes: i16,
+    /// Daylight saving offset the driver gives DeviceTimeUpdate, minutes.
+    pub dst_offset_minutes: i8,
     /// USB transport identifier for DeviceTransportIdentifier and CarPlayAvailability.
     pub usb_transport_identifier: Option<String>,
     /// Bluetooth address for DeviceTransportIdentifier.
     pub bluetooth_address: Option<String>,
-    /// Device UUID to announce. Generated per session when absent; spec 02 §4.6
-    /// says to generate once and persist.
+    /// Device UUID to announce. When absent the driver takes the stored one
+    /// (`iap2.device_uuid_path`), and a session without a driver derives one
+    /// from the device name.
     pub device_uuid: Option<String>,
     /// Challenge lengths for certificates other than 607..=609 bytes.
     pub challenge_ladder_rsa: Vec<usize>,
@@ -161,28 +210,37 @@ pub struct SessionTunables {
 
 impl Default for SessionTunables {
     fn default() -> Self {
-        Self {
-            send_gate: true,
-            auth_first: false,
-            advertised_window: crate::link::ADVERTISED_WINDOW,
-            advertised_max_len: crate::link::ADVERTISED_MAX_LEN,
-            ack_session: AckSessionMode::Zero,
-            echo_detect_when_open: true,
-            eak_without_unacked_is_fatal: true,
-            send_time_update: false,
-            usb_transport_identifier: None,
-            bluetooth_address: None,
-            device_uuid: None,
-            challenge_ladder_rsa: DEFAULT_RSA_LADDER.to_vec(),
-        }
+        Self::from_config(&Iap2Config::default())
     }
 }
 
 impl SessionTunables {
-    /// The tunables for `cfg`. Values the configuration does not carry yet are
-    /// the spec defaults. New `[iap2]` fields are wired here, one line each.
-    pub fn from_config(_cfg: &Iap2Config) -> Self {
-        Self::default()
+    /// The tunables `[iap2]` asks for.
+    pub fn from_config(cfg: &Iap2Config) -> Self {
+        Self {
+            send_gate: cfg.send_gate,
+            auth_first: cfg.auth_first,
+            advertised_window: cfg.advertised_window,
+            advertised_max_len: cfg.advertised_max_len,
+            ack_session: cfg.ack_session_mode,
+            echo_detect_when_open: cfg.echo_detect_when_open,
+            eak_without_unacked_is_fatal: cfg.eak_without_unacked_is_fatal,
+            send_time_update: cfg.send_time_update,
+            tz_offset_minutes: cfg.tz_offset_minutes,
+            dst_offset_minutes: cfg.dst_offset_minutes,
+            usb_transport_identifier: cfg.usb_transport_identifier.clone(),
+            bluetooth_address: cfg.bluetooth_address.clone(),
+            device_uuid: cfg.device_uuid.clone(),
+            challenge_ladder_rsa: cfg.challenge_ladder_rsa.clone(),
+        }
+    }
+
+    /// `true` when no usable device UUID is configured.
+    pub(crate) fn needs_device_uuid(&self) -> bool {
+        self.device_uuid
+            .as_deref()
+            .and_then(normalize_uuid)
+            .is_none()
     }
 }
 
@@ -238,15 +296,18 @@ pub struct Iap2Session {
     carplay_hint: Option<CarPlayStartHint>,
     usb_identifier: Option<String>,
     bt_identifier: Option<String>,
-    clock: Option<(u64, i16, i8)>,
+    /// Unix seconds, zone offset, DST offset, and when that was the time.
+    clock: Option<(u64, i16, i8, Instant)>,
     unhandled_seen: BTreeSet<u16>,
+    /// Periodic message ids already logged once at info.
+    periodic_seen: BTreeSet<u16>,
     gated_seen: BTreeSet<u16>,
     payloads_logged: Vec<SessionType>,
 }
 
 impl Iap2Session {
     /// A session that has not started, with the tunables from the
-    /// configuration (the spec defaults). The transport must be open before
+    /// configuration. The transport must be open before
     /// [`start`](Self::start).
     pub fn new(cfg: &Iap2Config) -> Self {
         Self::with_tunables(cfg, SessionTunables::from_config(cfg))
@@ -254,12 +315,12 @@ impl Iap2Session {
 
     /// Like [`new`](Self::new), with explicit tunables.
     pub fn with_tunables(cfg: &Iap2Config, mut tun: SessionTunables) -> Self {
-        let mut rng = Rng::seeded();
+        let rng = Rng::seeded();
         let device_uuid = tun
             .device_uuid
-            .clone()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| random_uuid(&mut rng));
+            .as_deref()
+            .and_then(normalize_uuid)
+            .unwrap_or_else(|| derived_device_uuid(&cfg.device_name));
         tun.challenge_ladder_rsa.retain(|len| *len > 0);
         if tun.challenge_ladder_rsa.is_empty() {
             tun.challenge_ladder_rsa = DEFAULT_RSA_LADDER.to_vec();
@@ -319,6 +380,7 @@ impl Iap2Session {
             bt_identifier,
             clock: None,
             unhandled_seen: BTreeSet::new(),
+            periodic_seen: BTreeSet::new(),
             gated_seen: BTreeSet::new(),
             payloads_logged: Vec::new(),
             tun,
@@ -458,7 +520,7 @@ impl Iap2Session {
         self.ident.as_ref()
     }
 
-    /// The device UUID we announce (configured, else generated per session).
+    /// The device UUID we announce (configured, else derived from the device name).
     pub fn device_uuid(&self) -> &str {
         &self.device_uuid
     }
@@ -483,14 +545,19 @@ impl Iap2Session {
     /// Records the clock for `DeviceTimeUpdate`, which is sent only when
     /// [`SessionTunables::send_time_update`] is on (spec 02 §4.6). Pass seconds
     /// since 1970-01-01 UTC, the zone offset in minutes and the DST offset in
-    /// minutes.
+    /// minutes. Time that passes until the update is sent is added.
     pub fn set_device_clock(
         &mut self,
         unix_seconds: u64,
         tz_offset_minutes: i16,
         dst_offset_minutes: i8,
     ) {
-        self.clock = Some((unix_seconds, tz_offset_minutes, dst_offset_minutes));
+        self.clock = Some((
+            unix_seconds,
+            tz_offset_minutes,
+            dst_offset_minutes,
+            self.now,
+        ));
     }
 
     /// Enables or disables the send gate (spec 02 §4.3). On by default.
@@ -560,7 +627,7 @@ impl Iap2Session {
                 if self.rejections > 0 {
                     warn!(
                         "iap2: the car did not honour IdentificationRejected; \
-                         set iap2.start_strategy = \"modern\" for the next attempt"
+                         the next attempt should use the modern start strategy"
                     );
                     return Some(LinkDownReason::RejectionNotHonoured);
                 }
@@ -703,12 +770,25 @@ impl Iap2Session {
 
     fn dispatch(&mut self, msg: Message) {
         if self.cfg.trace_messages {
-            info!(
-                id = format_args!("{:#06x}", msg.id),
-                name = csm::name(msg.id),
-                params = %param_summary(&msg),
-                "iap2 <- car"
-            );
+            // Location and vehicle status arrive all the time: one line each
+            // per session is enough at the default log level.
+            let periodic = matches!(msg.id, id::LOCATION_INFORMATION | id::VEHICLE_STATUS_UPDATE);
+            if periodic && !self.periodic_seen.insert(msg.id) {
+                trace!(
+                    id = format_args!("{:#06x}", msg.id),
+                    name = csm::name(msg.id),
+                    params = %param_summary(&msg),
+                    "iap2 <- car"
+                );
+            } else {
+                info!(
+                    id = format_args!("{:#06x}", msg.id),
+                    name = csm::name(msg.id),
+                    params = %param_summary(&msg),
+                    periodic,
+                    "iap2 <- car"
+                );
+            }
         }
         match msg.id {
             id::IDENTIFICATION_INFORMATION => self.on_identification(&msg),
@@ -781,13 +861,26 @@ impl Iap2Session {
                 self.unhandled(msg);
             }
             // Actions the car asks of the phone: the daemon gets every one.
-            id::INITIATE_CALL..=id::SEND_DTMF
-            | id::SET_NOW_PLAYING_INFORMATION
-            | id::START_HID
-            | id::ACCESSORY_HID_REPORT
-            | id::STOP_HID
-            | id::START_USB_HOST_MODE
-            | id::STOP_USB_HOST_MODE => self.forward(msg),
+            id::INITIATE_CALL..=id::SEND_DTMF => {
+                let event = features::parse_call_control(&msg).map(Iap2Event::CallControl);
+                self.action(msg, event);
+            }
+            id::SET_NOW_PLAYING_INFORMATION => {
+                let event = features::parse_seek(&msg).map(Iap2Event::Seek);
+                self.action(msg, event);
+            }
+            id::START_HID | id::ACCESSORY_HID_REPORT | id::STOP_HID => {
+                if msg.id == id::START_HID
+                    && let Some(descriptor) = msg.param(4)
+                {
+                    info!(
+                        descriptor = %hex_dump(&descriptor.data),
+                        "iap2: HID descriptor from the car (first-contact record)"
+                    );
+                }
+                let event = features::parse_hid(&msg).map(Iap2Event::Hid);
+                self.action(msg, event);
+            }
             0x0D00
             | 0x10DA
             | 0x4C06..=0x4C09
@@ -808,22 +901,21 @@ impl Iap2Session {
         }
     }
 
-    /// Reports an action message to the daemon every time it arrives; the log
-    /// line is written once per id.
-    fn forward(&mut self, msg: Message) {
-        if self.unhandled_seen.insert(msg.id) {
-            info!(
-                id = format_args!("{:#06x}", msg.id),
-                name = csm::name(msg.id),
-                len = msg.raw.len(),
-                params = %param_summary(&msg),
-                "iap2: action message forwarded as Unhandled (logged once)"
-            );
+    /// Reports an action of the car. One that could not be decoded is reported
+    /// raw, as `Unhandled`.
+    fn action(&mut self, msg: Message, event: Option<Iap2Event>) {
+        match event {
+            Some(event) => self.events.push_back(event),
+            None => {
+                warn!(
+                    id = format_args!("{:#06x}", msg.id),
+                    name = csm::name(msg.id),
+                    params = %param_summary(&msg),
+                    "iap2: action from the car not understood"
+                );
+                self.unhandled(msg);
+            }
         }
-        self.events.push_back(Iap2Event::Unhandled {
-            id: msg.id,
-            payload: msg.raw,
-        });
     }
 
     /// Reports a message nothing handles, once per id.
@@ -1029,10 +1121,11 @@ impl Iap2Session {
             self.queue(m);
         }
         if self.tun.send_time_update
-            && let Some((unix, tz, dst)) = self.clock
+            && let Some((unix, tz, dst, at)) = self.clock
         {
+            let elapsed = self.now.saturating_duration_since(at).as_secs();
             let m = Message::new(id::DEVICE_TIME_UPDATE)
-                .u64(0, unix)
+                .u64(0, unix.saturating_add(elapsed))
                 .with(1, tz.to_be_bytes())
                 .with(2, dst.to_be_bytes());
             self.queue(m);
@@ -1161,6 +1254,8 @@ impl Iap2Session {
             return;
         };
         match features::now_playing_message(np, &self.np_media_fields, &self.np_playback_fields) {
+            // The car asked for none of the fields we have.
+            Ok(m) if m.params.is_empty() => self.np_pending = false,
             Ok(m) => {
                 self.np_pending = false;
                 self.np_last = Some(self.now);
@@ -1182,6 +1277,7 @@ impl Iap2Session {
         if self.call == next {
             return;
         }
+        let calls_before = self.call_count();
         let previous = self.call.take();
         if next.is_some() && previous.is_none() {
             // A new call: its UUID stays the same until the call has ended.
@@ -1203,6 +1299,16 @@ impl Iap2Session {
             };
             self.queue(message);
         }
+        let calls = self.call_count();
+        if calls != calls_before && self.comms_fields.as_ref().is_some_and(|f| f.contains(&10)) {
+            let only_count = BTreeSet::from([10]);
+            self.queue(features::communications_message(&only_count, calls));
+        }
+    }
+
+    /// Current calls, for CommunicationsUpdate field 10.
+    fn call_count(&self) -> u8 {
+        u8::from(self.call.is_some())
     }
 
     fn on_start_call_state(&mut self, msg: &Message) {
@@ -1217,7 +1323,7 @@ impl Iap2Session {
 
     fn on_start_communications(&mut self, msg: &Message) {
         let fields: BTreeSet<u16> = msg.params.iter().map(|p| p.id).collect();
-        let m = features::communications_message(&fields);
+        let m = features::communications_message(&fields, self.call_count());
         self.comms_fields = Some(fields);
         self.queue(m);
     }
@@ -1380,7 +1486,7 @@ mod tests {
     use crate::csm::ControlAssembler;
     use crate::packet::{Frame, FrameReader};
     use crate::testing::{FakeCar, FakeCarOptions, bring_up, pump};
-    use carlink_core::CallStatus;
+    use carlink_core::{CallStatus, CarCallCommand, CarHidMessage, SeekTo};
 
     fn cfg(strategy: Iap2StartStrategy) -> Iap2Config {
         Iap2Config {
@@ -1923,13 +2029,8 @@ mod tests {
         assert_ne!(next, uuid);
     }
 
-    /// 8-4-4-4-12 hexadecimal digits.
     fn is_uuid(text: &str) -> bool {
-        let groups: Vec<&str> = text.split('-').collect();
-        groups.iter().map(|g| g.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12]
-            && groups
-                .iter()
-                .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+        normalize_uuid(text).as_deref() == Some(text)
     }
 
     fn now_playing(title: &str) -> Iap2Command {
@@ -2122,39 +2223,254 @@ mod tests {
     }
 
     #[test]
-    fn every_action_message_from_the_car_is_forwarded() {
+    fn every_action_of_the_car_is_reported() {
         let now = Instant::now();
         let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
         let mut car = FakeCar::new(FakeCarOptions::default());
         let _ = bring_up(&mut session, &mut car, now);
-        let end_call = Message::new(id::END_CALL).u8(0, 0);
-        let first = car_says(&mut session, &mut car, now, &end_call);
-        let second = car_says(&mut session, &mut car, now, &end_call);
-        assert_eq!(unhandled_ids(&first), vec![id::END_CALL]);
-        assert_eq!(unhandled_ids(&second), vec![id::END_CALL]);
-        let payload = second.iter().find_map(|e| match e {
-            Iap2Event::Unhandled { payload, .. } => Some(payload.clone()),
-            _ => None,
-        });
-        assert_eq!(payload, end_call.encode().ok());
-
-        for action in [
-            id::INITIATE_CALL,
-            id::SEND_DTMF,
-            id::SET_NOW_PLAYING_INFORMATION,
-            id::START_HID,
-            id::ACCESSORY_HID_REPORT,
-            id::STOP_HID,
-            id::START_USB_HOST_MODE,
-            id::STOP_USB_HOST_MODE,
-        ] {
-            let msg = Message::new(action);
-            let mut seen = Vec::new();
+        let seek = |ms| Message::new(id::SET_NOW_PLAYING_INFORMATION).u32(0, ms);
+        let cases = [
+            (
+                Message::new(id::END_CALL).u8(0, 0),
+                Iap2Event::CallControl(CarCallCommand::End { all: false }),
+            ),
+            (
+                Message::new(id::SEND_DTMF).u8(0, 5),
+                Iap2Event::CallControl(CarCallCommand::Dtmf('5')),
+            ),
+            (
+                seek(30_000),
+                Iap2Event::Seek(SeekTo::Absolute { seconds: 30.0 }),
+            ),
+            (
+                Message::new(id::ACCESSORY_HID_REPORT)
+                    .u16(0, 3)
+                    .with(1, [0xCD, 0x00]),
+                Iap2Event::Hid(CarHidMessage::Report {
+                    component: 3,
+                    report: Bytes::from_static(&[0xCD, 0x00]),
+                }),
+            ),
+            (
+                Message::new(id::STOP_HID).u16(0, 3),
+                Iap2Event::Hid(CarHidMessage::Stop { component: 3 }),
+            ),
+        ];
+        for (msg, want) in cases {
             for _ in 0..2 {
-                seen.extend(unhandled_ids(&car_says(&mut session, &mut car, now, &msg)));
+                let events = car_says(&mut session, &mut car, now, &msg);
+                assert_eq!(events, vec![want.clone()], "{:#06x}", msg.id);
             }
-            assert_eq!(seen, vec![action, action], "{action:#06x}");
         }
+    }
+
+    #[test]
+    fn action_that_cannot_be_decoded_is_reported_raw_once() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions::default());
+        let _ = bring_up(&mut session, &mut car, now);
+        let bad = Message::new(id::SEND_DTMF).u8(0, 99);
+        let events = car_says(&mut session, &mut car, now, &bad);
+        assert_eq!(
+            events,
+            vec![Iap2Event::Unhandled {
+                id: id::SEND_DTMF,
+                payload: bad.encode().unwrap(),
+            }]
+        );
+        assert!(car_says(&mut session, &mut car, now, &bad).is_empty());
+        // The next good one still arrives.
+        let good = Message::new(id::SEND_DTMF).u8(0, 9);
+        assert_eq!(
+            car_says(&mut session, &mut car, now, &good),
+            vec![Iap2Event::CallControl(CarCallCommand::Dtmf('9'))]
+        );
+    }
+
+    #[test]
+    fn now_playing_sends_only_the_groups_the_car_asked_for() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions::default());
+        let _ = bring_up(&mut session, &mut car, now);
+        let playback_only = Message::new(id::START_NOW_PLAYING_UPDATES)
+            .group(1, &[Param::raw(0, &[])])
+            .unwrap();
+        let _ = car_says(&mut session, &mut car, now, &playback_only);
+        session.send(now_playing("Song")).unwrap();
+        let _ = pump(&mut session, &mut car, now, Vec::new());
+        let last = car.received.last().expect("an update");
+        assert_eq!(last.id, id::NOW_PLAYING_UPDATE);
+        assert!(!last.has(0), "no media group");
+        assert_eq!(last.group_value(1).map(|g| g.len()), Some(1));
+
+        // A request for nothing gets the reset and no update.
+        let nothing = Message::new(id::START_NOW_PLAYING_UPDATES);
+        let _ = car_says(&mut session, &mut car, now, &nothing);
+        let before = count_received(&car, id::NOW_PLAYING_UPDATE);
+        let later = now + Duration::from_secs(5);
+        session.handle_timeout(later);
+        session.send(now_playing("Other")).unwrap();
+        let _ = pump(&mut session, &mut car, later, Vec::new());
+        assert_eq!(count_received(&car, id::NOW_PLAYING_UPDATE), before);
+        assert!(session.next_deadline().is_none(), "nothing left to send");
+    }
+
+    #[test]
+    fn call_count_follows_the_call_state() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions::default());
+        let _ = bring_up(&mut session, &mut car, now);
+        let subscribe = Message::new(id::START_COMMUNICATIONS_UPDATES)
+            .flag(0)
+            .flag(10);
+        let _ = car_says(&mut session, &mut car, now, &subscribe);
+        for status in [CallStatus::Incoming, CallStatus::Active, CallStatus::Idle] {
+            session
+                .send(Iap2Command::CallState(CallStateUpdate {
+                    status,
+                    incoming: true,
+                    ..Default::default()
+                }))
+                .unwrap();
+            let _ = pump(&mut session, &mut car, now, Vec::new());
+        }
+        let updates: Vec<(usize, Option<u8>)> = car
+            .received
+            .iter()
+            .filter(|m| m.id == id::COMMUNICATIONS_UPDATE && m.has(10))
+            .map(|m| (m.params.len(), m.u8_value(10)))
+            .collect();
+        // The answer to the subscription, then only the changed field.
+        assert_eq!(updates, vec![(2, Some(0)), (1, Some(1)), (1, Some(0))]);
+    }
+
+    #[test]
+    fn every_uuid_notation_of_the_configuration_reaches_the_car_in_one_form() {
+        let plain = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
+        for text in [
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "6f9619ff8b86d011b42d00c04fc964ff",
+            "{6F9619FF-8B86-D011-B42D-00C04FC964FF}",
+            "urn:uuid:6f9619ff-8b86-d011-b42d-00c04fc964ff",
+        ] {
+            let tunables = SessionTunables {
+                device_uuid: Some(text.to_string()),
+                ..SessionTunables::default()
+            };
+            assert!(!tunables.needs_device_uuid(), "{text}");
+            let config = cfg(Iap2StartStrategy::RejectStartSession);
+            let session = Iap2Session::with_tunables(&config, tunables);
+            assert_eq!(session.device_uuid(), plain, "{text}");
+        }
+        for text in ["", "abc", "6f96-19ff8b86d011b42d00c04fc964ff", "\u{e9}"] {
+            assert_eq!(normalize_uuid(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn device_uuid_without_configuration_is_stable() {
+        let config = cfg(Iap2StartStrategy::RejectStartSession);
+        let first = Iap2Session::new(&config);
+        let second = Iap2Session::new(&config);
+        assert!(is_uuid(first.device_uuid()));
+        assert_eq!(first.device_uuid(), second.device_uuid());
+        let other = Iap2Session::new(&Iap2Config {
+            device_name: "Other".into(),
+            ..config
+        });
+        assert_ne!(first.device_uuid(), other.device_uuid());
+    }
+
+    #[test]
+    fn every_switch_of_the_configuration_reaches_the_tunables() {
+        let config = Iap2Config {
+            send_gate: false,
+            auth_first: true,
+            advertised_window: 9,
+            advertised_max_len: 2048,
+            ack_session_mode: AckSessionMode::AckedSession,
+            echo_detect_when_open: false,
+            eak_without_unacked_is_fatal: false,
+            send_time_update: true,
+            tz_offset_minutes: -300,
+            dst_offset_minutes: 60,
+            usb_transport_identifier: Some("USB".into()),
+            bluetooth_address: Some("00:11:22:33:44:55".into()),
+            device_uuid: Some("1a2b3c4d-0000-4000-8000-00000000beef".into()),
+            challenge_ladder_rsa: vec![32],
+            ..Iap2Config::default()
+        };
+        let want = SessionTunables {
+            send_gate: false,
+            auth_first: true,
+            advertised_window: 9,
+            advertised_max_len: 2048,
+            ack_session: AckSessionMode::AckedSession,
+            echo_detect_when_open: false,
+            eak_without_unacked_is_fatal: false,
+            send_time_update: true,
+            tz_offset_minutes: -300,
+            dst_offset_minutes: 60,
+            usb_transport_identifier: Some("USB".into()),
+            bluetooth_address: Some("00:11:22:33:44:55".into()),
+            device_uuid: Some("1a2b3c4d-0000-4000-8000-00000000beef".into()),
+            challenge_ladder_rsa: vec![32],
+        };
+        assert_eq!(SessionTunables::from_config(&config), want);
+        // The spec says upper case on the wire.
+        assert_eq!(
+            Iap2Session::new(&config).device_uuid(),
+            "1A2B3C4D-0000-4000-8000-00000000BEEF"
+        );
+    }
+
+    #[test]
+    fn device_time_counts_the_seconds_until_it_is_sent() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&Iap2Config {
+            send_time_update: true,
+            ..Iap2Config::default()
+        });
+        session.start(now);
+        session.set_device_clock(1_800_000_000, -300, 60);
+        let later = now + Duration::from_secs(3);
+        let mut car = FakeCar::new(FakeCarOptions::default());
+        let first = car.connect();
+        let _ = pump(&mut session, &mut car, later, first);
+        let update = car
+            .received
+            .iter()
+            .find(|m| m.id == id::DEVICE_TIME_UPDATE)
+            .expect("time update");
+        assert_eq!(update.param(0).and_then(Param::as_u64), Some(1_800_000_003));
+        assert_eq!(update.param(1).and_then(Param::as_i16), Some(-300));
+        assert_eq!(update.u8_value(2), Some(60));
+    }
+
+    #[test]
+    fn car_that_comes_back_with_the_same_psn_is_brought_up_again() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions {
+            offer_carplay_start: true,
+            ..FakeCarOptions::default()
+        });
+        let _ = bring_up(&mut session, &mut car, now);
+        // The car vanishes in the middle of a long packet and starts over.
+        let big = Message::new(id::AUTHENTICATION_CERTIFICATE).with(0, vec![0x30u8; 900]);
+        car.send(&big);
+        let blocks = car.take_output();
+        session.handle_bytes(&blocks[0][..100], now);
+        let first = car.connect();
+        let events = pump(&mut session, &mut car, now, first);
+        assert_eq!(events.first(), Some(&Iap2Event::LinkRestarted));
+        assert!(events.iter().any(|e| matches!(e, Iap2Event::Ready { .. })));
+        assert_eq!(session.state(), Iap2State::Ready);
+        assert!(car.authenticated);
+        assert_eq!(count_received(&car, id::IDENTIFICATION_REJECTED), 2);
     }
 
     #[test]
@@ -2235,7 +2551,10 @@ mod tests {
         assert_eq!(session.assembler.pending(), 0);
         // A good message afterwards is still understood.
         let events = car_says(&mut session, &mut car, now, &Message::new(id::END_CALL));
-        assert_eq!(unhandled_ids(&events), vec![id::END_CALL]);
+        assert_eq!(
+            events,
+            vec![Iap2Event::CallControl(CarCallCommand::End { all: false })]
+        );
         assert_eq!(session.state(), Iap2State::Ready);
     }
 }

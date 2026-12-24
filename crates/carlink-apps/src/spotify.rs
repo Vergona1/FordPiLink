@@ -39,9 +39,10 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::accounts::{LoginEnd, LoginStarted, SignIn};
 use crate::encode::{base64url, random_bytes, random_token, sha256};
 use crate::uri::enc;
 
@@ -54,7 +55,7 @@ pub const SCOPES: &str = "user-read-playback-state user-modify-playback-state us
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 
 /// How long a started login waits for the browser to come back.
-pub const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
+pub const LOGIN_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Longest callback request line accepted, bytes.
 const CALLBACK_MAX_BYTES: usize = 4 * 1024;
@@ -381,6 +382,9 @@ pub fn loopback_redirect_path(redirect: &str) -> Option<String> {
 /// Replaces an expired-token error message so the caller retries once.
 const SESSION_EXPIRED: &str = "Spotify session expired; retry";
 
+/// Spotify does not accept the stored refresh token any more.
+const REFUSED: &str = "Spotify refused the saved login; sign in again";
+
 /// How often the poller checks while nothing plays.
 const IDLE_POLL: Duration = Duration::from_secs(10);
 
@@ -401,6 +405,8 @@ pub struct SpotifyPlayer {
     api_base: String,
     /// The task waiting for the browser to come back, when a login runs.
     login: AsyncMutex<Option<JoinHandle<()>>>,
+    /// Spotify refused the stored refresh token; ends with the next sign-in.
+    refused: watch::Sender<bool>,
 }
 
 /// Reads the request line of one callback connection. `None` when the peer
@@ -479,6 +485,21 @@ pub(crate) async fn wait_for_callback(
     }
 }
 
+#[async_trait]
+impl SignIn for Arc<SpotifyPlayer> {
+    async fn begin(&self) -> ServiceResult<LoginStarted> {
+        self.begin_login().await
+    }
+
+    async fn cancel(&self) {
+        self.cancel_login().await;
+    }
+
+    async fn signed_in(&self) -> bool {
+        SpotifyPlayer::signed_in(self).await
+    }
+}
+
 /// Answers one callback connection with a static page and closes it.
 pub(crate) async fn respond(mut stream: TcpStream, status: &str, body: &str) {
     let response = format!(
@@ -503,7 +524,13 @@ impl SpotifyPlayer {
             backoff_until: Mutex::new(None),
             api_base,
             login: AsyncMutex::new(None),
+            refused: watch::channel(false).0,
         }
+    }
+
+    /// Turns `true` when Spotify refuses the stored sign-in.
+    pub fn refused(&self) -> watch::Receiver<bool> {
+        self.refused.subscribe()
     }
 
     /// `true` when Spotify is enabled and a client id is configured.
@@ -511,10 +538,18 @@ impl SpotifyPlayer {
         self.cfg.enabled && !self.cfg.client_id.trim().is_empty()
     }
 
-    /// `true` when a refresh token is stored (the file loads). Says nothing
-    /// about whether Spotify still accepts it.
+    /// `true` when a refresh token is stored (the file loads) and Spotify has
+    /// not refused it since the start.
     pub async fn signed_in(&self) -> bool {
-        self.load_refresh().await.is_some()
+        !*self.refused.borrow() && self.load_refresh().await.is_some()
+    }
+
+    /// Stops a sign-in that still waits and frees its port.
+    pub async fn cancel_login(&self) {
+        if let Some(waiting) = self.login.lock().await.take() {
+            waiting.abort();
+            let _ = waiting.await;
+        }
     }
 
     /// Reads the stored refresh token off the async runtime.
@@ -545,12 +580,12 @@ impl SpotifyPlayer {
     }
 
     /// Starts the browser login. Returns the authorize URL, which must be
-    /// opened in the browser on the Pi (the kiosk browser): the redirect URI
+    /// opened in the browser on the Pi (see [`crate::signin`]): the redirect URI
     /// is `http://127.0.0.1:<port>/...`, so only a browser on this machine
     /// can come back to the listener started here. A login that is still
     /// waiting is cancelled first, so calling this again always works. The
     /// listener gives up after [`LOGIN_TTL`].
-    pub async fn begin_login(self: &Arc<Self>) -> ServiceResult<String> {
+    pub async fn begin_login(self: &Arc<Self>) -> ServiceResult<LoginStarted> {
         if !self.cfg.enabled {
             return Err(ServiceError::not_supported("Spotify is disabled"));
         }
@@ -589,13 +624,15 @@ impl SpotifyPlayer {
         );
         let player = Arc::clone(self);
         let redirect = self.cfg.redirect_uri.clone();
+        let (ended, done) = oneshot::channel();
         *login = Some(tokio::spawn(async move {
-            player
+            let end = player
                 .serve_callback(listener, &path, &state, &verifier, &redirect)
                 .await;
+            let _ = ended.send(end);
         }));
         tracing::info!("Spotify login started; waiting for the browser to return");
-        Ok(url)
+        Ok(LoginStarted { url, done })
     }
 
     /// Waits for the browser (see [`wait_for_callback`]), exchanges the code
@@ -607,7 +644,7 @@ impl SpotifyPlayer {
         state: &str,
         verifier: &str,
         redirect: &str,
-    ) {
+    ) -> LoginEnd {
         match wait_for_callback(listener, path, state, LOGIN_TTL).await {
             CallbackEnd::Code(code, stream) => {
                 match self.exchange_code(&code, verifier, redirect).await {
@@ -615,16 +652,22 @@ impl SpotifyPlayer {
                         tracing::info!("Spotify login saved");
                         self.events.toast(ToastLevel::Info, "Spotify signed in");
                         respond(stream, "200 OK", SIGNED_IN_PAGE).await;
+                        LoginEnd::SignedIn
                     }
                     Err(e) => {
                         tracing::warn!(kind = e.kind(), "Spotify login failed");
                         respond(stream, "502 Bad Gateway", FAILED_PAGE).await;
+                        LoginEnd::Failed(e.message().to_string())
                     }
                 }
             }
-            CallbackEnd::Refused => tracing::info!("Spotify login was refused"),
+            CallbackEnd::Refused => {
+                tracing::info!("Spotify login was refused");
+                LoginEnd::Refused
+            }
             CallbackEnd::TimedOut => {
                 tracing::warn!("Spotify login timed out before the browser came back");
+                LoginEnd::TimedOut
             }
         }
     }
@@ -661,9 +704,13 @@ impl SpotifyPlayer {
         let refresh = reply
             .refresh_token
             .ok_or_else(|| ServiceError::backend("Spotify sent no refresh token"))?;
+        // Under the token lock: a refresh of the old sign-in that is still
+        // on its way must not store its token, or its refusal, over this one.
+        let mut token = self.token.lock().await;
         self.save_refresh(refresh).await?;
+        self.refused.send_replace(false);
         let until = Instant::now() + Duration::from_secs(reply.expires_in);
-        self.token.lock().await.value = Some((reply.access_token, until));
+        token.value = Some((reply.access_token, until));
         Ok(())
     }
 
@@ -681,6 +728,11 @@ impl SpotifyPlayer {
         }
         if !self.cfg.enabled {
             return Err(ServiceError::not_supported("Spotify is disabled"));
+        }
+        if *self.refused.borrow() {
+            // Asking again with the same token gives the same answer, and
+            // the poller would ask every few seconds.
+            return Err(ServiceError::denied(REFUSED));
         }
         let refresh = self
             .load_refresh()
@@ -702,10 +754,17 @@ impl SpotifyPlayer {
             .map_err(|e| {
                 ServiceError::Unavailable(format!("Spotify login: {}", e.without_url()))
             })?;
-        if !response.status().is_success() {
-            return Err(ServiceError::denied(
-                "Spotify refused the saved login; sign in again",
-            ));
+        let status = response.status();
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            // Spotify's trouble, not the owner's: the sign-in is still good.
+            return Err(ServiceError::Unavailable(format!(
+                "Spotify login: HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            self.refused.send_replace(true);
+            return Err(ServiceError::denied(REFUSED));
         }
         let v: Value = response
             .json()
@@ -1261,6 +1320,10 @@ mod tests {
 
     /// A token endpoint on loopback that answers every request with `body`.
     async fn token_endpoint(body: &'static str) -> String {
+        token_endpoint_with("200 OK", body).await
+    }
+
+    async fn token_endpoint_with(status: &'static str, body: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1290,7 +1353,7 @@ mod tests {
                         }
                     }
                     let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(reply.as_bytes()).await;
@@ -1356,8 +1419,8 @@ mod tests {
         assert!(player.configured());
         assert!(!player.signed_in().await);
 
-        let authorize = player.begin_login().await.unwrap();
-        let state = state_of(&authorize);
+        let login = player.begin_login().await.unwrap();
+        let state = state_of(&login.url);
 
         // A browser preconnect: connects first and never sends a byte.
         let idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1378,6 +1441,7 @@ mod tests {
         assert_eq!(saved, "RT-1");
         // The reply page is static: nothing from the request is echoed.
         assert!(!reply.contains("C1") && !reply.contains(&state));
+        assert_eq!(login.done.await, Ok(LoginEnd::SignedIn));
         drop(idle);
     }
 
@@ -1391,7 +1455,8 @@ mod tests {
         let first = player.begin_login().await.unwrap();
         // The first login is still waiting; starting again must not report a busy port.
         let second = player.begin_login().await.unwrap();
-        let (old_state, new_state) = (state_of(&first), state_of(&second));
+        let (old_state, new_state) = (state_of(&first.url), state_of(&second.url));
+        assert!(first.done.await.is_err(), "the first one was cancelled");
         assert_ne!(old_state, new_state);
         // Only the second login's state is accepted now.
         let reply = http_get(
@@ -1410,10 +1475,72 @@ mod tests {
             token_endpoint(r#"{"access_token":"AT","expires_in":3600,"refresh_token":"RT-3"}"#)
                 .await;
         let (player, port, _events) = login_player(dir.path(), accounts).await;
-        player.begin_login().await.unwrap();
+        let login = player.begin_login().await.unwrap();
         let reply = http_get(port, "/spotify/callback?code=C3&state=forged").await;
         assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
         assert!(!player.signed_in().await);
+        assert_eq!(login.done.await, Ok(LoginEnd::Refused));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_login_frees_its_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (player, port, _events) = login_player(dir.path(), "http://127.0.0.1:9".into()).await;
+        let login = player.begin_login().await.unwrap();
+        player.cancel_login().await;
+        assert!(login.done.await.is_err());
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_signs_out_but_an_outage_does_not() {
+        for (status, signed_in) in [("400 Bad Request", false), ("503 Unavailable", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("spotify_refresh_token"), "RT").unwrap();
+            let accounts = token_endpoint_with(status, "{}").await;
+            let (player, _port, _events) = login_player(dir.path(), accounts).await;
+            assert!(player.signed_in().await);
+            assert!(player.access_token().await.is_err());
+            assert_eq!(player.signed_in().await, signed_in, "{status}");
+            assert_eq!(*player.refused().borrow(), !signed_in);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_reported_and_tried_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("spotify_refresh_token"), "RT").unwrap();
+        let accounts = token_endpoint_with("400 Bad Request", "{}").await;
+        let (player, _port, _events) = login_player(dir.path(), accounts).await;
+        let mut refused = player.refused();
+        assert!(player.access_token().await.is_err());
+        assert!(*refused.borrow_and_update());
+        // The poller asks again every few seconds.
+        let again = player.access_token().await;
+        assert!(matches!(again, Err(ServiceError::Denied(_))));
+        assert!(!refused.has_changed().unwrap(), "refused a second time");
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_wins_over_a_refresh_that_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts =
+            token_endpoint(r#"{"access_token":"AT","expires_in":3600,"refresh_token":"NEW"}"#)
+                .await;
+        let (player, port, _events) = login_player(dir.path(), accounts).await;
+        let login = player.begin_login().await.unwrap();
+        let target = format!("/spotify/callback?code=C&state={}", state_of(&login.url));
+        // A refresh with the old token holds the lock while it waits.
+        let refresh = player.token.lock().await;
+        let browser = tokio::spawn(async move { http_get(port, &target).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        player.refused.send_replace(true);
+        player.save_refresh("ROTATED-OLD".into()).await.unwrap();
+        drop(refresh);
+        assert!(browser.await.unwrap().starts_with("HTTP/1.1 200"));
+        assert!(player.signed_in().await);
+        let saved = std::fs::read_to_string(dir.path().join("spotify_refresh_token")).unwrap();
+        assert_eq!(saved, "NEW");
     }
 
     #[tokio::test]

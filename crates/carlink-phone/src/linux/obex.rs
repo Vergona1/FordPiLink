@@ -15,7 +15,7 @@
 //! session are subscribed before `PullAll`; a slow poll is the fallback and
 //! treats a vanished transfer object as finished (see [`crate::pbap`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -28,10 +28,12 @@ use zbus::message::Type;
 use zbus::wire::{OwnedObjectPath, OwnedVariant, Str, Variant};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
-use super::bus_error;
 use super::pipewire::prop_str;
+use super::{bounded, bus_error};
 use crate::hfp::HfpEvent;
+use crate::once::SeenOnce;
 use crate::pbap::{self, TransferEnd};
+use crate::service::COMMAND_TIMEOUT;
 use crate::vcard::{self, MAX_VCARD_BYTES};
 
 const OBEX: &str = "org.bluez.obex";
@@ -41,12 +43,14 @@ const PBAP_IFACE: &str = "org.bluez.obex.PhonebookAccess1";
 const TRANSFER_IFACE: &str = "org.bluez.obex.Transfer1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
+/// Longest obexd may take to open the session: it connects to the phone first.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// The service in the text of a timeout.
+const WHAT: &str = "obexd";
 /// Longest a download may take before it is abandoned.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the transfer status is read when no signal arrives.
 const STATUS_EVERY: Duration = Duration::from_millis(500);
-/// Distinct status strings remembered for the once-per-value log.
-const MAX_LOGGED_STATUSES: usize = 16;
 
 /// Distinguishes the temporary files of overlapping downloads.
 static NEXT_FILE: AtomicU32 = AtomicU32::new(0);
@@ -59,6 +63,53 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         // Missing is fine: the transfer may never have created it.
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An open obexd session. When dropped without [`ObexSession::close`] (the
+/// download was cancelled: phone gone, shutdown) it is closed from a task of
+/// its own, so obexd does not keep the link to the phone. If the runtime is
+/// already stopping, obexd closes the session with our bus connection.
+struct ObexSession {
+    conn: Connection,
+    path: Option<OwnedObjectPath>,
+}
+
+impl ObexSession {
+    async fn close(mut self) {
+        if let Some(path) = self.path.clone() {
+            // The path stays until the answer: cancelled here, the drop retries.
+            remove_session(&self.conn, path).await;
+            self.path = None;
+        }
+    }
+}
+
+impl Drop for ObexSession {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let conn = self.conn.clone();
+            runtime.spawn(async move { remove_session(&conn, path).await });
+        }
+    }
+}
+
+/// Asks obexd to end a session. A failure is only logged.
+async fn remove_session(conn: &Connection, path: OwnedObjectPath) {
+    let removed = bounded(COMMAND_TIMEOUT, WHAT, async {
+        Proxy::new(conn, OBEX, CLIENT_PATH, CLIENT_IFACE)
+            .await
+            .map_err(bus_error)?
+            .call_method("RemoveSession", &(path,))
+            .await
+            .map(|_| ())
+            .map_err(bus_error)
+    });
+    if let Err(e) = removed.await {
+        tracing::debug!(error = %e, "obexd session not removed");
     }
 }
 
@@ -123,25 +174,32 @@ fn remove_stale_downloads(dir: &Path) -> usize {
 
 /// One complete PBAP session: create, pull, close, parse.
 async fn download(address: &str, runtime_dir: &Path) -> ServiceResult<Vec<Contact>> {
-    let conn = Connection::session().await.map_err(bus_error)?;
-    let client = Proxy::new(&conn, OBEX, CLIENT_PATH, CLIENT_IFACE)
-        .await
-        .map_err(bus_error)?;
+    let conn = bounded(COMMAND_TIMEOUT, "the session bus", async {
+        Connection::session().await.map_err(bus_error)
+    })
+    .await?;
     let mut options: HashMap<String, OwnedVariant> = HashMap::new();
     options.insert("Target".into(), OwnedVariant::from(Str::from("pbap")));
-    let session: OwnedObjectPath = client
-        .call("CreateSession", &(address, options))
-        .await
-        .map_err(bus_error)?;
+    let path: OwnedObjectPath = bounded(SESSION_TIMEOUT, WHAT, async {
+        Proxy::new(&conn, OBEX, CLIENT_PATH, CLIENT_IFACE)
+            .await
+            .map_err(bus_error)?
+            .call("CreateSession", &(address, options))
+            .await
+            .map_err(bus_error)
+    })
+    .await?;
+    let session = ObexSession {
+        conn: conn.clone(),
+        path: Some(path.clone()),
+    };
 
     // From here on the file may exist. The guard removes it when this future
     // is dropped at any await below, and after parsing otherwise.
     let target = TempFile(next_target(runtime_dir));
-    let pulled = pull(&conn, session.as_str(), &target.0).await;
+    let pulled = pull(&conn, path.as_str(), &target.0).await;
+    session.close().await;
 
-    if let Err(e) = client.call_method("RemoveSession", &(session,)).await {
-        tracing::debug!(error = %e, "obexd session not removed");
-    }
     // Parsing a large file is CPU and disk work: it stays off the async workers.
     // The guard moves into the closure, so the file is removed once it has been
     // read (or right away when the pull failed).
@@ -164,9 +222,12 @@ async fn pull(conn: &Connection, session: &str, target: &Path) -> ServiceResult<
     let pbap = Proxy::new(conn, OBEX, session.to_owned(), PBAP_IFACE)
         .await
         .map_err(bus_error)?;
-    pbap.call_method("Select", &("int", "pb"))
-        .await
-        .map_err(bus_error)?;
+    bounded(COMMAND_TIMEOUT, WHAT, async {
+        pbap.call_method("Select", &("int", "pb"))
+            .await
+            .map_err(bus_error)
+    })
+    .await?;
 
     let target_text = target.to_string_lossy().into_owned();
     let mut filters: HashMap<String, OwnedVariant> = HashMap::new();
@@ -194,10 +255,13 @@ async fn pull(conn: &Connection, session: &str, target: &Path) -> ServiceResult<
         .await
         .map_err(bus_error)?;
 
-    let (transfer, props): (OwnedObjectPath, HashMap<String, OwnedVariant>) = pbap
-        .call("PullAll", &(target_text, filters))
-        .await
-        .map_err(bus_error)?;
+    let (transfer, props): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+        bounded(COMMAND_TIMEOUT, WHAT, async {
+            pbap.call("PullAll", &(target_text, filters))
+                .await
+                .map_err(bus_error)
+        })
+        .await?;
 
     wait_for_transfer(
         conn,
@@ -211,11 +275,11 @@ async fn pull(conn: &Connection, session: &str, target: &Path) -> ServiceResult<
 /// Logs each distinct transfer status once at info (first contact: the values
 /// obexd really sends). Never logs content.
 #[derive(Default)]
-struct StatusLog(BTreeSet<String>);
+struct StatusLog(SeenOnce);
 
 impl StatusLog {
     fn note(&mut self, status: &str, via: &'static str) {
-        if self.0.len() < MAX_LOGGED_STATUSES && self.0.insert(status.to_owned()) {
+        if self.0.first_time(status) {
             tracing::info!(status, via, "phone book transfer status");
         }
     }
@@ -294,7 +358,12 @@ async fn wait_for_transfer(
                 },
             },
             _ = poll.tick() => {
-                match props.call::<_, _, OwnedVariant>("Get", &(TRANSFER_IFACE, "Status")).await {
+                let read = props.call::<_, _, OwnedVariant>("Get", &(TRANSFER_IFACE, "Status"));
+                // Bounded here: the deadline is not polled while this waits.
+                let Ok(read) = tokio::time::timeout(COMMAND_TIMEOUT, read).await else {
+                    return Err(ServiceError::timeout("obexd did not answer"));
+                };
+                match read {
                     Ok(value) => {
                         let status = String::try_from(value).unwrap_or_default();
                         log.note(&status, "poll");

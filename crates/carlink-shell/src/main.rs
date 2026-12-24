@@ -7,12 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use carlink_core::config::Config;
 use tracing_subscriber::EnvFilter;
 
-use carlink_shell::app::{ShellApp, demo_app};
+use carlink_shell::app::{ShellApp, bench_size, demo_app};
 use carlink_shell::args::Options;
 use carlink_shell::ipc_client::Wake;
-
-/// Window size used when the car has not told us its display and no size was given.
-const DEFAULT_SIZE: (u32, u32) = (1280, 720);
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -33,7 +30,7 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("{e}"))?,
         )
     };
-    let size = options.size.unwrap_or(DEFAULT_SIZE);
+    let size = bench_size(&options, &config);
     tracing::info!(
         demo = options.demo,
         width = size.0,
@@ -44,7 +41,7 @@ fn main() -> Result<()> {
     );
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("carlink")
+        .with_title(config.shell.title.as_str())
         .with_app_id("carlink-shell")
         .with_decorations(false)
         .with_inner_size([size.0 as f32, size.1 as f32])

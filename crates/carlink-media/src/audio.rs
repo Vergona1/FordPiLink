@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use carlink_core::config::Config;
 use carlink_core::media::{AudioFormat, PcmChunk};
-use carlink_core::services::LocalAudio;
+use carlink_core::services::{AudioNode, LocalAudio};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::{ServiceError, ServiceResult};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, Command};
 use tokio::sync::mpsc;
 
@@ -35,6 +35,9 @@ const PCM_QUEUE_BLOCKS: usize = 16;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
 /// A `pw-cat` that exits this soon after it was started has failed, not finished.
 const EARLY_EXIT_WINDOW: Duration = Duration::from_secs(1);
+/// A playback `pw-cat` that takes no byte for this long is stuck (its target is missing or
+/// unlinked). It reads in real time, so a healthy one never pauses this long.
+const PLAYBACK_STALL: Duration = Duration::from_secs(2);
 /// `pw-cat` stderr lines logged per stream.
 const STDERR_LINES_LOGGED: usize = 20;
 /// Dropped capture blocks are counted and logged once per this many.
@@ -164,6 +167,52 @@ pub fn parse_node_names(listing: &str) -> Vec<String> {
             Some(rest.trim_matches('"').to_owned())
         })
         .collect()
+}
+
+/// Finds the nodes in the output of `pw-cli info all` whose property `key` equals `value`
+/// (ASCII case ignored). Objects start with an `id:` line; changed lines carry a leading
+/// `*`; properties are `key = "value"` lines. Nodes without a name are left out.
+pub fn parse_nodes_by_property(listing: &str, key: &str, value: &str) -> Vec<AudioNode> {
+    #[derive(Default)]
+    struct Object {
+        is_node: bool,
+        name: String,
+        media_class: String,
+        matches: bool,
+    }
+    let mut found = Vec::new();
+    let mut finish = |object: Object| {
+        if object.is_node && object.matches && !object.name.is_empty() {
+            found.push(AudioNode {
+                name: object.name,
+                media_class: object.media_class,
+            });
+        }
+    };
+    let mut object = Object::default();
+    for line in listing.lines() {
+        let line = line.strip_prefix('*').unwrap_or(line).trim();
+        if line.starts_with("id: ") {
+            finish(std::mem::take(&mut object));
+        } else if let Some(kind) = line.strip_prefix("type: ") {
+            object.is_node = kind.starts_with("PipeWire:Interface:Node");
+        } else if let Some((name, quoted)) = line.split_once(" = ") {
+            let text = quoted
+                .strip_prefix('"')
+                .and_then(|q| q.strip_suffix('"'))
+                .unwrap_or(quoted);
+            match name {
+                "node.name" => object.name = text.to_owned(),
+                "media.class" => object.media_class = text.to_owned(),
+                _ => {}
+            }
+            if name == key && text.eq_ignore_ascii_case(value) {
+                object.matches = true;
+            }
+        }
+    }
+    finish(object);
+    found
 }
 
 /// The port names of `node` in a `pw-link -o` / `pw-link -i` listing (`node:port` lines).
@@ -473,6 +522,25 @@ impl AudioGraph {
     }
 }
 
+/// Writes `bytes`, giving up when the reader takes nothing for `stall`. A long block is
+/// fine as long as it keeps moving.
+async fn write_unless_stalled(
+    out: &mut (impl AsyncWrite + Unpin),
+    mut bytes: &[u8],
+    stall: Duration,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let written = tokio::time::timeout(stall, out.write(bytes))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
 /// Logs the first lines a `pw-cat` writes to stderr.
 fn log_stderr(stream: &'static str, stderr: ChildStderr) {
     tokio::spawn(async move {
@@ -606,13 +674,23 @@ impl LocalAudio for AudioGraph {
                         }
                         bytes.clear();
                         chunk.write_le_bytes(&mut bytes);
-                        if stdin.write_all(&bytes).await.is_err() {
-                            break;
+                        match write_unless_stalled(&mut stdin, &bytes, PLAYBACK_STALL).await {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                tracing::warn!(node = %node_name, "pw-cat is not taking audio; closing the stream");
+                                // Returning drops the receiver, which tells the producer,
+                                // and the child, which kills it.
+                                return;
+                            }
+                            Err(_) => break,
                         }
                     }
                 }
             }
+            drop(rx);
             let _ = stdin.shutdown().await;
+            // `pw-cat` finishes when its input is closed, not before.
+            drop(stdin);
             // Let the last block play out before the kill-on-drop.
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
         });
@@ -628,6 +706,19 @@ impl LocalAudio for AudioGraph {
             .into_iter()
             .filter(|n| n.contains(pattern))
             .collect())
+    }
+
+    async fn find_nodes_by_property(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> ServiceResult<Vec<AudioNode>> {
+        // `ls` prints only a few properties; `info` prints all of them.
+        let listing = self
+            .pw_cli_output(&["info", "all"])
+            .await
+            .map_err(ServiceError::from)?;
+        Ok(parse_nodes_by_property(&listing, key, value))
     }
 }
 
@@ -750,6 +841,88 @@ mod tests {
             vec!["carlink_media", "alsa_output"]
         );
         assert!(parse_node_names("").is_empty());
+    }
+
+    #[test]
+    fn nodes_are_found_by_property() {
+        let listing = [
+            "\tid: 30",
+            "\tpermissions: rwxm",
+            "\ttype: PipeWire:Interface:Device/3",
+            "*\tproperties:",
+            "*\t\tapi.bluez5.address = \"AA:BB:CC:00:11:22\"",
+            "*\t\tnode.name = \"not_a_node\"",
+            "\tid: 52",
+            "\tpermissions: rwxm",
+            "\ttype: PipeWire:Interface:Node/3",
+            "*\tinput ports: 0/0",
+            "*\tstate: \"suspended\"",
+            "*\tproperties:",
+            "*\t\tapi.bluez5.address = \"AA:BB:CC:00:11:22\"",
+            "*\t\tnode.name = \"bluez_input.x\"",
+            "*\t\tmedia.class = \"Audio/Source\"",
+            "*\tparams: (1)",
+            "*\t  3 (Spa:Enum:ParamId:EnumFormat) r-",
+            "\tid: 53",
+            "\ttype: PipeWire:Interface:Node/3",
+            " \tproperties:",
+            " \t\tnode.name = \"bluez_output.x\"",
+            " \t\tapi.bluez5.address = \"AA:BB:CC:00:11:22\"",
+            "\tid: 54",
+            "\ttype: PipeWire:Interface:Node/3",
+            "*\t\tnode.name = \"carlink_media\"",
+            "*\t\tmedia.class = \"Audio/Sink\"",
+        ]
+        .join("\n");
+        let node = |name: &str, class: &str| AudioNode {
+            name: name.into(),
+            media_class: class.into(),
+        };
+        assert_eq!(
+            parse_nodes_by_property(&listing, "api.bluez5.address", "aa:bb:cc:00:11:22"),
+            vec![
+                node("bluez_input.x", "Audio/Source"),
+                node("bluez_output.x", "")
+            ],
+            "the device is not a node; the case of the address is ignored"
+        );
+        assert_eq!(
+            parse_nodes_by_property(&listing, "media.class", "Audio/Sink"),
+            vec![node("carlink_media", "Audio/Sink")]
+        );
+        assert!(parse_nodes_by_property(&listing, "api.bluez5.address", "AA").is_empty());
+        assert!(parse_nodes_by_property("", "node.name", "").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stops_ends_the_write() {
+        // Nobody reads the other end.
+        let (mut stuck, _other_end) = tokio::io::duplex(4);
+        let err = write_unless_stalled(&mut stuck, &[0; 16], Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_gets_a_long_block() {
+        let (mut out, mut other_end) = tokio::io::duplex(4);
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut piece = [0u8; 4];
+            while let Ok(n @ 1..) = other_end.read(&mut piece).await {
+                got.extend_from_slice(&piece[..n]);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            got
+        });
+        let block: Vec<u8> = (0..40).collect();
+        // The whole block takes longer than the stall limit; no single step does.
+        write_unless_stalled(&mut out, &block, Duration::from_millis(250))
+            .await
+            .unwrap();
+        drop(out);
+        assert_eq!(reader.await.unwrap(), block);
     }
 
     #[test]

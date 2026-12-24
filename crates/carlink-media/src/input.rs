@@ -390,7 +390,7 @@ impl Sink for NoDevice {
 
 /// The injection loop. `open` creates the virtual device; when it fails, or a write to the
 /// device fails, the loop keeps forwarding events and tries to open the device again every
-/// [`DEVICE_RETRY`]. Button, Knob and Voice events reach `passthrough` whatever the device
+/// `DEVICE_RETRY`. Button, Knob and Voice events reach `passthrough` whatever the device
 /// state is; Touch events are injected only and never forwarded.
 pub async fn input_loop<S, F>(
     mut open: F,

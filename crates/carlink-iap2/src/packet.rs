@@ -138,7 +138,16 @@ impl FrameReader {
     }
 
     /// Appends received bytes.
+    ///
+    /// A chunk that opens a new link (the detect sequence or a valid SYN)
+    /// while a frame is still incomplete drops that frame: the car went away
+    /// in the middle of it and its rest will never come. Without this, a cut
+    /// packet would swallow the first bytes of the new link.
     pub fn push(&mut self, data: &[u8]) {
+        if !self.buf.is_empty() && opens_link(data) && matches!(step(&self.buf), Step::NeedMore) {
+            self.skipped += self.buf.len() as u64;
+            self.buf.clear();
+        }
         self.buf.extend_from_slice(data);
     }
 
@@ -172,6 +181,20 @@ impl FrameReader {
             }
         }
     }
+}
+
+/// `true` when `data` begins with the detect sequence or with a complete SYN
+/// whose checksums are right.
+fn opens_link(data: &[u8]) -> bool {
+    if data.starts_with(&DETECT) {
+        return true;
+    }
+    data.starts_with(&PACKET_START)
+        && matches!(
+            step_packet(data),
+            Step::Frame(Frame::Packet { header, payload }, _)
+                if header.control == control::SYN && !payload.is_empty()
+        )
 }
 
 /// Skips to the next `FF` that starts a sync word (`FF 5A` or `FF 55`),
@@ -511,6 +534,37 @@ mod tests {
             &frames[0],
             Frame::Packet { header, .. } if header.psn == 0x1A
         ));
+    }
+
+    #[test]
+    fn a_new_link_drops_the_cut_packet_before_it() {
+        // The car vanished after the first 12 bytes of a long packet.
+        let header = Header {
+            control: control::ACK,
+            psn: 0x20,
+            pan: 1,
+            session: 1,
+        };
+        let long = encode(&header, &[0x11; 2000]).unwrap();
+        for opening in [&DETECT[..], SYN_JAGUAR] {
+            let mut reader = FrameReader::new();
+            reader.push(&long[..12]);
+            assert!(reader.next_frame().is_none());
+            reader.push(opening);
+            assert!(reader.next_frame().is_some(), "the new link is seen");
+            assert_eq!(reader.skipped(), 12);
+        }
+        // A complete frame that was not read yet is not dropped.
+        let mut reader = FrameReader::new();
+        reader.push(SYN_JAGUAR);
+        reader.push(&DETECT);
+        assert!(matches!(reader.next_frame(), Some(Frame::Packet { .. })));
+        assert_eq!(reader.next_frame(), Some(Frame::Detect));
+        // The rest of a split packet is not mistaken for a new link.
+        let mut reader = FrameReader::new();
+        reader.push(&long[..512]);
+        reader.push(&long[512..]);
+        assert!(matches!(reader.next_frame(), Some(Frame::Packet { .. })));
     }
 
     #[test]

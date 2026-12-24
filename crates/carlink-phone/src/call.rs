@@ -13,9 +13,9 @@
 
 use std::collections::BTreeMap;
 
-use carlink_core::{CallState, CallStatus};
+use carlink_core::{CallState, CallStatus, WaitingCall};
 
-use crate::hfp::{HfpEvent, PhoneLink, RemoteState};
+use crate::hfp::{HfpEvent, PhoneLevels, PhoneLink, RemoteState};
 
 /// One call as the tracker keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,7 @@ pub struct TrackedCall {
 #[derive(Debug, Clone, Default)]
 pub struct CallTracker {
     phone: Option<PhoneLink>,
+    levels: PhoneLevels,
     calls: BTreeMap<String, TrackedCall>,
     muted: bool,
 }
@@ -56,8 +57,10 @@ impl CallTracker {
             }
             HfpEvent::PhoneDisconnected => {
                 self.phone = None;
+                self.levels = PhoneLevels::default();
                 self.calls.clear();
             }
+            HfpEvent::Levels(levels) => self.levels = *levels,
             HfpEvent::CallAdded {
                 id,
                 state,
@@ -142,6 +145,11 @@ impl CallTracker {
         !self.calls.is_empty()
     }
 
+    /// The number of calls in any phase.
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
+    }
+
     /// The call being shown: an active call first, then held, alerting,
     /// dialing, ringing, and finally a waiting call.
     pub fn primary_id(&self) -> Option<&str> {
@@ -156,9 +164,34 @@ impl CallTracker {
         ORDER.iter().find_map(|s| self.first_in(*s))
     }
 
-    /// The call that rings the car (the first incoming call).
+    /// The call "end" acts on: the one in the foreground. A held call comes
+    /// after an outgoing one here, as PipeWire cannot end a held call by itself.
+    pub fn hang_up_id(&self) -> Option<&str> {
+        [
+            RemoteState::Active,
+            RemoteState::Alerting,
+            RemoteState::Dialing,
+        ]
+        .iter()
+        .find_map(|s| self.first_in(*s))
+        .or_else(|| self.primary_id())
+    }
+
+    /// `true` when the only call is on hold.
+    pub fn only_held(&self) -> bool {
+        self.calls.len() == 1 && self.first_in(RemoteState::Held).is_some()
+    }
+
+    /// The call that rings the car: the first incoming call, or a waiting call
+    /// whose connected call has ended (PipeWire may keep calling it "waiting").
     pub fn ringing_id(&self) -> Option<&str> {
-        self.first_in(RemoteState::Incoming)
+        self.first_in(RemoteState::Incoming).or_else(|| {
+            if self.has_active_or_held() {
+                None
+            } else {
+                self.first_in(RemoteState::Waiting)
+            }
+        })
     }
 
     /// A second incoming call while another call is connected (call waiting).
@@ -173,8 +206,7 @@ impl CallTracker {
 
     /// Spec 4.5: an incoming call exists and no call is active.
     pub fn ring_wanted(&self) -> bool {
-        self.first_in(RemoteState::Incoming).is_some()
-            && self.first_in(RemoteState::Active).is_none()
+        self.ringing_id().is_some() && self.first_in(RemoteState::Active).is_none()
     }
 
     /// Spec 4.5: a call is dialing, alerting, active or held, so the call audio
@@ -222,8 +254,15 @@ impl CallTracker {
             name,
             active_since_unix_ms: active_since,
             muted: self.muted,
-            signal: None,
-            battery: None,
+            signal: self.levels.signal,
+            battery: self.levels.battery,
+            waiting: self
+                .waiting_id()
+                .and_then(|id| self.calls.get(id))
+                .map(|c| WaitingCall {
+                    number: c.number.clone(),
+                    name: c.name.clone(),
+                }),
         }
     }
 
@@ -342,7 +381,10 @@ mod tests {
         assert!(!t.ring_wanted());
         assert_eq!(t.primary_id(), Some("a"));
         assert_eq!(t.waiting_id(), Some("b"));
-        assert_eq!(t.snapshot().number.as_deref(), Some("1"));
+        let snapshot = t.snapshot();
+        assert_eq!(snapshot.number.as_deref(), Some("1"));
+        let waiting = snapshot.waiting.expect("the second call is reported");
+        assert_eq!(waiting.number.as_deref(), Some("2"));
     }
 
     #[test]
@@ -387,6 +429,30 @@ mod tests {
         connect(&mut t);
         add(&mut t, "b", RemoteState::Waiting, Some("2"));
         assert_eq!(t.waiting_id(), None);
+    }
+
+    #[test]
+    fn a_waiting_call_rings_once_the_connected_call_ended() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Active, Some("1"));
+        add(&mut t, "b", RemoteState::Waiting, Some("2"));
+        t.apply(&HfpEvent::CallRemoved { id: "a".into() }, NOW);
+        assert_eq!(t.snapshot().status, CallStatus::Incoming);
+        assert_eq!(t.ringing_id(), Some("b"));
+        assert!(t.ring_wanted());
+    }
+
+    #[test]
+    fn hang_up_acts_on_the_foreground_call() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Held, Some("1"));
+        assert_eq!(t.hang_up_id(), Some("a"));
+        assert!(t.only_held());
+        add(&mut t, "b", RemoteState::Dialing, Some("2"));
+        assert_eq!(t.hang_up_id(), Some("b"));
+        assert!(!t.only_held());
     }
 
     #[test]
@@ -458,6 +524,24 @@ mod tests {
         t.set_muted(true);
         assert!(t.snapshot().muted);
         assert_eq!(t.snapshot().phone_name.as_deref(), Some("iPhone"));
+    }
+
+    #[test]
+    fn levels_are_shown_and_cleared_with_the_phone() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        t.apply(
+            &HfpEvent::Levels(PhoneLevels {
+                signal: Some(3),
+                battery: Some(5),
+            }),
+            NOW,
+        );
+        assert_eq!(t.snapshot().signal, Some(3));
+        assert_eq!(t.snapshot().battery, Some(5));
+        t.apply(&HfpEvent::PhoneDisconnected, NOW);
+        assert_eq!(t.snapshot().signal, None);
+        assert_eq!(t.snapshot().battery, None);
     }
 
     #[test]

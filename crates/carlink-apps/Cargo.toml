@@ -39,6 +39,11 @@ librespot-playback = { version = "0.8.0", default-features = false, features = [
 librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+wayland-client.workspace = true
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
+
 [features]
 default = []
 # Adds the in-process Connect device named `apps.spotify.device_name`.

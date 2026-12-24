@@ -42,7 +42,7 @@ struct Rig {
     input: mpsc::Receiver<InputEvent>,
     events: broadcast::Receiver<CoreEvent>,
     media: mpsc::Sender<PcmChunk>,
-    _nav: mpsc::Sender<PcmChunk>,
+    nav: mpsc::Sender<PcmChunk>,
     _alert: mpsc::Sender<PcmChunk>,
     shutdown: ShutdownHandle,
     runner: JoinHandle<Result<(), crate::AirPlayError>>,
@@ -129,7 +129,7 @@ impl Rig {
             input: input_rx,
             events,
             media: media_tx,
-            _nav: nav_tx,
+            nav: nav_tx,
             _alert: alert_tx,
             shutdown,
             runner,
@@ -285,12 +285,12 @@ fn speech_state(modes: &Value) -> Option<(i64, i64)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn profile_a_unpaired_session_streams_and_decrypts() {
     let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
     rig.send_idr().await;
     rig.report("IDR on the screen stream", |r| {
         matches!(r, CarReport::ScreenHeader { opcode: 0, .. })
     })
     .await;
-    rig.streaming().await;
     assert!(
         rig.seen.contains(&CarReport::Setup { unpaired: true }),
         "the unpaired SETUP was accepted: {:?}",
@@ -480,12 +480,12 @@ async fn car_that_requires_pairing_gets_a_new_connection_and_profile_b() {
         ..FakeCarOptions::default()
     };
     let mut rig = Rig::start(options, |_, _| {}).await;
+    rig.streaming().await;
     rig.send_idr().await;
     rig.report("IDR on the screen stream", |r| {
         matches!(r, CarReport::ScreenHeader { opcode: 0, .. })
     })
     .await;
-    rig.streaming().await;
 
     // 403 on the first connection, then a new one with pairing.
     let idx = |want: &CarReport| rig.seen.iter().position(|r| r == want);
@@ -690,12 +690,12 @@ async fn initial_screen_sync_sends_two_modes_changed_before_the_screen_setup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn car_commands_are_answered_first_and_reach_the_daemon() {
     let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
     rig.send_idr().await;
     rig.report("IDR", |r| {
         matches!(r, CarReport::ScreenHeader { opcode: 0, .. })
     })
     .await;
-    rig.streaming().await;
     rig.event("screen owned at start", |e| {
         matches!(e, CoreEvent::ScreenOwned(true))
     })
@@ -1342,4 +1342,287 @@ async fn a_session_starts_from_the_remembered_call_state() {
     shutdown.trigger();
     let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opens the assistant's duplex stream.
+async fn open_assistant(rig: &Rig) -> carlink_core::services::SpeechStream {
+    rig.handle
+        .open(SpeechRequest {
+            kind: SpeechKind::Assistant,
+            preferred_rate: 24_000,
+        })
+        .await
+        .expect("speech stream opens")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_content_length_setup_path_and_keepalive_reach_the_car() {
+    let mut rig = Rig::start(
+        FakeCarOptions {
+            width_px: 1920,
+            height_px: 720,
+            max_fps: 60,
+            ..FakeCarOptions::default()
+        },
+        |cfg, _| {
+            cfg.carplay.always_content_length = true;
+            cfg.carplay.setup_path = "/".into();
+            cfg.carplay.keepalive_interval_ms = 50;
+        },
+    )
+    .await;
+    rig.streaming().await;
+    until("UDP keepalives", || rig.car.observed().udp_keepalives >= 3).await;
+    let seen = rig.car.observed();
+    assert_eq!(seen.order[0], "SETUP /");
+    assert!(seen.zero_content_lengths >= 1, "RECORD and /feedback");
+    assert_eq!(
+        rig.handle.display().map(|d| (d.width_px, d.height_px)),
+        Some((1920, 720))
+    );
+    // The keepalive ends with the session, not with the process.
+    rig.shutdown.trigger();
+    rig.report("disconnect", |r| matches!(r, CarReport::Disconnected))
+        .await;
+    rig.finish().await;
+
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
+    assert_eq!(rig.car.observed().zero_content_lengths, 0, "the default");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_from_before_the_session_are_not_shown() {
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    // Queued long before the encoder is asked to start.
+    rig.send_idr().await;
+    rig.streaming().await;
+    rig.video_request("start", |r| matches!(r, VideoRequest::Start { .. }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.car.observed().video_frames, 0);
+    rig.send_idr().await;
+    until("the fresh IDR", || rig.car.observed().video_frames == 1).await;
+    assert_eq!(rig.car.observed().bad_video_frames, 0);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_screen_or_the_session_lifts_every_finger() {
+    use carlink_core::input::TouchPhase;
+    let phase = |want: TouchPhase| move |e: &InputEvent| matches!(e, InputEvent::Touch(t) if t.contacts[0].phase == want);
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
+    rig.car.touch(400, 240, true).await.expect("touch");
+    let down = rig.input_event("down", phase(TouchPhase::Down)).await;
+    let InputEvent::Touch(down) = down else {
+        panic!("not a touch")
+    };
+    assert_eq!((down.contacts[0].x, down.contacts[0].y), (400, 240));
+    // The car takes the screen with the finger still down.
+    let take = Value::dict([(
+        "resources",
+        Value::Array(vec![Value::dict([
+            ("resourceID", Value::Int(1)),
+            ("transferType", Value::Int(1)),
+        ])]),
+    )]);
+    assert_eq!(rig.car.change_modes(take).await.expect("take").0, 200);
+    rig.input_event("cancel", phase(TouchPhase::Cancel)).await;
+    // We take it back; the finger that never lifted is not a new touch.
+    rig.handle.request_ui().await.expect("request_ui");
+    rig.car.touch(10, 10, true).await.expect("touch");
+    rig.car.touch(10, 10, false).await.expect("lift");
+    rig.car.touch(20, 20, true).await.expect("touch");
+    let next = rig.input_event("next touch", |_| true).await;
+    assert!(phase(TouchPhase::Down)(&next), "{next:?}");
+    // The car vanishes with a finger down and the voice button held.
+    rig.car.request_siri(2).await.expect("siri");
+    rig.car.drop_connection().await;
+    rig.input_event("cancel at the end", phase(TouchPhase::Cancel))
+        .await;
+    rig.input_event("release at the end", |e| {
+        matches!(
+            e,
+            InputEvent::Voice {
+                trigger: VoiceTrigger::Release { .. }
+            }
+        )
+    })
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_call_preempts_the_assistant() {
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
+    let stream = open_assistant(&rig).await;
+    let mut closed = stream.control.closed();
+    rig.handle.set_phone_call_active(true).await.expect("call");
+    tokio::time::timeout(WAIT, closed.wait_for(Option::is_some))
+        .await
+        .expect("closed in time")
+        .expect("sender alive");
+    assert_eq!(*closed.borrow(), Some(SpeechCloseReason::Preempted));
+    let denied = rig
+        .handle
+        .open(SpeechRequest {
+            kind: SpeechKind::Assistant,
+            preferred_rate: 0,
+        })
+        .await;
+    assert!(matches!(denied, Err(ServiceError::Denied(_))), "{denied:?}");
+    // The call itself gets the stream.
+    let call = rig
+        .handle
+        .open(SpeechRequest {
+            kind: SpeechKind::Telephony,
+            preferred_rate: 0,
+        })
+        .await
+        .expect("telephony opens");
+    drop(call);
+    assert!(rig.car.observed().violations.is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompts_are_held_back_during_a_voice_turn() {
+    // AltAudio, so the prompt has a stream of its own next to the turn.
+    let mut rig = Rig::start(FakeCarOptions::default(), |cfg, _| {
+        cfg.carplay.audio.alt_audio_enabled = true;
+    })
+    .await;
+    rig.streaming().await;
+    let stereo = AudioFormat::new(48_000, 2);
+    let say = |value: i16| PcmChunk::new(stereo, vec![value; 960]);
+    let heard = |rig: &Rig, value: i16| {
+        rig.car
+            .observed()
+            .audio
+            .iter()
+            .any(|a| a.stream_type == 101 && a.samples.contains(&value))
+    };
+    rig.nav.send(say(0x0101)).await.expect("nav");
+    until("AltAudio is set up", || {
+        rig.car
+            .observed()
+            .audio
+            .iter()
+            .any(|a| a.stream_type == 101 && a.packets > 2)
+    })
+    .await;
+    let stream = open_assistant(&rig).await;
+    for _ in 0..5 {
+        rig.nav.send(say(0x0202)).await.expect("nav");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stream.control.close().await.expect("close");
+    // The rest of that prompt stays silent too; the next prompt is heard.
+    rig.nav.send(say(0x0303)).await.expect("nav");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..5 {
+        rig.nav.send(say(0x0404)).await.expect("nav");
+    }
+    until("the next prompt", || heard(&rig, 0x0404)).await;
+    assert!(!heard(&rig, 0x0202) && !heard(&rig, 0x0303));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_pairing_the_car_rejects_falls_back_to_the_other_profiles() {
+    // The PIN does not fit, so pairing again fails as well.
+    let mut rig = Rig::start(
+        FakeCarOptions {
+            pin: "1111".into(),
+            ..FakeCarOptions::default()
+        },
+        |cfg, _| {
+            let car_key = ed25519_public(&ed25519_from_seed(&CAR_SEED));
+            let mut store = PairingStore::load(&cfg.carplay.pairing_store_path).expect("store");
+            store
+                .put(
+                    CAR_ID,
+                    PairedCar {
+                        accessory_id: CAR_ID.to_owned(),
+                        public_key: hex(&car_key),
+                    },
+                )
+                .expect("put");
+        },
+    )
+    .await;
+    rig.streaming().await;
+    assert!(rig.seen.contains(&CarReport::Setup { unpaired: true }));
+    assert_eq!(rig.car.observed().control_connections, 2, "same dial");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_sent_at_once_each_get_their_own_reply() {
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.streaming().await;
+    let (a, b, c) = tokio::join!(
+        rig.car.set_night_mode(true),
+        rig.car.force_key_frame(),
+        rig.car.request_siri(1)
+    );
+    assert_eq!((a.ok(), b.ok(), c.ok()), (Some(200), Some(200), Some(200)));
+    rig.finish().await;
+}
+
+#[test]
+fn bounded_lists_keep_the_first_and_the_newest() {
+    let mut list = Vec::new();
+    for i in 0..100 {
+        push_bounded(&mut list, i, (10, 3));
+    }
+    assert_eq!(list, [0, 1, 2, 93, 94, 95, 96, 97, 98, 99]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_starts_during_the_bootstrap_is_announced() {
+    let options = FakeCarOptions {
+        screen_setup_delay: Duration::from_millis(1_500),
+        ..FakeCarOptions::default()
+    };
+    let mut rig = Rig::start(options, |_, _| {}).await;
+    // The first modesChanged is out and the car still thinks about the screen.
+    rig.report(
+        "first modesChanged",
+        |r| matches!(r, CarReport::Command(kind) if kind == "modesChanged"),
+    )
+    .await;
+    assert!(!rig.handle.is_streaming());
+    assert!(rig.handle.set_phone_call_active(true).await.is_err());
+    assert!(rig.handle.set_turn_by_turn_active(true).await.is_err());
+    until("the call and the guidance at the car", || {
+        let modes = rig.car.observed().last_modes;
+        let ours = |id: i64| {
+            modes
+                .as_ref()
+                .and_then(|m| m.dict_array("appStates"))
+                .unwrap_or(&[])
+                .iter()
+                .any(|a| a.dict_i64("appStateID") == Some(id) && a.dict_i64("entity") == Some(1))
+        };
+        ours(2) && ours(3)
+    })
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_handle_works_as_soon_as_streaming_is_announced() {
+    let mut rig = Rig::start(FakeCarOptions::default(), |_, _| {}).await;
+    rig.event(
+        "streaming",
+        |e| matches!(e, CoreEvent::Link(s) if s.phase == LinkPhase::Streaming),
+    )
+    .await;
+    assert!(rig.handle.is_streaming());
+    rig.handle.request_ui().await.expect("a live session");
+    rig.finish().await;
 }

@@ -11,6 +11,10 @@ pub mod search;
 pub mod settings;
 pub mod widgets;
 
+#[cfg(test)]
+pub(crate) mod testing;
+
+use carlink_core::config::ShellLook;
 use egui::Ui;
 
 use crate::app::{ShellApp, UiAction};
@@ -19,6 +23,15 @@ use crate::screen::Screen;
 use crate::theme::Palette;
 
 impl ShellApp {
+    /// Theme, movement and launcher: the daemon's choice once received, else the
+    /// config.
+    pub(crate) fn look(&self) -> ShellLook {
+        match &self.state.settings {
+            Some(settings) => settings.look.clone(),
+            None => self.config.shell.look(),
+        }
+    }
+
     /// Units for display: the daemon's setting once received, else the config.
     pub(crate) fn imperial(&self) -> bool {
         match &self.state.settings {
@@ -37,13 +50,14 @@ impl ShellApp {
         now_ms: u64,
     ) {
         match self.stack.current() {
-            Screen::Home => self.draw_home(ui, layout, palette, actions),
+            Screen::Home => self.draw_home(ui, layout, palette, actions, now_ms),
             Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
             Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
             Screen::NowPlaying => self.draw_now_playing(ui, layout, palette, actions, now_ms),
             Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
+            Screen::Display => self.draw_display(ui, layout, palette, actions),
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
         }
     }

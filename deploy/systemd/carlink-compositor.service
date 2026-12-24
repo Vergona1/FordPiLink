@@ -1,0 +1,28 @@
+[Unit]
+Description=FordPiLink headless Wayland session (labwc)
+Wants=user@@UID@.service
+After=user@@UID@.service systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=carlink
+Group=carlink
+Environment=HOME=/var/lib/carlink
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=labwc:wlroots
+WorkingDirectory=/var/lib/carlink
+# The sockets of a crashed run. Not done in the compositor script: that runs at the
+# same time as ExecStartPost, which would take a stale socket for a ready one.
+ExecStartPre=/usr/bin/rm -f /run/user/@UID@/wayland-carlink /run/user/@UID@/wayland-carlink.lock /run/user/@UID@/wayland-0 /run/user/@UID@/wayland-0.lock
+ExecStart=/usr/libexec/carlink/compositor
+ExecStartPost=/usr/libexec/carlink/wait-wayland
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

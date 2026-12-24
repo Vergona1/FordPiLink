@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use carlink_core::config::Config;
+use carlink_usb::probe_log::{interval_warning, power_verdict};
 use carlink_usb::probe_types::{ProbeMode, ProbeReport};
 use clap::Parser;
 
@@ -76,14 +77,15 @@ fn main() -> anyhow::Result<()> {
         Some(v) => println!("  EXT5V_V min  : {v:.4} V in the window"),
         None => println!("  EXT5V_V min  : not readable (vcgencmd missing?)"),
     }
-    println!(
-        "  VBUS verdict : {}",
-        if report.dip {
-            "DIP below 4.7 V: use hold-up hardware or a separate 5 V feed"
-        } else {
-            "no dip below 4.7 V"
+    println!("  VBUS verdict : {}", power_verdict(report.min_ext5v));
+    if report.ack_ms.is_some() {
+        if let Some(mean) = report.mean_interval_ms {
+            println!("  sampled every: {mean:.1} ms (mean)");
         }
-    );
+        if let Some(w) = interval_warning(report.mean_interval_ms, cfg.usb.power.probe_sample_ms) {
+            println!("  WARNING      : {w}");
+        }
+    }
     match &report.car {
         Some(car) => println!("  car          : {car}"),
         None if mode == ProbeMode::Switch => println!("  car          : not seen after the flip"),

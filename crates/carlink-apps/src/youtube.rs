@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::cdp::{self, CdpError, CdpSocket};
+use crate::field::{self, After, with_field};
 use crate::process::{self, ChildEnv};
 use crate::uri::host_allowed;
 
@@ -44,6 +45,32 @@ pub const CODEC_GUARD_JS: &str = r#"
   }
 })();
 "#;
+
+/// Page-side style, injected with the guard: no mouse pointer on a touch
+/// screen, and no voice button of the site, which needs a Google speech
+/// service that Chromium builds do not have. An adopted style sheet is not
+/// subject to the site's content policy.
+pub const PAGE_STYLE_JS: &str = r#"
+(() => {
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('*{cursor:none!important}#voice-search-button{display:none!important}');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  } catch (e) {}
+})();
+"#;
+
+/// Leaves fullscreen, or goes one entry back in the site's own history (which
+/// restores the list's scroll position). Answers `false` on the first page.
+const BACK_JS: &str = r#"(() => {
+  if (document.fullscreenElement) { document.exitFullscreen(); return true; }
+  const can = typeof navigation !== 'undefined' ? navigation.canGoBack : history.length > 1;
+  if (can) { history.back(); }
+  return can;
+})()"#;
+
+/// Where typed words go when no field was tapped: a search on the site.
+const SEARCH_BOX_JS: &str = "document.querySelector('input[name=\"search_query\"]')";
 
 /// `true` when the current document is a real page that was loaded before
 /// the codec guard was registered (the first `--app=` page, or a page found
@@ -97,8 +124,16 @@ pub fn chromium_args(cfg: &YouTubeConfig) -> Vec<String> {
         "--remote-debugging-address=127.0.0.1".into(),
         format!("--remote-debugging-port={}", cfg.devtools_port),
         "--enable-features=OverlayScrollbar".into(),
+        "--touch-events=enabled".into(),
+        format!(
+            "--force-device-scale-factor={:.2}",
+            f32::from(cfg.page_scale_pct.clamp(50, 300)) / 100.0
+        ),
         format!("--app={}", cfg.home_url),
     ];
+    if cfg.dark {
+        args.push("--force-dark-mode".into());
+    }
     args.extend(cfg.chromium_args.iter().cloned());
     args
 }
@@ -137,8 +172,9 @@ pub fn checked_url(raw: &str, allowed: &[String]) -> ServiceResult<Url> {
     Ok(url)
 }
 
-fn status_js() -> &'static str {
-    r#"(() => {
+fn status_js() -> String {
+    with_field(
+        r#"
   const v = document.querySelector('video');
   return {
     open: true,
@@ -149,9 +185,11 @@ fn status_js() -> &'static str {
     volume_pct: v ? Math.round(v.volume * 100) : null,
     position_s: v ? v.currentTime : null,
     duration_s: v && isFinite(v.duration) ? v.duration : null,
-    fullscreen: !!document.fullscreenElement
+    fullscreen: !!document.fullscreenElement,
+    text_field: report()
   };
-})()"#
+"#,
+    )
 }
 
 fn results_js(limit: usize) -> String {
@@ -220,10 +258,48 @@ impl YouTubePlayer {
         }
     }
 
-    /// Starts the browser if needed and makes sure a page session exists.
-    pub async fn ensure_open(&self) -> ServiceResult<()> {
+    /// Opens YouTube, or brings it back: starts the browser when none runs,
+    /// otherwise only asks for its page to be shown. A page that is open
+    /// keeps its state and goes on playing; only the blank page that
+    /// [`VideoPlayer::close`] leaves behind is replaced by the start page.
+    pub async fn open(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.ensure(&mut inner, Start::Allowed).await
+        self.ensure(&mut inner, Start::Allowed).await?;
+        if let Err(first) = self.show_page(&mut inner).await {
+            // The session was of a browser that has gone since: connect
+            // again (which starts a new browser when needed) and retry once.
+            if inner.socket.is_some() {
+                return Err(first);
+            }
+            self.ensure(&mut inner, Start::Allowed).await?;
+            self.show_page(&mut inner).await?;
+        }
+        self.publish(&mut inner).await;
+        Ok(())
+    }
+
+    async fn show_page(&self, inner: &mut Inner) -> ServiceResult<()> {
+        let blank = self
+            .script(inner, "location.href === 'about:blank'")
+            .await?
+            .as_bool()
+            == Some(true);
+        if blank {
+            let home = self.cfg.home_url.clone();
+            self.navigate(inner, &home).await?;
+        }
+        let socket = inner
+            .socket
+            .as_mut()
+            .ok_or_else(|| ServiceError::unavailable("browser session missing"))?;
+        if let Err(e) = socket
+            .call("Page.bringToFront", serde_json::json!({}), SCRIPT_BUDGET)
+            .await
+        {
+            return Err(link_lost(inner, e));
+        }
+        inner.open = true;
+        Ok(())
     }
 
     async fn ensure(&self, inner: &mut Inner, start: Start) -> ServiceResult<()> {
@@ -287,11 +363,25 @@ impl YouTubePlayer {
         socket
             .call(
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({"source": CODEC_GUARD_JS}),
+                serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}")}),
                 budget,
             )
             .await
             .map_err(backend)?;
+        if self.cfg.dark {
+            // Lasts as long as this session, across navigations. The flag alone
+            // depends on the desktop's theme support.
+            socket
+                .call(
+                    "Emulation.setEmulatedMedia",
+                    serde_json::json!({"features": [
+                        {"name": "prefers-color-scheme", "value": "dark"}
+                    ]}),
+                    budget,
+                )
+                .await
+                .map_err(backend)?;
+        }
         Self::guard_current_page(&mut socket, budget).await?;
         inner.socket = Some(socket);
         inner.open = true;
@@ -380,6 +470,9 @@ impl YouTubePlayer {
         if let Some(text) = reply.get("errorText").and_then(Value::as_str) {
             return Err(ServiceError::backend(format!("navigation failed: {text}")));
         }
+        // Also after a close, which leaves the browser running on a blank
+        // page; `close` clears the flag itself.
+        inner.open = true;
         Ok(())
     }
 
@@ -424,7 +517,7 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let v = self.script(inner, status_js()).await?;
+        let v = self.script(inner, &status_js()).await?;
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
             open: true,
@@ -641,6 +734,54 @@ impl VideoPlayer for YouTubePlayer {
         Ok(())
     }
 
+    async fn back(&self) -> ServiceResult<bool> {
+        let mut inner = self.inner.lock().await;
+        let went = self.script(&mut inner, BACK_JS).await?.as_bool() == Some(true);
+        self.publish(&mut inner).await;
+        Ok(went)
+    }
+
+    async fn type_text(&self, text: &str) -> ServiceResult<()> {
+        if text.is_empty() {
+            return Err(ServiceError::invalid("nothing to type"));
+        }
+        let mut inner = self.inner.lock().await;
+        self.ensure(&mut inner, Start::Never).await?;
+        let page = inner
+            .socket
+            .as_mut()
+            .ok_or_else(|| ServiceError::unavailable("browser session missing"))?;
+        match field::type_text(
+            page,
+            text,
+            Some(SEARCH_BOX_JS),
+            After::Submit,
+            SCRIPT_BUDGET,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err(ServiceError::not_found("tap a text field first")),
+            Err(e) => return Err(link_lost(&mut inner, e)),
+        }
+        self.publish(&mut inner).await;
+        Ok(())
+    }
+
+    async fn leave_field(&self) -> ServiceResult<()> {
+        let mut inner = self.inner.lock().await;
+        self.ensure(&mut inner, Start::Never).await?;
+        let page = inner
+            .socket
+            .as_mut()
+            .ok_or_else(|| ServiceError::unavailable("browser session missing"))?;
+        if let Err(e) = field::leave(page, SCRIPT_BUDGET).await {
+            return Err(link_lost(&mut inner, e));
+        }
+        self.publish(&mut inner).await;
+        Ok(())
+    }
+
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
         let js = format!(
@@ -654,8 +795,14 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn close(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        if inner.socket.is_some() {
-            let _ = self.navigate(&mut inner, "about:blank").await;
+        // Twice, because the session may have been lost while the browser
+        // went on playing; without a browser this ends at once.
+        for _ in 0..2 {
+            if self.ensure(&mut inner, Start::Never).await.is_err()
+                || self.navigate(&mut inner, "about:blank").await.is_ok()
+            {
+                break;
+            }
         }
         inner.open = false;
         self.events
@@ -690,6 +837,123 @@ mod tests {
         assert!(args.iter().any(|a| a == "--app=https://www.youtube.com/"));
         // Automation markers must not appear (sign-in is refused by Google otherwise).
         assert!(!args.iter().any(|a| a.contains("automation")));
+    }
+
+    #[test]
+    fn the_page_is_dark_touchable_and_enlarged() {
+        let args = chromium_args(&YouTubeConfig::default());
+        for flag in [
+            "--force-dark-mode",
+            "--touch-events=enabled",
+            "--force-device-scale-factor=1.50",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
+        let light = YouTubeConfig {
+            dark: false,
+            page_scale_pct: 5,
+            ..YouTubeConfig::default()
+        };
+        let args = chromium_args(&light);
+        assert!(!args.iter().any(|a| a == "--force-dark-mode"));
+        assert!(args.iter().any(|a| a == "--force-device-scale-factor=0.50"));
+    }
+
+    #[tokio::test]
+    async fn dark_mode_is_set_before_the_page_is_reloaded() {
+        let probed = std::sync::atomic::AtomicBool::new(false);
+        let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
+            let probe = params["expression"] == GUARD_MISSING_JS;
+            let first = probe && !probed.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let blank = params["expression"] == "location.href === 'about:blank'";
+            serde_json::json!({"result": {"value": first || (!probe && !blank)}})
+        }))
+        .await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        let calls = browser.calls();
+        let at = |m: &str| calls.iter().position(|(x, _)| x == m).unwrap();
+        assert!(at("Emulation.setEmulatedMedia") < at("Page.reload"));
+        let media = &calls[at("Emulation.setEmulatedMedia")].1["features"][0];
+        assert_eq!(media["name"], "prefers-color-scheme");
+        assert_eq!(media["value"], "dark");
+        let source = &calls[at("Page.addScriptToEvaluateOnNewDocument")].1["source"];
+        assert!(source.as_str().unwrap().contains("#voice-search-button"));
+    }
+
+    #[tokio::test]
+    async fn back_says_whether_there_was_a_page_to_go_back_to() {
+        for expected in [true, false] {
+            let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
+                let value = params["expression"] == BACK_JS && expected;
+                serde_json::json!({"result": {"value": value}})
+            }))
+            .await;
+            let player = player_on(&browser, EventBus::new(8)).await;
+            player.open().await.unwrap();
+            assert_eq!(player.back().await.unwrap(), expected);
+        }
+        // Back never starts a browser.
+        let closed = YouTubePlayer::new(unspawnable(), ChildEnv::inherit(), EventBus::new(8));
+        assert!(closed.back().await.is_err());
+        assert_eq!(closed.inner.lock().await.spawns, 0);
+    }
+
+    #[tokio::test]
+    async fn typing_replaces_the_field_and_submits_one_line_fields_only() {
+        for (kind, enters) in [("line", 2), ("area", 0)] {
+            let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
+                let script = params["expression"].as_str().unwrap_or_default();
+                let value = if script.contains("e.select()") {
+                    Value::from(kind)
+                } else {
+                    Value::Bool(false)
+                };
+                serde_json::json!({"result": {"value": value}})
+            }))
+            .await;
+            let player = player_on(&browser, EventBus::new(8)).await;
+            player.open().await.unwrap();
+            player.type_text("it's \"here\"").await.unwrap();
+            let calls = browser.calls();
+            let count = |m: &str| calls.iter().filter(|(name, _)| name == m).count();
+            assert_eq!(count("Input.dispatchKeyEvent"), enters, "{kind}");
+            let typed: Vec<_> = calls
+                .iter()
+                .filter(|(_, p)| p.to_string().contains("here"))
+                .collect();
+            assert_eq!(typed.len(), 1, "the text is in no script");
+            assert_eq!(typed[0].0, "Input.insertText");
+            assert_eq!(typed[0].1["text"], "it's \"here\"");
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_without_a_field_types_nothing() {
+        let browser = crate::testkit::FakeBrowser::start(Box::new(|_, params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let value = if script.contains("e.select()") {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            };
+            serde_json::json!({"result": {"value": value}})
+        }))
+        .await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        let err = player.type_text("hello").await.unwrap_err();
+        assert!(matches!(err, ServiceError::NotFound(_)), "{err:?}");
+        assert!(!browser.calls().iter().any(|(m, _)| m.starts_with("Input.")));
+    }
+
+    #[test]
+    fn a_password_never_leaves_the_page() {
+        let status: VideoStatus = serde_json::from_value(serde_json::json!({
+            "open": true, "text_field": {"secret": false, "text": "private words"}
+        }))
+        .unwrap();
+        assert!(!format!("{status:?}").contains("private"));
     }
 
     #[test]
@@ -760,12 +1024,142 @@ mod tests {
         assert_eq!(err.message(), "YouTube is not open");
         assert_eq!(player.inner.lock().await.spawns, 0);
         // Launching may: with this configuration the spawn itself fails.
-        let err = player.ensure_open().await.unwrap_err();
+        let err = player.open().await.unwrap_err();
         assert!(
             err.message().contains("is not installed"),
             "{}",
             err.message()
         );
+    }
+
+    async fn player_on(browser: &crate::testkit::FakeBrowser, events: EventBus) -> YouTubePlayer {
+        let cfg = YouTubeConfig {
+            devtools_port: browser.port(),
+            ..unspawnable()
+        };
+        YouTubePlayer::new(cfg, ChildEnv::inherit(), events)
+    }
+
+    /// Answers like a page that plays a video at `url`.
+    fn playing_page(url: &'static str) -> crate::testkit::BrowserReply {
+        Box::new(move |method, params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let value = if method != "Runtime.evaluate" {
+                return serde_json::json!({});
+            } else if script.contains("position_s") {
+                serde_json::json!({"open": true, "url": url, "playing": true, "title": "Bronco"})
+            } else if script == "location.href === 'about:blank'" {
+                Value::Bool(url == "about:blank")
+            } else if script == GUARD_MISSING_JS {
+                Value::Bool(false)
+            } else {
+                Value::Bool(true)
+            };
+            serde_json::json!({"result": {"value": value}})
+        })
+    }
+
+    #[tokio::test]
+    async fn opening_a_running_player_only_raises_it() {
+        let browser =
+            crate::testkit::FakeBrowser::start(playing_page("https://www.youtube.com/watch?v=x"))
+                .await;
+        let events = EventBus::new(8);
+        let mut rx = events.subscribe();
+        let player = player_on(&browser, events).await;
+        player.open().await.unwrap();
+        player.open().await.unwrap();
+        let calls = browser.calls();
+        let count = |m: &str| calls.iter().filter(|(name, _)| name == m).count();
+        assert_eq!(count("Page.bringToFront"), 2);
+        assert_eq!(count("Page.navigate"), 0, "playback must not be touched");
+        assert_eq!(count("Page.reload"), 0);
+        assert_eq!(count("Page.addScriptToEvaluateOnNewDocument"), 1);
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, p)| p.to_string().contains(".play()")
+                    || p.to_string().contains(".pause()"))
+        );
+        assert!(matches!(rx.try_recv(), Ok(CoreEvent::Video(s)) if s.open && s.playing));
+    }
+
+    #[tokio::test]
+    async fn opening_after_a_close_loads_the_start_page_again() {
+        let browser = crate::testkit::FakeBrowser::start(playing_page("about:blank")).await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        VideoPlayer::close(&player).await.unwrap();
+        assert!(!player.status().await.unwrap().open);
+        player.open().await.unwrap();
+        assert!(player.status().await.unwrap().open);
+        let last = browser
+            .calls()
+            .into_iter()
+            .rfind(|(m, _)| m == "Page.navigate")
+            .unwrap();
+        assert_eq!(last.1["url"], "https://www.youtube.com/");
+    }
+
+    #[tokio::test]
+    async fn a_page_loaded_before_the_guard_is_reloaded_once() {
+        // The first probe finds an unguarded page; every later one is guarded.
+        let probed = std::sync::atomic::AtomicBool::new(false);
+        let browser = crate::testkit::FakeBrowser::start(Box::new(move |method, params| {
+            if method != "Runtime.evaluate" {
+                return serde_json::json!({});
+            }
+            let missing = params["expression"] == GUARD_MISSING_JS
+                && !probed.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let blank = params["expression"] == "location.href === 'about:blank'";
+            let value = if params["expression"] == GUARD_MISSING_JS {
+                missing
+            } else {
+                !blank
+            };
+            serde_json::json!({"result": {"value": value}})
+        }))
+        .await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        let methods: Vec<String> = browser.calls().into_iter().map(|(m, _)| m).collect();
+        let at = |m: &str| methods.iter().position(|x| x == m).unwrap();
+        assert!(at("Page.addScriptToEvaluateOnNewDocument") < at("Page.reload"));
+        assert_eq!(methods.iter().filter(|m| *m == "Page.reload").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_made_again() {
+        let browser =
+            crate::testkit::FakeBrowser::start(playing_page("https://www.youtube.com/")).await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        browser.drop_connections();
+        // The first command after the loss reports it; opening recovers alone.
+        player.open().await.unwrap();
+        assert!(player.status().await.unwrap().playing);
+        assert_eq!(browser.connections(), 2);
+        browser.drop_connections();
+        let err = player.pause().await.unwrap_err();
+        assert!(matches!(err, ServiceError::Unavailable(_)), "{err:?}");
+        player.pause().await.unwrap();
+        assert_eq!(browser.connections(), 3);
+    }
+
+    #[tokio::test]
+    async fn closing_stops_the_video_after_a_lost_connection_too() {
+        let browser =
+            crate::testkit::FakeBrowser::start(playing_page("https://www.youtube.com/")).await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        browser.drop_connections();
+        VideoPlayer::close(&player).await.unwrap();
+        let left = browser
+            .calls()
+            .into_iter()
+            .any(|(m, p)| m == "Page.navigate" && p["url"] == "about:blank");
+        assert!(left, "the video goes on playing");
+        assert!(!player.status().await.unwrap().open);
     }
 
     #[tokio::test]
@@ -776,7 +1170,7 @@ mod tests {
         };
         let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(8));
         assert!(matches!(
-            player.ensure_open().await,
+            player.open().await,
             Err(ServiceError::NotSupported(_))
         ));
         assert!(matches!(

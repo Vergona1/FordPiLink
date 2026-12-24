@@ -13,15 +13,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use carlink_core::config::Config;
-use carlink_core::ipc::{CallCommand, DestinationInput, MusicCommand, VideoCommand};
+use carlink_core::ipc::{
+    CallCommand, DestinationInput, MusicCommand, SpotifyCommand, VideoCommand,
+};
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
-    AppId, AssistantPhase, CallStatus, NavAction, NavApp, NavDelivery, NavOutcome, Place,
-    ServiceError, ShellCommand, ToastLevel,
+    AppId, AssistantPhase, CallState, CallStatus, DisplayInfo, NavAction, NavApp, NavDelivery,
+    NavOutcome, Place, ServiceError, ShellCommand, ToastLevel, WaitingCall,
 };
 
-use crate::args::{ExternalMode, Options};
+use crate::args::{ExternalMode, Options, SIZE_RANGE};
+use crate::arrange;
+use crate::background;
 use crate::demo::FakeDaemon;
+use crate::dictation::Target;
 use crate::inbox::{self, SharedInbox};
 use crate::ipc_client::{self, Wake};
 use crate::keyboard::{KeyRepeat, Keyboard};
@@ -30,6 +35,8 @@ use crate::screen::{Screen, ScreenStack};
 use crate::search::SearchModel;
 use crate::state::{Gates, ShellInput, ShellState};
 use crate::theme::{self, Palette};
+use crate::tiles::{self, TileAction};
+use crate::ui::home::{HomeView, Opening};
 
 /// Interval of the demo daemon's clock.
 const DEMO_TICK: Duration = Duration::from_secs(1);
@@ -117,6 +124,17 @@ pub enum UiAction {
     },
     /// Open (`true`) or close the type-into-app sheet.
     TypeSheet(bool),
+    /// An app's icon was tapped.
+    OpenApp {
+        /// The app.
+        app: AppId,
+        /// What was tapped, for the app to grow from.
+        from: Option<egui::Rect>,
+    },
+    /// The dock's microphone: speak into the app in front.
+    Dictate,
+    /// Take an app out of the dock.
+    Unpin(AppId),
 }
 
 /// What the pump remembers about the assistant to open and close its panel.
@@ -151,10 +169,22 @@ pub struct ShellApp {
     pub(crate) music_search: bool,
     /// Text for the type-into-app sheet, while it is open.
     pub(crate) type_sheet: Option<String>,
+    /// The sheet belongs to a field tapped on the page: `Some(true)` for a password.
+    pub(crate) sheet_field: Option<bool>,
+    /// The page's focused field as of the last pump: `Some(true)` for a password.
+    seen_field: Option<bool>,
+    /// The dictation this shell started, and the field it writes to.
+    pub(crate) mic: Option<crate::dictation::Dictation>,
     /// Places of an ambiguous navigation, to pick from on the search screen.
     pub(crate) nav_choices: Vec<Place>,
     pub(crate) list_offset: usize,
     pub(crate) started: Instant,
+    /// The launcher's pages, gestures and landscape.
+    pub(crate) home: HomeView,
+    /// An app that was started and is not in front yet.
+    pub(crate) opening: Option<Opening>,
+    /// The colours a fade started from, the ones it goes to, and since when.
+    fade: (Palette, Palette, u64),
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
@@ -165,6 +195,14 @@ pub struct ShellApp {
     last_display: Option<(u32, u32)>,
     seen_foreground: Option<AppId>,
     seen_call: CallStatus,
+    /// The last call that waited behind the connected one. Forgotten when no call is
+    /// connected any more.
+    seen_waiting: Option<WaitingCall>,
+    /// The other side of the current call, as of the last pump.
+    seen_party: Option<WaitingCall>,
+    /// A waiting call was answered while another one was up, so there are two calls
+    /// (the daemon reports only the current one). Cleared when the phone is idle.
+    pub(crate) second_call: bool,
     /// `state.hello_count` as of the last pump.
     seen_hello_count: u64,
     /// When the current connection's `Hello` was seen, ms.
@@ -186,9 +224,7 @@ pub struct ShellApp {
 impl ShellApp {
     /// Builds the application around a transport.
     pub fn new(options: &Options, config: Arc<Config>, transport: Transport) -> Self {
-        let bench = options
-            .size
-            .unwrap_or((config.shell.dev_width, config.shell.dev_height));
+        let bench = bench_size(options, &config);
         // The motion gates start from the config until the daemon reports its own.
         let mut state = ShellState::new();
         state.gates = Gates {
@@ -214,9 +250,15 @@ impl ShellApp {
             video_query: String::new(),
             music_search: false,
             type_sheet: None,
+            sheet_field: None,
+            seen_field: None,
+            mic: None,
             nav_choices: Vec::new(),
             list_offset: 0,
             started: Instant::now(),
+            home: HomeView::default(),
+            opening: None,
+            fade: (Palette::DARK, Palette::DARK, 0),
             external_mode: options.external_mode,
             window_external: false,
             fullscreen: options.fullscreen,
@@ -225,6 +267,9 @@ impl ShellApp {
             last_display: None,
             seen_foreground: None,
             seen_call: CallStatus::Idle,
+            seen_waiting: None,
+            seen_party: None,
+            second_call: false,
             seen_hello_count: 0,
             hello_at_ms: 0,
             seen_passkey: false,
@@ -271,7 +316,7 @@ impl ShellApp {
     /// area, when it reported one, limits the layout.
     pub fn layout(&self, window_w: u32, window_h: u32) -> Layout {
         let shell = &self.config.shell;
-        let (mm, safe) = match &self.state.display {
+        let (mm, safe) = match self.usable_display() {
             Some(display) => (display.width_mm, Some(display.safe_area)),
             None => (0, None),
         };
@@ -290,15 +335,146 @@ impl ShellApp {
 
     /// The window size we want: the car's display once known, else the bench size.
     fn full_size(&self) -> (u32, u32) {
-        match self.state.display {
+        match self.usable_display() {
             Some(display) => (display.width_px, display.height_px),
             None => self.bench,
         }
     }
 
+    /// The car's display, unless its size is outside [`SIZE_RANGE`]. The numbers
+    /// come from the car, so they must not be able to make a zero-size or giant
+    /// window.
+    fn usable_display(&self) -> Option<DisplayInfo> {
+        self.state
+            .display
+            .filter(|d| SIZE_RANGE.contains(&d.width_px) && SIZE_RANGE.contains(&d.height_px))
+    }
+
+    /// Notices a changed car display and logs it once. Returns the size the window
+    /// should take then.
+    fn display_change(&mut self) -> Option<(u32, u32)> {
+        let reported = self.state.display.map(|d| (d.width_px, d.height_px));
+        if reported == self.last_display {
+            return None;
+        }
+        self.last_display = reported;
+        let d = self.state.display?;
+        if self.usable_display().is_none() {
+            tracing::warn!(
+                width_px = d.width_px,
+                height_px = d.height_px,
+                bench = ?self.bench,
+                "car display size is out of range; using the bench size"
+            );
+        } else {
+            tracing::info!(
+                width_px = d.width_px,
+                height_px = d.height_px,
+                width_mm = d.width_mm,
+                height_mm = d.height_mm,
+                safe_x = d.safe_area.x,
+                safe_y = d.safe_area.y,
+                safe_w = d.safe_area.width,
+                safe_h = d.safe_area.height,
+                "car display"
+            );
+        }
+        Some(self.full_size())
+    }
+
     /// The colours for the current theme choice and car night mode.
     pub fn palette(&self) -> Palette {
-        Palette::select(self.config.shell.theme, self.state.night)
+        Palette::select(self.look().theme, self.state.night)
+    }
+
+    /// The colours to draw with now: on a change they cross over once.
+    fn faded_palette(&mut self, now_ms: u64) -> Palette {
+        let to = self.palette();
+        if to != self.fade.1 {
+            // The first colours are simply there.
+            let first = self.fade.2 == 0;
+            self.fade = (if first { to } else { self.fade.1 }, to, now_ms.max(1));
+        }
+        let (from, _, since) = self.fade;
+        let t = now_ms.saturating_sub(since) as f32 / theme::FADE_MS as f32;
+        if t >= 1.0 || from == to {
+            to
+        } else {
+            from.mix(&to, t)
+        }
+    }
+
+    /// Starts an app from its icon.
+    fn open_app(&mut self, app: AppId, from: Option<egui::Rect>) {
+        match tiles::action_for(&app) {
+            TileAction::Assistant => {
+                let open = !self.assistant_open;
+                self.apply(UiAction::Assistant(open));
+            }
+            TileAction::Open(screen) => {
+                if self.stack.current() != screen || self.state.external_foreground() {
+                    self.open(screen);
+                }
+            }
+            TileAction::Launch(app) => {
+                if self.state.foreground.as_ref() == Some(&app) {
+                    return;
+                }
+                if self.centre_is_ours() {
+                    self.opening = Some(Opening {
+                        app: app.clone(),
+                        from,
+                        since: self.now_ms(),
+                        screen: self.stack.current(),
+                        failures: self.state.launch_failures,
+                    });
+                }
+                self.send(ShellCommand::Launch { app });
+            }
+        }
+    }
+
+    /// Ends the opening picture when the app is there, or will not come.
+    fn watch_opening(&mut self) {
+        let over = self.opening.as_ref().is_some_and(|o| {
+            self.state.external_foreground()
+                || !self.state.connected
+                || self.state.launch_failures != o.failures
+                || self.stack.current() != o.screen
+        });
+        if over {
+            self.opening = None;
+        }
+    }
+
+    /// Ends arranging when it was left alone or something else needs the screen.
+    fn watch_arranging(&mut self, now_ms: u64) {
+        let Some(arranging) = &self.home.arranging else {
+            return;
+        };
+        if now_ms.saturating_sub(arranging.touched_ms) >= arrange::IDLE_MS
+            || self.stack.current() != Screen::Home
+            || !self.centre_is_ours()
+            || ringing_call(&self.state.call).is_some()
+        {
+            self.finish_arranging();
+        }
+    }
+
+    /// Leaves arranging and has the daemon save what changed.
+    pub(crate) fn finish_arranging(&mut self) {
+        let Some(arranging) = self.home.arranging.take() else {
+            return;
+        };
+        if let Some(home) = arranging.finish() {
+            if let Some(settings) = &mut self.state.settings {
+                settings.look.home = home.clone();
+            }
+            self.send(ShellCommand::SetSetting {
+                key: "shell.home".to_owned(),
+                value: serde_json::json!(home),
+            });
+        }
     }
 
     /// Sends a command to the daemon (or the demo daemon).
@@ -365,8 +541,15 @@ impl ShellApp {
                     query,
                 }));
             }
-            Screen::Settings => self.send(ShellCommand::GetSettings),
-            Screen::Home | Screen::NowPlaying | Screen::Video | Screen::Pairing => {}
+            Screen::Settings => {
+                self.send(ShellCommand::GetSettings);
+                self.send(ShellCommand::Spotify(SpotifyCommand::GetStatus));
+            }
+            Screen::Home
+            | Screen::NowPlaying
+            | Screen::Video
+            | Screen::Display
+            | Screen::Pairing => {}
         }
     }
 
@@ -387,6 +570,11 @@ impl ShellApp {
         self.nav_choices.clear();
     }
 
+    /// The YouTube site is in front and not covered by the motion gate.
+    pub(crate) fn youtube_page_visible(&self) -> bool {
+        self.state.foreground == Some(AppId::YouTube) && self.state.gates.video_allowed
+    }
+
     /// Carries out one user action.
     pub fn apply(&mut self, action: UiAction) {
         match action {
@@ -396,18 +584,28 @@ impl ShellApp {
                 if self.assistant_open {
                     self.stop_assistant_turn();
                     self.close_assistant();
+                } else if self.youtube_page_visible() {
+                    // Back belongs to the site: from a video to the list. The
+                    // daemon goes home when there is no page to go back to.
+                    self.send(ShellCommand::Video(VideoCommand::Back));
+                } else if self.state.external_foreground() {
+                    // Back from an app shows the shell screen it was opened from,
+                    // such as Settings after a sign-in page.
+                    self.leave_external();
                 } else {
-                    if self.state.external_foreground() {
-                        self.leave_external();
-                    }
                     self.stack.back();
                 }
                 self.list_offset = 0;
             }
             UiAction::Home => {
+                self.finish_arranging();
+                if self.opening.take().is_some() {
+                    // It may still come up: ask for the launcher once more.
+                    self.send(ShellCommand::GoHome);
+                }
                 self.stop_assistant_turn();
                 self.close_assistant();
-                self.type_sheet = None;
+                self.close_type_sheet();
                 if self.state.foreground.is_some() {
                     self.leave_external();
                 }
@@ -428,8 +626,67 @@ impl ShellApp {
                 }
             }
             UiAction::TypeSheet(open) => {
-                self.type_sheet = open.then(String::new);
+                if open {
+                    self.sheet_field = None;
+                    self.type_sheet = Some(String::new());
+                } else {
+                    self.close_type_sheet();
+                }
             }
+            UiAction::OpenApp { app, from } => self.open_app(app, from),
+            UiAction::Dictate => {
+                if self.type_sheet.is_none() {
+                    self.apply(UiAction::TypeSheet(true));
+                }
+                if self.sheet_field != Some(true) {
+                    let text = self.type_sheet.clone().unwrap_or_default();
+                    let now_ms = self.now_ms();
+                    self.press_mic(Target::Sheet, &text, now_ms);
+                }
+            }
+            UiAction::Unpin(app) => {
+                if let Some(arranging) = &mut self.home.arranging {
+                    arranging.change(|l| l.pins.retain(|p| *p != app));
+                }
+            }
+        }
+    }
+
+    /// Closes the type sheet without typing. A field tapped on the page loses the
+    /// focus, so the next tap on it opens the sheet again.
+    pub(crate) fn close_type_sheet(&mut self) {
+        self.type_sheet = None;
+        if self.sheet_field.take().is_some() {
+            self.send(ShellCommand::Video(VideoCommand::LeaveField));
+        }
+    }
+
+    /// Opens the sheet when the user taps a text field on the YouTube site or on
+    /// a sign-in page, and
+    /// closes it when the page no longer has one.
+    fn watch_page_field(&mut self) {
+        let field = if self.youtube_page_visible() {
+            self.state.video.text_field.clone()
+        } else if self.state.foreground == Some(AppId::Browser) {
+            self.state.sign_in_field.clone()
+        } else {
+            None
+        }
+        .filter(|_| self.state.gates.keyboard_allowed);
+        let secret = field.as_ref().map(|f| f.secret);
+        if secret == self.seen_field {
+            return;
+        }
+        self.seen_field = secret;
+        match field {
+            Some(field) => {
+                self.type_sheet = Some(field.text);
+                self.sheet_field = secret;
+                self.keyboard = Keyboard::new();
+                self.repeat.release();
+            }
+            None if self.sheet_field.take().is_some() => self.type_sheet = None,
+            None => {}
         }
     }
 
@@ -516,7 +773,7 @@ impl ShellApp {
 
     /// Per-frame housekeeping: inputs, answers, debounce, the watches, and the
     /// screen notification to the daemon.
-    fn pump(&mut self, now_ms: u64) {
+    pub(crate) fn pump(&mut self, now_ms: u64) {
         let mut inputs = Vec::new();
         self.transport.drain(unix_ms(), &mut inputs);
         for input in inputs {
@@ -542,6 +799,10 @@ impl ShellApp {
             self.state.arrival = None;
         }
         self.watch_state(now_ms);
+        self.watch_opening();
+        self.watch_arranging(now_ms);
+        self.watch_page_field();
+        self.watch_dictation(now_ms);
         self.report_screen(now_ms);
     }
 
@@ -602,6 +863,11 @@ impl ShellApp {
         let foreground = self.state.foreground.clone();
         if foreground != self.seen_foreground {
             self.seen_foreground = foreground.clone();
+            // What was typed was meant for the app that was in front (it can be a
+            // password for a sign-in page): it must not reach the next one, and the
+            // sheet must not hide the screen that shows now.
+            self.type_sheet = None;
+            self.sheet_field = None;
             if let Some(app) = foreground {
                 if app == AppId::Assistant {
                     self.assistant_open = true;
@@ -635,6 +901,8 @@ impl ShellApp {
                 self.open(Screen::Phone);
             }
         }
+
+        self.watch_second_call();
 
         // A Bluetooth passkey to confirm needs the pairing screen.
         let passkey = self.state.pairing.bluetooth_passkey.is_some();
@@ -673,6 +941,35 @@ impl ShellApp {
         }
     }
 
+    /// Notices that a waiting call was answered: it is now the current call, and the
+    /// call before it is on hold behind it. A waiting call that rings on because the
+    /// connected one ended is a single call.
+    fn watch_second_call(&mut self) {
+        let call = &self.state.call;
+        if !matches!(call.status, CallStatus::Active | CallStatus::Held) {
+            self.second_call = false;
+            self.seen_waiting = None;
+            self.seen_party = None;
+            return;
+        }
+        let party = WaitingCall {
+            number: call.number.clone(),
+            name: call.name.clone(),
+        };
+        // The phone may report the answered call as connected before it reports the
+        // other one as held, so the caller is remembered between the two.
+        if let Some(waiting) = &call.waiting {
+            self.seen_waiting = Some(waiting.clone());
+        } else if let (Some(before), Some(waited)) = (&self.seen_party, &self.seen_waiting)
+            && !same_party(before, &party)
+            && same_party(waited, &party)
+        {
+            self.second_call = true;
+            self.seen_waiting = None;
+        }
+        self.seen_party = Some(party);
+    }
+
     /// Whether the shell paints the centre: its own screen, opaque. `false` while
     /// an external window (Waze, Maps, the YouTube window) owns it; the centre is
     /// then transparent whatever overlay is up, so the map stays visible under a
@@ -691,7 +988,7 @@ impl ShellApp {
     pub fn window_needs_full(&self) -> bool {
         self.centre_is_ours()
             || self.assistant_open
-            || self.state.call.status == CallStatus::Incoming
+            || ringing_call(&self.state.call).is_some()
             || self.type_sheet.is_some()
             || self.state.arrival.is_some()
     }
@@ -766,7 +1063,53 @@ impl ShellApp {
         if animating {
             wait = wait.min(ANIMATION_REPAINT_MS);
         }
+        if self.opening.is_some() {
+            wait = wait.min(ANIMATION_REPAINT_MS);
+        }
+        if self.home.drifting && self.stack.current() == Screen::Home && self.centre_is_ours() {
+            wait = wait.min(background::FRAME_MS);
+        }
+        if self.fade.0 != self.fade.1 && now_ms.saturating_sub(self.fade.2) < theme::FADE_MS {
+            wait = wait.min(KEY_REPEAT_REPAINT_MS);
+        }
         Duration::from_millis(wait)
+    }
+}
+
+/// The window size without a car display: `--size`, else `shell.dev_width` and
+/// `shell.dev_height`, kept inside [`SIZE_RANGE`].
+pub fn bench_size(options: &Options, config: &Config) -> (u32, u32) {
+    let clamp = |edge: u32| edge.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end());
+    options.size.unwrap_or((
+        clamp(config.shell.dev_width),
+        clamp(config.shell.dev_height),
+    ))
+}
+
+/// The call that rings and waits for an answer: a waiting second call, or a single
+/// incoming one. The flag is `true` for a second call.
+pub(crate) fn ringing_call(call: &CallState) -> Option<(WaitingCall, bool)> {
+    if let Some(waiting) = &call.waiting {
+        return Some((waiting.clone(), true));
+    }
+    (call.status == CallStatus::Incoming).then(|| {
+        (
+            WaitingCall {
+                number: call.number.clone(),
+                name: call.name.clone(),
+            },
+            false,
+        )
+    })
+}
+
+/// Whether two reports are about the same caller. The name can arrive later than the
+/// number (phone-book lookup), so it only counts when there is no number.
+fn same_party(a: &WaitingCall, b: &WaitingCall) -> bool {
+    match (&a.number, &b.number) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => a.name == b.name,
+        _ => false,
     }
 }
 
@@ -798,33 +1141,21 @@ impl eframe::App for ShellApp {
         // The layout is in window pixels: one point is one pixel.
         ctx.set_pixels_per_point(1.0);
         let now = self.now_ms();
-        theme::apply(&ctx, &self.palette());
         self.pump(now);
+        let palette = self.faded_palette(now);
+        theme::apply(&ctx, &palette);
 
         // Follow the car's resolution: resize the window when the display changes.
-        let display = self.state.display.map(|d| (d.width_px, d.height_px));
-        if display != self.last_display {
-            self.last_display = display;
-            if let Some(d) = self.state.display {
-                tracing::info!(
-                    width_px = d.width_px,
-                    height_px = d.height_px,
-                    width_mm = d.width_mm,
-                    height_mm = d.height_mm,
-                    safe_x = d.safe_area.x,
-                    safe_y = d.safe_area.y,
-                    safe_w = d.safe_area.width,
-                    safe_h = d.safe_area.height,
-                    "car display"
-                );
-                let strip_now = self.external_mode == ExternalMode::Strip && self.window_external;
-                if !strip_now {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                        d.width_px as f32,
-                        d.height_px as f32,
-                    )));
-                }
-            }
+        if let Some((w, h)) = self.display_change() {
+            // Shrunk to the dock, the window keeps the dock's width on the new display.
+            let width = if self.window_external {
+                self.layout(w, h).dock_w
+            } else {
+                w as f32
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                width, h as f32,
+            )));
         }
         if self.fullscreen_pending {
             self.fullscreen_pending = false;
@@ -840,7 +1171,12 @@ impl eframe::App for ShellApp {
             (size.x.round() as u32, size.y.round() as u32)
         };
         let layout = self.layout(w, h);
-        let palette = self.palette();
+        // The YouTube page is always dark, and so is the dock beside it.
+        let dock_palette = if self.youtube_page_visible() {
+            Palette::DARK
+        } else {
+            palette
+        };
         self.apply_tap_options(&ctx, &layout);
 
         // Until the daemon has said hello, only the cover is drawn: nothing
@@ -869,9 +1205,9 @@ impl eframe::App for ShellApp {
 
         egui::Panel::left("dock")
             .exact_size(layout.dock_w)
-            .frame(egui::Frame::NONE.fill(palette.dock))
+            .frame(egui::Frame::NONE.fill(dock_palette.dock))
             .show(&mut root, |ui| {
-                self.draw_dock(ui, &layout, &palette, &mut actions);
+                self.draw_dock(ui, &layout, &dock_palette, &mut actions);
             });
 
         let central_frame = if ours {
@@ -888,6 +1224,7 @@ impl eframe::App for ShellApp {
                     crate::ui::media::draw_video_hidden(ui.painter(), &layout, &palette);
                 } else {
                     self.draw_screen(ui, &layout, &palette, &mut actions, now);
+                    self.draw_opening(ui, &layout, &palette, &mut actions, now);
                 }
             });
 
@@ -903,11 +1240,13 @@ impl eframe::App for ShellApp {
 /// Builds the application in demo mode: the fake daemon reports a display of the
 /// bench size, so the layout is the one a car of that size would get.
 pub fn demo_app(options: &Options, config: Arc<Config>) -> ShellApp {
-    let bench = options
-        .size
-        .unwrap_or((config.shell.dev_width, config.shell.dev_height));
+    let bench = bench_size(options, &config);
     let display = carlink_core::DisplayInfo::new(bench.0, bench.1, 30);
-    ShellApp::new(options, config, ShellApp::demo_transport(display))
+    let mut app = ShellApp::new(options, config, ShellApp::demo_transport(display));
+    if let Some(screen) = options.screen {
+        app.open(screen);
+    }
+    app
 }
 
 /// The navigation app behind a daemon app id, for labels in the dock.
@@ -937,8 +1276,7 @@ impl std::fmt::Debug for ShellApp {
 mod tests {
     use super::*;
     use crate::ui::widgets::{self, KeyboardOutput};
-    use carlink_core::media::DisplayInfo;
-    use carlink_core::{AssistantUiState, CallState, Destination, DestinationSource, ShellEvent};
+    use carlink_core::{AssistantUiState, Destination, DestinationSource, ShellEvent};
     use eframe::App as _;
 
     fn options() -> Options {
@@ -999,6 +1337,270 @@ mod tests {
         app.pump(0);
         assert!(app.sent.contains(&ShellCommand::GoHome));
         assert!(app.centre_is_ours());
+    }
+
+    #[test]
+    fn back_over_youtube_goes_back_on_the_site() {
+        let mut app = demo();
+        app.pump(0);
+        launch(&mut app, AppId::YouTube);
+        let has_back =
+            |app: &ShellApp| app.dock_items(6).contains(&crate::ui::dock::DockItem::Back);
+        assert!(has_back(&app));
+        app.apply(UiAction::Back);
+        assert!(app.sent.contains(&ShellCommand::Video(VideoCommand::Back)));
+        assert!(
+            !app.sent.contains(&ShellCommand::GoHome),
+            "the daemon decides when to go home"
+        );
+        // The page is covered by the motion gate: Back leaves it.
+        launch(&mut app, AppId::YouTube);
+        app.state.gates.video_allowed = false;
+        app.apply(UiAction::Back);
+        assert!(app.sent.contains(&ShellCommand::GoHome));
+    }
+
+    #[test]
+    fn back_from_an_app_shows_the_screen_it_was_opened_from() {
+        let mut app = demo();
+        app.pump(0);
+        app.open(Screen::Settings);
+        app.pump(0);
+        // The sign-in page is an external window like Waze: the shell keeps the dock.
+        inject(
+            &mut app,
+            ShellEvent::Foreground {
+                app: AppId::Browser,
+            },
+        );
+        app.pump(0);
+        assert!(app.state.external_foreground());
+        assert!(!app.centre_is_ours() && !app.window_needs_full());
+        app.apply(UiAction::Back);
+        app.pump(0);
+        assert!(app.sent.contains(&ShellCommand::GoHome));
+        assert!(app.centre_is_ours());
+        assert_eq!(app.stack.current(), Screen::Settings);
+        // The next Back leaves Settings.
+        app.apply(UiAction::Back);
+        assert_eq!(app.stack.current(), Screen::Home);
+    }
+
+    #[test]
+    fn opening_settings_asks_for_the_spotify_status() {
+        let mut app = demo();
+        app.pump(0);
+        app.open(Screen::Settings);
+        assert!(app.sent.contains(&ShellCommand::GetSettings));
+        assert!(
+            app.sent
+                .contains(&ShellCommand::Spotify(SpotifyCommand::GetStatus))
+        );
+    }
+
+    #[test]
+    fn a_car_display_outside_the_size_range_is_refused() {
+        let mut app = demo();
+        app.pump(0);
+        assert_eq!(app.display_change(), Some(app.bench));
+        let good = app.layout(1280, 720);
+        for (w, h) in [(0, 0), (100_000, 100_000), (1920, 0), (4097, 720)] {
+            let mut display = DisplayInfo::new(w, h, 30);
+            display.width_mm = 25;
+            inject(&mut app, ShellEvent::Display { display });
+            assert_eq!(app.full_size(), app.bench, "{w}x{h}");
+            assert_eq!(app.display_change(), Some(app.bench), "{w}x{h}");
+            assert_eq!(app.display_change(), None, "reported once");
+            assert_eq!(app.layout(1280, 720), good, "nor its millimetres");
+        }
+        let display = DisplayInfo::new(1920, 720, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), Some((1920, 720)));
+    }
+
+    #[test]
+    fn the_bench_size_comes_from_the_flag_then_the_config() {
+        let mut config = Config::default();
+        config.shell.dev_width = 1000;
+        config.shell.dev_height = 0;
+        assert_eq!(bench_size(&options(), &config), (1000, 320));
+        let flagged = Options::parse_from(["carlink-shell", "--size", "800x480"]).expect("options");
+        assert_eq!(bench_size(&flagged, &config), (800, 480));
+    }
+
+    #[test]
+    fn a_waiting_call_rings_over_an_external_app_and_becomes_a_second_call() {
+        let mut app = demo();
+        app.pump(0);
+        launch(&mut app, AppId::Waze);
+        let active = |number: &str, waiting: Option<&str>| {
+            ShellEvent::Call(CallState {
+                status: CallStatus::Active,
+                number: Some(number.into()),
+                waiting: waiting.map(|n| WaitingCall {
+                    number: Some(n.into()),
+                    name: None,
+                }),
+                ..CallState::default()
+            })
+        };
+        inject(&mut app, active("1", None));
+        app.pump(0);
+        assert!(!app.window_needs_full());
+
+        inject(&mut app, active("1", Some("2")));
+        app.pump(0);
+        assert!(app.window_needs_full(), "room for the waiting-call card");
+        assert!(!app.centre_is_ours());
+
+        // Rejected: the first call goes on, alone.
+        inject(&mut app, active("1", None));
+        app.pump(0);
+        assert!(!app.second_call && !app.window_needs_full());
+
+        // Answered: the second call is the current one, the first is behind it.
+        inject(&mut app, active("1", Some("2")));
+        app.pump(0);
+        inject(&mut app, active("2", None));
+        app.pump(0);
+        assert!(app.second_call);
+        inject(&mut app, ShellEvent::Call(CallState::default()));
+        app.pump(0);
+        assert!(!app.second_call);
+    }
+
+    /// A connected or ringing call with an optional waiting one, by number.
+    fn call_event(status: CallStatus, number: &str, waiting: Option<&str>) -> ShellEvent {
+        ShellEvent::Call(CallState {
+            status,
+            number: Some(number.into()),
+            waiting: waiting.map(|n| WaitingCall {
+                number: Some(n.into()),
+                name: None,
+            }),
+            ..CallState::default()
+        })
+    }
+
+    #[test]
+    fn a_waiting_call_that_outlives_the_first_is_a_single_call() {
+        let mut app = demo();
+        app.pump(0);
+        for event in [
+            call_event(CallStatus::Active, "1", None),
+            call_event(CallStatus::Active, "1", Some("2")),
+            // The first side hangs up: the waiting call rings on, then is answered.
+            call_event(CallStatus::Incoming, "2", None),
+            call_event(CallStatus::Active, "2", None),
+        ] {
+            inject(&mut app, event);
+            app.pump(0);
+            assert!(!app.second_call);
+        }
+    }
+
+    #[test]
+    fn a_second_call_is_seen_through_the_phones_intermediate_reports() {
+        let mut app = demo();
+        app.pump(0);
+        inject(&mut app, call_event(CallStatus::Active, "1", None));
+        app.pump(0);
+        inject(&mut app, call_event(CallStatus::Active, "1", Some("2")));
+        app.pump(0);
+        // Both connected for a moment: the first is still the current one.
+        inject(&mut app, call_event(CallStatus::Active, "1", None));
+        app.pump(0);
+        assert!(!app.second_call);
+        // The first is on hold now; the name of the second arrived meanwhile.
+        inject(
+            &mut app,
+            ShellEvent::Call(CallState {
+                status: CallStatus::Active,
+                number: Some("2".into()),
+                name: Some("Sam".into()),
+                ..CallState::default()
+            }),
+        );
+        app.pump(0);
+        assert!(app.second_call);
+    }
+
+    #[test]
+    fn the_type_sheet_closes_when_its_app_leaves_the_front() {
+        for next in [AppId::Home, AppId::Waze] {
+            let mut app = demo();
+            app.pump(0);
+            app.open(Screen::Settings);
+            let browser = AppId::Browser;
+            inject(&mut app, ShellEvent::Foreground { app: browser });
+            app.pump(0);
+            app.apply(UiAction::TypeSheet(true));
+            app.type_sheet = Some("half a password".into());
+            app.pump(0);
+            assert!(app.type_sheet.is_some(), "stays while the page is in front");
+            inject(&mut app, ShellEvent::Foreground { app: next.clone() });
+            app.pump(0);
+            assert_eq!(app.type_sheet, None, "{next:?} is in front now");
+        }
+    }
+
+    /// Car-derived sizes and safe areas must never panic the drawing code.
+    #[test]
+    fn every_screen_draws_at_extreme_sizes() {
+        use carlink_core::media::Rect as StreamRect;
+        let safe = |x, y, width, height| StreamRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let cases = [
+            (320, 320, 20, StreamRect::default()),
+            (4096, 320, 0, StreamRect::default()),
+            (800, 480, 40, StreamRect::default()),
+            (800, 480, 0, safe(799, 479, 1, 1)),
+            (1920, 720, 288, safe(100, 100, 60, 60)),
+            (1920, 720, 288, safe(100, 100, 200, 200)),
+        ];
+        for (w, h, mm, safe_area) in cases {
+            for screen in [
+                Screen::Home,
+                Screen::Search,
+                Screen::Fuel,
+                Screen::NowPlaying,
+                Screen::Video,
+                Screen::Phone,
+                Screen::Settings,
+                Screen::Pairing,
+            ] {
+                for busy in [false, true] {
+                    let mut app = demo();
+                    app.open(screen);
+                    let mut display = DisplayInfo::new(w, h, 30);
+                    display.width_mm = mm;
+                    display.safe_area = safe_area;
+                    inject(&mut app, ShellEvent::Display { display });
+                    if busy {
+                        app.music_search = true;
+                        app.assistant_open = true;
+                        app.call_keypad = true;
+                        app.state.video.open = true;
+                        inject(&mut app, call_event(CallStatus::Active, "1", Some("2")));
+                        app.second_call = true;
+                        app.state.push_toast(ToastLevel::Error, "x".into(), 0);
+                    }
+                    let layout = app.layout(w, h);
+                    let palette = app.palette();
+                    let centre = layout.screen().center();
+                    let _ = crate::ui::testing::tap(&layout, centre, |ui, a| {
+                        app.draw_dock(ui, &layout, &palette, a);
+                        app.draw_screen(ui, &layout, &palette, a, 0);
+                        app.draw_overlays(ui, &layout, &palette, a, 0);
+                        app.draw_connecting(ui, &layout, &palette);
+                    });
+                }
+            }
+        }
     }
 
     #[test]
@@ -1451,9 +2053,12 @@ mod tests {
         let mut app = demo();
         app.pump(0);
         let has_search = |app: &ShellApp| {
-            app.dock_buttons()
-                .contains(&(crate::icons::IconKind::Search, Some(Screen::Search)))
+            app.dock_items(6)
+                .contains(&crate::ui::dock::DockItem::App(AppId::Search))
         };
+        assert!(has_search(&app), "pinned from the start");
+        let settings = app.state.settings.as_mut().expect("settings");
+        settings.look.home.pins.clear();
         assert!(!has_search(&app), "not on the launcher");
         launch(&mut app, AppId::Waze);
         assert!(has_search(&app));
@@ -1636,6 +2241,150 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn heard(app: &mut ShellApp, phase: carlink_core::DictationPhase, text: &str) {
+        let state = carlink_core::DictationState {
+            phase,
+            text: text.into(),
+            ..Default::default()
+        };
+        app.state.apply(
+            ShellInput::Event(Box::new(ShellEvent::Dictation(state))),
+            10,
+        );
+    }
+
+    #[test]
+    fn dictation_fills_the_field_and_never_submits() {
+        use crate::dictation::Target;
+        use carlink_core::DictationPhase::{Idle, Listening, Opening};
+        let mut app = demo();
+        app.pump(0);
+        app.apply(UiAction::TypeSheet(true));
+        app.type_sheet = Some("bronco".into());
+        app.press_mic(Target::Sheet, "bronco", 0);
+        heard(&mut app, Opening, "");
+        heard(&mut app, Listening, "trail");
+        app.watch_dictation(10);
+        assert_eq!(app.type_sheet.as_deref(), Some("bronco trail"));
+        assert!(app.mic_on(Target::Sheet));
+        heard(&mut app, Idle, "trail videos");
+        app.watch_dictation(20);
+        assert_eq!(app.type_sheet.as_deref(), Some("bronco trail videos"));
+        assert!(!app.mic_on(Target::Sheet));
+        assert!(
+            !app.sent
+                .iter()
+                .any(|c| matches!(c, ShellCommand::TypeText { .. }))
+        );
+
+        // A cancelled one leaves the field as it was, even within one frame.
+        app.press_mic(Target::Sheet, "bronco trail videos", 30);
+        heard(&mut app, Opening, "");
+        heard(&mut app, Idle, "");
+        app.watch_dictation(40);
+        assert_eq!(app.type_sheet.as_deref(), Some("bronco trail videos"));
+        assert!(!app.mic_on(Target::Sheet));
+    }
+
+    #[test]
+    fn typing_or_closing_the_field_ends_the_dictation() {
+        use crate::dictation::Target;
+        use carlink_core::ipc::DictationCommand;
+        for change in [Some("typed".to_string()), None] {
+            let mut app = demo();
+            app.pump(0);
+            app.apply(UiAction::TypeSheet(true));
+            app.press_mic(Target::Sheet, "", 0);
+            app.type_sheet = change.clone();
+            app.watch_dictation(10);
+            assert!(!app.mic_on(Target::Sheet));
+            assert_eq!(app.type_sheet, change);
+            assert_eq!(
+                app.sent.last(),
+                Some(&ShellCommand::Dictate {
+                    op: DictationCommand::Cancel
+                })
+            );
+        }
+        // Without an answer the button gives up by itself.
+        let mut app = demo();
+        app.pump(0);
+        app.apply(UiAction::TypeSheet(true));
+        app.press_mic(Target::Sheet, "", 0);
+        app.watch_dictation(2_999);
+        assert!(app.mic_on(Target::Sheet));
+        app.watch_dictation(3_000);
+        assert!(!app.mic_on(Target::Sheet));
+    }
+
+    #[test]
+    fn tapping_a_field_on_the_page_opens_the_keyboard_once() {
+        let mut app = demo();
+        app.pump(0);
+        app.state.foreground = Some(AppId::YouTube);
+        let field = |secret, text: &str| {
+            Some(carlink_core::TextField {
+                secret,
+                text: text.into(),
+            })
+        };
+        app.state.video.text_field = field(false, "old");
+        app.watch_page_field();
+        assert_eq!(app.type_sheet.as_deref(), Some("old"));
+
+        // Go types it and closes; the page still reports the field for a moment.
+        app.go_type_sheet();
+        app.watch_page_field();
+        assert_eq!(app.type_sheet, None);
+
+        // The page moves on to a password: a new sheet, without a microphone.
+        app.state.video.text_field = field(true, "");
+        app.watch_page_field();
+        assert_eq!(app.type_sheet.as_deref(), Some(""));
+        assert_eq!(app.sheet_field, Some(true));
+
+        // Close gives the field up, so the next tap counts again.
+        app.apply(UiAction::TypeSheet(false));
+        assert_eq!(
+            app.sent.last(),
+            Some(&ShellCommand::Video(VideoCommand::LeaveField))
+        );
+        app.watch_page_field();
+        assert_eq!(app.type_sheet, None);
+        app.state.video.text_field = None;
+        app.watch_page_field();
+        app.state.video.text_field = field(false, "");
+        app.watch_page_field();
+        assert!(app.type_sheet.is_some());
+
+        // The page dropped the field: so does the sheet.
+        app.state.video.text_field = None;
+        app.watch_page_field();
+        assert_eq!(app.type_sheet, None);
+    }
+
+    #[test]
+    fn a_field_of_the_sign_in_page_opens_the_keyboard() {
+        let mut app = demo();
+        app.pump(0);
+        app.state.sign_in_field = Some(carlink_core::TextField {
+            secret: true,
+            text: String::new(),
+        });
+        app.watch_page_field();
+        assert_eq!(app.type_sheet, None, "the page is not in front");
+        app.state.foreground = Some(AppId::Browser);
+        app.watch_page_field();
+        assert_eq!(app.sheet_field, Some(true));
+        app.type_sheet = Some("hunter2".into());
+        app.go_type_sheet();
+        let typed = ShellCommand::TypeText {
+            text: "hunter2".into(),
+        };
+        assert_eq!(app.sent.last(), Some(&typed));
+        assert_eq!(app.type_sheet, None);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! * once a second, keeps the car's status values fresh while the link is up,
 //!   publishes the derived fuel range when the car does not report one, emits
 //!   low-range toasts on their edges, and (Linux, optional) steps the clock from
-//!   GNSS time once two ticks agree.
+//!   GNSS time once two readings agree.
 //!
 //! [`summary`] renders the state as compact, unit-converted JSON for the assistant
 //! and the status endpoint. Nothing here panics on unexpected car input: bad
@@ -48,6 +48,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::clock::{GateVerdict, StepGate};
+use crate::iap2::{DropReason, Dropped, StatusConversion, StatusField};
 use crate::range::{LowRangeMonitor, RangeEstimator, needs_fuel_within};
 
 /// Capacity of the reading channel between the sources and the hub.
@@ -69,7 +70,8 @@ const MAX_SEEN: usize = 64;
 const PREFER_GGA_MS: u64 = 3_000;
 /// Bytes of an unmapped iAP2 status parameter that are kept and logged.
 const STATUS_LOG_BYTES: usize = 32;
-/// Changes of one unmapped status parameter logged at info; later ones at debug.
+/// Changes of one unmapped status parameter, or of the mapped ones together,
+/// logged at info; later ones at debug.
 const STATUS_CHANGE_INFO_LOGS: u8 = 8;
 /// Marks "never" in the monotonic stamps of [`Inner`].
 const NEVER: u64 = u64::MAX;
@@ -136,7 +138,10 @@ struct Inner {
     last_status: Mutex<Vec<VehicleSample>>,
     /// The car's own low-range flag at the last derive, for its rising edge.
     car_warning: Mutex<bool>,
-    status_logged: AtomicBool,
+    /// The raw mapped values last received, for the first-contact and change log.
+    seen_mapped: Mutex<Option<SeenMapped>>,
+    /// Dropped mapped values already logged at warn. Bounded by the two enums.
+    seen_dropped: Mutex<BTreeSet<(StatusField, DropReason)>>,
     /// Set once kept status extras were discarded for the [`MAX_SEEN`] cap.
     status_truncated: AtomicBool,
     /// Monotonic ms of the last GGA position, HDT heading and PASCD speed.
@@ -155,6 +160,49 @@ struct SeenParam {
     head: Vec<u8>,
     /// Full length of the parameter.
     len: usize,
+    /// Changes logged at info so far (saturating).
+    changes: u8,
+}
+
+/// The last raw value of each mapped iAP2 status parameter. An update may carry
+/// only some of them; an absent one keeps its last value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RawMapped {
+    range: Option<u16>,
+    outside_temperature: Option<i16>,
+    inside_temperature: Option<i16>,
+    range_warning: Option<bool>,
+}
+
+impl RawMapped {
+    /// These values updated with what `status` carries.
+    fn updated(self, status: &Iap2VehicleStatus) -> Self {
+        Self {
+            range: status.range.or(self.range),
+            outside_temperature: status.outside_temperature.or(self.outside_temperature),
+            inside_temperature: status.inside_temperature.or(self.inside_temperature),
+            range_warning: status.range_warning.or(self.range_warning),
+        }
+    }
+
+    /// How many of the parameters have been seen.
+    fn known(self) -> usize {
+        [
+            self.range.is_some(),
+            self.outside_temperature.is_some(),
+            self.inside_temperature.is_some(),
+            self.range_warning.is_some(),
+        ]
+        .into_iter()
+        .filter(|seen| *seen)
+        .count()
+    }
+}
+
+/// [`RawMapped`] with its change count.
+#[derive(Debug, Clone, Copy)]
+struct SeenMapped {
+    raw: RawMapped,
     /// Changes logged at info so far (saturating).
     changes: u8,
 }
@@ -219,7 +267,8 @@ impl VehicleHub {
                 seen_status: Mutex::new(BTreeMap::new()),
                 last_status: Mutex::new(Vec::new()),
                 car_warning: Mutex::new(false),
-                status_logged: AtomicBool::new(false),
+                seen_mapped: Mutex::new(None),
+                seen_dropped: Mutex::new(BTreeSet::new()),
                 status_truncated: AtomicBool::new(false),
                 last_gga_ms: AtomicU64::new(NEVER),
                 last_hdt_ms: AtomicU64::new(NEVER),
@@ -281,8 +330,10 @@ impl VehicleHub {
             .map(|sample| VehicleReading { source, at, sample })
             .collect();
         self.inner.bus.apply_all(&readings);
-        if source == DataSource::Iap2Location {
-            self.forward_nmea(sentence);
+        if source == DataSource::Iap2Location
+            && let Some(clean) = nmea::canonical(sentence)
+        {
+            self.forward_nmea(clean);
         }
     }
 
@@ -375,17 +426,17 @@ impl VehicleHub {
             .fetch_add(1, Ordering::Relaxed);
         self.log_status_params(status);
         let at = Stamp::now();
-        let samples = iap2::status_samples(status, &self.inner.cfg.vehicle);
-        if !self.inner.status_logged.swap(true, Ordering::Relaxed) {
-            info!(
-                readings = samples.len(),
-                "first contact: iAP2 vehicle status"
-            );
-        }
+        let StatusConversion { samples, dropped } =
+            iap2::convert_status(status, &self.inner.cfg.vehicle);
+        self.log_mapped_status(status, samples.len());
+        self.log_dropped_status(&dropped);
         // Only what is kept is published, so the bus holds no more car-chosen
-        // names than the kept status does.
-        let (readings, discarded) = {
+        // names than the kept status does. Applied under the lock, as in
+        // `refresh_car_status`, so a concurrent `source_lost` cannot be undone.
+        let discarded = {
             let mut last = lock(&self.inner.last_status);
+            // The car no longer gives a usable value: stop refreshing the old one.
+            last.retain(|kept| !dropped.iter().any(|d| d.field.produces(kept)));
             let discarded = merge_status(&mut last, samples);
             let readings: Vec<VehicleReading> = last
                 .iter()
@@ -395,7 +446,8 @@ impl VehicleHub {
                     sample: sample.clone(),
                 })
                 .collect();
-            (readings, discarded)
+            self.inner.bus.apply_all(&readings);
+            discarded
         };
         if discarded > 0 && !self.inner.status_truncated.swap(true, Ordering::Relaxed) {
             debug!(
@@ -403,7 +455,78 @@ impl VehicleHub {
                 "iAP2 vehicle status has more than {MAX_SEEN} extra parameters; the rest are not kept"
             );
         }
-        self.inner.bus.apply_all(&readings);
+    }
+
+    /// Logs the raw mapped parameters (range, temperatures, range warning) with
+    /// the configured units on first contact, and again when they change:
+    /// [`STATUS_CHANGE_INFO_LOGS`] times at info, then at debug. A parameter that
+    /// appears for the first time is always logged at info, however often the
+    /// others changed before. The units are unconfirmed, so the raw integers are
+    /// what the knobs are set from. Returns whether it logged at info.
+    fn log_mapped_status(&self, status: &Iap2VehicleStatus, readings: usize) -> bool {
+        let vcfg = &self.inner.cfg.vehicle;
+        let mut seen = lock(&self.inner.seen_mapped);
+        let Some(prev) = seen.as_mut() else {
+            info!(
+                range = ?status.range,
+                outside_temperature = ?status.outside_temperature,
+                inside_temperature = ?status.inside_temperature,
+                range_warning = ?status.range_warning,
+                other = status.other.len(),
+                readings,
+                iap2_range_unit = ?vcfg.iap2_range_unit,
+                iap2_temperature_divisor = vcfg.iap2_temperature_divisor,
+                iap2_temperature_unit = ?vcfg.iap2_temperature_unit,
+                "first contact: iAP2 vehicle status (raw values)"
+            );
+            *seen = Some(SeenMapped {
+                raw: RawMapped::default().updated(status),
+                changes: 0,
+            });
+            return true;
+        };
+        let raw = prev.raw.updated(status);
+        if raw == prev.raw {
+            return false;
+        }
+        let appeared = raw.known() > prev.raw.known();
+        prev.raw = raw;
+        let at_info = appeared || prev.changes < STATUS_CHANGE_INFO_LOGS;
+        if at_info {
+            prev.changes = prev.changes.saturating_add(1).min(STATUS_CHANGE_INFO_LOGS);
+            info!(?raw, "iAP2 vehicle status changed (raw values)");
+        } else {
+            debug!(?raw, "iAP2 vehicle status changed (raw values)");
+        }
+        at_info
+    }
+
+    /// Logs dropped values: at warn the first time a field is dropped for a
+    /// reason, at debug afterwards. Returns how many were logged at warn.
+    fn log_dropped_status(&self, dropped: &[Dropped]) -> usize {
+        let mut seen = lock(&self.inner.seen_dropped);
+        let mut warned = 0;
+        for d in dropped {
+            let (field, reason) = (d.field.as_str(), d.reason.as_str());
+            if seen.insert((d.field, d.reason)) {
+                warned += 1;
+                warn!(
+                    field,
+                    raw = d.raw,
+                    reason,
+                    "iAP2 vehicle-status value dropped; check vehicle.iap2_range_unit, \
+                     iap2_temperature_divisor and iap2_temperature_unit if it is a real value"
+                );
+            } else {
+                debug!(
+                    field,
+                    raw = d.raw,
+                    reason,
+                    "iAP2 vehicle-status value dropped"
+                );
+            }
+        }
+        warned
     }
 
     /// Logs an unmapped status parameter on first contact and whenever its bytes
@@ -463,16 +586,28 @@ impl VehicleHub {
         self.inner.bus.apply(&reading);
     }
 
-    /// The link went away: forget what that source reported. A lost iAP2 link
-    /// (status or location) also forgets the kept car status.
+    /// The link went away: forget what that source reported. Location and vehicle
+    /// status share the iAP2 link, so losing either one forgets both, the kept car
+    /// status and the preference for a recent GGA, HDT or PASCD; one call per lost
+    /// link is enough.
     pub fn source_lost(&self, source: DataSource) {
-        self.inner.bus.clear_source(source);
         if matches!(
             source,
             DataSource::Iap2VehicleStatus | DataSource::Iap2Location
         ) {
             lock(&self.inner.last_status).clear();
             *lock(&self.inner.car_warning) = false;
+            for stamp in [
+                &self.inner.last_gga_ms,
+                &self.inner.last_hdt_ms,
+                &self.inner.last_pascd_speed_ms,
+            ] {
+                stamp.store(NEVER, Ordering::Relaxed);
+            }
+            self.inner.bus.clear_source(DataSource::Iap2Location);
+            self.inner.bus.clear_source(DataSource::Iap2VehicleStatus);
+        } else {
+            self.inner.bus.clear_source(source);
         }
     }
 
@@ -555,8 +690,10 @@ impl VehicleHub {
                 sample: sample.clone(),
             })
             .collect();
-        drop(last);
+        // Applied under the lock: `source_lost` clears the kept status first and the
+        // bus second, so a refresh under way cannot undo it.
         self.inner.bus.apply_all(&readings);
+        drop(last);
     }
 
     /// Keeps the car status fresh, publishes the derived range (with a fresh
@@ -639,6 +776,10 @@ impl VehicleHub {
             gate.forget();
             return;
         };
+        // One reading stays fresh over several ticks and would confirm itself.
+        if !gate.is_new_reading(at.mono_ms) {
+            return;
+        }
         match gate.observe(
             now.unix_ms,
             gnss_ms,
@@ -1172,6 +1313,185 @@ mod tests {
         let snap = bus.snapshot();
         assert!(snap.engine_rpm.is_none());
         assert!(snap.speed_mps.is_some());
+    }
+
+    #[test]
+    fn losing_either_iap2_source_clears_both() {
+        for lost in [Src::Iap2Location, Src::Iap2VehicleStatus] {
+            let (hub, bus, _) = hub_with(test_config());
+            hub.ingest_iap2_status(&Iap2VehicleStatus {
+                range: Some(300),
+                outside_temperature: Some(12),
+                range_warning: Some(false),
+                ..Iap2VehicleStatus::default()
+            });
+            hub.ingest_nmea(&checked("GPHDT,90.0,T"), Src::Iap2Location);
+            hub.ingest_nmea(&checked("PASCD,1,C,D,1,1,0.00,12.0"), Src::Iap2Location);
+            hub.ingest(VehicleReading::now(
+                Src::Obd2,
+                VehicleSample::EngineRpm(800.0),
+            ));
+            hub.source_lost(lost);
+            let snap = bus.snapshot();
+            assert!(snap.range_km.is_none(), "{lost:?}");
+            assert!(snap.outside_temp_c.is_none());
+            assert!(snap.range_warning.is_none());
+            assert!(snap.heading_deg.is_none());
+            assert!(snap.gear.is_none());
+            assert!(snap.engine_rpm.is_some(), "another source is kept");
+            // after a reconnect an RMC-only feed is used at once
+            hub.ingest_nmea(
+                &checked("GPRMC,120000.00,A,4851.402000,N,00221.102000,E,21.208,218.18,210926,,,E"),
+                Src::Iap2Location,
+            );
+            let snap = bus.snapshot();
+            assert_eq!(snap.heading_deg.unwrap().value, 218.18);
+            assert!(snap.speed_mps.is_some());
+        }
+    }
+
+    #[test]
+    fn mapped_status_changes_are_counted_and_saturate() {
+        let (hub, _bus, _) = hub_with(test_config());
+        let send = |range: Option<u16>, outside: Option<i16>| {
+            hub.ingest_iap2_status(&Iap2VehicleStatus {
+                range,
+                outside_temperature: outside,
+                ..Iap2VehicleStatus::default()
+            });
+            lock(&hub.inner.seen_mapped).expect("seen").changes
+        };
+        assert_eq!(send(Some(300), Some(12)), 0);
+        assert_eq!(send(Some(300), Some(12)), 0);
+        // an update with only some of the parameters is not a change
+        assert_eq!(send(None, Some(12)), 0);
+        assert_eq!(send(Some(300), None), 0);
+        assert_eq!(send(Some(299), None), 1);
+        assert_eq!(send(None, Some(13)), 2);
+        for i in 0..20u16 {
+            send(Some(200 - i), None);
+        }
+        let seen = lock(&hub.inner.seen_mapped).expect("seen");
+        assert_eq!(seen.changes, STATUS_CHANGE_INFO_LOGS);
+        assert_eq!(seen.raw.range, Some(181));
+        assert_eq!(seen.raw.outside_temperature, Some(13));
+    }
+
+    #[test]
+    fn a_status_parameter_seen_late_is_still_logged_at_info() {
+        let (hub, _bus, _) = hub_with(test_config());
+        let range = |km| Iap2VehicleStatus {
+            range: Some(km),
+            ..Iap2VehicleStatus::default()
+        };
+        assert!(hub.log_mapped_status(&range(300), 1));
+        for i in 0..STATUS_CHANGE_INFO_LOGS {
+            assert!(hub.log_mapped_status(&range(200 - u16::from(i)), 1));
+        }
+        assert!(!hub.log_mapped_status(&range(100), 1), "budget used up");
+        let inside = Iap2VehicleStatus {
+            inside_temperature: Some(21),
+            ..Iap2VehicleStatus::default()
+        };
+        assert!(hub.log_mapped_status(&inside, 1), "first contact");
+        assert!(!hub.log_mapped_status(&range(99), 1));
+    }
+
+    /// Not on Linux, where a confirmed offset would really step the clock.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn one_gnss_reading_does_not_confirm_itself() {
+        let (hub, _bus, _) = hub_with(test_config());
+        let mut gate = StepGate::default();
+        let start = Stamp::now();
+        let ahead = start.unix_ms + 3_600_000;
+        let later = |ms| Stamp::new(start.mono_ms + ms, start.unix_ms + ms);
+        let ingest = |ms| {
+            hub.ingest(VehicleReading {
+                source: Src::Gpsd,
+                at: later(ms),
+                sample: VehicleSample::UtcUnixMs(ahead + ms),
+            });
+        };
+        ingest(0);
+        for tick in 0..5 {
+            hub.step_clock_if_needed(later(tick * 1_000), &mut gate);
+        }
+        assert!(!gate.is_done());
+        ingest(5_000);
+        hub.step_clock_if_needed(later(5_000), &mut gate);
+        assert!(gate.is_done());
+    }
+
+    #[test]
+    fn dropped_status_values_warn_once_per_field_and_reason() {
+        let (hub, _bus, _) = hub_with(test_config());
+        let dropped = |field, raw, reason| Dropped { field, raw, reason };
+        let hot = [dropped(
+            StatusField::OutsideTemperature,
+            95,
+            DropReason::Implausible,
+        )];
+        assert_eq!(hub.log_dropped_status(&hot), 1);
+        assert_eq!(hub.log_dropped_status(&hot), 0);
+        let more = [
+            dropped(
+                StatusField::OutsideTemperature,
+                0x7FFF,
+                DropReason::Sentinel,
+            ),
+            dropped(StatusField::InsideTemperature, 95, DropReason::Implausible),
+            dropped(StatusField::Range, 0xFFFF, DropReason::Sentinel),
+        ];
+        assert_eq!(hub.log_dropped_status(&more), 3);
+        assert_eq!(hub.log_dropped_status(&more), 0);
+    }
+
+    #[test]
+    fn a_value_the_car_withdraws_is_not_refreshed_any_more() {
+        let mut cfg = test_config();
+        cfg.vehicle.estimate_range = false;
+        let max_age = cfg.vehicle.max_age_ms;
+        let (hub, bus, _) = hub_with(cfg);
+        hub.ingest_iap2_status(&Iap2VehicleStatus {
+            range: Some(300),
+            outside_temperature: Some(12),
+            ..Iap2VehicleStatus::default()
+        });
+        hub.ingest_iap2_status(&Iap2VehicleStatus {
+            range: Some(0xFFFF),
+            ..Iap2VehicleStatus::default()
+        });
+        let later = Stamp::new(mono_ms() + 60_000, carlink_core::time::unix_ms() + 60_000);
+        hub.derive(later);
+        let snap = bus.snapshot();
+        assert!(!snap.range_km.unwrap().is_fresh(later, max_age));
+        assert!(snap.outside_temp_c.unwrap().is_fresh(later, max_age));
+    }
+
+    #[test]
+    fn fahrenheit_car_temperatures_reach_the_bus_in_celsius() {
+        let mut cfg = test_config();
+        cfg.vehicle.iap2_temperature_unit = carlink_core::config::TemperatureUnit::Fahrenheit;
+        let (hub, bus, _) = hub_with(cfg);
+        hub.ingest_iap2_status(&Iap2VehicleStatus {
+            outside_temperature: Some(95),
+            ..Iap2VehicleStatus::default()
+        });
+        assert_eq!(bus.snapshot().outside_temp_c.unwrap().value, 35.0);
+    }
+
+    #[test]
+    fn gpsd_gets_the_clean_sentence() {
+        let (mut hub, _bus, _) = hub_with(test_config());
+        let (tx, mut rx) = mpsc::channel(4);
+        Arc::get_mut(&mut hub.inner).expect("sole owner").fifo_tx = Some(tx);
+        let clean = checked("GPHDT,90.0,T");
+        hub.ingest_nmea(&format!("\u{0}xx{clean}\u{0}\r\n"), Src::Iap2Location);
+        assert_eq!(rx.try_recv().unwrap(), clean);
+        // only the car's own sentences are forwarded
+        hub.ingest_nmea(&clean, Src::Mock);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

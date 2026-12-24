@@ -6,6 +6,9 @@
 //! function output back to the model -> final text -> Realtime TTS WebSocket -> PCM to the
 //! car speaker. Car audio and the music service are fakes; OpenAI is three local mocks.
 
+#[path = "voice_turn/live.rs"]
+mod live;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,14 +16,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carlink_assistant::audio::{encode_pcm_b64, tone};
+use carlink_assistant::budget::{SpendMeter, Usage};
 use carlink_assistant::openai::{HostPolicy, OpenAi};
 use carlink_assistant::session::Runtime;
-use carlink_assistant::{Assistant, AssistantDeps};
+use carlink_assistant::{Assistant, AssistantDeps, spend};
 use carlink_core::apps::{
     AppInfo, CallState, CallStatus, Contact, MusicItem, MusicKind, MusicTarget, NowPlaying, SeekTo,
     VideoItem, VideoStatus, VideoTarget,
 };
 use carlink_core::config::Config;
+use carlink_core::config::assistant::AssistantBackend;
 use carlink_core::media::{AudioFormat, PcmChunk};
 use carlink_core::nav::{
     Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
@@ -40,6 +45,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+/// Starts and ends of tool calls, in order.
+type ToolLog = Arc<Mutex<Vec<&'static str>>>;
+
 const KEY: &str = "sk-test-KEY-1234567890";
 
 fn unavailable<T>() -> ServiceResult<T> {
@@ -54,6 +62,7 @@ struct FakeMusic {
     volumes: AtomicU32,
     /// Pausing takes this long, to hold a tool call open.
     pause_ms: u64,
+    log: ToolLog,
 }
 
 #[async_trait]
@@ -66,10 +75,12 @@ impl MusicPlayer for FakeMusic {
         unavailable()
     }
     async fn pause(&self) -> ServiceResult<()> {
+        self.log.lock().unwrap().push("pause+");
         if self.pause_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.pause_ms)).await;
         }
         self.pauses.fetch_add(1, Ordering::SeqCst);
+        self.log.lock().unwrap().push("pause-");
         Ok(())
     }
     async fn resume(&self) -> ServiceResult<()> {
@@ -99,7 +110,11 @@ impl MusicPlayer for FakeMusic {
     }
 }
 
-struct FakeNav;
+/// Lookups take `lookup_ms`.
+struct FakeNav {
+    lookup_ms: u64,
+    log: ToolLog,
+}
 
 #[async_trait]
 impl Navigator for FakeNav {
@@ -107,7 +122,10 @@ impl Navigator for FakeNav {
         unavailable()
     }
     async fn search_places(&self, _: PlaceQuery) -> ServiceResult<Vec<Place>> {
-        unavailable()
+        self.log.lock().unwrap().push("places+");
+        tokio::time::sleep(Duration::from_millis(self.lookup_ms)).await;
+        self.log.lock().unwrap().push("places-");
+        Ok(Vec::new())
     }
     async fn suggest(
         &self,
@@ -121,12 +139,17 @@ impl Navigator for FakeNav {
         unavailable()
     }
     async fn find_fuel(&self, _: FuelQuery) -> ServiceResult<Vec<Place>> {
-        unavailable()
+        self.log.lock().unwrap().push("fuel+");
+        // Shorter than the places lookup: the calls end in another order than they were made.
+        tokio::time::sleep(Duration::from_millis(self.lookup_ms / 2)).await;
+        self.log.lock().unwrap().push("fuel-");
+        Ok(Vec::new())
     }
     async fn cancel(&self) -> ServiceResult<()> {
         unavailable()
     }
     async fn status(&self) -> ServiceResult<NavStatus> {
+        self.log.lock().unwrap().push("status");
         Ok(NavStatus::default())
     }
     async fn recents(&self, _: usize) -> ServiceResult<Vec<Destination>> {
@@ -179,12 +202,14 @@ impl VideoPlayer for FakeVideo {
 /// Phone double whose call state the test drives.
 struct FakePhone {
     calls: Arc<watch::Sender<CallState>>,
+    dials: Arc<AtomicU32>,
 }
 
 #[async_trait]
 impl Telephony for FakePhone {
     async fn dial(&self, _: &str) -> ServiceResult<()> {
-        unavailable()
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     async fn answer(&self) -> ServiceResult<()> {
         unavailable()
@@ -240,6 +265,9 @@ struct FakeSpeech {
     log: Arc<Mutex<Vec<&'static str>>>,
     /// The driver repeats the utterance (for follow-up turns).
     repeat: bool,
+    /// Opening the stream takes this long.
+    open_ms: u64,
+    mic: Option<Vec<(u32, bool)>>,
 }
 
 struct FakeControl {
@@ -258,6 +286,7 @@ impl SpeechControl for FakeControl {
         Ok(())
     }
     async fn flush_playout(&self) -> ServiceResult<()> {
+        self.log.lock().unwrap().push("flush");
         Ok(())
     }
     fn queued_ms(&self) -> u32 {
@@ -266,6 +295,7 @@ impl SpeechControl for FakeControl {
     async fn close(&self) -> ServiceResult<()> {
         if self.closed.borrow().is_none() {
             self.closes.fetch_add(1, Ordering::SeqCst);
+            self.log.lock().unwrap().push("close");
         }
         self.closed.send_replace(Some(SpeechCloseReason::Done));
         Ok(())
@@ -281,6 +311,7 @@ impl SpeechAudio for FakeSpeech {
         kind == SpeechKind::Assistant
     }
     async fn open(&self, _: SpeechRequest) -> ServiceResult<SpeechStream> {
+        tokio::time::sleep(Duration::from_millis(self.open_ms)).await;
         let (mic_tx, mic_rx) = mpsc::channel::<PcmChunk>(512);
         let (speaker_tx, mut speaker_rx) = mpsc::channel::<PcmChunk>(64);
         let out = self.speaker_out.clone();
@@ -293,14 +324,24 @@ impl SpeechAudio for FakeSpeech {
                 }
             }
         });
-        // 600 ms of quiet while the listening earcon plays, then 500 ms of "speech" and 1.2 s of
+        // 600 ms of quiet while the listening earcon plays, then 500 ms of "speech" and 2.4 s of
         // quiet, in real-time 20 ms frames (the car's microphone is real time too).
         let format = self.format;
         let mut script = vec![0i16; format.sample_rate as usize * 6 / 10];
         script.extend(tone(format.sample_rate, 300.0, 500, 0.3));
-        script.extend(vec![0i16; format.sample_rate as usize * 12 / 10]);
+        script.extend(vec![0i16; format.sample_rate as usize * 24 / 10]);
         let rounds = if self.repeat { 8 } else { 1 };
+        if let Some(parts) = &self.mic {
+            script.clear();
+            for (ms, voice) in parts {
+                let level = if *voice { 0.3 } else { 0.0 };
+                script.extend(tone(format.sample_rate, 300.0, *ms, level));
+            }
+            script.extend(vec![0i16; format.sample_rate as usize * 30]);
+        }
         tokio::spawn(async move {
+            // An interval catches up, so coarse timers do not slow the audio down.
+            let mut frames = tokio::time::interval(Duration::from_millis(20));
             for _ in 0..rounds {
                 for frame in script.chunks(format.sample_rate as usize / 50) {
                     if mic_tx
@@ -310,7 +351,7 @@ impl SpeechAudio for FakeSpeech {
                     {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    frames.tick().await;
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -359,6 +400,20 @@ struct Mock {
     pause_ms: u64,
     /// The driver repeats the utterance.
     repeat_mic: bool,
+    /// Opening the car audio takes this long.
+    open_ms: u64,
+    /// The transcription server accepts the connection but never answers the handshake.
+    transcriber_hang: bool,
+    /// The speech socket streams audio in real time for this long before it ends a response.
+    tts_stream_ms: u64,
+    /// `search_places` takes this long, `find_fuel` half of it.
+    lookup_ms: u64,
+    /// The model says this before its function calls.
+    preamble: Option<&'static str>,
+    /// The model answers every request with function calls.
+    always_call: bool,
+    /// What the microphone hears: `(length in ms, voice)`, then quiet. Default: one utterance.
+    mic: Option<Vec<(u32, bool)>>,
 }
 
 impl Default for Mock {
@@ -372,6 +427,13 @@ impl Default for Mock {
             transcriber_close: false,
             pause_ms: 0,
             repeat_mic: false,
+            open_ms: 0,
+            transcriber_hang: false,
+            tts_stream_ms: 0,
+            lookup_ms: 0,
+            preamble: None,
+            always_call: false,
+            mic: None,
         }
     }
 }
@@ -475,7 +537,7 @@ async fn spawn_http(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                     .as_array()
                     .is_some_and(|items| items.iter().any(|i| i["type"] == "function_call_output"));
                 seen.http_bodies.lock().unwrap().push(request);
-                let events = if has_output {
+                let events = if has_output && !mock.always_call {
                     vec![
                         json!({"type": "response.output_text.delta", "delta": "Paused the music. "}),
                         json!({"type": "response.output_text.delta", "delta": "Enjoy the drive."}),
@@ -486,6 +548,10 @@ async fn spawn_http(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                     let mut events = vec![
                         json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc"}}),
                     ];
+                    if let Some(text) = mock.preamble {
+                        events.push(json!({"type": "response.output_text.delta", "delta": text}));
+                        events.push(json!({"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}}));
+                    }
                     for (i, (name, arguments)) in mock.calls.iter().enumerate() {
                         let n = i + 1;
                         events.push(json!({"type": "response.output_item.done", "item": {"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"), "name": name, "arguments": arguments}}));
@@ -518,6 +584,11 @@ async fn spawn_transcriber(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
             let seen = Arc::clone(&seen);
             let mock = mock.clone();
             tokio::spawn(async move {
+                if mock.transcriber_hang {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    drop(sock);
+                    return;
+                }
                 let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
                     return;
                 };
@@ -593,7 +664,10 @@ async fn spawn_tts(seen: Arc<Seen>, mock: Mock) -> SocketAddr {
                     }
                     if kind == "response.create" && !mock.silent_tts {
                         let samples = tone(24_000, 440.0, 20, 0.2);
-                        for _ in 0..2 {
+                        for _ in 0..2.max(mock.tts_stream_ms / 20) {
+                            if mock.tts_stream_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
                             let delta = json!({"type": "response.output_audio.delta", "delta": encode_pcm_b64(&samples)});
                             if ws
                                 .send(Message::Text(delta.to_string().into()))
@@ -631,10 +705,14 @@ struct Harness {
     deps: AssistantDeps,
     cfg: Arc<Config>,
     calls: Arc<watch::Sender<CallState>>,
+    dials: Arc<AtomicU32>,
     log: Arc<Mutex<Vec<&'static str>>>,
     http: SocketAddr,
     transcriber: SocketAddr,
     tts: SocketAddr,
+    tool_log: ToolLog,
+    /// Holds the usage file.
+    _state: tempfile::TempDir,
 }
 
 async fn harness(format: AudioFormat) -> Harness {
@@ -648,7 +726,11 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
     let transcriber = spawn_transcriber(Arc::clone(&seen), mock.clone()).await;
     let tts = spawn_tts(Arc::clone(&seen), mock.clone()).await;
 
+    let state = tempfile::tempdir().expect("temp dir");
     let mut cfg = Config::default();
+    // The live backend has its own tests in `voice_turn/live.rs`.
+    cfg.assistant.backend = AssistantBackend::Pipeline;
+    cfg.assistant.usage_path = state.path().join("usage.json");
     cfg.assistant.responses.url = format!("http://{http}/v1/responses");
     cfg.assistant.transcription.url =
         format!("ws://{transcriber}/v1/realtime?intent=transcription");
@@ -664,12 +746,15 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
     let (speaker_out, speaker) = mpsc::unbounded_channel();
     let closes = Arc::new(AtomicU32::new(0));
     let log = Arc::new(Mutex::new(Vec::new()));
+    let tool_log = ToolLog::default();
     let music = Arc::new(FakeMusic {
         pause_ms: mock.pause_ms,
+        log: Arc::clone(&tool_log),
         ..FakeMusic::default()
     });
     let events = EventBus::new(512);
     let calls = Arc::new(watch::channel(CallState::default()).0);
+    let dials = Arc::new(AtomicU32::new(0));
     let deps = AssistantDeps {
         speech: Arc::new(FakeSpeech {
             format,
@@ -677,12 +762,18 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
             closes: Arc::clone(&closes),
             log: Arc::clone(&log),
             repeat: mock.repeat_mic,
+            open_ms: mock.open_ms,
+            mic: mock.mic.clone(),
         }),
-        navigator: Arc::new(FakeNav),
+        navigator: Arc::new(FakeNav {
+            lookup_ms: mock.lookup_ms,
+            log: Arc::clone(&tool_log),
+        }),
         music: Arc::clone(&music) as Arc<dyn MusicPlayer>,
         video: Arc::new(FakeVideo),
         telephony: Arc::new(FakePhone {
             calls: Arc::clone(&calls),
+            dials: Arc::clone(&dials),
         }),
         launcher: Arc::new(FakeLauncher),
         vehicle: VehicleBus::new(5_000),
@@ -697,10 +788,13 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
         deps,
         cfg: Arc::new(cfg),
         calls,
+        dials,
         log,
         http,
         transcriber,
         tts,
+        tool_log,
+        _state: state,
     }
 }
 
@@ -755,6 +849,94 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> Vec<CoreEvent>
         out.push(e);
     }
     out
+}
+
+fn dictated(events: &[CoreEvent]) -> Vec<carlink_core::DictationState> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::Dictation(s) => Some((**s).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictation_gives_text_and_asks_no_model() {
+    use carlink_core::DictationPhase::{Finishing, Idle, Listening, Opening};
+    install_crypto();
+    let h = harness(AudioFormat::SPEECH_16K).await;
+    let mut events = h.events.subscribe();
+    let rt = runtime(&h, loopback_policy());
+    let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    let run = rt.run_dictation(&mut rx, &mut shutdown);
+    let assistant = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("ends by itself");
+    assert!(!assistant);
+    let all = drain(&mut events);
+    let states = dictated(&all);
+    let mut phases: Vec<_> = states.iter().map(|s| s.phase).collect();
+    phases.dedup();
+    assert_eq!(phases, [Opening, Listening, Finishing, Idle]);
+    assert_eq!(states.last().unwrap().text, "pause the music");
+    // Only text: no model, no tool, no assistant panel, and the car stream is closed.
+    assert!(h.seen.http_bodies.lock().unwrap().is_empty());
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 0);
+    assert!(!all.iter().any(|e| matches!(e, CoreEvent::Assistant(_))));
+    assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+    assert!(!format!("{:?}", states.last().unwrap()).contains("pause"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictation_can_be_stopped_cancelled_or_handed_to_the_assistant() {
+    // Someone who does not stop speaking for ten seconds.
+    let talk = Mock {
+        mic: Some((0..100).map(|i| (100, i % 3 != 0)).collect()),
+        ..Mock::default()
+    };
+    for (press, text, assistant) in [
+        (VoiceTrigger::DictateStop, "pause the music", false),
+        (VoiceTrigger::Cancel, "", false),
+        (VoiceTrigger::Activate, "", true),
+    ] {
+        install_crypto();
+        let h = harness_with(AudioFormat::SPEECH_16K, talk.clone(), |_| {}).await;
+        let mut events = h.events.subscribe();
+        let rt = runtime(&h, loopback_policy());
+        let (tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+        let (_handle, mut shutdown) = ShutdownHandle::new();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tx.send(press).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        });
+        let run = rt.run_dictation(&mut rx, &mut shutdown);
+        let got = tokio::time::timeout(Duration::from_secs(7), run)
+            .await
+            .expect("ends on the press");
+        assert_eq!(got, assistant, "{press:?}");
+        let last = dictated(&drain(&mut events)).pop().unwrap();
+        assert_eq!(last.phase, carlink_core::DictationPhase::Idle);
+        assert_eq!(last.text, text, "{press:?}");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictation_is_refused_during_a_call() {
+    install_crypto();
+    let h = harness(AudioFormat::SPEECH_16K).await;
+    h.calls.send_modify(|c| c.status = CallStatus::Active);
+    let mut events = h.events.subscribe();
+    let rt = runtime(&h, loopback_policy());
+    let (_tx, mut rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_handle, mut shutdown) = ShutdownHandle::new();
+    rt.run_dictation(&mut rx, &mut shutdown).await;
+    let last = dictated(&drain(&mut events)).pop().unwrap();
+    assert_eq!(last.detail.as_deref(), Some("A call is in progress"));
+    assert_eq!(h.closes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1052,6 +1234,7 @@ fn spoken_error_texts_never_contain_the_key() {
         AssistantError::KeyMissing,
         AssistantError::Unauthorized,
         AssistantError::RateLimited,
+        AssistantError::BudgetReached,
         AssistantError::Network(format!("failed with {KEY}")),
         AssistantError::Timeout("model"),
         AssistantError::Protocol("x".into()),
@@ -1476,4 +1659,381 @@ async fn prewarm_before_the_first_press_reaches_the_service() {
         .await
         .expect("run stops");
     assert!(result.unwrap().is_ok());
+}
+
+/// Runs one session to its end and returns how long it took.
+async fn run_once(h: &Harness, limit: Duration) -> Duration {
+    let rt = runtime(h, loopback_policy());
+    let (_trig_tx, mut trig_rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_shutdown_handle, mut shutdown) = ShutdownHandle::new();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(limit, rt.run_session(&mut trig_rx, &mut shutdown))
+        .await
+        .expect("the session ended in time");
+    started.elapsed()
+}
+
+fn interrupts(events: &[CoreEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::MediaInterrupted(b) => Some(*b),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_time_limit_stops_the_reply_and_closes_the_car_stream() {
+    install_crypto();
+    let mock = Mock {
+        calls: vec![("spotify_play", r#"{"query":"road trip jazz"}"#)],
+        tts_stream_ms: 10_000,
+        ..Mock::default()
+    };
+    let mut h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.max_session_s = 3;
+        cfg.assistant.vad.end_silence_ms = 200;
+    })
+    .await;
+    let mut events = h.events.subscribe();
+    let took = run_once(&h, Duration::from_secs(20)).await;
+    assert!(took < Duration::from_millis(4_500), "took {took:?}");
+    assert_eq!(h.closes.load(Ordering::SeqCst), 1, "the car stream closed");
+
+    let all = drain(&mut events);
+    assert!(
+        all.iter()
+            .any(|e| is_phase(e, carlink_core::AssistantPhase::Speaking)),
+        "the limit fell into the reply"
+    );
+    assert!(all.iter().any(|e| is_error_with(e, "time limit")));
+    assert_eq!(interrupts(&all), vec![true, false]);
+
+    // The reply had ten seconds of audio: none of it may arrive any more.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while h.speaker.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.speaker.try_recv().is_err(), "the reply went on");
+    assert_eq!(h.music.plays.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_is_interrupted_by_shutdown_cancel_and_a_call() {
+    install_crypto();
+    for what in ["shutdown", "cancel", "call"] {
+        // The car takes five seconds; or it is there at once and the network hangs.
+        for (open_ms, transcriber_hang, closes) in [(5_000, false, 0), (0, true, 1)] {
+            let mock = Mock {
+                open_ms,
+                transcriber_hang,
+                ..Mock::default()
+            };
+            let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+            let mut events = h.events.subscribe();
+            let rt = runtime(&h, loopback_policy());
+            let (trig_tx, mut trig_rx) = mpsc::channel::<VoiceTrigger>(8);
+            let (shutdown_handle, mut shutdown) = ShutdownHandle::new();
+            let session = async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rt.run_session(&mut trig_rx, &mut shutdown),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{what} was not seen while opening"));
+            };
+            let interrupt = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                match what {
+                    "shutdown" => shutdown_handle.trigger(),
+                    "cancel" => trig_tx.send(VoiceTrigger::Cancel).await.expect("queued"),
+                    _ => {
+                        h.calls.send_replace(CallState {
+                            status: CallStatus::Incoming,
+                            ..CallState::default()
+                        });
+                    }
+                }
+            };
+            tokio::join!(session, interrupt);
+            assert_eq!(h.closes.load(Ordering::SeqCst), closes, "{what} {open_ms}");
+            assert_eq!(interrupts(&drain(&mut events)), vec![true, false]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_largest_round_limit_still_ends_the_turn() {
+    install_crypto();
+    let mock = Mock {
+        calls: vec![("navigation_status", "{}")],
+        always_call: true,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.responses.max_tool_rounds = u8::MAX;
+    })
+    .await;
+    run_once(&h, Duration::from_secs(90)).await;
+    assert_eq!(h.seen.http_bodies.lock().unwrap().len(), 255);
+    let spoken = h.seen.ws_tts_requests.lock().unwrap().clone();
+    assert_eq!(spoken.len(), 1);
+    assert!(spoken[0].to_string().contains("I could not finish that."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lookups_run_together_and_effects_stay_in_order() {
+    install_crypto();
+    let mock = Mock {
+        calls: vec![
+            ("search_places", r#"{"query":"coffee"}"#),
+            ("find_fuel", "{}"),
+            ("spotify_pause", "{}"),
+            ("navigation_status", "{}"),
+        ],
+        lookup_ms: 400,
+        pause_ms: 200,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+    run_once(&h, Duration::from_secs(30)).await;
+
+    let log = h.tool_log.lock().unwrap().clone();
+    let mut starts = log[..2].to_vec();
+    starts.sort_unstable();
+    assert_eq!(starts, ["fuel+", "places+"], "both lookups first: {log:?}");
+    assert_eq!(
+        log[2..],
+        ["fuel-", "places-", "pause+", "pause-", "status"],
+        "{log:?}"
+    );
+    // The outputs go back in the order of the calls, not in the order they finished.
+    let bodies = h.seen.http_bodies.lock().unwrap().clone();
+    let ids: Vec<&str> = bodies[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| i["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["call_1", "call_2", "call_3", "call_4"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_press_keeps_the_lookups_that_had_finished() {
+    install_crypto();
+    let mock = Mock {
+        calls: vec![
+            ("search_places", r#"{"query":"coffee"}"#),
+            ("navigation_status", "{}"),
+        ],
+        lookup_ms: 4_000,
+        repeat_mic: true,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.max_followups = 1;
+        cfg.assistant.idle_close_s = 6;
+    })
+    .await;
+    let mut watcher = h.events.subscribe();
+    let rt = runtime(&h, loopback_policy());
+    let (trig_tx, mut trig_rx) = mpsc::channel::<VoiceTrigger>(8);
+    let (_shutdown_handle, mut shutdown) = ShutdownHandle::new();
+    let session = async {
+        tokio::time::timeout(
+            Duration::from_secs(40),
+            rt.run_session(&mut trig_rx, &mut shutdown),
+        )
+        .await
+        .expect("the session ended in time");
+    };
+    let barge = async {
+        let in_tool = wait_for(
+            &mut watcher,
+            Duration::from_secs(20),
+            |e| matches!(e, CoreEvent::Assistant(s) if s.active_tool.is_some()),
+        )
+        .await;
+        assert!(in_tool, "the tool calls never started");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        trig_tx.send(VoiceTrigger::Activate).await.expect("queued");
+    };
+    tokio::join!(session, barge);
+
+    let bodies = h.seen.http_bodies.lock().unwrap().clone();
+    let outputs: Vec<Value> = bodies[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| serde_json::from_str(i["output"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["kind"], json!("cancelled"), "{outputs:?}");
+    assert_eq!(outputs[1]["ok"], json!(true), "{outputs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sentence_before_a_tool_call_is_spoken_while_the_tool_runs() {
+    install_crypto();
+    // No space after the period: nothing but the end of the message says it is complete.
+    let mock = Mock {
+        preamble: Some("Let me check."),
+        pause_ms: 3_000,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |_| {}).await;
+    let session = run_once(&h, Duration::from_secs(30));
+    let check = async {
+        for _ in 0..1_000 {
+            if !h.seen.ws_tts_requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            h.music.pauses.load(Ordering::SeqCst),
+            0,
+            "the sentence waited for the tool"
+        );
+    };
+    tokio::join!(session, check);
+
+    let spoken: Vec<String> = h
+        .seen
+        .ws_tts_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r["response"]["instructions"].as_str().unwrap().to_string())
+        .collect();
+    let expected = ["Let me check.", "Paused the music.", "Enjoy the drive."];
+    assert_eq!(spoken.len(), expected.len(), "{spoken:?}");
+    for (said, wanted) in spoken.iter().zip(expected) {
+        assert!(said.ends_with(&format!(": {wanted}")), "{spoken:?}");
+    }
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_booked_and_the_daily_budget_refuses_the_next_one() {
+    install_crypto();
+    let h = harness_with(AudioFormat::SPEECH_16K, Mock::default(), |cfg| {
+        cfg.assistant.daily_budget_usd = 0.001;
+    })
+    .await;
+    assert_eq!(spend(&h.cfg), None, "nothing recorded yet");
+    // The budget is reached during this session, which is still finished.
+    run_once(&h, Duration::from_secs(30)).await;
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 1);
+    let booked = spend(&h.cfg).expect("the session was recorded");
+    assert!(booked.is_exhausted(), "{booked:?}");
+    // Two seconds of audio and two small requests cost well under a cent.
+    assert!(booked.today_usd < 0.01, "{booked:?}");
+
+    let requests = h.seen.http_bodies.lock().unwrap().len();
+    let sockets = h.seen.ws_transcription.lock().unwrap().len();
+    let mut events = h.events.subscribe();
+    run_once(&h, Duration::from_secs(2)).await;
+    let all = drain(&mut events);
+    assert!(all.iter().any(|e| is_error_with(e, "budget")));
+    assert!(all.iter().any(|e| matches!(e, CoreEvent::Toast { .. })));
+    assert!(interrupts(&all).is_empty(), "the music was left alone");
+    assert_eq!(h.seen.http_bodies.lock().unwrap().len(), requests);
+    assert_eq!(h.seen.ws_transcription.lock().unwrap().len(), sockets);
+    assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_budget_means_no_limit() {
+    install_crypto();
+    let h = harness_with(AudioFormat::SPEECH_16K, Mock::default(), |cfg| {
+        cfg.assistant.daily_budget_usd = 0.0;
+    })
+    .await;
+    let meter = SpendMeter::from_config(&h.cfg.assistant);
+    meter.charge(Usage::Live { seconds: 1e6 });
+    meter.save().await;
+    run_once(&h, Duration::from_secs(30)).await;
+    assert_eq!(h.music.pauses.load(Ordering::SeqCst), 1);
+}
+
+/// Answers every HTTP request with `body` of the given type.
+async fn spawn_body(content_type: &'static str, body: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            if read_http_request(&mut sock).await.is_some() {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn an_endless_model_answer_is_cut_off() {
+    use carlink_assistant::AssistantError;
+    use carlink_assistant::openai::ResponsesRequest;
+    install_crypto();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let event = sse(&[json!({"type": "response.output_text.delta", "delta": "x".repeat(10_000)})]);
+    let whole = json!({"output": [], "padding": "x".repeat(3 << 20)}).to_string();
+    for (stream, content_type, body) in [
+        (true, "text/event-stream", event.repeat(300)),
+        (false, "application/json", whole),
+    ] {
+        let addr = spawn_body(content_type, body).await;
+        let mut cfg = Config::default().assistant;
+        cfg.usage_path = dir.path().join("usage.json");
+        cfg.responses.url = format!("http://{addr}/v1/responses");
+        cfg.responses.stream = stream;
+        let openai =
+            OpenAi::new(Arc::new(cfg), Secret::new(KEY), loopback_policy()).expect("client");
+        let request = ResponsesRequest {
+            instructions: "",
+            input: &[],
+            tools: &[],
+        };
+        let err = openai
+            .respond(request, &mut |_| {})
+            .await
+            .expect_err("cut off");
+        assert!(
+            matches!(&err, AssistantError::Protocol(m) if m == "response too large"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_socket_message_is_refused() {
+    install_crypto();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("client");
+        let mut ws = tokio_tungstenite::accept_async(sock).await.expect("ws");
+        let big = json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "x".repeat(2 << 20)});
+        let _ = ws.send(Message::Text(big.to_string().into())).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+    let mut cfg = Config::default().assistant;
+    cfg.usage_path = dir.path().join("usage.json");
+    cfg.transcription.url = format!("ws://{addr}/v1/realtime");
+    let openai = OpenAi::new(Arc::new(cfg), Secret::new(KEY), loopback_policy()).expect("client");
+    let mut session = openai.open_transcription().await.expect("open");
+    let event = tokio::time::timeout(Duration::from_secs(5), session.next_event())
+        .await
+        .expect("answered");
+    assert!(event.is_err(), "the message was accepted");
 }

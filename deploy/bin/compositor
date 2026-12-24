@@ -1,0 +1,30 @@
+#!/bin/sh
+# Starts labwc without a display (spec 05 section 4.2). Run by
+# carlink-compositor.service as the carlink user.
+set -eu
+
+# The Pi 5 has several DRM nodes and their numbers are not fixed: use the GPU.
+for node in /sys/class/drm/renderD*; do
+    [ -e "$node/device/driver" ] || continue
+    if [ "$(basename "$(readlink -f "$node/device/driver")")" = v3d ]; then
+        WLR_RENDER_DRM_DEVICE=/dev/dri/$(basename "$node")
+        export WLR_RENDER_DRM_DEVICE
+        break
+    fi
+done
+[ -n "${WLR_RENDER_DRM_DEVICE:-}" ] || echo "no v3d render node found, wlroots picks one" >&2
+
+export WLR_BACKENDS=headless,libinput
+export WLR_HEADLESS_OUTPUTS=1
+export WLR_LIBINPUT_NO_DEVICES=1
+export WLR_RENDERER=gles2
+# No seat daemon and no VT: libseat's "noop" backend opens /dev/input/* directly,
+# which the input group allows. The touch device is created by carlinkd (uinput).
+export LIBSEAT_BACKEND=noop
+
+if labwc --help 2>&1 | grep -q -- '--socket'; then
+    exec labwc -C /etc/carlink/labwc --socket wayland-carlink
+fi
+# labwc up to 0.20.2 (trixie) always takes wayland-0; wait-wayland then adds
+# wayland-carlink as a symbolic link to it.
+exec labwc -C /etc/carlink/labwc

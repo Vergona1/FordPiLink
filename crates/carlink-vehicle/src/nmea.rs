@@ -27,7 +27,8 @@ use crate::VehicleError;
 const KNOTS_TO_MPS: f64 = 0.514_444;
 /// Below this speed (knots) an RMC course over ground is noise, not a heading.
 const MIN_COURSE_KNOTS: f64 = 1.0;
-/// Speeds above this (m/s, about 430 km/h) are treated as garbage.
+/// Speeds above this (m/s, about 430 km/h) are treated as garbage, in RMC and in
+/// PASCD.
 const MAX_SPEED_MPS: f32 = 120.0;
 /// Largest sample count accepted in a `$PASCD` sentence.
 const PASCD_MAX_SAMPLES: usize = 50;
@@ -65,6 +66,22 @@ pub fn verify(sentence: &str) -> Result<&str, VehicleError> {
         )));
     }
     Ok(body)
+}
+
+/// The sentence without anything around it: from the first `$` through the two
+/// checksum digits. `None` when the frame is not a valid one ([`verify`]) or has
+/// whitespace between `*` and the digits. This is the form handed to gpsd, since
+/// [`verify`] tolerates junk before `$` and NUL bytes around the sentence.
+pub fn canonical(sentence: &str) -> Option<&str> {
+    let body = verify(sentence).ok()?;
+    let start = sentence.find('$')?;
+    // '$', the body, '*' and two hex digits.
+    let text = sentence.get(start..start + body.len() + 4)?;
+    let digits = text.get(body.len() + 2..)?;
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then_some(text)
 }
 
 /// The address field (for example `GPGGA` or `PASCD`) of a sentence, without
@@ -132,7 +149,7 @@ fn rmc(f: &[&str]) -> Vec<VehicleSample> {
     let knots = f
         .get(7)
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|k| k.is_finite() && *k >= 0.0);
+        .filter(|k| (0.0..=f64::from(MAX_SPEED_MPS)).contains(&(k * KNOTS_TO_MPS)));
     if let Some(knots) = knots {
         out.push(VehicleSample::SpeedMps((knots * KNOTS_TO_MPS) as f32));
     }
@@ -156,8 +173,12 @@ fn rmc(f: &[&str]) -> Vec<VehicleSample> {
 
 fn hdt(f: &[&str]) -> Vec<VehicleSample> {
     // 0 addr, 1 heading degrees true, 2 'T'
-    match f.get(1).and_then(|s| parse_f32(s)) {
-        Some(h) => vec![VehicleSample::HeadingDeg(h)],
+    match f
+        .get(1)
+        .and_then(|s| parse_f32(s))
+        .filter(|h| (0.0..=360.0).contains(h))
+    {
+        Some(h) => vec![VehicleSample::HeadingDeg(h % 360.0)],
         None => Vec::new(),
     }
 }
@@ -433,6 +454,52 @@ mod tests {
     fn hdt_heading() {
         let s = with_checksum("GPHDT,359.5,T");
         assert_eq!(parse(&s).unwrap(), vec![VehicleSample::HeadingDeg(359.5)]);
+    }
+
+    #[test]
+    fn hdt_out_of_range_is_dropped_and_360_is_north() {
+        for bad in ["720.0", "360.1", "-1.0", "nan", ""] {
+            let s = with_checksum(&format!("GPHDT,{bad},T"));
+            assert!(parse(&s).unwrap().is_empty(), "{bad}");
+        }
+        let s = with_checksum("GPHDT,360.0,T");
+        assert_eq!(parse(&s).unwrap(), vec![VehicleSample::HeadingDeg(0.0)]);
+    }
+
+    #[test]
+    fn rmc_implausible_speed_is_dropped_and_the_position_kept() {
+        let s =
+            with_checksum("GPRMC,120000.00,A,4851.402000,N,00221.102000,E,99999,218.18,210926,,,E");
+        let samples = parse(&s).unwrap();
+        assert!(
+            !samples
+                .iter()
+                .any(|v| matches!(v, VehicleSample::SpeedMps(_) | VehicleSample::HeadingDeg(_))),
+            "{samples:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|v| matches!(v, VehicleSample::Position(_)))
+        );
+    }
+
+    #[test]
+    fn canonical_strips_everything_around_the_sentence() {
+        let clean = with_checksum("GPHDT,1.0,T");
+        for dirty in [
+            clean.clone(),
+            format!("\u{0}junk{clean}\u{0}"),
+            format!("xx{clean}\r\n"),
+            format!(" \u{0}{clean} \u{0} "),
+        ] {
+            assert_eq!(canonical(&dirty), Some(clean.as_str()), "{dirty:?}");
+        }
+        assert_eq!(canonical("$GPHDT,1.0,T*00"), None);
+        assert_eq!(canonical("no frame"), None);
+        // a gap before the digits passes the checksum but is not a clean frame
+        assert!(verify("$AD* 05").is_ok());
+        assert_eq!(canonical("$AD* 05"), None);
     }
 
     #[test]

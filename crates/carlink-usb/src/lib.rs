@@ -7,8 +7,8 @@
 //!   on any machine: [`descriptors`] (FunctionFS blobs, HID report descriptor),
 //!   [`ep0`] (control-request table), [`ncm`] (NTB-16/32 framing), [`identity`]
 //!   (serial), [`car`] (recognising the car from descriptor bytes), [`boot`]
-//!   (boot-loop guard, status strings), [`reclaim`] (which attachment a pump
-//!   report belongs to).
+//!   (boot-loop guard, status strings), [`reclaim`] (the host-phase supervisor
+//!   and the re-attach signal), [`probe_log`] (the probe's verdicts).
 //! * Linux code behind `#[cfg(target_os = "linux")]`: configfs and FunctionFS
 //!   gadget ([`gadget`], [`ffs`]), the role switch ([`role`]), car discovery and
 //!   the nusb transport ([`host`]), the TAP device ([`tap`]) and the driver loop
@@ -24,6 +24,7 @@ pub mod descriptors;
 pub mod ep0;
 pub mod identity;
 pub mod ncm;
+pub mod probe_log;
 pub mod probe_types;
 pub mod reclaim;
 
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use carlink_core::config::Config;
 use carlink_core::event::EventBus;
 use carlink_core::shutdown::Shutdown;
-use carlink_core::transport::{BytePipe, NetLink};
+use carlink_core::transport::{BytePipe, HostReattach, NetLink};
 use tokio::sync::{mpsc, watch};
 
 pub use boot::UsbPhase;
@@ -123,8 +124,10 @@ pub struct CarUsbInfo {
     pub sysfs_path: String,
 }
 
-/// One host phase: the car's iAP2 pipe, its IP link and the end signal.
-/// Dropping it releases the interfaces and the driver reverts the role.
+/// One host phase: the car's iAP2 pipe, its IP link, the re-attach and the end
+/// signal. Dropping it releases the interfaces and the driver reverts the role,
+/// so keep it alive for the whole phase. `iap2` and `net` belong to the first
+/// attachment only.
 #[derive(Debug)]
 pub struct HostSession {
     /// iAP2 bytes to and from the car's bulk endpoints.
@@ -135,6 +138,10 @@ pub struct HostSession {
     pub car: CarUsbInfo,
     /// `Some` once the car's device is gone or the phase must end.
     pub ended: watch::Receiver<Option<HostEnd>>,
+    /// The car fell off the bus and was claimed again. The previous pipe was
+    /// closed first; each message carries a new one. `ended` is already set
+    /// when this channel closes.
+    pub reattached: mpsc::Receiver<HostReattach>,
 }
 
 /// The USB link driver. Runs attempts forever: present, wait for the role
@@ -195,6 +202,31 @@ mod tests {
     fn errors_have_readable_messages() {
         let e = UsbError::RoleSwitch("read-back was device".into());
         assert_eq!(e.to_string(), "role switch: read-back was device");
+    }
+
+    /// The non-comment lines of a file under `deploy/`.
+    fn deploy_lines(name: &str) -> Vec<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy")
+            .join(name);
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn deploy_files_keep_cdc_ncm_out_and_load_what_the_link_needs() {
+        assert_eq!(
+            deploy_lines("modprobe.d/carlink-cdc-ncm.conf"),
+            ["blacklist cdc_ncm", "install cdc_ncm /bin/false"]
+        );
+        assert_eq!(
+            deploy_lines("modules-load.d/carlink.conf"),
+            ["libcomposite", "usb_f_fs", "usb_f_uac1", "tun"]
+        );
     }
 
     #[test]

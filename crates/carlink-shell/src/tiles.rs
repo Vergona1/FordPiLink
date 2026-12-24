@@ -19,6 +19,8 @@ pub enum TileAction {
 /// One launcher tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
+    /// The app.
+    pub id: AppId,
     /// Caption under the icon.
     pub title: String,
     /// Icon drawn in code.
@@ -34,60 +36,39 @@ pub struct Tile {
 /// Most extra Android tiles shown after the fixed ones.
 pub const MAX_ANDROID_TILES: usize = 8;
 
-/// Fixed order of the grid. The daemon may disable these through [`AppInfo`] and
+/// Usual order of the grid. The daemon may disable these through [`AppInfo`] and
 /// add Android apps by package (see [`launcher_tiles`]); the shell never invents
 /// an app the daemon did not list.
-fn catalogue() -> Vec<(AppId, &'static str, IconKind, TileAction)> {
-    vec![
-        (
-            AppId::Search,
-            "Destination",
-            IconKind::Search,
-            TileAction::Open(Screen::Search),
-        ),
-        (
-            AppId::Waze,
-            "Waze",
-            IconKind::Waze,
-            TileAction::Launch(AppId::Waze),
-        ),
-        (
-            AppId::GoogleMaps,
-            "Google Maps",
-            IconKind::Maps,
-            TileAction::Launch(AppId::GoogleMaps),
-        ),
-        (
-            AppId::Spotify,
-            "Spotify",
-            IconKind::Music,
-            TileAction::Open(Screen::NowPlaying),
-        ),
-        (
-            AppId::YouTube,
-            "YouTube",
-            IconKind::Video,
-            TileAction::Open(Screen::Video),
-        ),
-        (
-            AppId::Phone,
-            "Phone",
-            IconKind::Phone,
-            TileAction::Open(Screen::Phone),
-        ),
-        (
-            AppId::Assistant,
-            "Assistant",
-            IconKind::Assistant,
-            TileAction::Assistant,
-        ),
-        (
-            AppId::Settings,
-            "Settings",
-            IconKind::Settings,
-            TileAction::Open(Screen::Settings),
-        ),
-    ]
+const CATALOGUE: [(AppId, &str, IconKind); 8] = [
+    (AppId::Search, "Destination", IconKind::Flag),
+    (AppId::Waze, "Waze", IconKind::Waze),
+    (AppId::GoogleMaps, "Google Maps", IconKind::Maps),
+    (AppId::Spotify, "Spotify", IconKind::Music),
+    (AppId::YouTube, "YouTube", IconKind::Video),
+    (AppId::Phone, "Phone", IconKind::Phone),
+    (AppId::Assistant, "Assistant", IconKind::Assistant),
+    (AppId::Settings, "Settings", IconKind::Settings),
+];
+
+/// What a tap on an app's icon does.
+pub fn action_for(app: &AppId) -> TileAction {
+    match app {
+        AppId::Assistant => TileAction::Assistant,
+        // The real site, not our control screen.
+        AppId::YouTube => TileAction::Launch(AppId::YouTube),
+        app => match Screen::for_app(app) {
+            Some(screen) => TileAction::Open(screen),
+            None => TileAction::Launch(app.clone()),
+        },
+    }
+}
+
+/// The icon of an app.
+pub fn icon_for(app: &AppId) -> IconKind {
+    CATALOGUE
+        .iter()
+        .find(|(id, ..)| id == app)
+        .map_or(IconKind::App, |(_, _, icon)| *icon)
 }
 
 /// Builds the grid. With no daemon list yet (bench, reconnect) every tile is
@@ -118,7 +99,8 @@ pub fn launcher_tiles(apps: &[AppInfo]) -> Vec<Tile> {
         tiles.push(Tile {
             title,
             icon: IconKind::App,
-            action: TileAction::Launch(info.id.clone()),
+            action: action_for(&info.id),
+            id: info.id.clone(),
             available: info.available,
             running: info.running,
         });
@@ -127,9 +109,9 @@ pub fn launcher_tiles(apps: &[AppInfo]) -> Vec<Tile> {
 }
 
 fn fixed_tiles(apps: &[AppInfo]) -> Vec<Tile> {
-    catalogue()
+    CATALOGUE
         .into_iter()
-        .map(|(id, default_title, icon, action)| {
+        .map(|(id, default_title, icon)| {
             let info = apps.iter().find(|a| a.id == id);
             let (title, available, running) = match info {
                 Some(info) => (
@@ -146,7 +128,8 @@ fn fixed_tiles(apps: &[AppInfo]) -> Vec<Tile> {
             Tile {
                 title,
                 icon,
-                action,
+                action: action_for(&id),
+                id,
                 available,
                 running,
             }
@@ -231,7 +214,7 @@ mod tests {
         );
         let yt = tiles
             .iter()
-            .find(|t| t.action == TileAction::Open(Screen::Video))
+            .find(|t| t.action == TileAction::Launch(AppId::YouTube))
             .expect("youtube tile");
         assert_eq!(yt.title, "YouTube");
         assert!(yt.running);

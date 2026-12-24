@@ -1,9 +1,9 @@
 //! The in-process Spotify Connect device (spec 06 section 2), built on
 //! librespot. Only compiled with the cargo feature `librespot`.
 //!
-//! **Not compiled or run on the development machine** (librespot's TLS stack
-//! needs a C compiler for the target): this module is written against the
-//! librespot 0.8.0 sources and must be built and tried on the Pi. The logic
+//! **Compiled on the development machine, never built for the Pi or run** (its
+//! TLS stack needs a C compiler for the target): this module is written against
+//! the librespot 0.8.0 sources and must be built and tried on the Pi. The logic
 //! that does not touch librespot lives in `spotify_device.rs` and is tested
 //! in every build.
 //!
@@ -57,9 +57,10 @@ use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::accounts::{LoginEnd, LoginStarted, SignIn};
 use crate::encode::random_token;
 use crate::process::ChildEnv;
 use crate::spotify::{
@@ -183,6 +184,21 @@ impl Drop for PwCatSink {
     }
 }
 
+#[async_trait::async_trait]
+impl SignIn for Arc<ConnectDevice> {
+    async fn begin(&self) -> ServiceResult<LoginStarted> {
+        self.begin_login().await
+    }
+
+    async fn cancel(&self) {
+        self.cancel_login().await;
+    }
+
+    async fn signed_in(&self) -> bool {
+        ConnectDevice::signed_in(self).await
+    }
+}
+
 /// How one session ended.
 enum SessionEnd {
     /// The daemon is stopping.
@@ -272,7 +288,7 @@ impl ConnectDevice {
     /// Starts the device sign-in and returns the authorize URL, to be opened
     /// in the browser on the Pi. A sign-in that is still waiting is cancelled
     /// first.
-    pub(crate) async fn begin_login(self: &Arc<Self>) -> ServiceResult<String> {
+    pub(crate) async fn begin_login(self: &Arc<Self>) -> ServiceResult<LoginStarted> {
         let mut login = self.login.lock().await;
         if let Some(previous) = login.take() {
             previous.abort();
@@ -293,26 +309,46 @@ impl ConnectDevice {
             &state,
         );
         let device = Arc::clone(self);
+        let (ended, done) = oneshot::channel();
         *login = Some(tokio::spawn(async move {
-            match wait_for_callback(listener, plan::DEVICE_LOGIN_PATH, &state, LOGIN_TTL).await {
+            let end = match wait_for_callback(listener, plan::DEVICE_LOGIN_PATH, &state, LOGIN_TTL)
+                .await
+            {
                 CallbackEnd::Code(code, stream) => {
                     match device.exchange_code(&code, &verifier, &redirect).await {
                         Ok(()) => {
                             tracing::info!("Spotify device sign-in completed");
                             respond(stream, "200 OK", SIGNED_IN_PAGE).await;
+                            LoginEnd::SignedIn
                         }
                         Err(e) => {
                             tracing::warn!(kind = e.kind(), "Spotify device sign-in failed");
                             respond(stream, "502 Bad Gateway", FAILED_PAGE).await;
+                            LoginEnd::Failed(e.message().to_string())
                         }
                     }
                 }
-                CallbackEnd::Refused => tracing::info!("Spotify device sign-in was refused"),
-                CallbackEnd::TimedOut => tracing::warn!("Spotify device sign-in timed out"),
-            }
+                CallbackEnd::Refused => {
+                    tracing::info!("Spotify device sign-in was refused");
+                    LoginEnd::Refused
+                }
+                CallbackEnd::TimedOut => {
+                    tracing::warn!("Spotify device sign-in timed out");
+                    LoginEnd::TimedOut
+                }
+            };
+            let _ = ended.send(end);
         }));
         tracing::info!("Spotify device sign-in started; waiting for the browser to return");
-        Ok(url)
+        Ok(LoginStarted { url, done })
+    }
+
+    /// Stops a sign-in that still waits and frees its port.
+    async fn cancel_login(&self) {
+        if let Some(waiting) = self.login.lock().await.take() {
+            waiting.abort();
+            let _ = waiting.await;
+        }
     }
 
     /// Trades the code for tokens, keeps the refresh token on disk and hands

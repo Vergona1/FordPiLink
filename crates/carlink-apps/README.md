@@ -7,23 +7,28 @@ phone-facing destination API with its web page.
 
 | Module | Role |
 | --- | --- |
-| `lib.rs` | `start()`, `Apps` (with `spotify_login_url`, `spotify_signed_in`, `spotify_device_login_url`, `spotify_device_signed_in`), `AppsDeps`, `AppsError`; media guard (pauses music and video during `MediaInterrupted`); phone API supervisor (binds again when the server stops) |
+| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music and video during `MediaInterrupted`); phone API supervisor (binds again when the server stops) |
 | `uri.rs` | Strict intent-URI builders and input parsing; charset gate and per-app host allow-lists |
 | `navigation.rs` | `Navigator`: destinations, places, fuel along route, cancel, recents |
 | `router.rs` | `DestinationRouter`: one entry point for phone and keyboard destinations; arrival policy |
 | `geocode.rs` | Google Places (New), Mapbox Search Box, Photon; suggest cache; 1 request/s gate for Photon |
 | `links.rs` | Short-link expansion: https only, allow-listed hosts, public IPs only, hop/time/body caps |
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
-| `youtube.rs` | `VideoPlayer` over Chromium DevTools; codec guard; quality cap |
+| `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
+| `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
+| `signin.rs` | The browser window of a sign-in page: own Chromium process and profile, kept on the sign-in sites |
 | `connect.rs` | The in-process Spotify Connect device on librespot. **Only with the cargo feature `librespot`** |
-| `launcher.rs` | `AppLauncher`; foreground tracking |
+| `launcher.rs` | `AppLauncher`; follows `CoreEvent::Foreground` from every service and raises the window that belongs in front |
+| `windows.rs` | Raises Chromium, Waydroid and the shell through `wlr-foreign-toplevel-management` |
+| `location.rs` | Mock GPS for Android: picks the route (helper app or shell) once a second |
+| `location_feed.rs` | gpsd-compatible position server for `android/location-helper` on the `waydroid0` address |
 | `pairing.rs` | Six-digit pairing, lockout, bearer tokens (only SHA-256 stored) |
 | `http.rs` | Axum API and static web page; Host check; rate limits; body cap |
 | `store.rs` | Recent destinations (atomic, private file) |
-| `process.rs` | Argv-only subprocess runner with timeouts and a bounded output capture; no shell. `ChildEnv` carries `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` from `[media]` to Chromium and `waydroid` (never to the root helper) |
+| `process.rs` | Argv-only subprocess runner with timeouts and a bounded output capture; no shell. `ChildEnv` carries `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` from `[media]`, and the D-Bus session address when the daemon has none, to Chromium and `waydroid` (never to the root helper) |
 | `encode.rs` | Base64url, SHA-256, random tokens and codes |
 | `bin/carlink-intent.rs` | Root helper for the Android container |
 
@@ -34,10 +39,10 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[nav]` `default_app`, `auto_start`, `stale_after_hours`, `recents_path`,
   `recents_limit`, `home`, `work`, `fuel_search_radius_km`, `fuel_range_fraction`
 - `[nav.geocoder]` `order`, `min_chars`, `timeout_ms`, `max_results`,
-  `google_key_file`, `mapbox_key_file`, and the base URLs
+  `google_key_file`, `mapbox_key_file`, and the base URLs (`nominatim_base` is the last resort)
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
-  `extra_apps`, `mock_location`
+  `extra_apps`, `mock_location`, `mock_location_method`, `companion_package`
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,
@@ -70,10 +75,23 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
   charset is `[A-Za-z0-9:/?&=%.,()+_~-!@*]`, length is at most 2048, and the
   scheme and host must be on the per-app allow-list.
 - The root helper re-validates the app tag, the URI, the package name, and the
-  typed text. It sends `waydroid shell` only fixed `am` and `input` scripts.
+  typed text; it bounds the number and length of its arguments and gives
+  `waydroid` a fixed environment. It sends `waydroid shell` only fixed scripts.
+  A call that takes too long is killed with its whole process group, so no root
+  `lxc-attach` stays behind.
+- `companion <ipv4>` grants the mock-location right to `org.fordpilink.location`
+  only. The package is a constant in the helper, not an argument.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
 - Pairing: six-digit code, 5 wrong tries then a 300 s lockout, 43-character
   base64url bearer token, SHA-256 stored, constant-time compare.
+- The sign-in window opens only https pages on Spotify's accounts host (or the
+  host of `accounts_base`). The address goes to the browser through DevTools, so
+  it is in no process list and no log. The window cannot open other windows and
+  its page may only move between spotify.com, google.com, facebook.com, apple.com
+  and the two loopback return ports.
+- The position feed binds the `waydroid0` address only and accepts only that
+  subnet, at most 4 clients and 1 KiB per command. A client that has not asked
+  for reports after 30 s is dropped.
 - DevTools is bound to 127.0.0.1 only. The client refuses any non-loopback endpoint.
 - Short links are fetched only over https, only to allow-listed hosts, only
   to public IPs, with hop, time and body limits.
@@ -88,7 +106,7 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
   stale or garbled send is never treated as fresh.
 - DevTools replies are capped at 1 MiB; chunked bodies with an oversized
   declared length are refused.
-- Spotify login: the loopback callback listener stays up for 10 minutes or until
+- Spotify login: the loopback callback listener stays up for 5 minutes or until
   the sign-in ends. It reads up to 8 connections side by side, each with a 5 s
   read timeout, so a browser preconnect cannot take the place of the redirect;
   other paths get a 404. `state` is compared in constant time and the code is
@@ -97,8 +115,6 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
 - The helper keeps its "test provider exists" marker in `/run/carlink-intent`,
   which it creates itself (mode 0700) and uses only when it is a real directory
   owned by root. The marker is created with `O_EXCL`.
-- Mock GPS: the car's position is fed to Android as a test location provider
-  once a second, and the last fix repeats for 30 s when the car reports nothing.
 
 ## Deployment on the Pi (requests for the install layer)
 
@@ -107,7 +123,12 @@ are `<hostname>.local`, `<hostname>`, and the bind IP.
 3. Waydroid must be at `/usr/bin/waydroid` (the helper uses that absolute path).
 4. Advertise `car.local` with avahi (mDNS) so the phone can reach the API.
 5. Firewall: allow the API port on the Wi-Fi interface only.
-6. Create `/var/lib/carlink/` for recents, tokens and the Chromium profile.
+6. Create `/var/lib/carlink/` for recents, tokens and the two Chromium profiles
+   (`profile_dir` and `<profile_dir>-signin`).
+7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 in from
+   `waydroid0`, and leave gpsd, if used, on 127.0.0.1: the daemon serves the app.
+8. labwc: keep `carlink-shell` above other windows if its dock is to stay visible
+   over a fullscreen app.
 
 ## Testing
 
@@ -126,8 +147,15 @@ cargo build -p carlink-apps --features librespot
 
 Platform-neutral logic is covered by unit tests: URI building and validation,
 input parsing, pairing, rate limits, parsers for every provider and Spotify
-reply, PKCE vectors, chunked-body decoding, the DevTools framing, the codec
-guard text, and the helper's argument checks.
+reply, PKCE vectors, chunked-body decoding, the codec guard text, and the
+helper's argument checks. A fake DevTools server on loopback covers the YouTube
+session (raise, reopen after close, guard reload, lost connection) and the fence
+of the sign-in window. The position feed was also run once against the Java
+client of `android/location-helper` on a PC.
+
+Two tests of the helper's process handling and one of the compositor client are
+Linux-only. They compile for aarch64 but have **not been run yet**: run
+`cargo test -p carlink-apps` on the Pi or in a Linux container.
 
 ## Truck test list (on the vehicle, before relying on it)
 
@@ -147,21 +175,35 @@ guard text, and the helper's argument checks.
 8. Play Spotify on the device named in `device_name`. Confirm play, pause,
    skip, volume, and seek.
 9. Confirm the API is unreachable from a non-Wi-Fi network and on `0.0.0.0`.
+10. Open YouTube, then Waze, then YouTube, then Home. Each must come to the front
+    and the video must go on. If not, compare the `app_id`s in the log line
+    "no window to raise" with `windows.rs`.
+11. Sign in to Spotify from Settings, both accounts; also close the page half-way.
+12. With the location helper installed, check the log for `route=Companion`, and
+    that Google Maps shows the position with a heading.
 
 ## Spotify login and device
 
 There are two sign-ins, because Spotify has two services with different
-client ids.
+client ids. `Apps::spotify` (`SpotifyAccounts`) offers both:
 
-**Web API (library, search, transport commands).** `Apps::spotify_login_url()`
-returns the authorize URL and starts the listener on the loopback
-`redirect_uri` (it must be `http://127.0.0.1:<port>/<path>`). The URL must be
-opened **in the browser on the Pi** (the kiosk browser): the redirect goes to
-127.0.0.1, so a phone or laptop browser cannot complete it. This crate does
-not open a browser. Calling it again cancels a sign-in that is still waiting.
-`Apps::spotify_signed_in()` tells the Settings screen whether a refresh token
-is stored. At start, when Spotify is configured and nobody signed in, the
-owner gets the toast "Spotify is not signed in: open Settings".
+- `sign_in(account)` opens the page in its own browser window on the Pi (the
+  redirect goes to 127.0.0.1, so a phone cannot complete it) and returns.
+- `CoreEvent::Spotify` reports `InProgress`, then `SignedIn`, or the reason in
+  `detail` when it was refused, closed, or not finished within 5 minutes. An
+  older sign-in that is still stored then stays `SignedIn`.
+- A second `sign_in`, of either account, replaces the one that waits. When it
+  cannot start, the page of the first one is closed as well.
+- `sign_in` runs on its own task: a caller that stops waiting does not strand it.
+- When the sign-in ends the window closes, and Home follows if it was in front.
+- `status()` gives the present state. An account that cannot be used is
+  `Unavailable`, with the reason in `detail`.
+
+**Web API (library, search, transport commands).** Needs `client_id` and a
+`redirect_uri` of the form `http://127.0.0.1:<port>/<path>`. When Spotify refuses
+the stored token the account becomes `SignedOut`, and the token is not tried
+again before the next sign-in or start. At start, when nobody is signed
+in, the owner gets the toast "Spotify is not signed in: open Settings".
 
 Scopes: the spec list plus `user-library-modify`, which the like action needs
 (the owner grants it once, when signing in again).
@@ -173,21 +215,20 @@ daemon. It plays at `bitrate_kbps` (96, 160 or 320; other values pick the
 next one below) and writes 44.1 kHz s16 stereo into
 `<media.pw_cat_path> --playback --raw --target <media.media_sink>`.
 It signs in with librespot's reusable credentials in
-`<general.data_dir>/spotify/credentials.json`. The first time, the Settings
-screen calls `Apps::spotify_device_login_url()` and opens that URL in the
-browser on the Pi (redirect `http://127.0.0.1:5588/login`, librespot's own
-client id). When the session ends the device reconnects after 1, 2, 5, 10,
+`<general.data_dir>/spotify/credentials.json`. The first time the owner signs
+in with `sign_in(ConnectDevice)` (redirect `http://127.0.0.1:5588/login`,
+librespot's own client id). When the session ends the device reconnects after 1, 2, 5, 10,
 30, then 60 s. Credentials and tokens are never logged.
 
 The `librespot` feature is **off by default**. Its TLS stack (`ring`) needs a
 C compiler for the target, which the development machine does not have for
 aarch64. State of verification:
 
-- `cargo check` and `cargo clippy` with `--features librespot` pass for the
-  Windows host (type check only).
+- `cargo clippy` and `cargo test` with `--features librespot` pass on the Windows
+  host, so it links there. The tests do not start the device.
 - `cargo check --target aarch64-unknown-linux-gnu --features librespot` fails
   in the `ring` build script (`aarch64-linux-gnu-gcc` not found).
-- The device has **never been linked or run**. Everything in `connect.rs` is
+- The device has **never been built for the Pi or run**. Everything in `connect.rs` is
   untested against Spotify.
 - `Cargo.lock` pins `vergen` to 9.0.6; with 9.1.0 the build script of
   `librespot-core` 0.8.0 does not compile.
@@ -203,17 +244,34 @@ acceptable, run the device as its own process.
 
 ## Mock GPS
 
-When `apps.waydroid.mock_location` is on, the feed sends the car's fresh position
-to `sudo -n /usr/libexec/carlink-intent location <lat> <lon> <acc>` once a second
-while the container is ready. The helper adds a test provider for `gps` once
-(`cmd location` with `LOCATION_ADD`/`LOCATION_ENABLE`; the marker
-`/run/carlink-intent/location-provider` records it) and then calls
-`cmd location set-test-provider-location`. **UNCONFIRMED on a real Waydroid:** the
-exact `cmd location` subcommands and arguments differ between Android releases;
-check the helper's output on the truck before relying on it. When Android
-answers with an error or a usage text the helper removes the marker, exits
-non-zero and prints the first 200 characters of the reply; the feed logs the
-first such failure at `warn`.
+With `apps.waydroid.mock_location` on, the car's fresh position goes to Android
+once a second. The last position repeats for up to 30 s, without speed and
+course, when the car reports nothing. `mock_location_method` picks the route:
+
+| Method | Route |
+| --- | --- |
+| `companion` | The helper app only |
+| `shell` | `cmd location` only |
+| `auto` | The app when it is installed; the shell when it is not, or when the app has not been connected for 45 s |
+
+Only one route feeds Android at a time.
+
+**Helper app** (`android/location-helper`; position, altitude, speed, course).
+`location_feed.rs` answers the app in gpsd's protocol on `<waydroid0 address>:2947`.
+No gpsd is needed. When the container is ready, `carlink-intent companion <address>`
+grants the right, turns Android's location setting on and starts the service. It
+is repeated every 30 s while the app is not connected. If another program already
+holds the port, the app is left to read from that one, and `auto` cannot tell
+whether that works. The container is asked for the app again after 10 s when it
+cannot list its apps (Android is still starting), and after 5 minutes when the
+app is missing.
+
+**Shell** (position and accuracy). `carlink-intent location <lat> <lon> <acc>`
+adds a `gps` test provider once (marker `/run/carlink-intent/location-provider`)
+and then sets its location. When Android answers with an error or a usage text the
+helper removes the marker and exits non-zero; the feed logs the first such
+failure with Android's words. **UNCONFIRMED on a real Waydroid:** the
+`cmd location` arguments differ between Android releases.
 
 One helper call has a 15 s budget in total (the second try is skipped when
 less than 5 s remain); the daemon waits 20 s for it.
@@ -221,42 +279,40 @@ less than 5 s remain); the daemon waits 20 s for it.
 ## Known gaps
 
 - The in-process librespot Connect device is behind the off-by-default feature
-  `librespot` and was never linked or run (see above).
+  `librespot` and was never built for the Pi or run (see above).
 - `find_fuel` with a destination samples the straight line between the car and
   the destination (up to 4 search centres within the driving range), not the
   real route geometry.
-- The start-up toast about the missing Spotify sign-in is sent a moment after
-  `start()`; a shell that subscribes to events later does not see it and should
-  ask `Apps::spotify_signed_in()`.
 - `set_liked` uses the `/me/library` endpoint. UNCONFIRMED for the current Web
   API; check it against the live service.
-- The nominatim last-resort geocoder uses the public base
-  `https://nominatim.openstreetmap.org` as a constant. It is not a
-  configuration key yet (see the requests below).
-- The DevTools session has no fake-server tests yet; the reconnect and
-  backoff logic is covered by unit tests only.
+- Nothing here has run on the Pi. UNCONFIRMED there: the window `app_id`s, that
+  labwc raises on `activate`, the `appops` / `settings` / `am` commands for the
+  location app, and switching between the two mock GPS routes.
+- Signing in to Spotify "with Google" may be refused by Google in a browser that
+  is controlled through DevTools. An e-mail and password sign-in is not affected.
+- The sign-in window needs text input: the shell's on-screen keyboard does not
+  type into Chromium, so a USB or Bluetooth keyboard is needed until it does.
+- When Spotify refuses the stored credentials of the Connect device, its status
+  stays `SignedIn` until the next start or sign-in.
 - Google Places and Mapbox need their key files. Without them the chain falls
   back to Photon (keyless).
 
 ## Requests for other crates
 
+- `carlinkd`: send `ShellCommand::Spotify(SignIn { account })` to
+  `Apps::spotify.sign_in` on its own task (it can take 20 s), answer `GetStatus`
+  and the replay after `Hello` with `Apps::spotify.status()`, and forward
+  `CoreEvent::Spotify`.
+- `carlinkd`: replay `AppLauncher::foreground()` after `Hello`; it now follows
+  what the navigation and music services bring to the front.
 - `carlink-shell`: show the pending-arrival confirm screen from
-  `CoreEvent::DestinationArrived`, and call `DestinationRouter::resolve_arrival`.
-- `carlink-core` / install layer: provide the Share Sheet and Shortcut server
-  path only through `http`; no other ingress.
-- Install layer: ship the helper, the sudoers drop-in, and the avahi service.
-- `carlink-core` + `carlink-shell`: an IPC command for the Spotify sign-in.
-  The Settings screen needs "sign in to Spotify" and "sign in the Spotify
-  player": the daemon calls `Apps::spotify_login_url()` or
-  `Apps::spotify_device_login_url()` and the shell opens the returned URL in
-  the kiosk browser on the Pi. `Apps::spotify_signed_in()` and
-  `Apps::spotify_device_signed_in()` give the state to show. There is no IPC
-  message for any of this yet.
-- `carlink-core`: a `nominatim_base` key in `[nav.geocoder]`, replacing the constant.
-- `carlink-core`: the `cmd location` argument form as a config list, if the owner wants
-  it changed without a rebuild.
-- `carlink-core`: a home and work route for the phone API is read from `[nav]`
-  (`home`, `work`); the spec does not yet fix the response shape.
+  `CoreEvent::DestinationArrived`; the answer goes to
+  `DestinationRouter::resolve_arrival`.
+- Input: a way to type into the sign-in page from the car's screen.
+- Install layer: the helper, the sudoers drop-in, the avahi service, and points
+  7 and 8 of the deployment list.
+- `android/location-helper` README: gpsd on the bridge is not needed, and the
+  daemon does the grant and the start.
 
 ## iOS Shortcut
 

@@ -29,9 +29,9 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_unti
 
 use crate::audio::{
     AudioAction, AudioCipher, AudioFormatEntry, AudioSetup, AudioStreamManager, ChosenFormat,
-    FormatRequest, PlayoutBuffer, ReorderBuffer, RtpDepacketizer, RtpPacketizer, audio_type_name,
-    choose_format, convert_pcm, mix_into, mono_bit_for_rate, parse_setup_reply, setup_body,
-    sync_packet, teardown_body,
+    FormatRequest, LevelMeter, PlayoutBuffer, ReorderBuffer, RtpDepacketizer, RtpPacketizer,
+    audio_type_name, choose_format, convert_pcm, mix_into, mono_bit_for_rate, parse_setup_reply,
+    setup_body, sync_packet, teardown_body,
 };
 use crate::channel::{Control, command_request, decode_body, plist_request};
 use crate::crypto::random_bytes;
@@ -59,6 +59,10 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Media and prompt buffering: a short lead, half a second at most.
 const MEDIA_TARGET_MS: u32 = 20;
 const MEDIA_MAX_MS: u32 = 500;
+/// Microphone statistics period during a turn (spec 07 §7.7).
+const MIC_LOG_PERIOD: Duration = Duration::from_secs(2);
+/// A pause this long between prompt chunks ends one prompt.
+const PROMPT_GAP: Duration = Duration::from_millis(300);
 /// Sync packet period (spec 03 §11.2).
 const SYNC_PERIOD: Duration = Duration::from_secs(1);
 
@@ -93,6 +97,8 @@ pub(crate) enum AudioCmd {
         id: u64,
         reply: Option<oneshot::Sender<()>>,
     },
+    /// A phone call became active: the assistant gives way.
+    PhoneCall,
     /// The car took or borrowed MainAudio (the arbiter already says so).
     CarTookAudio,
     /// MainAudio came back, or something else changed: plan again.
@@ -108,6 +114,7 @@ impl std::fmt::Debug for AudioCmd {
             Self::Direction { .. } => "Direction",
             Self::Flush { .. } => "Flush",
             Self::Close { .. } => "Close",
+            Self::PhoneCall => "PhoneCall",
             Self::CarTookAudio => "CarTookAudio",
             Self::Replan => "Replan",
             Self::Shutdown { .. } => "Shutdown",
@@ -350,6 +357,7 @@ fn post_op(ctx: &AudioContext, op: ModesOp) -> Result<crate::channel::Pending, A
         ModesOp::BeginCall => arbiter.begin_call_audio(),
         ModesOp::EndCall => arbiter.end_call_audio(ctx.shared.phone_call()),
     };
+    tracing::info!(?op, state = ?arbiter.state(), "modesChanged for a duplex stream");
     ctx.ctl.send(command_request(&envelope)?)
 }
 
@@ -527,11 +535,25 @@ struct Speech {
     depack: RtpDepacketizer,
     reorder: Option<ReorderBuffer>,
     mic_packets: u64,
+    mic_level: LevelMeter,
+    mic_log_at: Instant,
     opened: Instant,
     first_mic_deadline: Option<Instant>,
 }
 
 impl Speech {
+    fn log_mic(&mut self) {
+        let (rms_dbfs, peak_dbfs) = self.mic_level.take();
+        tracing::info!(
+            packets = self.mic_packets,
+            dropped = self.depack.dropped(),
+            concealed = self.reorder.as_ref().map_or(0, ReorderBuffer::concealed),
+            rms_dbfs,
+            peak_dbfs,
+            "microphone"
+        );
+    }
+
     fn close(&self, reason: SpeechCloseReason) {
         self.closed.send_if_modified(|slot| {
             if slot.is_none() {
@@ -673,6 +695,9 @@ struct Engine {
     alert_buf: PlayoutBuffer,
     alt_buf: PlayoutBuffer,
     alert_last: Option<Instant>,
+    nav_last: Option<Instant>,
+    /// The rest of a prompt that a voice turn interrupted is not played.
+    nav_muted: bool,
     // Speech.
     speech: Option<Speech>,
     pending_open: Option<PendingOpen>,
@@ -742,6 +767,8 @@ pub(crate) fn spawn(
             alert_buf: buffer_for(alert_fmt),
             alt_buf: buffer_for(alt_fmt),
             alert_last: None,
+            nav_last: None,
+            nav_muted: false,
             speech: None,
             pending_open: None,
             next_id: 1,
@@ -1083,6 +1110,8 @@ impl Engine {
             ),
             reorder: None,
             mic_packets: 0,
+            mic_level: LevelMeter::default(),
+            mic_log_at: now + MIC_LOG_PERIOD,
             opened: now,
             first_mic_deadline: (first_mic > 0).then(|| now + Duration::from_millis(first_mic)),
         };
@@ -1150,6 +1179,20 @@ impl Engine {
                     let _ = reply.send(());
                 }
             }
+            AudioCmd::PhoneCall => {
+                if self
+                    .speech
+                    .as_ref()
+                    .is_some_and(|s| s.kind == AudioStreamKind::Speech)
+                {
+                    self.close_speech(SpeechCloseReason::Preempted);
+                }
+                self.fail_open(
+                    AudioStreamKind::Speech,
+                    ServiceError::denied("a phone call is active"),
+                );
+                self.replan();
+            }
             AudioCmd::CarTookAudio => self.on_car_took_audio(),
             AudioCmd::Replan => {
                 // MainAudio is back: no reason to keep waiting for a retry.
@@ -1214,6 +1257,10 @@ impl Engine {
             speech.close(SpeechCloseReason::Preempted);
             self.mgr.set_wanted(speech.kind, false);
         }
+        if kind == AudioStreamKind::Speech {
+            // The end of a prompt that is still queued stays unheard.
+            self.alt_buf.flush();
+        }
         self.mgr.set_wanted(kind, true);
         self.pending_open = Some(PendingOpen {
             kind,
@@ -1238,6 +1285,7 @@ impl Engine {
         let queued = {
             let mut arbiter = lock_arbiter(&self.ctx.arbiter);
             arbiter.set_speaking(speaking).map(|envelope| {
+                tracing::info!(speaking, "modesChanged: speech mode of the voice turn");
                 command_request(&envelope).and_then(|request| self.ctx.ctl.send(request))
             })
         };
@@ -1387,6 +1435,26 @@ impl Engine {
     }
 
     fn on_nav(&mut self, chunk: &PcmChunk) {
+        // No prompt talks over a voice turn (spec 07 §10), and one that began
+        // during the turn does not start in the middle of a sentence after it.
+        let now = Instant::now();
+        let new_prompt = self
+            .nav_last
+            .replace(now)
+            .is_none_or(|last| now.duration_since(last) >= PROMPT_GAP)
+            || chunk.samples.iter().all(|s| *s == 0);
+        if self.mgr.desired() == Some(AudioStreamKind::Speech) {
+            if !self.nav_muted {
+                tracing::info!("navigation prompt held back during the voice turn");
+            }
+            self.nav_muted = true;
+            self.alt_buf.flush();
+            return;
+        }
+        if self.nav_muted && !new_prompt {
+            return;
+        }
+        self.nav_muted = false;
         if let Some(stream) = self.alt.as_ref() {
             self.alt_buf
                 .push(&convert_pcm(&chunk.samples, chunk.format, stream.format));
@@ -1461,6 +1529,7 @@ impl Engine {
             speech.first_mic_deadline = None;
         }
         speech.mic_packets += 1;
+        speech.mic_level.push(&packet.samples);
         let frame_len = packet.samples.len();
         let reorder = speech
             .reorder
@@ -1540,9 +1609,10 @@ impl Engine {
             .then(|| self.alert_last.map(|t| t + ALERT_IDLE))
             .flatten();
         let first_mic = self.speech.as_ref().and_then(|s| s.first_mic_deadline);
+        let mic_log = self.speech.as_ref().map(|s| s.mic_log_at);
         let sync = (self.ctx.cfg.audio_sync_packets && (self.main.is_some() || self.alt.is_some()))
             .then_some(self.next_sync);
-        [self.retry_at, alert_idle, first_mic, sync]
+        [self.retry_at, alert_idle, first_mic, mic_log, sync]
             .into_iter()
             .flatten()
             .min()
@@ -1565,6 +1635,10 @@ impl Engine {
                 // Still draining: look again shortly.
                 self.alert_last = Some(now);
             }
+        }
+        if let Some(speech) = self.speech.as_mut().filter(|s| s.mic_log_at <= now) {
+            speech.mic_log_at = now + MIC_LOG_PERIOD;
+            speech.log_mic();
         }
         if self
             .speech

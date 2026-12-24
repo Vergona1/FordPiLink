@@ -12,6 +12,8 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 pub enum IconKind {
     /// Magnifier (destination search).
     Search,
+    /// Flag (the destination app).
+    Flag,
     /// House.
     Home,
     /// Left chevron.
@@ -92,6 +94,7 @@ impl IconKind {
     /// Every kind, for tests and galleries.
     pub const ALL: &'static [IconKind] = &[
         Self::Search,
+        Self::Flag,
         Self::Home,
         Self::Back,
         Self::Pin,
@@ -135,6 +138,7 @@ impl IconKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Search => "search",
+            Self::Flag => "flag",
             Self::Home => "home",
             Self::Back => "back",
             Self::Pin => "pin",
@@ -184,6 +188,78 @@ fn arc(c: Pos2, r: f32, a0: f32, a1: f32, steps: usize) -> Vec<Pos2> {
             pos2(c.x + r * t.cos(), c.y + r * t.sin())
         })
         .collect()
+}
+
+/// A telephone handset, bulging upwards, turned by `turn`.
+fn handset(painter: &Painter, c: Pos2, r: f32, turn: f32, color: Color32) {
+    let rot = egui::emath::Rot2::from_angle(turn);
+    let at = |x: f32, y: f32| c + rot * vec2(x * r, y * r);
+    // The grip.
+    let grip: Vec<Pos2> = (0..=14)
+        .map(|i| {
+            let a = -PI / 2.0 + (i as f32 / 14.0 - 0.5) * 1.75;
+            at(1.15 * a.cos(), 0.75 + 1.15 * a.sin())
+        })
+        .collect();
+    painter.add(Shape::line(grip, PathStroke::new(r * 0.42, color)));
+    // Earpiece and mouthpiece.
+    for side in [-1.0, 1.0] {
+        painter.add(Shape::convex_polygon(
+            vec![
+                at(side * 1.12, -0.12),
+                at(side * 0.55, -0.12),
+                at(side * 0.5, 0.42),
+                at(side * 1.08, 0.5),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// The folded map in four colours, for the Google Maps icon. Our own drawing.
+pub fn paint_colour_map(painter: &Painter, rect: Rect, opacity: f32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.4;
+    let colours = [
+        Color32::from_rgb(0x42, 0x85, 0xF4),
+        Color32::from_rgb(0x34, 0xA8, 0x53),
+        Color32::from_rgb(0xFB, 0xBC, 0x04),
+    ];
+    for (i, colour) in colours.into_iter().enumerate() {
+        let left = -r + r * 2.0 / 3.0 * i as f32;
+        let right = left + r * 2.0 / 3.0 - r * 0.05;
+        // Every other fold leans the other way.
+        let (a, b) = if i % 2 == 0 {
+            (-0.75, -0.95)
+        } else {
+            (-0.95, -0.75)
+        };
+        let fold = vec![
+            c + vec2(left, r * a),
+            c + vec2(right, r * b),
+            c + vec2(right, r * (b + 1.7)),
+            c + vec2(left, r * (a + 1.7)),
+        ];
+        painter.add(Shape::convex_polygon(
+            fold,
+            colour.gamma_multiply(opacity),
+            Stroke::NONE,
+        ));
+    }
+    let red = Color32::from_rgb(0xEA, 0x43, 0x35).gamma_multiply(opacity);
+    let head = c + vec2(0.0, -r * 0.3);
+    painter.add(Shape::convex_polygon(
+        vec![
+            head + vec2(-r * 0.38, r * 0.16),
+            head + vec2(r * 0.38, r * 0.16),
+            head + vec2(0.0, r * 0.95),
+        ],
+        red,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(head, r * 0.42, red);
+    painter.circle_filled(head, r * 0.16, Color32::WHITE.gamma_multiply(opacity));
 }
 
 /// Draws `kind` filling `rect` (a square is best) in `color`.
@@ -241,13 +317,27 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             ]);
         }
         IconKind::Music => {
-            let left = c + vec2(-r * 0.45, r * 0.55);
-            let right = c + vec2(r * 0.55, r * 0.35);
-            painter.circle_filled(left, r * 0.38, color);
-            painter.circle_filled(right, r * 0.38, color);
-            line(left + vec2(r * 0.33, 0.0), c + vec2(r * 0.33, -r * 0.9));
-            line(right + vec2(r * 0.33, 0.0), c + vec2(r * 0.88, -r * 1.0));
-            line(c + vec2(r * 0.33, -r * 0.9), c + vec2(r * 0.88, -r * 1.0));
+            let heads = [c + vec2(-r * 0.5, r * 0.7), c + vec2(r * 0.55, r * 0.5)];
+            let tops = [c + vec2(-r * 0.2, -r * 0.65), c + vec2(r * 0.85, -r * 0.85)];
+            for (head, top) in heads.into_iter().zip(tops) {
+                painter.circle_filled(head, r * 0.32, color);
+                line(pos2(top.x, head.y), top);
+            }
+            fill(vec![
+                tops[0] - vec2(w * 0.5, w),
+                tops[1] + vec2(w * 0.5, -w),
+                tops[1] + vec2(w * 0.5, w),
+                tops[0] + vec2(-w * 0.5, w),
+            ]);
+        }
+        IconKind::Flag => {
+            let pole = c + vec2(-r * 0.6, 0.0);
+            line(pole + vec2(0.0, -r), pole + vec2(0.0, r));
+            fill(vec![
+                pole + vec2(0.0, -r),
+                pole + vec2(r * 1.5, -r * 0.45),
+                pole + vec2(0.0, r * 0.15),
+            ]);
         }
         IconKind::Video => {
             painter.rect_stroke(
@@ -262,24 +352,27 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
                 c + vec2(-r * 0.3, r * 0.4),
             ]);
         }
-        IconKind::Phone => {
-            polyline(arc(c, r, PI * 1.1, PI * 1.9, 16));
-            painter.circle_filled(c + vec2(-r * 0.95, -r * 0.1), r * 0.3, color);
-            painter.circle_filled(c + vec2(r * 0.95, -r * 0.1), r * 0.3, color);
-        }
-        IconKind::HangUp => {
-            polyline(arc(c, r, PI * 0.1, PI * 0.9, 16));
-            painter.circle_filled(c + vec2(-r * 0.95, r * 0.1), r * 0.3, color);
-            painter.circle_filled(c + vec2(r * 0.95, r * 0.1), r * 0.3, color);
-        }
+        // Lying across, earpiece at the top left.
+        IconKind::Phone => handset(painter, c, r, -0.75 * PI, color),
+        // On the hook.
+        IconKind::HangUp => handset(painter, c, r, 0.0, color),
         IconKind::Assistant => {
-            let mut points = Vec::with_capacity(16);
-            for i in 0..16 {
-                let a = -PI / 2.0 + TAU * i as f32 / 16.0;
-                let radius = if i % 4 == 0 { r } else { r * 0.3 };
-                points.push(c + vec2(radius * a.cos(), radius * a.sin()));
+            // Two slim diamonds and the body between them.
+            for (x, y) in [(1.0, 0.26), (0.26, 1.0)] {
+                fill(vec![
+                    c + vec2(-r * x, 0.0),
+                    c + vec2(0.0, -r * y),
+                    c + vec2(r * x, 0.0),
+                    c + vec2(0.0, r * y),
+                ]);
             }
-            fill(points);
+            let b = r * 0.3;
+            fill(vec![
+                c + vec2(-b, -b),
+                c + vec2(b, -b),
+                c + vec2(b, b),
+                c + vec2(-b, b),
+            ]);
         }
         IconKind::Mic => {
             painter.rect_filled(
@@ -297,13 +390,13 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             line(c + vec2(-r * 0.4, r * 0.95), c + vec2(r * 0.4, r * 0.95));
         }
         IconKind::Settings => {
-            painter.circle_stroke(c, r * 0.5, stroke);
+            painter.circle_stroke(c, r * 0.58, Stroke::new(w * 1.5, color));
+            let tooth = Stroke::new(w * 1.7, color);
             for i in 0..8 {
                 let a = TAU * i as f32 / 8.0;
                 let dir = vec2(a.cos(), a.sin());
-                line(c + dir * r * 0.7, c + dir * r);
+                painter.line_segment([c + dir * r * 0.66, c + dir * r], tooth);
             }
-            painter.circle_stroke(c, r * 0.85, Stroke::new(w * 0.5, color));
         }
         IconKind::Play => fill(vec![
             c + vec2(-r * 0.6, -r * 0.9),
@@ -580,6 +673,6 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 38);
+        assert_eq!(total, 39);
     }
 }

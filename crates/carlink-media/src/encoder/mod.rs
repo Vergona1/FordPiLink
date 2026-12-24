@@ -9,7 +9,7 @@
 //!   binary on the Pi).
 
 use bytes::Bytes;
-use carlink_core::config::{Config, EncoderBackend};
+use carlink_core::config::{Config, EncoderBackend, MediaConfig};
 use carlink_core::media::{DisplayInfo, EncodedVideo, VideoFrame};
 
 use crate::avc;
@@ -127,13 +127,13 @@ pub fn make_encoder(
     let settings = EncoderSettings::for_display(cfg, display);
     validate_settings(&settings)?;
     match cfg.media.encoder {
-        EncoderBackend::External => external_encoder(&settings),
+        EncoderBackend::External => external_encoder(&settings, &cfg.media),
         EncoderBackend::Openh264 => openh264_encoder(&settings),
         EncoderBackend::Auto => {
             if cfg!(feature = "openh264") {
                 openh264_encoder(&settings)
             } else {
-                external_encoder(&settings)
+                external_encoder(&settings, &cfg.media)
             }
         }
     }
@@ -154,8 +154,11 @@ fn validate_settings(s: &EncoderSettings) -> Result<(), MediaError> {
     Ok(())
 }
 
-fn external_encoder(settings: &EncoderSettings) -> Result<Box<dyn H264Encoder>, MediaError> {
-    external::FfmpegEncoder::start(*settings).map(|e| Box::new(e) as Box<dyn H264Encoder>)
+fn external_encoder(
+    settings: &EncoderSettings,
+    media: &MediaConfig,
+) -> Result<Box<dyn H264Encoder>, MediaError> {
+    external::FfmpegEncoder::start(*settings, media).map(|e| Box::new(e) as Box<dyn H264Encoder>)
 }
 
 #[cfg(feature = "openh264")]

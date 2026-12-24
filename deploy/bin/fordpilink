@@ -1,0 +1,122 @@
+#!/bin/bash
+# Small owner tool for a Pi that install.sh has set up.
+set -euo pipefail
+PROBE_DIR=/var/lib/fordpilink-probe
+
+usage() {
+    cat <<'T'
+usage: sudo fordpilink <command>
+  status             what runs, what is installed, supply voltage
+  boot               how long the last start took, step by step
+  probe [--switch]   run the truck probe at the next boots instead of the daemon
+                     (--switch also turns the USB port into a host)
+  probe-log          show the probe log
+  normal             back to normal operation
+  key <name>         store a key: openai, google-places or mapbox (input is hidden)
+  logs               follow the logs of all FordPiLink services
+T
+}
+[ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }
+
+store_key() {
+    local file value
+    case $1 in
+        openai) file=openai_api_key ;;
+        google-places) file=google_places_key ;;
+        mapbox) file=mapbox_token ;;
+        *) echo "which key? openai, google-places or mapbox" >&2; exit 2 ;;
+    esac
+    # A hidden prompt or a pipe, never an argument: the key is in no process
+    # list and in no shell history.
+    if [ -t 0 ]; then
+        read -rsp "Paste the $1 key and press Enter: " value; echo
+    else
+        read -r value || true
+    fi
+    value=${value//[$'\r\n\t ']/}
+    [ -n "$value" ] || { echo "nothing entered, nothing changed" >&2; exit 1; }
+    install -d -m 0700 -o carlink -g carlink /etc/carlink/secrets
+    # Written as carlink, whose directory it is: root would follow a link in there.
+    # printf is a shell builtin, so the key is in no process list here either.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    printf '%s\n' "$value" | runuser -u carlink -- sh -euc '
+        cd /etc/carlink/secrets
+        tmp=$(mktemp .new.XXXXXX)   # mktemp makes it 0600
+        trap "rm -f $tmp" EXIT
+        cat >"$tmp"
+        sync "$tmp"
+        mv -f "$tmp" "$1"' sh "$file"
+    echo "Stored. To use it now: sudo systemctl restart carlinkd"
+}
+
+status() {
+    local u k s
+    for u in carlinkd carlink-compositor carlink-shell carlink-probe bluetooth avahi-daemon; do
+        printf '%-20s %-10s %s\n' "$u" "$(systemctl is-active "$u" || true)" \
+            "$(systemctl is-enabled "$u" 2>/dev/null || true)"
+    done
+    echo "USB role knob:  $(find /sys/class/usb_role -mindepth 1 -printf '%f ' 2>/dev/null || true)(expected: one *-role-switch)"
+    echo "USB controller: $(find /sys/class/udc -mindepth 1 -printf '%f ' 2>/dev/null || true)"
+    echo "page size:      $(getconf PAGESIZE) (Waydroid needs 4096)"
+    echo "capabilities:   $(getcap /usr/local/bin/carlinkd 2>/dev/null || true)"
+    if command -v vcgencmd >/dev/null; then
+        echo "supply:         $(vcgencmd pmic_read_adc EXT5V_V || true) $(vcgencmd get_throttled || true)"
+    fi
+    for k in openai_api_key google_places_key mapbox_token spotify_refresh_token; do
+        if [ -s "/etc/carlink/secrets/$k" ]; then s=yes; else s=no; fi
+        printf '%-24s stored: %s\n' "$k" "$s"
+    done
+}
+
+# Seconds since the kernel started; the firmware before it takes about 7 s more.
+boot() {
+    systemd-analyze time || true
+    echo
+    echo "FordPiLink since the kernel started:"
+    journalctl -b --no-pager -o short-monotonic -u carlinkd -u carlink-compositor -u carlink-shell |
+        grep -E 'Started|Starting|gadget presented|configured by the car|virtual audio nodes are ready|uinput touch device created|first frame' |
+        head -n 30 || true
+    echo
+    echo "What held up the daemon:"
+    systemd-analyze critical-chain carlinkd.service --no-pager || true
+    echo
+    echo "Slowest units:"
+    systemd-analyze blame --no-pager | head -n 12 || true
+}
+
+probe() {
+    local mode
+    case ${1:-} in
+        '') mode=--no-switch ;;
+        --switch) mode=--switch ;;
+        *) usage; exit 2 ;;
+    esac
+    # Not in /var/lib/carlink: root must not write where the service user could
+    # have put a symbolic link.
+    install -d -m 0755 -o root -g root "$PROBE_DIR"
+    echo "PROBE_MODE=$mode" >"$PROBE_DIR/env"
+    echo 3 >"$PROBE_DIR/runs-left"
+    systemctl disable --now carlinkd
+    systemctl enable carlink-probe
+    sync
+    echo "Probe mode ($mode) for the next 3 boots. Shut down (sudo poweroff), then plug the"
+    echo "Pi into the truck. Afterwards: sudo fordpilink probe-log, sudo fordpilink normal."
+}
+
+case ${1:-} in
+    status) status ;;
+    boot) boot ;;
+    probe) probe "${2:-}" ;;
+    probe-log)
+        cat /var/lib/carlink/probe.log 2>/dev/null || echo "no probe log yet"
+        journalctl -u carlink-probe --no-pager -n 60 -o short-iso
+        ;;
+    normal)
+        systemctl disable --now carlink-probe
+        rm -f "$PROBE_DIR/runs-left"
+        systemctl enable --now carlinkd
+        ;;
+    key) store_key "${2:-}" ;;
+    logs) exec journalctl -f -u carlinkd -u carlink-compositor -u carlink-shell -u carlink-probe ;;
+    *) usage; exit 2 ;;
+esac

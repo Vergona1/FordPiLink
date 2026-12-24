@@ -1,0 +1,8 @@
+# Without this udev gives the TAP a MAC address of its own; the car expects the
+# one carlinkd set.
+[Match]
+OriginalName=carlink0
+
+[Link]
+NamePolicy=keep kernel
+MACAddressPolicy=none

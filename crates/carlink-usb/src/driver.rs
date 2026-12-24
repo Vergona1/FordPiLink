@@ -1,12 +1,17 @@
 //! The attempt loop of spec 01 section 6: present, wait for the role switch,
 //! become host, hand the session out, wait for it to end, revert, wait, repeat.
 //!
-//! The device phase blocks in a dedicated thread (`ffs::run`). Everything else
-//! that touches a file, sysfs or configfs (gadget build and teardown, serial,
-//! UDC and role-knob lookup, role writes, the switch marker, the known-car
-//! list) runs on blocking threads, so the async runtime never waits on the
-//! kernel. The boot-loop guard (spec 01 section 9 and `boot`) runs before
-//! every presentation.
+//! The device phase blocks in a dedicated thread (`ffs::run`). The other file,
+//! sysfs and configfs work (gadget build and teardown, serial, UDC and
+//! role-knob lookup, role writes, clearing the switch marker, the known-car
+//! list, and in `host` the scans for the car and the TAP set-up) runs on
+//! blocking threads. What stays on the async runtime is short: the TAP frame
+//! reads and writes, which never block, and one `exists()` on the car's sysfs
+//! directory every half second.
+//!
+//! The boot-loop guard (spec 01 section 9 and `boot`) runs before every
+//! presentation. Its marker is written on the ep0 thread before the ACK of
+//! `40 51`, because the car may cut VBUS as soon as it sees the ACK.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,21 +24,24 @@ use carlink_core::event::{EventBus, LinkPhase, LinkStatus, ToastLevel};
 use carlink_core::shutdown::Shutdown;
 use tokio::sync::mpsc;
 
-use crate::boot::{self, StartupCheck, UsbPhase, car_saw_failure};
+use crate::boot::{self, StartupCheck, SwitchMarker, UsbPhase, car_saw_failure};
 use crate::car::{self, SEED_CAR};
 use crate::descriptors;
-use crate::ffs::{self, Ep0Outcome, Ep0Settings};
+use crate::ffs::{self, BeforeAck, Ep0Outcome, Ep0Settings};
 use crate::gadget;
 use crate::host::{self, Scanner};
 use crate::identity;
 use crate::role;
-use crate::sysfs::read_optional;
+use crate::sysfs::{blocking, read_optional};
 use crate::{HostEnd, HostSession, TAP_MAC, UsbError};
 
 /// Lowest grace before re-presenting (spec 01 section 2.4).
 const MIN_GRACE_MS: u64 = 500;
 /// Largest ACK-to-host delay (spec 01 section 4.1).
 const MAX_ACK_DELAY_MS: u64 = 2_000;
+/// Longest a device should take to complete a request without a data stage
+/// (USB 2.0 section 9.2.6.4). A slower marker write is logged as a warning.
+const ACK_BUDGET: Duration = Duration::from_millis(50);
 
 /// What one attempt came to.
 enum AttemptEnd {
@@ -64,6 +72,9 @@ fn publish(events: &EventBus, phase: LinkPhase, detail: Option<String>, attempt:
     }));
 }
 
+/// How long the start of the daemon waits for the kernel's USB controller.
+const CONTROLLER_BUDGET: Duration = Duration::from_secs(10);
+
 /// Waits `ms` or until shutdown. Returns `true` when shutdown fired.
 async fn pause(shutdown: &mut Shutdown, ms: u64) -> bool {
     tokio::select! {
@@ -80,28 +91,12 @@ async fn teardown_blocking(usb: &UsbConfig) -> Vec<String> {
         .unwrap_or_else(|e| vec![format!("teardown task: {e}")])
 }
 
-/// Where the persisted known-car list lives (spec 01 section 4.4). It sits
-/// next to the serial until a dedicated knob exists.
-pub fn known_cars_path(usb: &UsbConfig) -> PathBuf {
-    usb.identity.serial_path.with_file_name("known_cars")
-}
-
-/// The known cars from the persisted list (empty when there is none).
+/// The known cars from the persisted list (empty when there is none; spec 01
+/// section 4.4).
 fn load_known_cars(usb: &UsbConfig) -> Vec<(u16, u16)> {
-    read_optional(&known_cars_path(usb))
+    read_optional(&usb.known_cars_path)
         .map(|t| car::parse_known_cars(&t))
         .unwrap_or_default()
-}
-
-/// Runs `work` on a blocking thread.
-async fn blocking<T, F>(what: &'static str, work: F) -> Result<T, UsbError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| UsbError::Kernel(format!("{what} thread: {e}")))
 }
 
 /// Writes `device` to the knob on a blocking thread; a failure is logged.
@@ -123,6 +118,34 @@ async fn reset_role_blocking(usb: &UsbConfig, when: &str) {
     {
         Ok(Ok(())) => {}
         Ok(Err(e)) | Err(e) => tracing::warn!("usb: {when} role reset: {e}"),
+    }
+}
+
+/// The hook that writes the switch marker before the role switch is ACKed. A
+/// marker that cannot be written does not stop the switch: the car asked for it
+/// (spec 01 section 3.5 rule 9).
+fn marker_hook(marker: Arc<SwitchMarker>) -> BeforeAck {
+    Arc::new(move || match marker.arm() {
+        Ok(None) => tracing::info!("usb: switch marker already on disk; answering at once"),
+        Ok(Some(took)) if took > ACK_BUDGET => tracing::warn!(
+            "usb: switch marker written before the ACK in {} ms; the car waited that long for its ACK",
+            took.as_millis()
+        ),
+        Ok(Some(took)) => tracing::info!(
+            "usb: switch marker written before the ACK in {} ms",
+            took.as_millis()
+        ),
+        Err(e) => tracing::error!(
+            "usb: boot-loop guard is not armed: could not write the switch marker {}: {e}",
+            marker.path().display()
+        ),
+    })
+}
+
+/// Removes the marker this device phase wrote, if any. Blocking.
+fn disarm(marker: &SwitchMarker) {
+    if let Err(e) = marker.disarm() {
+        tracing::warn!("usb: could not clear the switch marker: {e}");
     }
 }
 
@@ -149,13 +172,13 @@ async fn undo_switch(usb: &UsbConfig, knob: &Path) {
 /// Remembers a newly seen car, so the next attempt carries its quirk.
 /// Blocking (an fsynced write): call it from a blocking thread.
 fn remember_car(usb: &UsbConfig, vid: u16, pid: u16) {
-    let path = known_cars_path(usb);
+    let path = &usb.known_cars_path;
     let mut known = load_known_cars(usb);
     if (vid, pid) == SEED_CAR || known.contains(&(vid, pid)) {
         return;
     }
     known.push((vid, pid));
-    match carlink_core::fsutil::write_atomic(&path, car::serialize_known_cars(&known).as_bytes()) {
+    match carlink_core::fsutil::write_atomic(path, car::serialize_known_cars(&known).as_bytes()) {
         Ok(()) => tracing::info!(
             "usb: car {vid:04x}:{pid:04x} remembered in {}; the next attempt carries the ak quirk",
             path.display()
@@ -203,6 +226,10 @@ pub async fn run(
             0,
         );
         shutdown.wait().await;
+        return Ok(());
+    }
+    let controller = || gadget::udc_present(&usb);
+    if !boot::wait_ready(controller, CONTROLLER_BUDGET, &mut shutdown).await {
         return Ok(());
     }
     let mut attempt: u32 = 0;
@@ -439,6 +466,10 @@ enum DeviceEnd {
 }
 
 /// Presents the gadget and answers the car until it asks for the role switch.
+/// On `RoleSwitch` the switch marker is on disk; on any other end it is gone
+/// if this attempt wrote it. A marker from an earlier start is left alone
+/// then: no flip has shown since that the power holds.
+#[allow(clippy::too_many_arguments)]
 async fn device_phase(
     usb: &UsbConfig,
     events: &EventBus,
@@ -446,6 +477,7 @@ async fn device_phase(
     serial: &str,
     udc: &str,
     attempt: u32,
+    startup_count: u32,
     represents: &Arc<AtomicU32>,
 ) -> Result<DeviceEnd, UsbError> {
     let build_usb = usb.clone();
@@ -458,6 +490,11 @@ async fn device_phase(
     publish(events, LinkPhase::GadgetPresented, None, attempt);
     tracing::info!("usb: gadget presented on {udc} (serial {serial}); waiting for the car");
 
+    let marker = Arc::new(SwitchMarker::new(
+        usb.power.switch_marker_path.clone(),
+        startup_count,
+    ));
+    let abandoned = Arc::clone(&marker);
     let (state_tx, mut state_rx) = mpsc::unbounded_channel::<String>();
     let settings = Ep0Settings {
         hid_report: descriptors::hid_report_descriptor(),
@@ -472,6 +509,8 @@ async fn device_phase(
         sink: None,
         udc_states: Some(state_tx),
         represents: Some(Arc::clone(represents)),
+        before_role_switch_ack: Some(marker_hook(Arc::clone(&marker))),
+        role_switch_abandoned: Some(Arc::new(move || disarm(&abandoned))),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_task = Arc::clone(&stop);
@@ -502,7 +541,14 @@ async fn device_phase(
         }
     };
     watch_task.abort();
-    let outcome = joined.map_err(|e| UsbError::Kernel(format!("device phase thread: {e}")))?;
+    let outcome = joined
+        .map_err(|e| UsbError::Kernel(format!("device phase thread: {e}")))
+        .and_then(|r| r);
+    if !matches!(outcome, Ok(Ep0Outcome::RoleSwitch { .. }))
+        && let Err(e) = blocking("switch marker", move || disarm(&marker)).await
+    {
+        tracing::warn!("usb: could not clear the switch marker: {e}");
+    }
     Ok(match outcome? {
         Ep0Outcome::Stopped => DeviceEnd::Shutdown,
         Ep0Outcome::RoleSwitch { at } => DeviceEnd::RoleSwitch(at),
@@ -523,7 +569,17 @@ async fn attempt_once(
 ) -> Result<AttemptEnd, AttemptFailure> {
     let udc = controller.udc.as_str();
     let represents = Arc::new(AtomicU32::new(0));
-    let device = device_phase(usb, events, shutdown, serial, udc, attempt, &represents).await;
+    let device = device_phase(
+        usb,
+        events,
+        shutdown,
+        serial,
+        udc,
+        attempt,
+        startup_count,
+        &represents,
+    )
+    .await;
     let represented = represents.load(Ordering::Relaxed);
     let at = match device {
         Ok(DeviceEnd::Shutdown) => return Ok(AttemptEnd::Shutdown),
@@ -538,18 +594,7 @@ async fn attempt_once(
         }
     };
     // From here on the car has ACK-reached the role switch.
-    match switch_and_host(
-        usb,
-        events,
-        shutdown,
-        sessions,
-        controller,
-        attempt,
-        startup_count,
-        at,
-    )
-    .await
-    {
+    match switch_and_host(usb, events, shutdown, sessions, controller, attempt, at).await {
         Ok(AttemptEnd::Retry { host_was_up, .. }) => Ok(AttemptEnd::Retry {
             host_was_up,
             car_saw_failure: car_saw_failure(true, represented, host_was_up),
@@ -562,8 +607,9 @@ async fn attempt_once(
     }
 }
 
-/// Everything after the car's ACK: marker, teardown, the flip to host, the
-/// claim of the car, the hand-off and the wait for the session's end.
+/// Everything after the car's ACK (the switch marker is on disk): teardown, the
+/// flip to host, the claim of the car, the hand-off and the wait for the
+/// session's end.
 #[allow(clippy::too_many_arguments)]
 async fn switch_and_host(
     usb: &UsbConfig,
@@ -572,15 +618,13 @@ async fn switch_and_host(
     sessions: &mpsc::Sender<HostSession>,
     controller: &Controller,
     attempt: u32,
-    startup_count: u32,
     at: Instant,
 ) -> Result<AttemptEnd, UsbError> {
     let udc = controller.udc.as_str();
     let knob = controller.knob.as_path();
 
-    // Role switch (spec 01 section 4.2 and architecture section 4): the marker
-    // and the teardown happen right after the ACK, in one blocking task; the
-    // ACK-to-host delay is measured from the ACK; then the role flips.
+    // Role switch (spec 01 section 4.2): the teardown happens right after the
+    // ACK; the ACK-to-host delay is measured from the ACK; then the role flips.
     publish(
         events,
         LinkPhase::RoleSwitching,
@@ -588,20 +632,7 @@ async fn switch_and_host(
         attempt,
     );
     let flip_usb = usb.clone();
-    let marker_text = boot::marker_content(startup_count);
     let flipped = blocking("role switch", move || {
-        // The marker survives a brown-out during the flip; the next start
-        // reads it. The car did ask for the switch, so a marker that cannot
-        // be written does not stop it (spec 01 section 3.5 rule 9).
-        if let Err(e) = carlink_core::fsutil::write_atomic(
-            &flip_usb.power.switch_marker_path,
-            marker_text.as_bytes(),
-        ) {
-            tracing::error!(
-                "usb: boot-loop guard is not armed: could not write the switch marker {}: {e}",
-                flip_usb.power.switch_marker_path.display()
-            );
-        }
         let errors = gadget::teardown(&flip_usb);
         let warning = role::ncm_module_warning(flip_usb.ncm, role::cdc_ncm_loaded());
         (errors, warning)
@@ -660,8 +691,9 @@ async fn switch_and_host(
     };
     tracing::info!("usb: car found: {}", host::describe(&candidate));
     let (car_vid, car_pid) = (candidate.vid, candidate.pid);
+    let supervisor_stop = shutdown.clone();
     let opened = tokio::select! {
-        opened = host::open(usb, candidate, udc, &usb.tap_name, TAP_MAC) => opened,
+        opened = host::open(usb, candidate, udc, &usb.tap_name, TAP_MAC, supervisor_stop) => opened,
         () = shutdown.wait() => {
             undo_switch(usb, knob).await;
             return Ok(AttemptEnd::Shutdown);
@@ -692,10 +724,13 @@ async fn switch_and_host(
     }
     tracing::info!("usb: host phase up; {}", UsbPhase::Accessory.as_str());
     // Only now, outside the car's start-up window (about 4 s from its
-    // enumeration to our iAP2 SYN), and not awaited: the fsynced write must
-    // not hold up the session.
+    // enumeration to our iAP2 SYN), and not awaited: the fsyncs must not hold
+    // up the session.
     let remember_usb = usb.clone();
-    tokio::task::spawn_blocking(move || remember_car(&remember_usb, car_vid, car_pid));
+    tokio::task::spawn_blocking(move || {
+        boot::sync_removal(&remember_usb.power.switch_marker_path);
+        remember_car(&remember_usb, car_vid, car_pid);
+    });
 
     let end = loop {
         if let Some(end) = *ended.borrow_and_update() {
@@ -719,4 +754,9 @@ async fn switch_and_host(
         host_was_up: true,
         car_saw_failure: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 }

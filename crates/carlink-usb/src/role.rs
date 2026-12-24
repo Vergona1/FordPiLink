@@ -178,7 +178,7 @@ pub fn cdc_ncm_loaded() -> bool {
 pub fn ncm_module_warning(mode: NcmMode, module_loaded: bool) -> Option<&'static str> {
     match (mode, module_loaded) {
         (NcmMode::Userspace, true) => Some(
-            "usb: cdc_ncm is loaded but usb.ncm = \"userspace\": the kernel driver can take the car's NCM interfaces; add the modprobe.d entry from deploy/ (blacklist cdc_ncm, install /bin/false)",
+            "usb: cdc_ncm is loaded but usb.ncm = \"userspace\": the kernel driver can take the car's NCM interfaces; install deploy/modprobe.d/carlink-cdc-ncm.conf in /etc/modprobe.d and reboot",
         ),
         _ => None,
     }
@@ -214,7 +214,8 @@ mod tests {
 
     #[test]
     fn ncm_module_warning_only_for_userspace_with_the_module_loaded() {
-        assert!(ncm_module_warning(NcmMode::Userspace, true).is_some());
+        let warning = ncm_module_warning(NcmMode::Userspace, true).unwrap();
+        assert!(warning.contains("deploy/modprobe.d/carlink-cdc-ncm.conf"));
         assert!(ncm_module_warning(NcmMode::Userspace, false).is_none());
         assert!(ncm_module_warning(NcmMode::Kernel, true).is_none());
     }

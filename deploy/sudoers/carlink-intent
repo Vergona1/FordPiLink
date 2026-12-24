@@ -1,0 +1,6 @@
+# The only root command of the carlink user. The helper is owned by root and
+# checks every argument again (crates/carlink-apps/src/bin/carlink-intent.rs).
+carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent
+# It runs once a second while mock GPS is on: do not log each accepted call.
+# Refused calls are still logged.
+Defaults!/usr/libexec/carlink-intent !log_allowed, !pam_session

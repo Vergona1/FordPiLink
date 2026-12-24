@@ -1,0 +1,44 @@
+[Unit]
+Description=FordPiLink daemon (USB, CarPlay session, audio, phone, assistant)
+# Presents the USB gadget as early as possible: no ordering on network,
+# Bluetooth, time sync, the compositor or the user manager. That one provides
+# PipeWire and the session bus; the daemon tries again until they are there.
+Wants=user@@UID@.service
+After=systemd-modules-load.service sys-kernel-config.mount
+Conflicts=carlink-probe.service
+ConditionFileIsExecutable=/usr/local/bin/carlinkd
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=carlink
+Group=carlink
+Environment=HOME=/var/lib/carlink
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus
+Environment=WAYLAND_DISPLAY=wayland-carlink
+Environment=XDG_SESSION_TYPE=wayland
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+WorkingDirectory=/var/lib/carlink
+# 0700: the phone book passes through here. Kept over restarts because the
+# FunctionFS mounts of a crashed run live below it until the next cleanup.
+RuntimeDirectory=carlink
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=carlink
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/carlinkd --config /etc/carlink/carlink.toml
+# Spec 01 section 7: a car that is offered a new "phone" every few seconds stops
+# answering, so a restart waits 20 s.
+Restart=always
+RestartSec=20
+TimeoutStopSec=15
+KillMode=mixed
+# The privileges are file capabilities on the binary (install.sh), not
+# AmbientCapabilities: Chromium, Waydroid and the pw-* tools started by the
+# daemon must not inherit them. For the same reason there is no sandboxing here:
+# any option that implies NoNewPrivileges would switch off both the file
+# capabilities and the sudo call to carlink-intent.
+
+[Install]
+WantedBy=multi-user.target

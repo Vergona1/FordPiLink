@@ -1,0 +1,11 @@
+#!/bin/sh
+# ExecCondition of carlink-probe.service: counts the allowed runs down on disk
+# before each run, so a power cut during the test cannot loop without end.
+f=${1:-/var/lib/fordpilink-probe/runs-left}
+left=$(cat "$f" 2>/dev/null)
+case $left in '' | *[!0-9]*) left=0 ;; esac
+if [ "$left" -le 0 ]; then
+    echo "no probe runs left; use: sudo fordpilink probe, or: sudo fordpilink normal"
+    exit 1
+fi
+echo $((left - 1)) >"$f.new" && mv "$f.new" "$f" && sync

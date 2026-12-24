@@ -30,6 +30,9 @@ let state = phone.telephony.call_state().await?;
 phone.telephony.dial("+1 555 010 2030").await?;
 phone.telephony.answer().await?;
 phone.telephony.hang_up().await?;
+phone.telephony.reject_waiting().await?;         // decline the second call
+phone.telephony.swap_calls().await?;             // active <-> held
+phone.telephony.hang_up_all().await?;
 phone.telephony.send_dtmf("1#").await?;
 phone.telephony.set_muted(true).await?;
 let hits = phone.telephony.find_contacts("ana", 10).await?;
@@ -47,6 +50,15 @@ let mut pairing = phone.bluetooth.watch();       // watch::Receiver<PairingState
 the spaces and punctuation people type, up to 80 characters. `send_dtmf`
 accepts digits, `+`, `*`, `#` and A-D (no pause), up to 32 characters.
 
+With a second call waiting, `answer` holds the current call and takes the new
+one, `reject_waiting` declines it, and `swap_calls` is refused with `Denied`
+(on the phone link a swap would answer the waiting call). `hang_up_all` ends the
+waiting call too. PipeWire swaps only an active and a held call and refuses
+`swap_calls` with a single one (its 1.4 source); that answer becomes
+`NotSupported`. `hang_up` ends the foreground call: active, then outgoing, then
+the shown one. A lone held call is ended through the phone link's "hang up all",
+because PipeWire refuses `Hangup` on a held call.
+
 Events reach the rest of the system on the `EventBus` as `CoreEvent::Call` and
 `CoreEvent::Toast`. This crate does not publish `CoreEvent::MediaInterrupted`:
 opening the car telephony stream (call audio) and playing the ringtone on the
@@ -62,16 +74,18 @@ Section `[phone]` of the carlink configuration:
 | `enabled` | `true` | Starts the subsystem. When `false` every call returns `Unavailable`. |
 | `backend` | `"auto"` | `"auto"` tries `"pipewire_telephony"`, then `"ofono"`. The two names force one. |
 | `adapter` | `"hci0"` | BlueZ adapter used for pairing and reconnects. |
-| `alias` | `"Bronco"` | Name the Pi shows to the phone while pairing. |
+| `alias` | `"FordPiLink"` | Name the Pi shows to the phone while pairing. |
 | `pairing_timeout_s` | `180` | How long the pairing window stays open. |
 | `auto_accept_pairing` | `false` | Accepts the passkey without a press on the screen. Use only for bench tests. |
 | `auto_connect` | `true` | Reconnects a known phone every `reconnect_interval_s`. |
 | `reconnect_interval_s` | `15` | Interval between reconnect attempts. |
 | `pbap_enabled` | `true` | Downloads the phone book when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |
-| `contacts_refresh_min` | `720` | Not used by this crate yet. The phone book refreshes on each connect only. |
+| `contacts_refresh_min` | `720` | Downloads the phone book again after this many minutes while the phone stays connected, never during a call. `0`: only on connect. |
 | `ringtone` | `true` | Plays a ringtone on the local alert sink (`media.alert_sink`) while a call rings. No car stream is opened for it. |
 | `bridge_audio` | `true` | Routes call audio between the phone link and the car. |
+| `hfp_input_node_pattern` | `""` | PipeWire node with the caller's voice: the first node whose name contains this text. Empty: found automatically. |
+| `hfp_output_node_pattern` | `""` | PipeWire node that takes our voice, in the same way. |
 
 Pairing authorises the phone as trusted, so reconnects need no prompt.
 
@@ -81,10 +95,22 @@ a schedule of 0, 2, 5, 10 and 20 s after the link went down, then every
 `reconnect_interval_s`. Each request is bounded to 20 s and only one is in
 flight at a time, so an attempt that is still waiting on BlueZ delays the next.
 
+The pairing agent checks every 5 s that the bluetoothd it registered with is
+still the one on the bus and sets everything up again when it was restarted.
+Every BlueZ request is bounded to 5 s and the whole set-up to 10 s, so a
+wedged daemon gives an error to the caller instead of blocking it. While BlueZ
+cannot be reached, the reason is logged at warn once and again when it changes.
+
 When no telephony service can be reached (no session bus, PipeWire older than
 1.4, oFono not installed) the reason is logged at warn once, and again when it
 changes. The usual cause is `carlinkd` running outside the user session:
 `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` must be set.
+
+Each HFP audio node is taken from the first step that finds it: the configured
+name pattern, then the nodes whose `api.bluez5.address` is the phone's (split
+by media class), then the built-in name rules. The phone's nodes are opened
+before the car stream, so a phone side that fails does not switch the car into
+phone mode on every retry, and a call that ends while they open never opens it.
 
 Call audio is bridged while a call is dialing, alerting, active or held. A
 bridge that the car preempts is reopened after 10 s (2 s after other failures)
@@ -94,10 +120,17 @@ telephony stream, the log says which, once per call. With `bridge_audio =
 false` no "Call audio stays on the phone" toast is shown. The bridge is mono:
 stereo chunks from either side are mixed down, with one warning per direction.
 
+`CallState.battery` and `CallState.signal` use the 0 to 5 scale. With oFono both
+come from its `Handsfree` and `NetworkRegistration` interfaces. With PipeWire
+the battery comes from BlueZ's `Battery1` when BlueZ has it, and the signal is
+always `None` because that service does not report one.
+
 The phone book download waits for the transfer's `PropertiesChanged` signals.
 obexd removes the transfer object as it completes, so a status poll (every
 500 ms, the fallback) that finds the object gone counts the transfer as
-finished and lets the file decide. Each distinct transfer status is logged
+finished and lets the file decide. Opening the session is bounded to 30 s, every
+other request to 5 s and the transfer to 60 s. A download that is cancelled
+still closes its obexd session. Each distinct transfer status is logged
 once.
 
 `general.runtime_dir` must be mode 0700 and owned by the user that runs obexd
@@ -106,13 +139,23 @@ with its own umask.
 
 ## Not implemented or needing hardware
 
-- Swap calls and hang up all (spec 4.5): not offered by the backends here.
-- `CallState.signal` and `CallState.battery` are always `None`. oFono's
-  `Handsfree` and `NetworkRegistration` interfaces could supply them.
-- The steering-wheel hook and drop mapping (spec 4.5) is not wired here.
-- A waiting call cannot be declined. Answer with hold swaps to it; there is no
-  reject for the second call.
-- `contacts_refresh_min` is read by no code.
+- The phone's own ringtone is not bridged. Spec 4.6 has the bridge carry it when
+  the iPhone opens the audio link for in-band ringing; this crate bridges only
+  while a call is dialing, alerting, active or held, and plays its own ringtone
+  on `media.alert_sink` while ringing. The WirePlumber rule of spec 4.2
+  (`node.autoconnect = false` on the `bluez_*` nodes) is required, or the
+  in-band ring also plays on the default sink and the ring is doubled. Set
+  `phone.ringtone = false` if the truck test shows the phone's ring reaching
+  the car anyway.
+- `reject_waiting` ends the waiting call through its own `Hangup` method
+  (`AT+CHLD=0` in PipeWire 1.4). That the iPhone then declines it and keeps the
+  current call is not confirmed.
+- With PipeWire, a waiting call cannot be answered while the only other call is
+  on hold (`HoldAndAnswer` needs an active call); `answer` returns `Denied`.
+- No signal strength with the PipeWire backend, and its battery level depends on
+  BlueZ exposing `Battery1` for the phone (not confirmed for an iPhone).
+- While BlueZ does not answer, each PipeWire telephony read waits up to 2 s for
+  it before it goes on with the last known phone details.
 - Nothing under `src/linux/` has run against a real BlueZ, PipeWire, oFono or
   obexd. Node names, media classes, the telephony profile name and the oFono
   modem properties are spec-UNCONFIRMED; the lookups are tolerant and the
@@ -140,7 +183,7 @@ with its own umask.
 
 ## What is tested where
 
-Covered by `cargo test -p carlink-phone` on any platform (98 tests):
+Covered by `cargo test -p carlink-phone` on any platform (118 tests):
 
 - Number normalisation and DTMF validation.
 - The call state machine (`hfp`, `call`): remote states, primary and waiting
@@ -154,8 +197,13 @@ Covered by `cargo test -p carlink-phone` on any platform (98 tests):
 - The pairing window, passkey timeout, single pending confirmation, and the
   reconnect schedule.
 - The phone-book transfer decision (`pbap`): complete, error, still running,
-  transfer object gone, and which file names are download leftovers.
-- The service actor: incoming call naming, answer and hang up, waiting call,
+  transfer object gone, which file names are download leftovers, and when the
+  periodic refresh is due.
+- The log-once rules (`once`) and the level scale (`hfp`).
+- The service actor: reject waiting, swap and hang up all, ending a held call,
+  the order of the HFP node search, no car stream while the phone side fails or
+  for a call that ended meanwhile, incoming call naming, answer and hang up,
+  waiting call,
   dial validation and refusal, bridge open and close, the phone-stays-on-phone
   toast, the ringtone yielding to call audio, mute, DTMF, phone book
   arrival during a call, immediate audio for a call right after a hang-up,
@@ -164,7 +212,9 @@ Covered by `cargo test -p carlink-phone` on any platform (98 tests):
   and shutdown.
 
 Checked by cross-compilation only (`cargo check -p carlink-phone --target
-aarch64-unknown-linux-gnu`): the D-Bus adapters in `src/linux/`. They have
+aarch64-unknown-linux-gnu`): the D-Bus adapters in `src/linux/`, including the
+bluetoothd restart check, the request time limits, the obexd session clean-up
+and the few unit tests in that directory, which need a Linux host. They have
 never run against a real BlueZ, PipeWire, oFono or obexd.
 
 ## Truck test checklist
@@ -183,7 +233,8 @@ Run these on the Pi with the iPhone, in this order.
 5. Hang up from the phone and from the screen; media resumes within about one
    second.
 6. Waiting call: a second call during a call is answered with hold and
-   answer, and the first call is held.
+   answer, and the first call is held. Then swap the two, decline a waiting
+   call, and end all calls at once.
 7. Dial from the contacts list, then DTMF from the keypad (an automated phone
    menu is a good test).
 8. Mute: the far end hears nothing while muted.
@@ -222,17 +273,14 @@ These belong to other crates and are not changed here.
 - `carlinkd`: call `carlink_phone::start` with the event bus, speech and audio
   handles, and pass the returned `Phone` to the UI and the IPC layer. The
   pairing window needs the system bus.
-- `carlink-core` config schema: `contacts_refresh_min` is read by no code in
-  this crate. Either implement the periodic refresh (a follow-up here) or
-  remove the key from the schema.
-- `carlink-core` `PhoneConfig`: add `hfp_input_node_pattern` and
-  `hfp_output_node_pattern` (empty means automatic). When set, they replace the
-  automatic node search. Property-based matching on `api.bluez5.address` in
-  `LocalAudio` would be more reliable than name matching; it needs a new
-  `LocalAudio` method.
-- `carlink-core` `CallState`: add a waiting-call field (number and name) so the
-  shell can show Answer and Decline for a second call. Today the UI cannot see
-  a waiting call.
+- `carlinkd`: map the car's call control and the steering-wheel hook and drop
+  keys to `Telephony` (architecture section 6), and route
+  `CallCommand::{RejectWaiting, Swap, HangUpAll}` to `reject_waiting`,
+  `swap_calls` and `hang_up_all`. For "end the current call and accept", wait
+  until `watch_calls` shows the first call gone before calling `answer`: a call
+  still listed as active turns it into hold and answer.
+- Install files: ship the WirePlumber configuration of spec 4.2, including the
+  `node.autoconnect = false` rule.
 - `carlinkd` and `carlink-airplay`: when `phone.bridge_audio` is `false`, or the
   car offers no telephony format, no telephony stream opens, so the
   `AudioStreamManager` never interrupts media for a call. The daemon should

@@ -80,6 +80,18 @@ impl VoiceButton {
         }
     }
 
+    /// Ends a gesture that can no longer finish, because the car is gone: a
+    /// held button is released now, a prewarm expires.
+    pub fn cancel(&mut self, now_ms: u64) -> Vec<VoiceTrigger> {
+        match std::mem::replace(&mut self.state, Gesture::Idle) {
+            Gesture::Idle => Vec::new(),
+            Gesture::Armed { .. } => vec![VoiceTrigger::PrewarmExpired],
+            Gesture::Down { since, .. } => vec![VoiceTrigger::Release {
+                held_ms: clamp_ms(now_ms.saturating_sub(since)),
+            }],
+        }
+    }
+
     /// The next time `tick` has work to do, if any.
     pub fn next_deadline(&self) -> Option<u64> {
         match self.state {
@@ -176,6 +188,17 @@ mod tests {
     }
 
     use SiriAction::{ButtonDown as Down, ButtonUp as Up, Prewarm as Pre};
+
+    #[test]
+    fn cancel_ends_a_held_button_and_a_prewarm_once() {
+        let mut v = decoder();
+        v.on_action(Down, 1_000);
+        assert_eq!(v.cancel(1_250), [VoiceTrigger::Release { held_ms: 250 }]);
+        assert!(v.cancel(1_300).is_empty());
+        v.on_action(Pre, 5_000);
+        assert_eq!(v.cancel(5_010), [VoiceTrigger::PrewarmExpired]);
+        assert_eq!(v.next_deadline(), None);
+    }
 
     #[test]
     fn prewarm_then_down_then_up() {

@@ -26,6 +26,8 @@ rustix = { workspace = true, features = ["fs", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# Paused time for the OBD-II poll-loop tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

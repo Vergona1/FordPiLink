@@ -1,7 +1,7 @@
 //! The connection to `carlinkd`: one TCP connection on loopback, JSON lines
 //! (`carlink_core::ipc`). Runs on its own thread with a single-threaded tokio
 //! runtime; it reconnects forever with a fixed delay and tells the UI about every
-//! connect and disconnect through the shared [`Inbox`].
+//! connect and disconnect through the shared [`inbox::Inbox`].
 //!
 //! Commands queued while the link is down are dropped (logged by name only): the
 //! UI shows the "connecting" cover then, and the daemon replays its state after
@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use carlink_core::ipc::{IPC_VERSION, LineBuffer, decode_line, encode_line};
 use carlink_core::{ShellCommand, ShellEvent};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::inbox::{self, SharedInbox};
 use crate::state::ShellInput;
@@ -27,6 +28,13 @@ pub const COMMAND_QUEUE: usize = 64;
 pub const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
 /// Longest wait for a TCP connect.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the shell sends `Ping`. The daemon answers with `Pong`.
+pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// A daemon that has sent nothing at all for this long hangs: the connection is
+/// closed, so the "connecting" cover replaces a stale screen.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for the daemon to take one command off the socket.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Wakes the UI when there is something new to draw.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -66,9 +74,11 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::GetRecents => "get_recents",
         ShellCommand::ResolveArrival { .. } => "resolve_arrival",
         ShellCommand::TypeText { .. } => "type_text",
+        ShellCommand::Dictate { .. } => "dictate",
         ShellCommand::Music(_) => "music",
         ShellCommand::Video(_) => "video",
         ShellCommand::Call(_) => "call",
+        ShellCommand::Spotify(_) => "spotify",
         ShellCommand::Pairing(_) => "pairing",
         ShellCommand::Assistant { .. } => "assistant",
         ShellCommand::SetSetting { .. } => "set_setting",
@@ -190,16 +200,17 @@ pub async fn run(
 }
 
 /// Runs one connection: sends `Hello`, then forwards events and commands until the
-/// socket fails, the daemon speaks an unknown protocol, or the UI goes away.
+/// socket fails, the daemon hangs (see [`SILENCE_TIMEOUT`] and [`WRITE_TIMEOUT`]),
+/// it speaks an unknown protocol, or the UI goes away.
 /// `greeted` is set once the daemon's `Hello` (of our version) has been delivered.
-pub async fn session(
-    stream: TcpStream,
+pub async fn session<S: AsyncRead + AsyncWrite>(
+    stream: S,
     inbox: &SharedInbox,
     wake: &Wake,
     commands: &mut mpsc::Receiver<ShellCommand>,
     greeted: &mut bool,
 ) -> Result<(), SessionError> {
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     send_line(
         &mut writer,
         &ShellCommand::Hello {
@@ -210,6 +221,9 @@ pub async fn session(
 
     let mut lines = LineBuffer::new();
     let mut buf = vec![0_u8; 16 * 1024];
+    let mut last_rx = Instant::now();
+    let mut ping = tokio::time::interval_at(last_rx + PING_INTERVAL, PING_INTERVAL);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             read = reader.read(&mut buf) => {
@@ -217,6 +231,7 @@ pub async fn session(
                 if n == 0 {
                     return Err(SessionError::Io("closed by daemon".into()));
                 }
+                last_rx = Instant::now();
                 lines.push(&buf[..n]);
                 loop {
                     match lines.next_line() {
@@ -237,6 +252,12 @@ pub async fn session(
                     None => return Err(SessionError::AppGone),
                 }
             }
+            _ = ping.tick() => {
+                if last_rx.elapsed() >= SILENCE_TIMEOUT {
+                    return Err(SessionError::Io("the daemon stopped answering".into()));
+                }
+                send_line(&mut writer, &ShellCommand::Ping).await?;
+            }
         }
     }
 }
@@ -254,6 +275,9 @@ fn deliver(line: &str, inbox: &SharedInbox, wake: &Wake) -> Result<bool, Session
                 "carlinkd speaks protocol {version}, shell speaks {IPC_VERSION}"
             )))
         }
+        // Only proves that the daemon lives, which reading it already did. Queued, the
+        // pongs would push real answers out of a covered window's inbox.
+        Ok(Some(ShellEvent::Pong)) => Ok(false),
         Ok(Some(event)) => {
             let hello = matches!(event, ShellEvent::Hello { .. });
             if post(inbox, ShellInput::Event(Box::new(event)), wake) {
@@ -274,14 +298,14 @@ fn deliver(line: &str, inbox: &SharedInbox, wake: &Wake) -> Result<bool, Session
 }
 
 async fn send_line(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut (impl AsyncWrite + Unpin),
     message: &ShellCommand,
 ) -> Result<(), SessionError> {
     let line = encode_line(message).map_err(|e| SessionError::Io(e.to_string()))?;
-    writer
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| SessionError::Io(format!("write failed: {e}")))
+    match tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line.as_bytes())).await {
+        Ok(written) => written.map_err(|e| SessionError::Io(format!("write failed: {e}"))),
+        Err(_) => Err(SessionError::Io("write timed out".into())),
+    }
 }
 
 #[cfg(test)]
@@ -315,7 +339,8 @@ mod tests {
             assert_eq!(hello, "{\"cmd\":\"hello\",\"version\":1}\n");
             let mut out = String::new();
             out.push_str("{\"event\":\"hello\",\"version\":1}\n");
-            out.push_str("{\"event\":\"pong\"}\n");
+            out.push_str("{\"event\":\"pong\"}\n"); // liveness only: not queued
+            out.push_str("{\"event\":\"night_mode\",\"night\":true}\n");
             out.push_str("{\"event\":\"hologram\"}\n"); // unknown: ignored
             out.push_str("garbage\n"); // malformed: logged, skipped
             write.write_all(out.as_bytes()).await.expect("write");
@@ -339,7 +364,7 @@ mod tests {
             got,
             vec![
                 ShellInput::Event(Box::new(ShellEvent::Hello { version: 1 })),
-                ShellInput::Event(Box::new(ShellEvent::Pong)),
+                ShellInput::Event(Box::new(ShellEvent::NightMode { night: true })),
             ]
         );
     }
@@ -397,6 +422,97 @@ mod tests {
         assert_eq!(result, Err(SessionError::AppGone));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_falls_silent_ends_the_session() {
+        let ui_side = inbox::shared();
+        let thread_side = Arc::clone(&ui_side);
+        let wake = quiet_wake();
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (stream, mut daemon) = tokio::io::duplex(4096);
+        // Says hello, answers the first ping, then hangs with the socket open.
+        let server = async {
+            daemon
+                .write_all(b"{\"event\":\"hello\",\"version\":1}\n")
+                .await
+                .expect("hello");
+            tokio::time::sleep(PING_INTERVAL + Duration::from_millis(10)).await;
+            daemon
+                .write_all(b"{\"event\":\"pong\"}\n")
+                .await
+                .expect("pong");
+        };
+        let start = Instant::now();
+        let mut greeted = false;
+        let (result, ()) = tokio::join!(
+            session(stream, &thread_side, &wake, &mut cmd_rx, &mut greeted),
+            server
+        );
+        assert_eq!(
+            result,
+            Err(SessionError::Io("the daemon stopped answering".into()))
+        );
+        assert!(greeted);
+        let took = start.elapsed();
+        assert!(
+            took > SILENCE_TIMEOUT + PING_INTERVAL && took <= SILENCE_TIMEOUT + PING_INTERVAL * 2,
+            "counted from the last bytes received: {took:?}"
+        );
+        // The hello and the pings went out meanwhile.
+        let mut got = vec![0_u8; 4096];
+        let n = daemon.read(&mut got).await.expect("read");
+        let sent = String::from_utf8_lossy(&got[..n]).into_owned();
+        assert!(sent.matches("{\"cmd\":\"ping\"}\n").count() >= 3, "{sent}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_answers_pings_keeps_the_session() {
+        let ui_side = inbox::shared();
+        let thread_side = Arc::clone(&ui_side);
+        let wake = quiet_wake();
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (stream, daemon) = tokio::io::duplex(4096);
+        let server = async move {
+            let (read, mut write) = tokio::io::split(daemon);
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.expect("line") {
+                if line.contains("ping") {
+                    write
+                        .write_all(b"{\"event\":\"pong\"}\n")
+                        .await
+                        .expect("pong");
+                }
+            }
+        };
+        let mut greeted = false;
+        let session = session(stream, &thread_side, &wake, &mut cmd_rx, &mut greeted);
+        tokio::select! {
+            ended = session => panic!("ended: {ended:?}"),
+            () = server => panic!("the shell closed the connection"),
+            () = tokio::time::sleep(SILENCE_TIMEOUT * 10) => {}
+        }
+        assert!(inbox::lock(&ui_side).is_empty(), "pongs are not queued");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_stops_reading_ends_the_session() {
+        let ui_side = inbox::shared();
+        let thread_side = Arc::clone(&ui_side);
+        let wake = quiet_wake();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        // Room for the hello, not for the text after it.
+        let (stream, _daemon) = tokio::io::duplex(64);
+        let text = "x".repeat(200);
+        cmd_tx
+            .send(ShellCommand::TypeText { text })
+            .await
+            .expect("queue");
+        let start = Instant::now();
+        let mut greeted = false;
+        let result = session(stream, &thread_side, &wake, &mut cmd_rx, &mut greeted).await;
+        assert_eq!(result, Err(SessionError::Io("write timed out".into())));
+        assert!(start.elapsed() < PING_INTERVAL);
+    }
+
     #[test]
     fn dropped_ui_is_detected_before_posting() {
         let inbox = inbox::shared();
@@ -441,7 +557,7 @@ mod tests {
             ),
             Ok(false)
         );
-        assert_eq!(inbox::lock(&ui_side).take().len(), 2);
+        assert_eq!(inbox::lock(&ui_side).take().len(), 1, "only the hello");
     }
 
     #[test]

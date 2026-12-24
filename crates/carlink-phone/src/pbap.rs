@@ -4,6 +4,15 @@
 //! functions here, so the rules for "is the transfer finished" and "which file
 //! is one of ours" are tested without a bus.
 
+use std::time::Duration;
+
+/// `true` when the phone book of a phone that stayed connected is to be read
+/// again: `refresh_min` minutes (`phone.contacts_refresh_min`, 0 for never)
+/// have passed since the last download started, and that one has ended.
+pub fn refresh_due(since_start: Duration, ended: bool, refresh_min: u32) -> bool {
+    refresh_min > 0 && ended && since_start >= Duration::from_secs(u64::from(refresh_min) * 60)
+}
+
 /// How a phone-book transfer ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferEnd {
@@ -67,6 +76,17 @@ pub fn is_download_file(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_book_is_refreshed_after_the_configured_time() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(!refresh_due(min(719), true, 720));
+        assert!(refresh_due(min(720), true, 720));
+        // A download still running is left alone.
+        assert!(!refresh_due(min(720), false, 720));
+        // 0 switches the refresh off.
+        assert!(!refresh_due(min(1_000_000), true, 0));
+    }
 
     #[test]
     fn complete_finishes_and_error_fails() {

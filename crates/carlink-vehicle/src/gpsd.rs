@@ -244,10 +244,6 @@ impl GpsdSource {
     }
 }
 
-enum SessionEnd {
-    Stopped,
-}
-
 #[async_trait]
 impl VehicleDataSource for GpsdSource {
     fn id(&self) -> DataSource {
@@ -271,14 +267,18 @@ impl VehicleDataSource for GpsdSource {
                 return Ok(());
             }
             let mut connected = false;
-            let result = session(&self.cfg.addr, &sink, &mut shutdown, &mut connected).await;
+            // Shutdown also interrupts the connect and a send into a full channel.
+            let result = tokio::select! {
+                _ = shutdown.wait() => return Ok(()),
+                result = session(&self.cfg.addr, &sink, &mut connected) => result,
+            };
             if connected {
                 // A session that reached gpsd resets the retry schedule.
                 failures = 0;
                 backoff = base;
             }
             match result {
-                Ok(SessionEnd::Stopped) => return Ok(()),
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     if failures == 0 {
                         warn!("gpsd session ended: {e}; reconnecting");
@@ -358,12 +358,12 @@ enum LineRead {
     Eof,
 }
 
+/// One gpsd connection. `Ok` means that nobody takes the readings any more.
 async fn session(
     addr: &str,
     sink: &mpsc::Sender<VehicleReading>,
-    shutdown: &mut Shutdown,
     connected: &mut bool,
-) -> Result<SessionEnd, VehicleError> {
+) -> Result<(), VehicleError> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| VehicleError::Gpsd(format!("connect to {addr} timed out")))?
@@ -386,14 +386,12 @@ async fn session(
     let mut state = GpsdState::default();
     let mut line: Vec<u8> = Vec::with_capacity(512);
     loop {
-        let read = tokio::select! {
-            _ = shutdown.wait() => return Ok(SessionEnd::Stopped),
-            read = read_bounded_line(&mut stream, &mut line) => read,
-        };
-        let read = read.map_err(|e| VehicleError::Io {
-            context: "gpsd read".into(),
-            source: e,
-        })?;
+        let read = read_bounded_line(&mut stream, &mut line)
+            .await
+            .map_err(|e| VehicleError::Io {
+                context: "gpsd read".into(),
+                source: e,
+            })?;
         match read {
             LineRead::Eof => return Err(VehicleError::Gpsd("connection closed".into())),
             LineRead::TooLong => {
@@ -419,7 +417,7 @@ async fn session(
                         sample,
                     };
                     if sink.send(reading).await.is_err() {
-                        return Ok(SessionEnd::Stopped);
+                        return Ok(());
                     }
                 }
             }
@@ -755,6 +753,44 @@ mod tests {
         assert!(got_speed, "no speed reading from fake gpsd");
         handle.trigger();
         task.await.unwrap().unwrap();
+        fake.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_send_into_a_full_channel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let fake = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let line = format!(
+                "{{\"class\":\"TPV\",\"mode\":3,\"time\":\"{}\",\"lat\":30.0,\"lon\":-97.0,\"speed\":4.0}}\n",
+                live_time()
+            );
+            sock.write_all(line.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let src = GpsdSource::new(GpsdConfig {
+            enabled: true,
+            addr,
+            reconnect_s: 1,
+        });
+        // One slot for three samples, and nobody reads.
+        let (sink, rx) = mpsc::channel(1);
+        let (handle, shutdown) = carlink_core::ShutdownHandle::new();
+        let task = tokio::spawn(async move { src.run(sink, shutdown).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no reading arrived");
+        handle.trigger();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown must not wait for the reader")
+            .unwrap()
+            .unwrap();
         fake.abort();
     }
 

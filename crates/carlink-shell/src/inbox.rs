@@ -51,6 +51,7 @@ enum Snapshot {
     Video,
     Call,
     Assistant,
+    Spotify,
     Pairing,
     Settings,
 }
@@ -73,6 +74,7 @@ fn snapshot_of(input: &ShellInput) -> Option<Snapshot> {
         ShellEvent::Video(_) => Snapshot::Video,
         ShellEvent::Call(_) => Snapshot::Call,
         ShellEvent::Assistant(_) => Snapshot::Assistant,
+        ShellEvent::Spotify(_) => Snapshot::Spotify,
         ShellEvent::Pairing(_) => Snapshot::Pairing,
         ShellEvent::Settings(_) => Snapshot::Settings,
         _ => return None,
@@ -179,6 +181,12 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox.take(), vec![vehicle()]);
         assert!(inbox.is_empty());
+        for _ in 0..3 {
+            inbox.push(ShellInput::Event(Box::new(ShellEvent::Spotify(
+                carlink_core::SpotifyStatus::default(),
+            ))));
+        }
+        assert_eq!(inbox.len(), 1, "the sign-in status is a snapshot too");
     }
 
     #[test]

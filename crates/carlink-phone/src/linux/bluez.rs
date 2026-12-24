@@ -21,15 +21,18 @@ use zbus::wire::{ObjectPath, OwnedObjectPath, OwnedVariant, Str};
 use zbus::{Connection, Proxy, interface};
 
 use super::pipewire::prop_str;
-use super::{HFP_AG_UUID, bus_error};
+use super::{HFP_AG_UUID, bounded, bus_error, name_owner};
 use crate::PairingCommand;
+use crate::once::Outage;
 use crate::pairing::{PairingMachine, reconnect_delay};
+use crate::service::COMMAND_TIMEOUT;
 
 const BLUEZ: &str = "org.bluez";
 const ROOT: &str = "/";
 const BLUEZ_ROOT: &str = "/org/bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
+const BATTERY_IFACE: &str = "org.bluez.Battery1";
 const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
@@ -42,6 +45,10 @@ const TICK: Duration = Duration::from_secs(1);
 const DEVICES_EVERY: Duration = Duration::from_secs(5);
 /// Pause before trying to reach BlueZ again.
 const RETRY: Duration = Duration::from_secs(5);
+/// Longest the whole set-up (agent registration, adapter properties) may take.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The service in the text of a timeout.
+const WHAT: &str = "BlueZ";
 /// Longest one hands-free connect request may take. BlueZ answers only after
 /// its page timeout, so an absent phone can take several seconds.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -168,15 +175,22 @@ async fn run(
     hfp_up: Arc<AtomicBool>,
     mut shutdown: Shutdown,
 ) {
+    let mut outage = Outage::default();
     loop {
         if shutdown.is_triggered() {
             return;
         }
-        match setup(&cfg).await {
-            Ok((conn, agent_rx)) => {
+        let ready = tokio::select! {
+            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg)) => r,
+            _ = shutdown.wait() => return,
+        };
+        match ready {
+            Ok((conn, owner, agent_rx)) => {
+                outage.clear();
                 let mut actor = Actor {
                     cfg: cfg.clone(),
                     conn,
+                    owner,
                     machine: PairingMachine::new(),
                     state: state.clone(),
                     agent_rx,
@@ -194,7 +208,15 @@ async fn run(
                 }
                 tracing::warn!("BlueZ connection lost; reconnecting");
             }
-            Err(e) => tracing::warn!(error = %e, "BlueZ not available"),
+            // Tried every few seconds, so a reason is reported once.
+            Err(e) if outage.is_news(&e.to_string()) => tracing::warn!(
+                error = %e,
+                adapter = %cfg.adapter,
+                "BlueZ not available; pairing and reconnects are off until it answers. Check \
+                 that bluetooth.service runs, that Bluetooth is not blocked (rfkill), and \
+                 phone.adapter"
+            ),
+            Err(e) => tracing::debug!(error = %e, "BlueZ not available"),
         }
         let _ = state.send_replace(PairingState::default());
         // Commands that arrive while BlueZ is away are answered, not queued.
@@ -234,14 +256,23 @@ fn refuse(cmd: PairingCommand) {
     }
 }
 
-/// Connects to BlueZ, exports the agent and registers it as the default.
-async fn setup(cfg: &PhoneConfig) -> ServiceResult<(Connection, mpsc::Receiver<AgentRequest>)> {
+/// Connects to BlueZ, exports the agent and registers it as the default. Also
+/// returns the unique bus name of the daemon that holds the registration.
+async fn setup(
+    cfg: &PhoneConfig,
+) -> ServiceResult<(Connection, String, mpsc::Receiver<AgentRequest>)> {
     let conn = Connection::system().await.map_err(bus_error)?;
     let (tx, agent_rx) = mpsc::channel(4);
     conn.object_server()
         .at(AGENT_PATH, Agent { tx })
         .await
         .map_err(bus_error)?;
+
+    // The first call may start bluetoothd through the bus; asking for the owner
+    // of a name does not. The owner is read before anything is registered, so a
+    // restart in between shows up as a difference later.
+    let _ = managed_devices(&conn, BLUEZ_ROOT).await?;
+    let owner = name_owner(&conn, BLUEZ).await?;
 
     let manager = Proxy::new(&conn, BLUEZ, BLUEZ_ROOT, AGENT_MANAGER_IFACE)
         .await
@@ -281,7 +312,7 @@ async fn setup(cfg: &PhoneConfig) -> ServiceResult<(Connection, mpsc::Receiver<A
         OwnedVariant::from(false),
     )
     .await?;
-    Ok((conn, agent_rx))
+    Ok((conn, owner, agent_rx))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +324,8 @@ enum Exit {
 struct Actor {
     cfg: PhoneConfig,
     conn: Connection,
+    /// Unique bus name of the bluetoothd our agent is registered with.
+    owner: String,
     machine: PairingMachine,
     state: watch::Sender<PairingState>,
     agent_rx: mpsc::Receiver<AgentRequest>,
@@ -451,15 +484,34 @@ impl Actor {
 
     async fn forget(&self, address: &str) -> ServiceResult<()> {
         let path = device_path(&self.adapter, address);
-        let adapter = Proxy::new(&self.conn, BLUEZ, self.adapter.clone(), ADAPTER_IFACE)
-            .await
-            .map_err(bus_error)?;
         let object = ObjectPath::try_from(path.as_str()).map_err(bus_error)?;
-        adapter
-            .call_method("RemoveDevice", &(object,))
-            .await
-            .map(|_| ())
-            .map_err(bus_error)
+        bounded(COMMAND_TIMEOUT, WHAT, async {
+            let adapter = Proxy::new(&self.conn, BLUEZ, self.adapter.clone(), ADAPTER_IFACE)
+                .await
+                .map_err(bus_error)?;
+            adapter
+                .call_method("RemoveDevice", &(object,))
+                .await
+                .map(|_| ())
+                .map_err(bus_error)
+        })
+        .await
+    }
+
+    /// Errors when the bluetoothd our agent and adapter settings live in is no
+    /// longer the one on the bus. A restart that fits between two polls leaves
+    /// every other call working, but pairing would fail silently.
+    async fn check_owner(&self) -> ServiceResult<()> {
+        let owner = bounded(
+            COMMAND_TIMEOUT,
+            "the system bus",
+            name_owner(&self.conn, BLUEZ),
+        );
+        if owner.await? == self.owner {
+            Ok(())
+        } else {
+            Err(ServiceError::unavailable("bluetoothd was restarted"))
+        }
     }
 
     async fn agent_request(&mut self, req: AgentRequest) {
@@ -543,6 +595,7 @@ impl Actor {
         let now = Instant::now();
         if now >= self.next_devices {
             self.next_devices = now + DEVICES_EVERY;
+            self.check_owner().await?;
             self.refresh_devices().await?;
         }
         // Reconnects are driven by the hands-free link, not by BlueZ's
@@ -690,6 +743,8 @@ pub(crate) struct DeviceInfo {
     pub connected: bool,
     pub trusted: bool,
     pub uuids: Vec<String>,
+    /// Battery charge in percent (`org.bluez.Battery1`), when BlueZ knows it.
+    pub battery: Option<u8>,
 }
 
 /// Every BlueZ device object below `prefix` (an adapter path such as
@@ -698,11 +753,14 @@ pub(crate) async fn managed_devices(
     conn: &Connection,
     prefix: &str,
 ) -> ServiceResult<Vec<DeviceInfo>> {
-    let om = Proxy::new(conn, BLUEZ, ROOT, OBJECT_MANAGER)
-        .await
-        .map_err(bus_error)?;
     let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>> =
-        om.call("GetManagedObjects", &()).await.map_err(bus_error)?;
+        bounded(COMMAND_TIMEOUT, WHAT, async {
+            let om = Proxy::new(conn, BLUEZ, ROOT, OBJECT_MANAGER)
+                .await
+                .map_err(bus_error)?;
+            om.call("GetManagedObjects", &()).await.map_err(bus_error)
+        })
+        .await?;
     let mut out = Vec::new();
     for (path, ifaces) in &objects {
         let path = path.as_str();
@@ -730,25 +788,28 @@ pub(crate) async fn managed_devices(
                 .get("UUIDs")
                 .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
                 .unwrap_or_default(),
+            battery: ifaces
+                .get(BATTERY_IFACE)
+                .and_then(|p| p.get("Percentage"))
+                .and_then(|v| u8::try_from(v).ok()),
         });
     }
     Ok(out)
 }
 
-/// The Bluetooth address and name of the connected phone (the one offering the
-/// Hands-Free Audio Gateway service) on `adapter_prefix` (`/org/bluez/hci0/`),
-/// if BlueZ reports one. With several candidates the lowest address wins, so
-/// the answer is the same on every poll.
+/// The connected phone (the device offering the Hands-Free Audio Gateway
+/// service) on `adapter_prefix` (`/org/bluez/hci0/`), if BlueZ reports one.
+/// With several candidates the lowest address wins, so the answer is the same
+/// on every poll.
 pub(crate) async fn connected_phone(
     system: &Connection,
     adapter_prefix: &str,
-) -> ServiceResult<(Option<String>, Option<String>)> {
-    let mut devices = managed_devices(system, adapter_prefix).await?;
-    devices.sort_by(|a, b| a.address.cmp(&b.address));
+) -> ServiceResult<Option<DeviceInfo>> {
+    let devices = managed_devices(system, adapter_prefix).await?;
     Ok(devices
         .into_iter()
-        .find(|d| d.connected && d.uuids.iter().any(|u| u.eq_ignore_ascii_case(HFP_AG_UUID)))
-        .map_or((None, None), |d| (Some(d.address), Some(d.name))))
+        .filter(|d| d.connected && d.uuids.iter().any(|u| u.eq_ignore_ascii_case(HFP_AG_UUID)))
+        .min_by(|a, b| a.address.cmp(&b.address)))
 }
 
 fn flag(props: &HashMap<String, OwnedVariant>, key: &str) -> bool {
@@ -760,13 +821,17 @@ fn flag(props: &HashMap<String, OwnedVariant>, key: &str) -> bool {
 
 /// Reads one property through `org.freedesktop.DBus.Properties.Get`.
 async fn get_prop(conn: &Connection, path: &str, iface: &str, name: &str) -> Option<OwnedVariant> {
-    let props = Proxy::new(conn, BLUEZ, path.to_owned(), PROPERTIES)
-        .await
-        .ok()?;
-    props
-        .call::<_, _, OwnedVariant>("Get", &(iface, name))
-        .await
-        .ok()
+    bounded(COMMAND_TIMEOUT, WHAT, async {
+        let props = Proxy::new(conn, BLUEZ, path.to_owned(), PROPERTIES)
+            .await
+            .map_err(bus_error)?;
+        props
+            .call::<_, _, OwnedVariant>("Get", &(iface, name))
+            .await
+            .map_err(bus_error)
+    })
+    .await
+    .ok()
 }
 
 /// Writes one property through `org.freedesktop.DBus.Properties.Set`.
@@ -777,14 +842,17 @@ async fn set_prop(
     name: &str,
     value: OwnedVariant,
 ) -> ServiceResult<()> {
-    let props = Proxy::new(conn, BLUEZ, path.to_owned(), PROPERTIES)
-        .await
-        .map_err(bus_error)?;
-    props
-        .call_method("Set", &(iface, name, value))
-        .await
-        .map(|_| ())
-        .map_err(bus_error)
+    bounded(COMMAND_TIMEOUT, WHAT, async {
+        let props = Proxy::new(conn, BLUEZ, path.to_owned(), PROPERTIES)
+            .await
+            .map_err(bus_error)?;
+        props
+            .call_method("Set", &(iface, name, value))
+            .await
+            .map(|_| ())
+            .map_err(bus_error)
+    })
+    .await
 }
 
 #[cfg(test)]

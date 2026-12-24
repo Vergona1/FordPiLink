@@ -19,15 +19,23 @@ use zbus::message::Type;
 use zbus::wire::{OwnedObjectPath, OwnedVariant};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
-use super::pipewire::prop_str;
-use super::{Session, bus_error, name_has_owner, wait_for_signals};
-use crate::hfp::{HfpSnapshot, PhoneLink, RemoteCall, RemoteState};
+use super::pipewire::{note_unknown_state, prop_str};
+use super::{Session, bounded, bus_error, name_has_owner, wait_for_signals};
+use crate::hfp::{
+    HfpSnapshot, PhoneLevels, PhoneLink, RemoteCall, RemoteState, level_from_percent,
+};
+use crate::once::SeenOnce;
+use crate::service::reject_then_end;
 
 const SERVICE: &str = "org.ofono";
 const MANAGER: &str = "org.ofono.Manager";
 const MODEM_IFACE: &str = "org.ofono.Modem";
 const CALL_MANAGER: &str = "org.ofono.VoiceCallManager";
 const VOICE_CALL: &str = "org.ofono.VoiceCall";
+const HANDSFREE: &str = "org.ofono.Handsfree";
+const NETWORK: &str = "org.ofono.NetworkRegistration";
+/// Longest the signal and battery levels may hold up a snapshot, each.
+const LEVEL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Only oFono objects under this path are watched for changes.
 const WATCH_ROOT: &str = "/hfp";
 
@@ -42,6 +50,8 @@ pub(crate) struct OfonoSession {
     dumped: AtomicBool,
     /// Modems for which `Powered` has been requested (once per modem path).
     power_asked: std::sync::Mutex<BTreeSet<String>>,
+    /// Unknown `State` strings already reported, so each is logged once.
+    unknown_states: std::sync::Mutex<SeenOnce>,
 }
 
 /// Connects when oFono is running.
@@ -64,6 +74,7 @@ pub(crate) async fn connect() -> ServiceResult<Arc<dyn Session>> {
         signals: Mutex::new(signals),
         dumped: AtomicBool::new(false),
         power_asked: std::sync::Mutex::new(BTreeSet::new()),
+        unknown_states: std::sync::Mutex::new(SeenOnce::default()),
     }))
 }
 
@@ -152,6 +163,35 @@ impl OfonoSession {
         }
     }
 
+    /// One byte property of the modem; `None` when the interface is absent.
+    async fn byte(&self, modem: &str, iface: &'static str, key: &str) -> Option<u8> {
+        let props: HashMap<String, OwnedVariant> = bounded(LEVEL_TIMEOUT, "oFono", async {
+            Proxy::new(&self.conn, SERVICE, modem.to_owned(), iface)
+                .await
+                .map_err(bus_error)?
+                .call("GetProperties", &())
+                .await
+                .map_err(bus_error)
+        })
+        .await
+        .ok()?;
+        props.get(key).and_then(|v| u8::try_from(v).ok())
+    }
+
+    /// Signal (0 to 100 in oFono) and battery (0 to 5 in oFono) of the phone.
+    async fn levels(&self, modem: &str) -> PhoneLevels {
+        PhoneLevels {
+            signal: self
+                .byte(modem, NETWORK, "Strength")
+                .await
+                .map(level_from_percent),
+            battery: self
+                .byte(modem, HANDSFREE, "BatteryChargeLevel")
+                .await
+                .map(|level| level.min(5)),
+        }
+    }
+
     async fn method(
         &self,
         path: String,
@@ -194,7 +234,7 @@ impl Session for OfonoSession {
             return Ok(HfpSnapshot::default());
         }
         let address = address_from_modem_path(&modem_path);
-        let proxy = Proxy::new(&self.conn, SERVICE, modem_path, CALL_MANAGER)
+        let proxy = Proxy::new(&self.conn, SERVICE, modem_path.clone(), CALL_MANAGER)
             .await
             .map_err(bus_error)?;
         let objects: ObjectList = match proxy.call("GetCalls", &()).await {
@@ -207,10 +247,11 @@ impl Session for OfonoSession {
 
         let mut calls = BTreeMap::new();
         for (path, props) in objects {
-            let Some(state) = prop_str(&props, "State")
-                .as_deref()
-                .and_then(RemoteState::parse)
-            else {
+            let Some(text) = prop_str(&props, "State") else {
+                continue;
+            };
+            let Some(state) = RemoteState::parse(&text) else {
+                note_unknown_state(&self.unknown_states, &text);
                 continue;
             };
             calls.insert(
@@ -228,6 +269,7 @@ impl Session for OfonoSession {
                 name: None,
             }),
             calls,
+            levels: self.levels(&modem_path).await,
         })
     }
 
@@ -265,6 +307,23 @@ impl Session for OfonoSession {
         let modem = self.first_modem().await?;
         self.method(modem, CALL_MANAGER, "HoldAndAnswer", None)
             .await
+    }
+
+    async fn swap_calls(&self) -> ServiceResult<()> {
+        let modem = self.first_modem().await?;
+        self.method(modem, CALL_MANAGER, "SwapCalls", None).await
+    }
+
+    async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {
+        let end_all = async {
+            let modem = self.first_modem().await?;
+            self.method(modem, CALL_MANAGER, "HangupAll", None).await
+        };
+        // oFono is expected to leave a waiting call alone in HangupAll.
+        match waiting_id {
+            Some(id) => reject_then_end(self.hang_up(id), end_all).await,
+            None => end_all.await,
+        }
     }
 
     async fn send_tones(&self, digits: &str) -> ServiceResult<()> {

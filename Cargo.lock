@@ -494,6 +494,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.10.5",
  "reqwest 0.13.5",
+ "rustix 1.1.7",
  "rustls 0.23.49",
  "rustls-rustcrypto",
  "serde",
@@ -507,6 +508,8 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -518,6 +521,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "carlink-core",
+ "chrono",
  "futures-util",
  "reqwest 0.13.5",
  "rmcp",
@@ -556,7 +560,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "carlink-core",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -652,7 +659,27 @@ dependencies = [
 name = "carlinkd"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "carlink-airplay",
+ "carlink-apps",
+ "carlink-assistant",
  "carlink-core",
+ "carlink-iap2",
+ "carlink-media",
+ "carlink-phone",
+ "carlink-usb",
+ "carlink-vehicle",
+ "clap",
+ "rustls 0.23.49",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

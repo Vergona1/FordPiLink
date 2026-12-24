@@ -1,7 +1,9 @@
 //! Test doubles shared by the unit tests of this crate. Not compiled into the
 //! service.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +13,12 @@ use carlink_core::config::Config;
 use carlink_core::event::EventBus;
 use carlink_core::nav::{GeoPoint, NavApp};
 use carlink_core::vehicle::VehicleBus;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::geocode::{self, GeocoderChain};
 use crate::navigation::NavigationService;
@@ -25,6 +33,10 @@ pub struct RecordingHost {
     fired: Mutex<Vec<(NavApp, String)>>,
     typed: Mutex<Vec<String>>,
     located: Mutex<Vec<GeoPoint>>,
+    companion: bool,
+    /// How many more times the app list cannot be read.
+    app_list_failures: AtomicUsize,
+    companion_starts: Mutex<Vec<Ipv4Addr>>,
 }
 
 impl RecordingHost {
@@ -34,6 +46,27 @@ impl RecordingHost {
             ready: true,
             ..Self::default()
         }
+    }
+
+    /// A container that is up and has our location app.
+    pub fn with_companion() -> Self {
+        Self {
+            companion: true,
+            ..Self::ready()
+        }
+    }
+
+    /// Makes the next `times` looks at the app list fail.
+    pub fn fail_app_list(&self, times: usize) {
+        self.app_list_failures.store(times, Ordering::SeqCst);
+    }
+
+    /// Feed addresses the location app was started with, in order.
+    pub fn companion_starts(&self) -> Vec<Ipv4Addr> {
+        self.companion_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// A container that is not up and refuses intents with `error`.
@@ -113,6 +146,22 @@ impl AndroidHost for RecordingHost {
             .push(point);
         Ok("ok".into())
     }
+
+    async fn companion_installed(&self) -> Result<bool, ServiceError> {
+        if self.app_list_failures.load(Ordering::SeqCst) > 0 {
+            self.app_list_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ServiceError::unavailable("Android is starting"));
+        }
+        Ok(self.companion)
+    }
+
+    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
+        self.companion_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(feed);
+        Ok(())
+    }
 }
 
 /// Configuration with recents in `dir` and no outbound link expansion.
@@ -138,6 +187,140 @@ pub fn router_for(dir: &Path, host: Arc<RecordingHost>) -> DestinationRouter {
     ));
     let client = geocode::build_client(Duration::from_secs(1)).unwrap_or_default();
     DestinationRouter::new(cfg, nav, events, host, client)
+}
+
+/// Answers one DevTools command: `(method, params) -> result`.
+pub type BrowserReply = Box<dyn Fn(&str, &Value) -> Value + Send + Sync>;
+
+#[derive(Default)]
+struct BrowserLog {
+    calls: Mutex<Vec<(String, Value)>>,
+    connections: AtomicUsize,
+}
+
+/// A DevTools endpoint on loopback: one page target, scripted answers.
+pub struct FakeBrowser {
+    port: u16,
+    log: Arc<BrowserLog>,
+    events: broadcast::Sender<Option<String>>,
+}
+
+impl FakeBrowser {
+    /// Starts the endpoint; `reply` gives the `result` of every command.
+    pub async fn start(reply: BrowserReply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(BrowserLog::default());
+        let (events, _) = broadcast::channel(16);
+        let (task_log, task_events) = (log.clone(), events.clone());
+        let reply: Arc<BrowserReply> = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let events = task_events.subscribe();
+                tokio::spawn(Self::connection(
+                    stream,
+                    port,
+                    reply.clone(),
+                    task_log.clone(),
+                    events,
+                ));
+            }
+        });
+        Self { port, log, events }
+    }
+
+    async fn connection(
+        mut stream: TcpStream,
+        port: u16,
+        reply: Arc<BrowserReply>,
+        log: Arc<BrowserLog>,
+        mut events: broadcast::Receiver<Option<String>>,
+    ) {
+        let mut head = [0u8; 16];
+        let n = stream.peek(&mut head).await.unwrap_or(0);
+        if head[..n].starts_with(b"GET /json") {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = json!([{"type": "page", "url": "about:blank",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/P1")}])
+            .to_string();
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        log.connections.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let text = tokio::select! {
+                event = events.recv() => match event {
+                    Ok(Some(text)) => text,
+                    _ => return,
+                },
+                frame = ws.next() => {
+                    let Some(Ok(Message::Text(body))) = frame else {
+                        return;
+                    };
+                    let v: Value = serde_json::from_str(body.as_ref()).unwrap();
+                    let method = v["method"].as_str().unwrap().to_string();
+                    log.calls.lock().unwrap().push((method.clone(), v["params"].clone()));
+                    json!({"id": v["id"], "result": reply(&method, &v["params"])}).to_string()
+                }
+            };
+            if ws.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The DevTools port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Commands received so far, in order.
+    pub fn calls(&self) -> Vec<(String, Value)> {
+        self.log.calls.lock().unwrap().clone()
+    }
+
+    /// Page sessions opened so far.
+    pub fn connections(&self) -> usize {
+        self.log.connections.load(Ordering::SeqCst)
+    }
+
+    /// Sends an event to every open page session.
+    pub fn emit(&self, method: &str, params: Value) {
+        let text = json!({"method": method, "params": params}).to_string();
+        let _ = self.events.send(Some(text));
+    }
+
+    /// Cuts every page session, as a crashed browser does.
+    pub fn drop_connections(&self) {
+        let _ = self.events.send(None);
+    }
+
+    /// Waits until a command that satisfies `wanted` arrived.
+    pub async fn wait_for(&self, wanted: impl Fn(&str, &Value) -> bool) -> Value {
+        for _ in 0..500 {
+            if let Some((_, p)) = self.calls().into_iter().find(|(m, p)| wanted(m, p)) {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the browser did not get the command; it got {:?}",
+            self.calls()
+        );
+    }
 }
 
 #[cfg(test)]

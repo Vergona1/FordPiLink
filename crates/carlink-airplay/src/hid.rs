@@ -8,11 +8,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use carlink_core::config::link::VoiceButtonConfig;
 use carlink_core::input::{
-    Button, ButtonEvent, InputEvent, KnobEvent, MAX_TOUCH_CONTACTS, TouchContact, TouchEvent,
-    TouchPhase,
+    Button, ButtonEvent, CarHidMessage, InputEvent, KnobEvent, MAX_TOUCH_CONTACTS, TouchContact,
+    TouchEvent, TouchPhase, VoiceTrigger,
 };
 use carlink_core::media::DisplayInfo;
+
+use crate::voice::VoiceButton;
 
 /// Largest descriptor accepted.
 pub const MAX_DESCRIPTOR: usize = 4096;
@@ -72,7 +75,10 @@ pub struct HidSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
     Ignore,
+    /// Tip Switch: the finger touches the glass.
     Tip(u8),
+    /// In Range or Touch: stands in for the tip on screens without one.
+    InRange(u8),
     Contact(u8),
     X(u8),
     Y(u8),
@@ -103,6 +109,11 @@ struct Field {
 #[derive(Debug, Clone, Copy, Default)]
 struct FingerState {
     down: bool,
+    /// The finger touched while the car owned the screen: nothing about it is
+    /// reported until it lifts.
+    suppressed: bool,
+    /// Contact id the `Down` carried; controllers may clear the field on lift.
+    id: u8,
     x: u16,
     y: u16,
 }
@@ -122,6 +133,7 @@ struct Device {
 #[derive(Debug)]
 pub struct HidDecoder {
     display: DisplayInfo,
+    touch_enabled: bool,
     devices: HashMap<String, Device>,
     logged_unknown: HashSet<(u16, u16)>,
 }
@@ -131,6 +143,7 @@ impl HidDecoder {
     pub fn new(display: DisplayInfo) -> Self {
         Self {
             display,
+            touch_enabled: true,
             devices: HashMap::new(),
             logged_unknown: HashSet::new(),
         }
@@ -139,6 +152,41 @@ impl HidDecoder {
     /// Changes the display used for touch scaling.
     pub fn set_display(&mut self, display: DisplayInfo) {
         self.display = display;
+    }
+
+    /// Whether touches belong to us. When the car takes the screen, every
+    /// finger we reported down is cancelled at once, and a finger that touches
+    /// (or stays down) meanwhile is not reported until it has lifted: a touch
+    /// meant for the car's own screen never reaches our UI half way.
+    pub fn set_touch_enabled(&mut self, enabled: bool, now_ms: u64) -> Vec<InputEvent> {
+        self.touch_enabled = enabled;
+        if enabled {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        for dev in self.devices.values_mut() {
+            cancel_touches(dev, now_ms, &mut events);
+        }
+        events
+    }
+
+    /// Releases everything that is held: buttons get their release, fingers a
+    /// cancel. For the end of a session, whose lift reports never arrive.
+    pub fn release_all(&mut self, now_ms: u64) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for dev in self.devices.values_mut() {
+            release_device(dev, now_ms, &mut events);
+        }
+        events
+    }
+
+    /// Forgets a device, releasing what it held.
+    pub fn unregister(&mut self, uuid: &str, now_ms: u64) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        if let Some(mut dev) = self.devices.remove(uuid) {
+            release_device(&mut dev, now_ms, &mut events);
+        }
+        events
     }
 
     /// Parses and registers a device. Returns its summary. A malformed
@@ -160,6 +208,7 @@ impl HidDecoder {
     /// reports that do not fit the layout produce no events.
     pub fn decode(&mut self, uuid: &str, report: &[u8], now_ms: u64) -> Vec<InputEvent> {
         let display = self.display;
+        let touch_enabled = self.touch_enabled;
         let Some(dev) = self.devices.get_mut(uuid) else {
             return Vec::new();
         };
@@ -175,6 +224,14 @@ impl HidDecoder {
         match dev.kind {
             HidKind::Touch => {
                 decode_touch(dev, report_id, payload, display, now_ms, &mut events);
+                if !touch_enabled {
+                    // The finger state stays true, but nobody hears of it.
+                    events.clear();
+                    for finger in dev.finger_state.iter_mut().filter(|f| f.down) {
+                        finger.down = false;
+                        finger.suppressed = true;
+                    }
+                }
             }
             HidKind::Knob => {
                 decode_knob(dev, report_id, payload, now_ms, &mut events);
@@ -200,6 +257,144 @@ impl HidDecoder {
             HidKind::Other => {}
         }
         events
+    }
+}
+
+/// Decoder for the HID components a car sends over iAP2 (0x6800-0x6803), the
+/// path a USB head unit may use instead of, or next to, `hidSendReport`.
+///
+/// Voice usages go through the same gesture decoder as `requestSiri` and come
+/// out as [`InputEvent::Voice`]; everything else comes out as from
+/// [`HidDecoder`]. Drive the gesture timers with [`Self::next_deadline`] and
+/// [`Self::tick`].
+#[derive(Debug)]
+pub struct CarHidDecoder {
+    hid: HidDecoder,
+    voice: VoiceButton,
+}
+
+impl CarHidDecoder {
+    /// A decoder with the `[carplay.voice]` timers, scaling to `display`.
+    pub fn new(voice: VoiceButtonConfig, display: DisplayInfo) -> Self {
+        Self {
+            hid: HidDecoder::new(display),
+            voice: VoiceButton::new(voice),
+        }
+    }
+
+    /// Changes the display used for touch scaling.
+    pub fn set_display(&mut self, display: DisplayInfo) {
+        self.hid.set_display(display);
+    }
+
+    /// See [`HidDecoder::set_touch_enabled`].
+    pub fn set_touch_enabled(&mut self, enabled: bool, now_ms: u64) -> Vec<InputEvent> {
+        self.hid.set_touch_enabled(enabled, now_ms)
+    }
+
+    /// Feeds one iAP2 HID message. A malformed descriptor is logged and its
+    /// component ignored.
+    pub fn on_message(&mut self, message: &CarHidMessage, now_ms: u64) -> Vec<InputEvent> {
+        let events = match message {
+            CarHidMessage::Start {
+                component,
+                descriptor,
+            } => {
+                let key = component_key(*component);
+                // A component announced again starts clean.
+                let released = self.hid.unregister(&key, now_ms);
+                match self.hid.register(&key, descriptor) {
+                    Ok(summary) => {
+                        tracing::info!(component, ?summary, "iAP2 HID component registered");
+                    }
+                    Err(e) => tracing::warn!(component, "iAP2 HID descriptor refused: {e}"),
+                }
+                released
+            }
+            CarHidMessage::Report { component, report } => {
+                self.hid.decode(&component_key(*component), report, now_ms)
+            }
+            CarHidMessage::Stop { component } => {
+                self.hid.unregister(&component_key(*component), now_ms)
+            }
+        };
+        self.with_voice(events, now_ms)
+    }
+
+    /// Releases everything held. For the end of the iAP2 session.
+    pub fn release_all(&mut self, now_ms: u64) -> Vec<InputEvent> {
+        let events = self.hid.release_all(now_ms);
+        let mut out = self.with_voice(events, now_ms);
+        out.extend(voice_events(self.voice.cancel(now_ms)));
+        out
+    }
+
+    /// When [`Self::tick`] next has work, monotonic milliseconds.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.voice.next_deadline()
+    }
+
+    /// Advances the voice gesture timers.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<InputEvent> {
+        voice_events(self.voice.tick(now_ms)).collect()
+    }
+
+    /// Replaces voice button edges by the gestures they make.
+    fn with_voice(&mut self, events: Vec<InputEvent>, now_ms: u64) -> Vec<InputEvent> {
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            match event {
+                InputEvent::Button(b) if b.button == Button::Voice => {
+                    out.extend(voice_events(self.voice.on_hid_edge(b.pressed, now_ms)));
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+}
+
+fn component_key(component: u16) -> String {
+    format!("iap2-{component}")
+}
+
+fn voice_events(triggers: Vec<VoiceTrigger>) -> impl Iterator<Item = InputEvent> {
+    triggers
+        .into_iter()
+        .map(|trigger| InputEvent::Voice { trigger })
+}
+
+/// Cancels the fingers that are down and mutes them until they lift.
+fn cancel_touches(dev: &mut Device, now_ms: u64, events: &mut Vec<InputEvent>) {
+    let mut contacts = Vec::new();
+    for finger in dev.finger_state.iter_mut().filter(|f| f.down) {
+        finger.down = false;
+        finger.suppressed = true;
+        contacts.push(TouchContact {
+            id: finger.id,
+            x: finger.x,
+            y: finger.y,
+            phase: TouchPhase::Cancel,
+        });
+    }
+    if !contacts.is_empty() {
+        events.push(InputEvent::Touch(TouchEvent {
+            contacts,
+            time_ms: now_ms,
+        }));
+    }
+}
+
+fn release_device(dev: &mut Device, now_ms: u64, events: &mut Vec<InputEvent>) {
+    cancel_touches(dev, now_ms, events);
+    for (page, usage) in std::mem::take(&mut dev.pressed) {
+        if let Some(button) = map_usage(page, usage) {
+            events.push(InputEvent::Button(ButtonEvent {
+                button,
+                pressed: false,
+                time_ms: now_ms,
+            }));
+        }
     }
 }
 
@@ -404,9 +599,10 @@ fn decode_touch(
     events: &mut Vec<InputEvent>,
 ) {
     let mut tip: [Option<bool>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
+    let mut in_range: [Option<bool>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
     let mut id: [Option<u8>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
-    let mut x: [Option<(u16, i64, i64)>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
-    let mut y: [Option<(u16, i64, i64)>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
+    let mut x: [Option<(i64, i64, i64)>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
+    let mut y: [Option<(i64, i64, i64)>; MAX_TOUCH_CONTACTS] = [None; MAX_TOUCH_CONTACTS];
     for field in dev
         .fields
         .iter()
@@ -417,33 +613,45 @@ fn decode_touch(
         };
         match field.role {
             Role::Tip(o) if usize::from(o) < MAX_TOUCH_CONTACTS => {
-                tip[usize::from(o)] = Some(v != 0)
+                tip[usize::from(o)] = Some(v != 0);
+            }
+            Role::InRange(o) if usize::from(o) < MAX_TOUCH_CONTACTS => {
+                let seen = &mut in_range[usize::from(o)];
+                *seen = Some(seen.unwrap_or(true) && v != 0);
             }
             Role::Contact(o) if usize::from(o) < MAX_TOUCH_CONTACTS => {
                 id[usize::from(o)] = u8::try_from(v).ok();
             }
             Role::X(o) if usize::from(o) < MAX_TOUCH_CONTACTS => {
-                x[usize::from(o)] = Some((scale_source(v), field.logical_min, field.logical_max));
+                x[usize::from(o)] = Some((v, field.logical_min, field.logical_max));
             }
             Role::Y(o) if usize::from(o) < MAX_TOUCH_CONTACTS => {
-                y[usize::from(o)] = Some((scale_source(v), field.logical_min, field.logical_max));
+                y[usize::from(o)] = Some((v, field.logical_min, field.logical_max));
             }
             _ => {}
         }
     }
     let mut contacts = Vec::new();
     for ord in 0..dev.fingers.clamp(1, MAX_TOUCH_CONTACTS) {
+        // A hovering finger is in range without touching: the tip decides.
         let (Some(down), Some((xv, xmin, xmax)), Some((yv, ymin, ymax))) =
-            (tip[ord], x[ord], y[ord])
+            (tip[ord].or(in_range[ord]), x[ord], y[ord])
         else {
             continue;
         };
-        let xpx = scale(i64::from(xv), xmin, xmax, display.width_px);
-        let ypx = scale(i64::from(yv), ymin, ymax, display.height_px);
+        let xpx = scale(xv, xmin, xmax, display.width_px);
+        let ypx = scale(yv, ymin, ymax, display.height_px);
         let id_value = id[ord].unwrap_or(ord as u8);
         let Some(state) = dev.finger_state.get_mut(ord) else {
             continue;
         };
+        if state.suppressed {
+            state.suppressed = down;
+            continue;
+        }
+        if down && !state.down {
+            state.id = id_value;
+        }
         let contact = match (state.down, down) {
             (false, true) => Some(TouchPhase::Down),
             (true, true) if (state.x, state.y) != (xpx, ypx) => Some(TouchPhase::Move),
@@ -457,7 +665,7 @@ fn decode_touch(
         state.down = down;
         if let Some(phase) = contact {
             contacts.push(TouchContact {
-                id: id_value,
+                id: state.id,
                 x: xpx,
                 y: ypx,
                 phase,
@@ -472,11 +680,6 @@ fn decode_touch(
     }
 }
 
-/// Logical coordinates are kept as their raw value here; scaling happens in `scale`.
-fn scale_source(v: i64) -> u16 {
-    u16::try_from(v.clamp(0, i64::from(u16::MAX))).unwrap_or(u16::MAX)
-}
-
 // ---------------------------------------------------------------------------
 // Descriptor parsing
 // ---------------------------------------------------------------------------
@@ -486,9 +689,24 @@ struct Globals {
     usage_page: u16,
     logical_min: i64,
     logical_max: i64,
+    /// The maximum read as unsigned, see [`Globals::range`].
+    logical_max_unsigned: i64,
     report_size: u32,
     report_count: u32,
     report_id: u8,
+}
+
+impl Globals {
+    /// The logical range. Descriptors often write a 16-bit maximum of 65535 as
+    /// `26 FF FF`, which is -1 by the letter of the standard: a maximum below
+    /// a minimum that is not negative is taken as unsigned.
+    fn range(&self) -> (i64, i64) {
+        if self.logical_min >= 0 && self.logical_max < self.logical_min {
+            (self.logical_min, self.logical_max_unsigned)
+        } else {
+            (self.logical_min, self.logical_max)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -614,7 +832,10 @@ fn parse_descriptor(d: &[u8]) -> Result<Device, HidError> {
             1 => match tag {
                 0x0 => globals.usage_page = unsigned as u16,
                 0x1 => globals.logical_min = item_signed(data),
-                0x2 => globals.logical_max = item_signed(data),
+                0x2 => {
+                    globals.logical_max = item_signed(data);
+                    globals.logical_max_unsigned = unsigned as i64;
+                }
                 0x7 => globals.report_size = unsigned as u32,
                 0x8 => {
                     globals.report_id = unsigned as u8;
@@ -713,6 +934,7 @@ fn add_main_input(
     let is_array = flags & 0x02 == 0;
     let relative = flags & 0x04 != 0;
     let report_id = globals.report_id;
+    let (logical_min, logical_max) = globals.range();
     if report_id != 0 {
         *has_report_ids = true;
     }
@@ -741,8 +963,8 @@ fn add_main_input(
             count,
             constant: padding,
             signed: false,
-            logical_min: globals.logical_min,
-            logical_max: globals.logical_max,
+            logical_min,
+            logical_max,
             role,
             usages,
         });
@@ -782,8 +1004,8 @@ fn add_main_input(
                 count: 1,
                 constant,
                 signed: knob_axis,
-                logical_min: globals.logical_min,
-                logical_max: globals.logical_max,
+                logical_min,
+                logical_max,
                 role,
                 usages: Vec::new(),
             });
@@ -837,7 +1059,8 @@ fn variable_role(
     }
     let ord = finger.unwrap_or(0);
     match (page, usage) {
-        (0x0D, 0x42 | 0x32 | 0x33) => Role::Tip(ord),
+        (0x0D, 0x42) => Role::Tip(ord),
+        (0x0D, 0x32 | 0x33) => Role::InRange(ord),
         (0x0D, 0x51 | 0x38) => Role::Contact(ord),
         (0x01, 0x30) if relative => Role::Rel(0),
         (0x01, 0x31) if relative => Role::Rel(1),
@@ -1193,5 +1416,200 @@ mod tests {
                 time_ms: 3
             })]
         );
+    }
+
+    /// A finger at (x, y) on the single-touch screen.
+    fn touch(tip: bool, x: u16, y: u16) -> Vec<u8> {
+        let mut r = vec![u8::from(tip)];
+        r.extend_from_slice(&x.to_le_bytes());
+        r.extend_from_slice(&y.to_le_bytes());
+        r
+    }
+
+    fn phases(events: &[InputEvent]) -> Vec<TouchPhase> {
+        events
+            .iter()
+            .flat_map(|e| match e {
+                InputEvent::Touch(t) => t.contacts.iter().map(|c| c.phase).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn losing_the_screen_cancels_the_finger_and_mutes_it_until_it_lifts() {
+        let mut hid = decoder();
+        hid.register("touch", SINGLE_TOUCH).expect("parse");
+        hid.decode("touch", &touch(true, 100, 100), 1);
+        assert_eq!(
+            phases(&hid.set_touch_enabled(false, 2)),
+            [TouchPhase::Cancel]
+        );
+        assert!(hid.set_touch_enabled(false, 3).is_empty(), "only once");
+        assert!(hid.decode("touch", &touch(true, 200, 200), 4).is_empty());
+        // Back on screen with the same finger still down: not a new touch.
+        assert!(hid.set_touch_enabled(true, 5).is_empty());
+        assert!(hid.decode("touch", &touch(true, 300, 300), 6).is_empty());
+        assert!(hid.decode("touch", &touch(false, 300, 300), 7).is_empty());
+        assert_eq!(
+            phases(&hid.decode("touch", &touch(true, 300, 300), 8)),
+            [TouchPhase::Down]
+        );
+    }
+
+    #[test]
+    fn a_finger_that_lands_while_the_car_has_the_screen_stays_silent() {
+        let mut hid = decoder();
+        hid.register("touch", SINGLE_TOUCH).expect("parse");
+        hid.set_touch_enabled(false, 0);
+        assert!(hid.decode("touch", &touch(true, 1, 1), 1).is_empty());
+        hid.set_touch_enabled(true, 2);
+        assert!(hid.decode("touch", &touch(true, 9, 9), 3).is_empty());
+        assert!(hid.decode("touch", &touch(false, 9, 9), 4).is_empty());
+        // One that came and went while muted leaves nothing behind.
+        hid.set_touch_enabled(false, 5);
+        assert!(hid.decode("touch", &touch(true, 1, 1), 6).is_empty());
+        assert!(hid.decode("touch", &touch(false, 1, 1), 7).is_empty());
+        hid.set_touch_enabled(true, 8);
+        assert_eq!(
+            phases(&hid.decode("touch", &touch(true, 1, 1), 9)),
+            [TouchPhase::Down]
+        );
+    }
+
+    #[test]
+    fn release_all_lifts_fingers_and_buttons_once() {
+        // One consumer key: Play.
+        let keys: &[u8] = &[
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x09, 0xB0, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+            0x95, 0x01, 0x81, 0x02, 0xC0,
+        ];
+        let mut hid = decoder();
+        hid.register("touch", SINGLE_TOUCH).expect("parse");
+        hid.register("keys", keys).expect("parse");
+        hid.decode("touch", &touch(true, 5, 5), 1);
+        assert_eq!(hid.decode("keys", &[0x01], 1).len(), 1);
+        let out = hid.release_all(2);
+        assert_eq!(phases(&out), [TouchPhase::Cancel]);
+        assert!(out.contains(&InputEvent::Button(ButtonEvent {
+            button: Button::Play,
+            pressed: false,
+            time_ms: 2,
+        })));
+        assert!(hid.release_all(3).is_empty());
+    }
+
+    #[test]
+    fn a_sixteen_bit_maximum_written_as_minus_one_is_65535() {
+        let mut desc = SINGLE_TOUCH.to_vec();
+        let at = desc
+            .windows(3)
+            .position(|w| w == [0x26, 0xFF, 0x7F])
+            .expect("logical maximum");
+        desc[at + 2] = 0xFF;
+        let mut hid = decoder();
+        let summary = hid.register("touch", &desc).expect("parse");
+        assert_eq!(summary.extent, Some(((0, 65535), (0, 65535))));
+        match hid.decode("touch", &touch(true, 0x8000, 0xFFFF), 1).first() {
+            Some(InputEvent::Touch(t)) => {
+                assert_eq!((t.contacts[0].x, t.contacts[0].y), (600, 511));
+            }
+            other => panic!("expected a touch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_negative_logical_minimum_keeps_the_left_half_of_the_screen() {
+        // Logical -32767..32767 instead of 0..32767.
+        let mut desc = SINGLE_TOUCH.to_vec();
+        let at = desc
+            .windows(3)
+            .position(|w| w == [0x16, 0x00, 0x00])
+            .expect("logical minimum");
+        desc[at + 1..at + 3].copy_from_slice(&(-32767i16).to_le_bytes());
+        let mut hid = decoder();
+        hid.register("touch", &desc).expect("parse");
+        let report = touch(true, (-16384i16) as u16, 0);
+        match hid.decode("touch", &report, 1).first() {
+            Some(InputEvent::Touch(t)) => {
+                assert_eq!((t.contacts[0].x, t.contacts[0].y), (299, 255));
+            }
+            other => panic!("expected a touch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hovering_finger_is_not_a_touch_when_there_is_a_tip_switch() {
+        // Tip, In Range, 6 bits of padding, X, Y.
+        let desc: &[u8] = &[
+            0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x09, 0x22, 0xA1, 0x02, 0x09, 0x42, 0x09, 0x32,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x75, 0x06, 0x95, 0x01,
+            0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x81, 0x02, 0x09,
+            0x31, 0x81, 0x02, 0xC0, 0xC0,
+        ];
+        let mut hid = decoder();
+        hid.register("touch", desc).expect("parse");
+        assert!(hid.decode("touch", &[0b10, 0, 1, 0, 1], 1).is_empty());
+        assert_eq!(
+            phases(&hid.decode("touch", &[0b11, 0, 1, 0, 1], 2)),
+            [TouchPhase::Down]
+        );
+        assert_eq!(
+            phases(&hid.decode("touch", &[0b10, 0, 1, 0, 1], 3)),
+            [TouchPhase::Up]
+        );
+    }
+
+    #[test]
+    fn iap2_components_decode_touch_and_voice_and_release_on_stop() {
+        use bytes::Bytes;
+        // Consumer Voice Command (0xCF) as one bit.
+        let voice: &[u8] = &[
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x09, 0xCF, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+            0x95, 0x01, 0x81, 0x02, 0xC0,
+        ];
+        let start = |component, d: &[u8]| CarHidMessage::Start {
+            component,
+            descriptor: Bytes::copy_from_slice(d),
+        };
+        let report = |component, r: &[u8]| CarHidMessage::Report {
+            component,
+            report: Bytes::copy_from_slice(r),
+        };
+        let mut dec = CarHidDecoder::new(
+            VoiceButtonConfig::default(),
+            DisplayInfo::new(1200, 512, 30),
+        );
+        assert!(dec.on_message(&start(1, SINGLE_TOUCH), 0).is_empty());
+        assert!(dec.on_message(&start(2, voice), 0).is_empty());
+        assert!(dec.on_message(&start(3, &[0x26, 0xFF]), 0).is_empty());
+        assert!(dec.on_message(&report(3, &[1]), 1).is_empty());
+
+        let down = dec.on_message(&report(1, &touch(true, 0x4000, 0x2000)), 1);
+        assert_eq!(phases(&down), [TouchPhase::Down]);
+        assert_eq!(
+            phases(&dec.on_message(&CarHidMessage::Stop { component: 1 }, 2)),
+            [TouchPhase::Cancel]
+        );
+        assert!(dec.on_message(&report(1, &touch(true, 1, 1)), 3).is_empty());
+
+        assert_eq!(
+            dec.on_message(&report(2, &[1]), 1_000),
+            [InputEvent::Voice {
+                trigger: VoiceTrigger::Activate
+            }]
+        );
+        assert!(dec.next_deadline().is_some());
+        assert_eq!(
+            dec.on_message(&report(2, &[0]), 1_400),
+            [InputEvent::Voice {
+                trigger: VoiceTrigger::Release { held_ms: 400 }
+            }]
+        );
+        // Held and never released: the timer ends the gesture.
+        dec.on_message(&report(2, &[1]), 9_000);
+        let deadline = dec.next_deadline().expect("held");
+        assert!(dec.tick(deadline - 1).is_empty());
+        assert_eq!(dec.tick(deadline).len(), 1);
     }
 }

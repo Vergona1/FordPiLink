@@ -10,7 +10,7 @@
 //! opens (soft top at highway speed, unknown microphone gain) would otherwise
 //! look like speech that never ends. Speech is never steady: its level swings
 //! widely from frame to frame. So a level that stays inside a narrow band
-//! ([`STEADY_RATIO`]) for twice `end_silence_ms` is treated as noise: the turn
+//! ([`STEADY_RATIO`]) for `end_silence_ms` (at least [`MIN_STEADY_MS`]) is noise: the turn
 //! ends, and the noise floor is seeded with that level.
 
 use carlink_core::config::assistant::VadConfig;
@@ -36,6 +36,10 @@ pub enum VadEvent {
 /// noise, not speech.
 pub const STEADY_RATIO: f32 = 1.5;
 
+/// A steady level must last at least this long to count as noise, however short
+/// `end_silence_ms` is, ms.
+pub const MIN_STEADY_MS: u32 = 1_600;
+
 /// Energy-based voice activity detector for mono `i16` frames.
 #[derive(Debug, Clone)]
 pub struct EnergyVad {
@@ -52,6 +56,9 @@ pub struct EnergyVad {
     band_ms: f32,
     /// Speech time that was not part of the current steady run.
     varied_ms: f32,
+    /// Voice heard since the detector was created, and its value when the current speech began.
+    voiced_ms: f32,
+    voiced_before_ms: f32,
 }
 
 impl EnergyVad {
@@ -69,7 +76,21 @@ impl EnergyVad {
             band_max: 0.0,
             band_ms: 0.0,
             varied_ms: 0.0,
+            voiced_ms: 0.0,
+            voiced_before_ms: 0.0,
         }
+    }
+
+    /// Total voice heard so far, ms: frames above the end threshold while in speech. Steady noise
+    /// is taken out again once it is recognised, so the figure is only final when a
+    /// [`VadEvent::SpeechEnd`] has been returned.
+    pub fn voiced_ms(&self) -> f32 {
+        self.voiced_ms
+    }
+
+    /// Forgets the speech in progress. The noise floor and the voice total are kept.
+    pub fn reset(&mut self) {
+        self.reset_run();
     }
 
     /// `true` while speech is in progress.
@@ -126,11 +147,17 @@ impl EnergyVad {
                 }
             } else {
                 self.silence_ms = 0.0;
+                self.voiced_ms += dur_ms;
             }
             if self.steady(level, dur_ms) {
                 // The level has not moved for a long time: this is the cabin, not a voice.
                 let speech_ms = self.speech_ms as u32;
                 let noise_only = self.varied_ms < self.cfg.min_speech_ms as f32;
+                self.voiced_ms = if noise_only {
+                    self.voiced_before_ms
+                } else {
+                    (self.voiced_ms - self.band_ms).max(self.voiced_before_ms)
+                };
                 if self.cfg.adaptive {
                     self.noise_floor = (self.band_min + self.band_max) / 2.0;
                 }
@@ -148,6 +175,8 @@ impl EnergyVad {
             if self.run_ms >= self.cfg.min_speech_ms as f32 {
                 self.in_speech = true;
                 self.speech_ms = self.run_ms;
+                self.voiced_before_ms = self.voiced_ms;
+                self.voiced_ms += self.run_ms;
                 self.silence_ms = 0.0;
                 self.run_ms = 0.0;
                 self.band_ms = 0.0;
@@ -161,7 +190,7 @@ impl EnergyVad {
     }
 
     /// Follows the steady run while in speech. Returns `true` once the level has stayed inside
-    /// the [`STEADY_RATIO`] band for twice `end_silence_ms`.
+    /// the [`STEADY_RATIO`] band for `end_silence_ms`, and at least [`MIN_STEADY_MS`].
     fn steady(&mut self, level: f32, dur_ms: f32) -> bool {
         let min = self.band_min.min(level);
         let max = self.band_max.max(level);
@@ -176,7 +205,7 @@ impl EnergyVad {
             self.band_max = level;
             self.band_ms = dur_ms;
         }
-        self.band_ms >= self.cfg.end_silence_ms as f32 * 2.0
+        self.band_ms >= self.cfg.end_silence_ms.max(MIN_STEADY_MS) as f32
     }
 
     fn reset_run(&mut self) {
@@ -385,6 +414,56 @@ mod tests {
             events.extend(vad.push(&frame(level, 20, 16_000)));
         }
         assert_eq!(events, vec![VadEvent::SpeechStart]);
+    }
+
+    #[test]
+    fn the_default_waits_two_seconds_of_quiet_before_ending_the_turn() {
+        // Quiet cabin, and a cabin whose steady noise is above the end threshold.
+        for after in [0, (0.05 * 32767.0) as i16] {
+            let mut vad = EnergyVad::new(VadConfig::default(), 16_000);
+            for i in 0..50 {
+                let level = if i % 2 == 0 { 12_000 } else { 5_000 };
+                vad.push(&frame(level, 20, 16_000));
+            }
+            assert!(vad.in_speech());
+            let ended = (1..=200u32).find(|_| vad.push(&frame(after, 20, 16_000)).is_some());
+            assert_eq!(ended.map(|n| n * 20), Some(2_000), "level {after}");
+        }
+    }
+
+    #[test]
+    fn the_voice_total_counts_words_but_neither_pauses_nor_steady_noise() {
+        let noise = (0.05 * 32767.0) as i16;
+        // Noise from the first frame: not a voice at all.
+        let mut vad = EnergyVad::new(VadConfig::default(), 16_000);
+        while !matches!(
+            vad.push(&frame(noise, 20, 16_000)),
+            Some(VadEvent::SpeechEnd { .. })
+        ) {}
+        assert_eq!(vad.voiced_ms(), 0.0);
+
+        let mut vad = EnergyVad::new(VadConfig::default(), 16_000);
+        let voice = |vad: &mut EnergyVad| {
+            for i in 0..50 {
+                let level = if i % 2 == 0 { 12_000 } else { 5_000 };
+                vad.push(&frame(level, 20, 16_000));
+            }
+        };
+        voice(&mut vad);
+        assert_eq!(vad.voiced_ms(), 1_000.0);
+        for _ in 0..50 {
+            vad.push(&frame(0, 20, 16_000));
+        }
+        assert_eq!(vad.voiced_ms(), 1_000.0, "a pause");
+        voice(&mut vad);
+        assert!(vad.in_speech());
+        while vad.push(&frame(noise, 20, 16_000)).is_none() {}
+        assert_eq!(vad.voiced_ms(), 2_000.0, "the noise after the words");
+        vad.reset();
+        voice(&mut vad);
+        vad.reset();
+        assert!(!vad.in_speech());
+        assert_eq!(vad.voiced_ms(), 3_000.0);
     }
 
     #[test]

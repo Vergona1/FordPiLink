@@ -10,11 +10,17 @@
 //! - `type`: reads one line from stdin and types it with `input text`
 //! - `key <enter|backspace>`: `input keyevent`
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
+//! - `companion <ipv4>`: lets our own location app (and no other package)
+//!   publish positions, turns Android's location setting on, and starts the
+//!   app's service with the address it reads the position from
+//!
+//! The number and length of the arguments are bounded, and `waydroid` runs
+//! with a fixed environment: nothing of the caller's reaches it.
 //!
 //! No shell is ever given caller text: the only script sent to
 //! `waydroid shell` is built from values that passed the checks below. Each
-//! `waydroid shell` call has a 10 s deadline and is killed when it expires;
-//! a whole `fire` (two `am start` and two `dumpsys` at most) finishes within
+//! `waydroid shell` call has a 10 s deadline and is killed, with everything it
+//! started, when it expires; a whole `fire` (two `am start` and two `dumpsys` at most) finishes within
 //! 15 s, which is below the 20 s the daemon waits for this helper.
 //!
 //! The helper keeps one marker file (the mock GPS provider exists). It lives
@@ -22,19 +28,33 @@
 //! own `/run/carlink` is writable by the unprivileged user and must never be
 //! written to from here.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use carlink_apps::location_feed::{FEED_PORT, valid_feed_host};
 use carlink_apps::uri::check_fire;
-use carlink_apps::waydroid::{valid_package, valid_typed_text};
+use carlink_apps::waydroid::{COMPANION_PACKAGE, valid_package, valid_typed_text};
 use carlink_core::nav::NavApp;
 
 /// The Waydroid executable. Absolute, because this runs as root.
 const WAYDROID: &str = "/usr/bin/waydroid";
+/// The whole environment `waydroid` gets.
+const WAYDROID_ENV: [(&str, &str); 3] = [
+    ("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"),
+    ("HOME", "/root"),
+    ("LANG", "C.UTF-8"),
+];
+/// Most arguments any subcommand has, its own name included.
+const MAX_ARGS: usize = 4;
+/// Longest argument: the limit of an intent URI.
+const MAX_ARG_BYTES: usize = 2048;
 /// Package of Waze.
 const WAZE_PACKAGE: &str = "com.waze";
 /// Package of Google Maps.
@@ -45,6 +65,8 @@ const LAUNCH_FLAGS: &str = "0x14000000";
 const SHELL_DEADLINE: Duration = Duration::from_secs(10);
 /// Pause before the one retry of a destination intent.
 const RETRY_PAUSE: Duration = Duration::from_secs(2);
+/// After `waydroid` ended its output has to end within this long.
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 /// Largest shell output kept.
 const SHELL_CAPTURE: u64 = 64 * 1024;
 /// A whole `fire` call finishes within this long.
@@ -65,8 +87,7 @@ const LOCATION_ADD: &str = "cmd location providers add-test-provider gps";
 const LOCATION_ENABLE: &str = "cmd location providers set-test-provider-enabled gps true";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    match checked_args(std::env::args_os().skip(1)).and_then(|args| run(&args)) {
         Ok(Some(text)) => {
             let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes());
         }
@@ -76,6 +97,22 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// The arguments as text, when there are few enough and none is too long.
+fn checked_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for arg in args {
+        if out.len() == MAX_ARGS {
+            bail!("too many arguments");
+        }
+        match arg.into_string() {
+            Ok(text) if text.len() <= MAX_ARG_BYTES => out.push(text),
+            Ok(_) => bail!("an argument is too long"),
+            Err(_) => bail!("an argument is not UTF-8"),
+        }
+    }
+    Ok(out)
 }
 
 fn run(args: &[String]) -> Result<Option<String>> {
@@ -90,8 +127,9 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["type"] => type_from_stdin().map(|()| None),
         ["key", name] => key(name).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
+        ["companion", host] => companion(host).map(|()| None),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | location <lat> <lon> <acc>"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | location <lat> <lon> <acc> | companion <ipv4>"
         ),
     }
 }
@@ -352,6 +390,32 @@ fn location(lat: &str, lon: &str, acc: &str) -> Result<String> {
     Ok(out.stdout)
 }
 
+/// The script that lets our location app work and starts it.
+fn companion_script(feed: Ipv4Addr) -> String {
+    format!(
+        "appops set {COMPANION_PACKAGE} android:mock_location allow\n\
+         settings put secure location_mode 3\n\
+         am start-foreground-service -n {COMPANION_PACKAGE}/.FeedService --es host {feed} --ei port {FEED_PORT}\nexit\n"
+    )
+}
+
+/// Starts our location app. The package is fixed: a caller must not be able
+/// to give another app the right to publish positions.
+fn companion(host: &str) -> Result<()> {
+    let feed: Ipv4Addr = host.parse().context("not an IPv4 address")?;
+    if !valid_feed_host(feed) {
+        bail!("not an address of the container network");
+    }
+    let out = shell(&companion_script(feed), one_call())?;
+    if location_refused(&out.stdout, &out.stderr) {
+        bail!(
+            "Android refused the location app: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        );
+    }
+    Ok(())
+}
+
 /// What a script printed.
 #[derive(Debug, Default)]
 struct ShellOutput {
@@ -363,42 +427,54 @@ struct ShellOutput {
 /// The call is killed at `deadline`, and never runs longer than
 /// [`SHELL_DEADLINE`].
 fn shell(script: &str, deadline: Instant) -> Result<ShellOutput> {
+    let mut command = Command::new(WAYDROID);
+    command.arg("shell").env_clear().envs(WAYDROID_ENV);
+    run_script(command, script, deadline)
+}
+
+fn run_script(mut command: Command, script: &str, deadline: Instant) -> Result<ShellOutput> {
     let deadline = deadline.min(Instant::now() + SHELL_DEADLINE);
     if Instant::now() >= deadline {
         bail!("no time left for waydroid shell");
     }
-    let mut child = Command::new(WAYDROID)
-        .arg("shell")
+    // A group of its own, so that `end` reaches what `waydroid` starts.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("could not start waydroid")?;
+    let stdin = child.stdin.take();
+    if let Some(mut stdin) = stdin
+        && let Err(e) = stdin.write_all(script.as_bytes())
     {
-        let mut stdin = child.stdin.take().context("no stdin for waydroid")?;
-        stdin
-            .write_all(script.as_bytes())
-            .context("could not send the command to waydroid")?;
+        end(&mut child);
+        return Err(e).context("could not send the command to waydroid");
     }
     // Drain the pipes on their own threads so a chatty child cannot block.
-    let stdout = child.stdout.take();
-    let stdout_reader = thread::spawn(move || read_capped(stdout));
-    let stderr = child.stderr.take();
-    let stderr_reader = thread::spawn(move || read_capped(stderr));
+    let stdout = read_aside(child.stdout.take());
+    let stderr = read_aside(child.stderr.take());
 
     let status = loop {
         if let Some(status) = child.try_wait().context("waydroid did not finish")? {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            end(&mut child);
             bail!("waydroid shell did not answer in time");
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // Something that `waydroid` left behind may still hold the pipes open.
+    let (Ok(stdout), Ok(stderr)) = (
+        stdout.recv_timeout(OUTPUT_GRACE),
+        stderr.recv_timeout(OUTPUT_GRACE),
+    ) else {
+        end(&mut child);
+        bail!("the output of waydroid shell did not end");
+    };
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
     if !status.success() {
         let detail = stderr.trim();
@@ -414,6 +490,30 @@ fn shell(script: &str, deadline: Instant) -> Result<ShellOutput> {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr,
     })
+}
+
+/// Kills the child and everything in its process group. `waydroid shell` is
+/// a wrapper: without the group its `lxc-attach` would stay behind as root,
+/// one more for every call to a container that hangs.
+fn end(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    if let Some(group) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Reads a pipe on its own thread; see [`read_capped`].
+fn read_aside<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
+    let (done, output) = channel();
+    thread::spawn(move || {
+        let _ = done.send(read_capped(pipe));
+    });
+    output
 }
 
 /// Keeps the first [`SHELL_CAPTURE`] bytes and discards the rest, so the
@@ -473,6 +573,73 @@ mod tests {
         assert!(location("30", "-97", "0").is_err());
         assert!(location("nan", "-97", "5").is_err());
         assert!(location("30", "-97", "5000").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hanging_script_is_killed_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut sh = Command::new("/bin/sh");
+        sh.env("PID_FILE", &pid_file);
+        let started = Instant::now();
+        let script = "sleep 60 &\necho $! > \"$PID_FILE\"\nwait\n";
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(run_script(sh, script, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        // Gone, or a zombie that waits for init.
+        thread::sleep(Duration::from_millis(200));
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        assert!(stat.is_err() || stat.unwrap().contains(") Z "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_keeps_the_output_open_does_not_hang_the_helper() {
+        let started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = run_script(Command::new("/bin/sh"), "sleep 60 &\nexit\n", deadline);
+        assert!(out.is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let out = run_script(Command::new("/bin/sh"), "echo hi\nexit\n", deadline).unwrap();
+        assert_eq!(out.stdout, "hi\n");
+    }
+
+    #[test]
+    fn arguments_are_bounded() {
+        let many = |n: usize| (0..n).map(|_| OsString::from("x"));
+        assert_eq!(checked_args(many(MAX_ARGS)).unwrap().len(), MAX_ARGS);
+        assert!(checked_args(many(MAX_ARGS + 1)).is_err());
+        let long = OsString::from("x".repeat(MAX_ARG_BYTES + 1));
+        assert!(checked_args(std::iter::once(long)).is_err());
+        #[cfg(windows)]
+        let broken = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let broken = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+        assert!(checked_args(std::iter::once(broken)).is_err());
+    }
+
+    #[test]
+    fn only_our_own_app_can_be_made_a_location_source() {
+        for bad in ["8.8.8.8", "127.0.0.1", "192.168.240.1;id", "::1", ""] {
+            assert!(companion(bad).is_err(), "{bad}");
+        }
+        assert!(
+            run(&[
+                "companion".into(),
+                "com.evil".into(),
+                "192.168.240.1".into()
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            companion_script(Ipv4Addr::new(192, 168, 240, 1)),
+            "appops set org.fordpilink.location android:mock_location allow\n\
+             settings put secure location_mode 3\n\
+             am start-foreground-service -n org.fordpilink.location/.FeedService \
+             --es host 192.168.240.1 --ei port 2947\nexit\n"
+        );
     }
 
     #[test]

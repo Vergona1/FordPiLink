@@ -17,6 +17,7 @@ pub mod obex;
 pub mod ofono;
 pub mod pipewire;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,9 +27,11 @@ use carlink_core::config::TelephonyBackend;
 use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::hfp::{HfpEvent, HfpSnapshot, diff};
+use crate::once::Outage;
+use crate::pbap::refresh_due;
 use crate::service::{COMMAND_TIMEOUT, CallBackend};
 
 /// How often the snapshot is read even without a bus signal.
@@ -57,6 +60,10 @@ pub(crate) trait Session: Send + Sync {
     async fn hang_up(&self, call_id: &str) -> ServiceResult<()>;
     /// Releases or holds the connected call and answers the waiting one.
     async fn answer_waiting(&self, call_id: &str) -> ServiceResult<()>;
+    /// Swaps the active and the held call, or holds or resumes a single one.
+    async fn swap_calls(&self) -> ServiceResult<()>;
+    /// Ends all calls, including the waiting one.
+    async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()>;
     /// Sends DTMF tones.
     async fn send_tones(&self, digits: &str) -> ServiceResult<()>;
 }
@@ -65,6 +72,7 @@ pub(crate) trait Session: Send + Sync {
 /// outlives the phone it was started for.
 struct Download {
     address: String,
+    started: Instant,
     task: JoinHandle<()>,
 }
 
@@ -141,7 +149,7 @@ impl DbusBackend {
         let mut download: Option<Download> = None;
         // The last reason no telephony service was reached, so the same reason
         // is reported once at warn and not every retry.
-        let mut last_failure: Option<String> = None;
+        let mut outage = Outage::default();
         // `true` while a call exists; the phone-book download waits for `false`.
         let (busy_tx, busy_rx) = watch::channel(false);
         loop {
@@ -163,7 +171,7 @@ impl DbusBackend {
                         Ok(Err(e)) => e.to_string(),
                         _ => "the telephony service did not answer in time".to_owned(),
                     };
-                    report_connect_failure(&mut last_failure, reason);
+                    report_connect_failure(&mut outage, &reason);
                     if !pause(RETRY, &mut shutdown).await {
                         self.go_down();
                         return;
@@ -173,7 +181,7 @@ impl DbusBackend {
             };
             tracing::info!("telephony service connected");
             // A later outage is news again.
-            last_failure = None;
+            outage.clear();
             self.set_session(Some(Arc::clone(&session)));
 
             loop {
@@ -205,11 +213,18 @@ impl DbusBackend {
                 self.hfp_up.store(snap.phone.is_some(), Ordering::SeqCst);
                 match snap.phone.as_ref().and_then(|p| p.address.clone()) {
                     Some(addr) => {
-                        // Downloaded once per phone, and only while no call is up:
+                        // Downloaded when the phone connects and again every
+                        // `contacts_refresh_min`, and only while no call is up:
                         // a poll that sees a call leaves the download for later.
-                        let new_phone =
-                            download.as_ref().map(|d| d.address.as_str()) != Some(addr.as_str());
-                        if new_phone && self.cfg.phone.pbap_enabled && snap.calls.is_empty() {
+                        let due = match download.as_ref().filter(|d| d.address == addr) {
+                            Some(d) => refresh_due(
+                                d.started.elapsed(),
+                                d.task.is_finished(),
+                                self.cfg.phone.contacts_refresh_min,
+                            ),
+                            None => true,
+                        };
+                        if due && self.cfg.phone.pbap_enabled && snap.calls.is_empty() {
                             let task = tokio::spawn(obex::sync_phonebook(
                                 addr.clone(),
                                 self.cfg.general.runtime_dir.clone(),
@@ -220,6 +235,7 @@ impl DbusBackend {
                             ));
                             download = Some(Download {
                                 address: addr,
+                                started: Instant::now(),
                                 task,
                             });
                         }
@@ -261,8 +277,8 @@ impl DbusBackend {
 /// whenever the reason changes, at debug while it stays the same. Spec 4.2:
 /// the usual cause is a daemon started outside the user session, which then
 /// cannot reach the session bus PipeWire telephony and obexd live on.
-fn report_connect_failure(last: &mut Option<String>, reason: String) {
-    if last.as_deref() == Some(reason.as_str()) {
+fn report_connect_failure(outage: &mut Outage, reason: &str) {
+    if !outage.is_news(reason) {
         tracing::debug!(error = %reason, "telephony service not available");
         return;
     }
@@ -273,7 +289,6 @@ fn report_connect_failure(last: &mut Option<String>, reason: String) {
          PipeWire is 1.4 or newer (org.pipewire.Telephony) or oFono is installed, and \
          phone.backend"
     );
-    *last = Some(reason);
 }
 
 /// Most signals taken from the queue in one go before the state is re-read.
@@ -340,6 +355,14 @@ impl CallBackend for DbusBackend {
         self.session()?.answer_waiting(waiting_id).await
     }
 
+    async fn swap_calls(&self) -> ServiceResult<()> {
+        self.session()?.swap_calls().await
+    }
+
+    async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {
+        self.session()?.hang_up_all(waiting_id).await
+    }
+
     async fn send_tones(&self, digits: &str) -> ServiceResult<()> {
         self.session()?.send_tones(digits).await
     }
@@ -349,6 +372,35 @@ impl CallBackend for DbusBackend {
 /// [`ServiceError::backend`]; no secret reaches the logs through here.
 pub(crate) fn bus_error(e: impl std::fmt::Display) -> ServiceError {
     ServiceError::backend(e)
+}
+
+/// Runs one D-Bus exchange with `what` for at most `limit`. zbus has no reply
+/// timeout of its own, so a wedged service would otherwise block the caller
+/// for good.
+pub(crate) async fn bounded<T>(
+    limit: Duration,
+    what: &'static str,
+    exchange: impl Future<Output = ServiceResult<T>>,
+) -> ServiceResult<T> {
+    timeout(limit, exchange)
+        .await
+        .unwrap_or_else(|_| Err(ServiceError::timeout(format!("{what} did not answer"))))
+}
+
+/// The unique bus name behind `name`. It changes when the service restarts.
+pub(crate) async fn name_owner(conn: &zbus::Connection, name: &str) -> ServiceResult<String> {
+    let proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    .map_err(bus_error)?;
+    proxy
+        .call("GetNameOwner", &(name,))
+        .await
+        .map_err(bus_error)
 }
 
 /// `true` when the bus has an owner for `name` (the service is running).
@@ -367,4 +419,22 @@ pub(crate) async fn name_has_owner(conn: &zbus::Connection, name: &str) -> bool 
         .call::<_, _, bool>("NameHasOwner", &(name,))
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_that_never_answers_times_out() {
+        let err = bounded::<()>(COMMAND_TIMEOUT, "BlueZ", std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "timeout");
+        assert!(
+            bounded(COMMAND_TIMEOUT, "BlueZ", async { Ok(1) })
+                .await
+                .is_ok()
+        );
+    }
 }

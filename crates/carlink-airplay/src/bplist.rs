@@ -650,9 +650,14 @@ impl Reader<'_> {
             (_, 0x09) => Ok(Value::Bool(true)),
             (0x10, _) => {
                 let width = 1usize << (marker & 0x0F);
-                if width > 8 {
-                    return Err(BplistError::UnsupportedMarker(marker));
-                }
+                // Apple writes unsigned values above `i64::MAX`, such as a
+                // 64-bit feature mask, as 16 bytes. The low 64 bits are kept
+                // as a bit pattern, so such a value reads as negative here.
+                let (at, width) = match width {
+                    0..=8 => (at, width),
+                    16 => (at + 8, 8),
+                    _ => return Err(BplistError::UnsupportedMarker(marker)),
+                };
                 let raw = self.slice(at + 1, width)?;
                 let v = read_be(raw);
                 let signed = if width == 8 {
@@ -855,6 +860,23 @@ mod tests {
         assert_eq!(
             decode(&doc).expect("decode"),
             Value::Array(vec![Value::Int(5), Value::text("a")])
+        );
+    }
+
+    #[test]
+    fn a_sixteen_byte_integer_keeps_its_low_64_bits() {
+        // u64::MAX - 1, as CoreFoundation writes it.
+        let mut wide = vec![0x14];
+        wide.extend_from_slice(&[0; 8]);
+        wide.extend_from_slice(&(u64::MAX - 1).to_be_bytes());
+        let doc = raw_doc(&[wide.clone()], 0);
+        assert_eq!(decode(&doc), Ok(Value::Int(-2)));
+        // Cut short, it is an error and not a panic.
+        let doc = raw_doc(&[wide[..9].to_vec()], 0);
+        assert!(decode(&doc).is_err());
+        assert_eq!(
+            decode(&raw_doc(&[vec![0x15; 40]], 0)),
+            Err(BplistError::UnsupportedMarker(0x15))
         );
     }
 

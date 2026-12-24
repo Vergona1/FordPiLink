@@ -2,7 +2,8 @@
 //!
 //! `carlink-iap2` passes the raw integers through; this module applies the
 //! configured units. Units are UNCONFIRMED for SYNC 4 (spec 02 §6.3), hence
-//! `vehicle.iap2_range_unit` and `vehicle.iap2_temperature_divisor`.
+//! `vehicle.iap2_range_unit`, `vehicle.iap2_temperature_divisor` and
+//! `vehicle.iap2_temperature_unit` (raw / divisor first, then the unit to °C).
 //!
 //! Parameter 9 (`range_gasoline`, u16 in km by the schema) is used as the range
 //! when parameter 3 is absent. Parameter 13 (fuel-specific range warning, one
@@ -15,18 +16,13 @@
 //! shows them.
 //!
 //! Sentinel and implausible values are dropped: range `0xFFFF` or above
-//! [`MAX_RANGE_KM`], temperatures `0x7FFF` or outside [`MIN_TEMP_C`]..=[`MAX_TEMP_C`].
-//!
-//! Known gap: temperatures are taken as Celsius. The only knob is the divisor,
-//! so a car that sends Fahrenheit cannot be configured yet, and the plausibility
-//! window would drop its hot-day values (above 85). This needs a
-//! `vehicle.iap2_temperature_unit = "celsius" | "fahrenheit"` knob in
-//! `carlink-core`; until it exists the raw values are visible in the debug log
-//! line of each dropped temperature.
+//! [`MAX_RANGE_KM`], temperatures `0x7FFF` or, after conversion to °C, outside
+//! [`MIN_TEMP_C`]..=[`MAX_TEMP_C`]. Each one is reported in
+//! [`StatusConversion::dropped`] with its raw value, so the hub can log it: a
+//! dropped value is the usual sign of a wrong unit knob.
 
 use carlink_core::config::VehicleConfig;
 use carlink_core::vehicle::{Iap2VehicleStatus, VehicleSample};
-use tracing::debug;
 
 /// iAP2 parameter id of the gasoline range.
 pub const PARAM_RANGE_GASOLINE: u16 = 9;
@@ -45,9 +41,89 @@ const SENTINEL_RANGE: u16 = 0xFFFF;
 /// The "no value" sentinel of a signed 16-bit temperature.
 const SENTINEL_TEMP: i16 = 0x7FFF;
 
-/// Samples for one status update. Absent or implausible parameters give no sample.
-pub fn status_samples(status: &Iap2VehicleStatus, cfg: &VehicleConfig) -> Vec<VehicleSample> {
+/// A mapped parameter whose value can be dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatusField {
+    /// Parameter 3, or 9 when 3 is absent.
+    Range,
+    /// Parameter 4.
+    OutsideTemperature,
+    /// Parameter 5.
+    InsideTemperature,
+}
+
+impl StatusField {
+    /// Name used in logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Range => "range",
+            Self::OutsideTemperature => "outside_temperature",
+            Self::InsideTemperature => "inside_temperature",
+        }
+    }
+
+    /// Whether `sample` is what this field converts to.
+    pub fn produces(self, sample: &VehicleSample) -> bool {
+        matches!(
+            (self, sample),
+            (Self::Range, VehicleSample::RangeKm(_))
+                | (Self::OutsideTemperature, VehicleSample::OutsideTempC(_))
+                | (Self::InsideTemperature, VehicleSample::InsideTempC(_))
+        )
+    }
+}
+
+/// Why a value was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DropReason {
+    /// The "no value" sentinel.
+    Sentinel,
+    /// Outside the plausible window after conversion.
+    Implausible,
+}
+
+impl DropReason {
+    /// Name used in logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sentinel => "sentinel",
+            Self::Implausible => "implausible",
+        }
+    }
+}
+
+/// A value the car sent that did not become a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    /// Which parameter.
+    pub field: StatusField,
+    /// The integer as the car sent it.
+    pub raw: i32,
+    /// Why.
+    pub reason: DropReason,
+}
+
+/// The result of [`convert_status`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StatusConversion {
+    /// The usable values.
+    pub samples: Vec<VehicleSample>,
+    /// The values that were present but not usable.
+    pub dropped: Vec<Dropped>,
+}
+
+/// Converts one status update. Absent parameters give nothing; sentinel and
+/// implausible ones are listed in [`StatusConversion::dropped`].
+pub fn convert_status(status: &Iap2VehicleStatus, cfg: &VehicleConfig) -> StatusConversion {
     let mut out = Vec::with_capacity(4);
+    let mut dropped = Vec::new();
+    if status.range == Some(SENTINEL_RANGE) {
+        dropped.push(Dropped {
+            field: StatusField::Range,
+            raw: i32::from(SENTINEL_RANGE),
+            reason: DropReason::Sentinel,
+        });
+    }
     let range = status
         .range
         .filter(|r| *r != SENTINEL_RANGE)
@@ -57,25 +133,31 @@ pub fn status_samples(status: &Iap2VehicleStatus, cfg: &VehicleConfig) -> Vec<Ve
         if km.is_finite() && km <= MAX_RANGE_KM {
             out.push(VehicleSample::RangeKm(km));
         } else {
-            debug!(raw = r, km, "iAP2 range implausible; dropped");
+            dropped.push(Dropped {
+                field: StatusField::Range,
+                raw: i32::from(r),
+                reason: DropReason::Implausible,
+            });
         }
     }
-    let divisor = if cfg.iap2_temperature_divisor.is_finite() && cfg.iap2_temperature_divisor > 0.0
-    {
-        cfg.iap2_temperature_divisor
-    } else {
-        1.0
+    let mut take_temperature = |field, raw: Option<i16>| {
+        let raw = raw?;
+        match temperature(raw, cfg) {
+            Ok(celsius) => Some(celsius),
+            Err(reason) => {
+                dropped.push(Dropped {
+                    field,
+                    raw: i32::from(raw),
+                    reason,
+                });
+                None
+            }
+        }
     };
-    if let Some(t) = status
-        .outside_temperature
-        .and_then(|t| temperature(t, divisor))
-    {
+    if let Some(t) = take_temperature(StatusField::OutsideTemperature, status.outside_temperature) {
         out.push(VehicleSample::OutsideTempC(t));
     }
-    if let Some(t) = status
-        .inside_temperature
-        .and_then(|t| temperature(t, divisor))
-    {
+    if let Some(t) = take_temperature(StatusField::InsideTemperature, status.inside_temperature) {
         out.push(VehicleSample::InsideTempC(t));
     }
     if let Some(w) = status.range_warning.or_else(|| warning_from_other(status)) {
@@ -96,7 +178,10 @@ pub fn status_samples(status: &Iap2VehicleStatus, cfg: &VehicleConfig) -> Vec<Ve
             value: value as f64,
         });
     }
-    out
+    StatusConversion {
+        samples: out,
+        dropped,
+    }
 }
 
 /// Stable snake_case name of an unmapped iAP2 status parameter.
@@ -123,17 +208,25 @@ fn be_uint(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-fn temperature(raw: i16, divisor: f32) -> Option<f32> {
+/// Degrees Celsius of a raw temperature: divided, converted from the configured
+/// unit, then checked against the plausible window.
+fn temperature(raw: i16, cfg: &VehicleConfig) -> Result<f32, DropReason> {
     if raw == SENTINEL_TEMP {
-        debug!(raw, "iAP2 temperature sentinel dropped");
-        return None;
+        return Err(DropReason::Sentinel);
     }
-    let c = f32::from(raw) / divisor;
-    if (MIN_TEMP_C..=MAX_TEMP_C).contains(&c) {
-        Some(c)
+    let divisor = if cfg.iap2_temperature_divisor.is_finite() && cfg.iap2_temperature_divisor > 0.0
+    {
+        cfg.iap2_temperature_divisor
     } else {
-        debug!(raw, c, "iAP2 temperature implausible; dropped");
-        None
+        1.0
+    };
+    let celsius = cfg
+        .iap2_temperature_unit
+        .to_celsius(f32::from(raw) / divisor);
+    if (MIN_TEMP_C..=MAX_TEMP_C).contains(&celsius) {
+        Ok(celsius)
+    } else {
+        Err(DropReason::Implausible)
     }
 }
 
@@ -163,7 +256,93 @@ fn warning_from_other(status: &Iap2VehicleStatus) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carlink_core::config::DistanceUnit;
+    use carlink_core::config::{DistanceUnit, TemperatureUnit};
+
+    fn status_samples(status: &Iap2VehicleStatus, cfg: &VehicleConfig) -> Vec<VehicleSample> {
+        convert_status(status, cfg).samples
+    }
+
+    fn dropped(field: StatusField, raw: i32, reason: DropReason) -> Dropped {
+        Dropped { field, raw, reason }
+    }
+
+    #[test]
+    fn fahrenheit_is_converted_after_the_divisor() {
+        let status = Iap2VehicleStatus {
+            outside_temperature: Some(95),
+            inside_temperature: Some(-40),
+            ..Iap2VehicleStatus::default()
+        };
+        // 95 is above the Celsius window but a normal Fahrenheit day
+        assert_eq!(
+            status_samples(&status, &VehicleConfig::default()),
+            vec![VehicleSample::InsideTempC(-40.0)]
+        );
+        let fahrenheit = VehicleConfig {
+            iap2_temperature_unit: TemperatureUnit::Fahrenheit,
+            ..VehicleConfig::default()
+        };
+        assert_eq!(
+            status_samples(&status, &fahrenheit),
+            vec![
+                VehicleSample::OutsideTempC(35.0),
+                VehicleSample::InsideTempC(-40.0),
+            ]
+        );
+        // tenths of a degree Fahrenheit: 500 is 50 F, 10 C
+        let tenths = VehicleConfig {
+            iap2_temperature_divisor: 10.0,
+            ..fahrenheit
+        };
+        let status = Iap2VehicleStatus {
+            outside_temperature: Some(500),
+            // 200 F is 93 C: the window applies to the Celsius result
+            inside_temperature: Some(2000),
+            ..Iap2VehicleStatus::default()
+        };
+        let got = convert_status(&status, &tenths);
+        assert_eq!(got.samples, vec![VehicleSample::OutsideTempC(10.0)]);
+        assert_eq!(
+            got.dropped,
+            vec![dropped(
+                StatusField::InsideTemperature,
+                2000,
+                DropReason::Implausible
+            )]
+        );
+    }
+
+    #[test]
+    fn dropped_values_are_reported_with_their_raw_integer() {
+        let status = Iap2VehicleStatus {
+            range: Some(0xFFFF),
+            outside_temperature: Some(0x7FFF),
+            inside_temperature: Some(250),
+            ..Iap2VehicleStatus::default()
+        };
+        let got = convert_status(&status, &VehicleConfig::default());
+        assert!(got.samples.is_empty());
+        assert_eq!(
+            got.dropped,
+            vec![
+                dropped(StatusField::Range, 0xFFFF, DropReason::Sentinel),
+                dropped(
+                    StatusField::OutsideTemperature,
+                    0x7FFF,
+                    DropReason::Sentinel
+                ),
+                dropped(StatusField::InsideTemperature, 250, DropReason::Implausible),
+            ]
+        );
+        let huge = Iap2VehicleStatus {
+            range: Some(5000),
+            ..Iap2VehicleStatus::default()
+        };
+        assert_eq!(
+            convert_status(&huge, &VehicleConfig::default()).dropped,
+            vec![dropped(StatusField::Range, 5000, DropReason::Implausible)]
+        );
+    }
 
     #[test]
     fn range_and_temperatures_with_default_units() {

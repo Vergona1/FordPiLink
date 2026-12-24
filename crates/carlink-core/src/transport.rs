@@ -42,6 +42,24 @@ pub struct NetLink {
     pub mac: [u8; 6],
 }
 
+/// A new attachment of the same car inside one USB host phase: the car fell
+/// off the bus and came back, and `carlink-usb` claimed it again (spec 01
+/// §5.2). The car starts its iAP2 link from the beginning, so the link gets a
+/// new pipe and nothing of the old attachment can leak into it.
+///
+/// Sent on `HostSession::reattached`; the rules are in
+/// `docs/ARCHITECTURE.md` section 5.2.
+#[derive(Debug)]
+pub struct HostReattach {
+    /// Counts the re-claims of this host phase, from 1.
+    pub generation: u32,
+    /// The iAP2 bytes of the new attachment. The previous pipe is closed.
+    pub iap2: BytePipe,
+    /// The IP link. The same TAP as before with the userspace NCM bridge; the
+    /// kernel may have made a new netdev.
+    pub net: NetLink,
+}
+
 /// Where the car's AirPlay receiver listens, when iAP2 told us
 /// (`CarPlayStartSession`, 0x4301). Discovery over mDNS fills the gap otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-# Handoff (2026-12-23)
+# Handoff (2026-12-24)
 
 ## Goal
 - A Pi 5 (8 GB) stays in a 2022 Ford Bronco Wildtrak. The car sees it as an iPhone over one USB cable that also powers it.
@@ -10,16 +10,17 @@
 - CarPlay device name, Bluetooth name and UI title should be "FordPiLink".
 
 ## Status
-- `carlink-core` plus nine feature crates are written. Workspace tests pass on Windows (1,191 passed, 1 ignored) and `cargo check --target aarch64-unknown-linux-gnu` succeeds.
-- Open audit findings: [docs/AUDIT-FINDINGS.md](docs/AUDIT-FINDINGS.md). iap2 and phone passed. airplay is the most important to check.
-- Not started: `carlinkd` (6-line skeleton), install script, systemd units, `carlinkd --simulate`, Android mock-location helper, Waydroid setup.
+- All crates are written, `carlinkd` included. Tests pass on Windows and `cargo check --workspace --target aarch64-unknown-linux-gnu` succeeds. Code that only runs on Linux has been compiled, not run.
+- `carlinkd --simulate-for 12` runs the whole daemon against a made-up car and exits with 0 when the session was complete.
+- The audit findings in [docs/AUDIT-FINDINGS.md](docs/AUDIT-FINDINGS.md) were worked through. The independent review of `carlink-assistant` was cut short and is still open.
+- The installer, systemd units, Waydroid setup and the Android location helper are in `deploy/` and `android/`.
+- In progress: the design of [docs/design/STYLEGUIDE.md](docs/design/STYLEGUIDE.md) in the shell, and the fast-boot setup program.
 - Never run on the Pi or in the car.
 
 ## Next steps
-1. Audit and fix airplay and apps, then the other failed crates.
-2. Write `carlinkd` and the `deploy/` install files; apply the device name.
-3. Run fmt, clippy, tests and the aarch64 check; then build on the Pi.
-4. Run `carlink-probe` in the car to see whether the Pi survives the USB role switch. The truck may cut power at that moment, which would need a battery hold-up or a second power feed.
+1. Finish the shell design and the fast-boot setup, then review the whole system.
+2. Build and install on the Pi ([deploy/README.md](deploy/README.md)).
+3. Run `carlink-probe` in the car to see whether the Pi survives the USB role switch. The truck may cut power at that moment, which would need a battery hold-up or a second power feed.
 
 ## Device state
 - Raspberry Pi OS (Debian 13 trixie), updated 2026-12-23, user `pi`, SSH by key only, joins known Wi-Fi networks and Tailscale at boot.

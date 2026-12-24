@@ -1,0 +1,245 @@
+# Installing FordPiLink on the Raspberry Pi
+
+For a Raspberry Pi 5 (8 GB) with Raspberry Pi OS trixie, user `pi`, and SSH access.
+
+**Status:** `carlinkd` is written and passes a simulated drive on a PC (`carlinkd --simulate`), but
+neither it nor these scripts have run on a Pi or in the truck yet. What was and was not checked is listed
+under [What has been tested](#what-has-been-tested).
+
+## 1. Install
+
+Do this at home on a proper 5 V / 5 A supply, with internet. Never build or run `apt` on the
+truck's USB port: the load can pull the voltage down.
+
+Copy the project to the Pi. In PowerShell on the PC, in the project folder (leave out your
+`target` folder, it is large and useless there):
+
+```powershell
+tar --exclude=./target --exclude=./.git --exclude=./.cargo -cf $env:TEMP\fordpilink.tar .
+scp $env:TEMP\fordpilink.tar pi@fordpilink.local:
+```
+
+On the Pi:
+
+```sh
+mkdir -p ~/FordPiLink && tar -xf ~/fordpilink.tar -C ~/FordPiLink && cd ~/FordPiLink
+sudo bash deploy/install.sh --dry-run     # shows what would change
+sudo bash deploy/install.sh
+sudo reboot                               # the installer never reboots by itself
+sudo fordpilink status
+```
+
+The first build is long. If it stops for lack of memory, use `--jobs 2`. Rust is installed for the
+user `pi` from Debian's `rustup` package when there is no Rust 1.90 or newer.
+
+After the reboot `fordpilink status` must show a USB role knob ending in `-role-switch`. Without
+it the Pi cannot do CarPlay; see [Problems](#problems).
+
+You can run `install.sh` again at any time, for example after copying a new version. It replaces
+only what changed. `/etc/carlink/carlink.toml` and your keys are never overwritten.
+
+## 2. Add the OpenAI key
+
+```sh
+sudo fordpilink key openai                # paste the key, it is not shown
+sudo systemctl restart carlinkd
+```
+
+The key goes to `/etc/carlink/secrets/openai_api_key` (mode 0600, folder 0700). It is not on the
+command line, in the shell history or in the logs. Never put it in `carlink.toml`.
+
+Before you drive: make a separate OpenAI *project* for the car, create the key there, and set a
+monthly limit on that project. The Pi's own daily limit (`assistant.daily_budget_usd`) is only an
+estimate. If the Pi is lost or stolen, revoke the key: whoever has the SD card can read it.
+
+Optional: `sudo fordpilink key google-places` and `sudo fordpilink key mapbox` give better
+address search. Without them the free Photon service is used.
+
+## 3. First in the truck: the power test
+
+Do this before anything else. The truck may cut the USB power for a moment when the Pi changes
+from "phone" to "host". If it does, a Pi powered only by that cable restarts, and one cable is not
+enough. No keys, no iPhone and no Wi-Fi are needed.
+
+1. Unplug the iPhone and any other phone from the truck.
+2. On the Pi at home: `sudo fordpilink probe`, then `sudo poweroff`.
+3. Park, engine on. Plug the Pi into the truck's **CarPlay data** port. Wait 3 minutes.
+4. Bring the Pi back to its normal supply and look: `sudo fordpilink probe-log`
+5. If the log shows the role-switch request (`ROLE SWITCH`), do it all again with
+   `sudo fordpilink probe --switch`. This is the test that matters.
+6. Back to normal: `sudo fordpilink normal`
+
+| Log | Meaning |
+|---|---|
+| `window-complete`, lowest `ext5v` above 4.7 V | One cable is enough so far |
+| A run that ends right after the `ack`, and the next start says so | The truck cut the power. You need hold-up hardware or a separate 5 V supply |
+| `ext5v` below 4.7 V, or `throttled` not `0x0` | The port is too weak: try `--arm-freq 1500`, then a separate supply |
+| No `ROLE SWITCH` line | The truck did not accept the Pi as a phone; keep the log, it says how far it got |
+
+Probe mode allows 3 starts, so a truck that cuts the power cannot keep the Pi restarting for ever.
+Every start uses one up, including the one at home in step 4.
+
+With a separate 5 V supply the truck's own 5 V wire must **not** be connected to it: only data and
+ground go to the truck. Then set `supply = "separate5v"` under `[usb.power]` in
+`/etc/carlink/carlink.toml`.
+
+The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
+
+## 4. iPhone, Wi-Fi and Spotify
+
+* **Calls:** first remove the iPhone's Bluetooth pairing with the truck (or switch it off), or two
+  car kits fight over every call. Then pair from the FordPiLink screen, Settings. Turn on
+  "Sync Contacts" for FordPiLink on the iPhone.
+* **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
+  Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
+* **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
+  `http://fordpilink.local:8787`. It is answered on Wi-Fi only.
+* **Spotify:** set `client_id` under `[apps.spotify]`, then sign in from Settings on the screen.
+
+If the SD card was made with `wifi/prepare-sdcard.ps1`, your Wi-Fi passwords are still on its
+boot partition. After the first good boot, delete the folder `/boot/firmware/fordpilink` (it can
+also hold a Tailscale key) and the `write_files` part of `/boot/firmware/user-data`.
+
+## 5. Waze and Google Maps (optional, experimental)
+
+Android runs in a container (Waydroid). It is not known to work well on a Pi 5; everything else
+works without it. Follow this order, with the screen session running:
+
+```sh
+sudo bash deploy/waydroid-setup.sh check
+sudo bash deploy/waydroid-setup.sh kernel          # 4 KiB pages; then reboot and check again
+sudo bash deploy/waydroid-setup.sh install         # adds the package source repo.waydro.id
+sudo bash deploy/waydroid-setup.sh init gapps      # about 1 GB; Google's terms apply to you
+sudo bash deploy/waydroid-setup.sh configure --density 200
+sudo bash deploy/waydroid-setup.sh certify         # shows an ID and what to do with it
+sudo bash deploy/waydroid-setup.sh location        # the app that passes on the truck's position
+```
+
+Build the location app first (`android/location-helper/README.md`, section Build). The daemon does
+the rest of the "Install" section there by itself.
+
+Google Play refuses to work until *you* register that ID with your Google account at
+`google.com/android/uncertified`; the script only prints the steps. If the Android window stays
+black, run `configure --software-gl`: it works but is slow. `status` shows which GPU is in use.
+Back to the normal kernel: `kernel-undo`.
+
+After the change to the 4 KiB kernel, repeat the USB role check of `fordpilink status`.
+
+## Options
+
+`sudo bash deploy/install.sh --help` lists everything. Values you choose are remembered.
+
+| Option | Use |
+|---|---|
+| `--steps a,b` / `--skip a,b` | Run or leave out single steps |
+| `--prebuilt DIR` | Install finished ARM programs instead of building |
+| `--with gpsd` | USB GPS receiver, if the truck does not send its position |
+| `--with eeprom` | Bootloader: no wait for a USB-PD supply at start, SD card only. Saves some seconds per start. Do the next boot on a good supply |
+| `--arm-freq 1500` | Less power, slower. `off` undoes it |
+| `--hdmi off` | Switches off HDMI. You then have SSH only |
+| `--dock-width PX` | Space for the dock beside Waze and YouTube. 116 fits a 1920x720 screen; use about 72 for 800x480 |
+
+**OBD-II adapter:** an ELM327 on a common USB chip appears as `/dev/carlink-obd`. Set
+`enabled = true` and `device = "/dev/carlink-obd"` under `[vehicle.obd]`. A USB GPS receiver with
+one of the same chips (CH340, FTDI, CP210x, PL2303) gets that name too and is ignored by gpsd;
+u-blox receivers with their own USB port are fine.
+
+**Kernel network mode:** after setting `ncm = "kernel"` under `[usb]`, run
+`install.sh --steps modules` and reboot. The step removes the block on `cdc_ncm`.
+
+## What the installer changes
+
+| Where | What |
+|---|---|
+| `/boot/firmware/config.txt`, `cmdline.txt` | A marked block with the USB overlay and faster start; `quiet`, no serial console. The originals stay beside them as `*.fordpilink-orig` |
+| Services | `carlinkd`, `carlink-compositor` (labwc without a display), `carlink-shell`, and `carlink-probe` (off) |
+| User | `carlink`, without login; owns `/var/lib/carlink` and `/etc/carlink/secrets` |
+| sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
+| Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
+| Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
+| Bluetooth, sound | Hands-free role only; calls are not connected automatically by WirePlumber |
+| Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
+
+**No automatic updates:** install them yourself at home now and then
+(`sudo apt update && sudo apt full-upgrade`), then test the USB role knob again.
+
+SSH and Tailscale are not touched.
+
+### Privileges
+
+`carlinkd` does not run as root, but it is close to it: it needs `cap_sys_admin`,
+`cap_dac_override`, `cap_net_admin`, `cap_net_raw` and `cap_sys_time` for the USB gadget, the
+network link and the clock. They are attached to the program file, so the programs it starts, such
+as Chromium and Waydroid, do not inherit them. Copying a new `carlinkd` by hand loses them; use the
+installer.
+
+This is not a wall against a hostile program: Chromium runs as the same user, so a break-out from
+Chromium's own sandbox could read the keys, and could start `carlinkd` with settings of its own and
+so get nearly root's rights. Keep Chromium up to date.
+
+### Read-only system (not automatic)
+
+A power cut can damage an SD card that is being written. FordPiLink writes its own files safely,
+and Raspberry Pi OS offers a read-only mode (`raspi-config`, Performance, Overlay File System).
+The installer never turns it on, because then **everything** is forgotten at power-off: Bluetooth
+pairings, the Spotify sign-in, destinations, logs. Use it only after moving `/var/lib/carlink`,
+`/etc/carlink`, `/var/lib/bluetooth` and `/etc/NetworkManager/system-connections` to a separate
+writable partition.
+
+## Problems
+
+```sh
+sudo fordpilink status      # services, USB, voltage, which keys are stored
+sudo fordpilink logs        # live log
+```
+
+* **No USB role knob:** is `dtoverlay=carlink-dwc2` in `/boot/firmware/config.txt`? Then
+  `sudo dmesg | grep -i dwc2`.
+* **The Pi does not start after a boot change:** put the SD card in a PC and copy
+  `config.txt.fordpilink-orig` over `config.txt`, and the same for `cmdline.txt`.
+* **"Car cut USB power at the role switch":** see section 3. After changing the supply, delete
+  `/var/lib/carlink/role_switch.marker`.
+* **No sound in calls:** set `bluez5.enable-msbc = false` in
+  `/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf` and reboot. The next
+  `install.sh` run puts the file back, so change `deploy/audio/` too.
+* **No picture from the screen session:** `journalctl -u carlink-compositor`.
+
+## Uninstall
+
+```sh
+sudo bash deploy/uninstall.sh             # keeps settings, keys and data
+sudo bash deploy/uninstall.sh --purge     # deletes those as well, after a question
+sudo reboot
+```
+
+It undoes the boot changes, restores replaced files and switches the services it had turned off
+back on. Packages, bootloader settings and a Wi-Fi country set with `--wifi-country` stay.
+
+## For developers
+
+`deploy/tests/run.sh` checks the scripts without root or a Pi, in Git Bash or on Linux. It edits
+sample boot files and runs the installer and uninstaller in a scratch folder.
+`modprobe.d/` and `modules-load.d/` belong to the USB crate; the installer copies them.
+
+### What has been tested
+
+* On Windows (Git Bash): `bash -n` on every script and `tests/run.sh`, including install twice,
+  uninstall and the refused options; `xmllint` on `labwc/rc.xml`.
+* **Not run anywhere:** `shellcheck`, `dtc`, `visudo` and `systemd-analyze verify` (no Linux was
+  available). `tests/run.sh` uses each of them when it is installed, and `install.sh` itself runs
+  `dtc`, `visudo` and `systemd-analyze` on the Pi before it relies on the files.
+* **Not run on a Pi:** everything else. In particular: the USB overlay and role switch, the file
+  capabilities of `carlinkd`, labwc with libseat's `noop` backend and touch through uinput, the
+  window rules (app names of Chromium and Waydroid, the shell's dock), Bluetooth calls without a
+  login session, and all of Waydroid.
+
+### Known gaps
+
+* A plain `cargo build` uses an alpha TLS library. The installer builds with the `tls-native`
+  feature of `carlinkd` instead, which has not been compiled on a Pi yet.
+* gpsd cannot read `vehicle.nmea_fifo` (`/run/carlink/nmea`): that folder is private because the
+  phone book passes through it. Nothing needs it at present.
+* The dock width is a fixed number, while the shell works its own out from the size the truck
+  reports. A wrong value leaves a gap or hides an edge of the app.
+* The address is the Pi's own name, not `car.local` as in the specification. This needs no second
+  mDNS name; the installer sets `http.hostname` to match.

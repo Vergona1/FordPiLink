@@ -1,8 +1,8 @@
 # carlink-shell
 
-The on-screen UI of carlink: the launcher, destination search with its own
+The on-screen UI of FordPiLink: the launcher, destination search with its own
 keyboard, now playing, YouTube controls, phone, the assistant overlay, the
-pairing code, and settings. It runs on the Pi's car display and talks to
+pairing code, and settings with the Spotify sign-ins. It runs on the Pi's car display and talks to
 `carlinkd` over JSON lines on loopback TCP (`carlink_core::ipc`, version 1).
 `carlinkd` starts this process, not the other way round.
 
@@ -15,6 +15,7 @@ reports only a status hint.
 carlink-shell                       # talks to the daemon at shell.ipc_addr (default 127.0.0.1:8790)
 carlink-shell --demo                # no daemon: built-in fake data, runs on Windows
 carlink-shell --demo --size 1920x720
+carlink-shell --demo --screen settings --size 800x480
 carlink-shell --size 800x480 --fullscreen
 carlink-shell --config /etc/carlink/carlink.toml
 carlink-shell --external-mode transparent
@@ -27,6 +28,7 @@ carlink-shell --tap-slop-px 36 --tap-max-s 3
 | `--config PATH` | Config file. Defaults to `CARLINK_CONFIG`, then the standard path. A missing file means built-in defaults. |
 | `--size WxH` | Window size, 320 to 4096 per side, until the daemon reports the car's display. After that the window follows the display. |
 | `--demo` | Use the built-in fake daemon. No network, no Pi. |
+| `--screen NAME` | First screen of the demo (`home`, `search`, `fuel`, `now-playing`, `video`, `phone`, `settings`, `pairing`), to look at one screen on the bench. Needs `--demo`. |
 | `--fullscreen` | Start fullscreen (Wayland/labwc on the Pi). |
 | `--external-mode strip\|transparent` | What the window does while an external app (Waze, Maps, YouTube in Chromium) is in front. `strip` (default) shrinks the window to the dock so the app gets the touches; `transparent` keeps the full window with a see-through centre. Both are logged on every switch. |
 | `--tap-slop-px PX` | How far a finger may move between touch-down and lift and still count as a tap, 2 to 400 px. Default: 0.35 of the touch target (about 28 px on the 12-inch screen, 19 px at 800x480). |
@@ -41,13 +43,14 @@ keys) never are.
 Keys read from the shared TOML file (see `carlink_core::config`):
 
 - `[shell]`
+  - `title`: the window title and the name on the "connecting" cover (default `FordPiLink`). The app id stays `carlink-shell`, because the labwc rules match it.
   - `ipc_addr`: daemon address (default `127.0.0.1:8790`), read here and by `carlinkd`. Must be loopback.
   - `spawn`, `command`: read by `carlinkd`, which starts this shell. The shell does not read them.
-  - `dev_width`, `dev_height`: window size when there is no car display (default 1280x720).
+  - `dev_width`, `dev_height`: window size when there is no car display and no `--size` (default 1280x720; each side is kept within 320 to 4096).
   - `theme`: `auto`, `light` or `dark`. `auto` follows the car's night signal.
   - `scale`: optional UI scale factor.
   - `min_touch_target_mm`: smallest touch target in millimetres (default 12).
-  - `arrival_banner_s`: how long the arrival banner stays (default 20 s).
+  - `arrival_banner_s`: read by `carlinkd`, not by the shell. The daemon sends it as `timeout_s` in `ShellEvent::Arrival`, and the shell uses the value of the event.
 - `[general] units`: `imperial` or `metric`. Until the daemon sends its settings the config value is used; after that the daemon's setting wins.
 - `[safety]`: `allow_video_in_motion` and `allow_keyboard_in_motion`, both default `true`.
   The motion gates start from these values until the daemon reports its own. When false, the video screen and the keyboard are replaced by a notice while the car is moving.
@@ -61,12 +64,15 @@ limits can be set in the config as well as on the command line.
 
 The window size comes from the real window. The car's display (`Display` event)
 supplies the physical width and the safe area; without a display the bench size
-is used.
+is used. A display smaller than 320 or larger than 4096 pixels on a side is refused
+(logged once at `warn` with the reported numbers) and the bench size stays: the
+numbers come from the car.
 
 - The shell sets `pixels_per_point` to 1 every frame, so one point is one pixel.
 - The car's `viewAreas` safe area (UNCONFIRMED for SYNC 4) becomes the origin and
-  size of the whole layout. An empty area, or one starting outside the window,
-  leaves the full frame; one running past the edge is clamped.
+  size of the whole layout. An empty area, one starting outside the window, or
+  one under 200 px on a side leaves the full frame; one running past the edge is
+  clamped.
 - Millimetre sizes are used when the display reports a physical width of at
   least 20 mm. Otherwise pixels per millimetre are estimated from the height
   (clamped to 3 to 8).
@@ -77,6 +83,13 @@ is used.
 - Search screen: the keyboard and the field always get their room. When no result
   row would fit, the chip row is dropped first; if still none fits, no rows are
   shown. A row is never drawn over the keyboard.
+- YouTube and Spotify search: the same keyboard. When no full-size result row fits,
+  one lower row (at least 48 px) is used. With YouTube results to show on a short
+  screen, the title goes first, then the player controls get lower, then they go;
+  "Show video" stays. Longer lists have previous and next buttons beside the first
+  row.
+- The clock, the dock readouts and button labels get smaller (down to 55 percent)
+  when they would not fit their place.
 - The dock is placed from its own rectangle, so a safe area that starts below the
   top of the window moves the clock, the status icons and the readouts with it.
   Readouts that would run into the top dock button are left out.
@@ -118,7 +131,24 @@ Who owns the centre of the screen:
   "Video is hidden while the car is moving", whether or not the daemon hides the
   window.
 - Home and Back leave an external app: the shell sends `GoHome` first. Opening a
-  shell screen over an external app does the same.
+  shell screen over an external app does the same. Home shows the launcher; Back
+  shows the shell screen the app was opened from (the YouTube controls, or Settings
+  after a sign-in page).
+- YouTube: the launcher tile opens the real site (`Launch { app: YouTube }`). While it is in
+  front the dock has Back, which sends `Video(Back)`: one page back on the site, or home from
+  its first page (the daemon decides). Behind a closed motion gate Back leaves YouTube.
+  The keyboard opens by itself when a text field on the page is tapped, and the microphone
+  types what is said into that field. Nothing is submitted until Go is tapped.
+- YouTube: the button beside the search field on the YouTube screen opens the player
+  without a search ("Open YouTube"), or brings its window back to the front while it
+  plays ("Show video"). Both send `Launch { app: YouTube }`; playback is not touched.
+  There is no button while the video gate is closed.
+- Spotify sign-in: Settings has a button for each of the two accounts, "Spotify
+  library" (Web API) and "Spotify player" (the Connect device on this Pi), with its
+  state. A tap sends `Spotify(SignIn)`. The daemon opens the page as
+  `AppId::Browser`, an external window like Waze, and Settings shows again when it is
+  done. A failed sign-in shows its reason in the Spotify line. The shell never sees
+  the sign-in address.
 - A daemon-driven foreground change to a shell app (Phone, Spotify, Settings,
   Search) opens that screen; `YouTube` is an external window and never does.
 
@@ -138,11 +168,24 @@ What the daemon is told:
   shows the daemon's car-link detail, else why the link last went down (for
   example a protocol version mismatch). That reason is also logged once per
   distinct reason: a protocol mismatch at `warn`, anything else at `info`.
+- A daemon that hangs counts as gone. The shell sends `Ping` every 5 s; when nothing
+  at all has arrived for 15 s, or a command cannot be written within 2 s, it closes
+  the connection, shows the cover and reconnects. `Pong` is not passed to the UI.
+- A disconnect drops the arrival banner and unread answers: they are not replayed,
+  and a new daemon does not know their ids.
 - A daemon message that does not parse is skipped; only its length is logged.
 
 Calls and the assistant:
 
 - An incoming call shows a card over any screen.
+- A second call that rings during a call shows the same card. Answer puts the current
+  call on hold; Decline rejects only the waiting one (`RejectWaiting`).
+- The call card on the phone screen has Hold or Resume, and after a second call was
+  answered Swap and End all. All but End all send `Swap`. The daemon does not report
+  a held call behind the current one, so the shell infers it: the waiting call became
+  the current one while the first was still connected. A waiting call that rings on
+  after the first one ended is a single call. If the other side of a held call hangs up, Swap stays until the
+  phone is idle and then acts as Hold.
 - A call that starts from elsewhere (handset, assistant) opens the phone screen
   once, unless an external app is in front: then the map stays, the dock shows
   the caller's name and the Phone button turns green.
@@ -160,7 +203,14 @@ Dock:
   button that opens destination search in one tap.
 - Over an external app the keyboard button opens the type-into-app sheet. It
   types into the focused Android field with `TypeText`. Go sends the text; the
-  text is never logged.
+  text is never logged. The sheet closes, and its text is dropped, as soon as
+  another app or a shell screen comes to the front.
+
+Settings:
+
+- On a very short screen the status lines that do not fit are left out, last first.
+- The Assistant line shows the estimated cost of today and of the month and the daily
+  budget, in the warning colour once the budget is used up.
 
 Search, lists and text:
 
@@ -191,15 +241,15 @@ Search, lists and text:
 - `inbox`: the bounded, coalescing queue between the IPC thread and the UI.
 - `ui::{dock, home, search, media, phone, overlay, settings, widgets}`: drawing and hit-testing. `widgets::gated_keyboard` is the only keyboard entry point.
 - `state`: everything the screens show, built from daemon events. Toasts, the arrival banner, motion gates, per-list request ids.
-- `search`: destination search model. Debounce 300 ms, minimum 3 characters, 200-entry cache, stale answers dropped, pending requests re-sent after 5 s.
+- `search`: destination search model. Debounce 300 ms, minimum 3 characters, 200-entry cache (least recently used goes first), stale answers dropped, pending requests re-sent after 5 s.
 - `keyboard`: on-screen keyboard model with letter and symbol layers, one-shot shift, backspace auto-repeat (400 ms delay, 80 ms interval), 256-character cap.
 - `layout`: geometry for every screen from the window size and the safe area.
 - `screen`: screen stack (max depth 8). `Screen::app_id` is `None` for the YouTube controls.
 - `tiles`: launcher tiles; 8 fixed tiles in a fixed order, then up to 8 Android apps from the daemon's list.
 - `icons`: 38 icons drawn with egui shapes (no image files, no font glyphs).
 - `theme`: dark and light palettes, contrast checks, night mode.
-- `demo`: fake daemon used by `--demo`. Scripted incoming call, arrival, assistant reply, and parked/moving vehicle.
-- `ipc_client`: tokio thread with a reconnect loop (1 s delay), sends `Hello`, checks the protocol version, logs each distinct down reason once. `command_name` gives the log name of a command.
+- `demo`: fake daemon used by `--demo`. Scripted incoming and waiting call, Spotify sign-in, arrival, assistant reply, and parked/moving vehicle.
+- `ipc_client`: tokio thread with a reconnect loop (1 s delay), sends `Hello`, checks the protocol version, pings, logs each distinct down reason once. `command_name` gives the log name of a command.
 - `format`: clock, distance, speed, temperature, durations, phone digits, pairing code grouping.
 
 ## Tests
@@ -211,8 +261,9 @@ cargo check -p carlink-shell --target aarch64-unknown-linux-gnu
 ```
 
 Unit tests cover the pure modules, the inbox, the IPC client (including a
-loopback session test) and the app logic run against the demo daemon. The
-keyboard is also driven through a headless `egui::Context` with synthetic
+loopback session test, and a hung daemon under a paused clock) and the app logic run
+against the demo daemon. The YouTube, Settings and call-card buttons are tapped with
+synthetic pointer events (`ui::testing`). The keyboard is also driven through a headless `egui::Context` with synthetic
 pointer events (press, move, lift). Nothing in the tests needs a window or a
 display; the rest of the drawing code is checked by compiling and by the truck
 list below.
@@ -226,16 +277,16 @@ list below.
 5. Keyboard: the motion gate closes the keyboard only when the car is moving and the setting is off, on search, Spotify, YouTube and the type-into-app sheet.
 6. Assistant overlay: the panel opens on the steering-wheel button without a tap, the status and level bar follow the car's microphone, Speak/Stop toggles the daemon turn, and the panel closes after a turn the user did not open. Over Waze or Maps it is the compact bar and the map stays visible. Home during a turn stops it.
 7. Arrival banner: Go starts guidance, Dismiss drops the banner, the countdown clears it, and the text shows the sender.
-8. Incoming call card: shows over Waze and over the launcher; Answer and Decline work; the card goes when the call stops ringing.
-9. Type-into-app sheet: the dock keyboard button types into a Waze or Maps text field; Go clears the field; nothing is logged.
+8. Incoming call card: shows over Waze and over the launcher; Answer and Decline work; the card goes when the call stops ringing. The same with a second call during a call, then Swap, End and End all (each depends on what the phone link supports).
+9. Type-into-app sheet: the dock keyboard button types into a Waze or Maps text field, and into the fields of a Spotify sign-in page; Go clears the field; nothing is logged.
 10. Pairing: the six-digit code and the URL are readable at arm's length; Bluetooth passkey confirmation works with a real phone and opens the pairing screen by itself.
 11. Theme: `auto` follows night mode from the car; light palette is readable in daylight.
 12. Glyphs: the drawn icons (including the new Keyboard, Rewind and Forward) are recognisable at the sizes used on the dock and in tiles.
 13. Wayland/labwc: `--fullscreen` works; the window is not decorated; the app id is `carlink-shell`; the window is not blocked by vsync (vsync is off on purpose).
 14. Clock: correct local time (chrono uses the system zone; check the Pi's timezone).
 15. Long names and labels: truncation with an ellipsis does not overlap buttons.
-16. Video in motion: the gate hides the video screen when the setting is off and the car is moving; the volume and seek buttons respond. With the YouTube window in front the shell's notice must cover it (the shell window has to stack above Chromium).
-17. Spotify: tapping the progress bar seeks; the plus button queues a result without leaving the search.
+16. "Show video" brings the YouTube window back while it plays, and Back returns to its controls. Video in motion: the gate hides the video screen when the setting is off and the car is moving; the volume and seek buttons respond. With the YouTube window in front the shell's notice must cover it (the shell window has to stack above Chromium).
+17. Spotify: both sign-ins from Settings, in the browser on the Pi. Tapping the progress bar seeks; the plus button queues a result without leaving the search.
 18. Reconnect: restart `carlinkd` while the Phone or Search screen is open; the screen comes back with its list refreshed. Restart it with Waze in front: the daemon must not be told the launcher is in front. Check that `carlinkd` replays `Foreground` within 500 ms of `Hello`.
 19. Dock with a non-zero safe-area origin (`viewAreas`, UNCONFIRMED): clock and readouts sit inside the dock. On 800x480 with five or six dock buttons, check which readouts remain.
 20. Android tiles: an app the owner configured appears after the fixed tiles and launches; the shell treats it as an external app (transparent centre, dock only).

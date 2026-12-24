@@ -21,6 +21,9 @@
 //! The crate is platform neutral and has no I/O beyond reading the config and
 //! secret files and the atomic file writer.
 
+/// The product name: what the car, the phone and the UI title show.
+pub const PRODUCT_NAME: &str = "FordPiLink";
+
 pub mod apps;
 pub mod config;
 pub mod error;
@@ -38,16 +41,17 @@ pub mod transport;
 pub mod vehicle;
 
 pub use apps::{
-    AppId, AppInfo, AssistantPhase, AssistantUiState, CallState, CallStatus, Contact, MediaSource,
-    MusicItem, MusicKind, MusicTarget, NowPlaying, PhoneNumber, SeekTo, VideoItem, VideoStatus,
-    VideoTarget,
+    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, CallStatus,
+    Contact, DictationPhase, DictationState, HomeLayout, MediaSource, MusicItem, MusicKind,
+    MusicTarget, NowPlaying, PhoneNumber, SeekTo, SignInState, SpotifyAccount, SpotifyStatus,
+    TextField, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 pub use config::Config;
 pub use error::{CoreError, ServiceError, ServiceResult};
 pub use event::{CoreEvent, EventBus, LinkPhase, LinkStatus, ToastLevel};
 pub use input::{
-    Button, ButtonEvent, InputEvent, KnobEvent, SiriAction, TouchContact, TouchEvent, TouchPhase,
-    VoiceTrigger,
+    Button, ButtonEvent, CarCallCommand, CarHidMessage, InputEvent, KnobEvent, SiriAction,
+    TouchContact, TouchEvent, TouchPhase, VoiceTrigger,
 };
 pub use ipc::{ShellCommand, ShellEvent};
 pub use media::{
@@ -60,13 +64,13 @@ pub use nav::{
 };
 pub use secret::Secret;
 pub use services::{
-    AppLauncher, LocalAudio, MusicPlayer, Navigator, SpeechAudio, SpeechCloseReason, SpeechControl,
-    SpeechDirection, SpeechKind, SpeechRequest, SpeechStream, Telephony, VehicleDataSource,
-    VideoPlayer,
+    AppLauncher, AudioNode, LocalAudio, MusicPlayer, Navigator, SpeechAudio, SpeechCloseReason,
+    SpeechControl, SpeechDirection, SpeechKind, SpeechRequest, SpeechStream, Telephony,
+    VehicleDataSource, VideoPlayer,
 };
 pub use shutdown::{Shutdown, ShutdownHandle};
 pub use time::Stamp;
-pub use transport::{BytePipe, CarPlayStartHint, NetLink};
+pub use transport::{BytePipe, CarPlayStartHint, HostReattach, NetLink};
 pub use vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, Iap2VehicleStatus, MotionState, Sourced,
     VehicleBus, VehicleReading, VehicleSample, VehicleState,

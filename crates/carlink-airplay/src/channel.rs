@@ -308,6 +308,14 @@ impl Control {
         }
     }
 
+    /// Closes the connection now, whoever still holds this channel: waiters
+    /// fail, later requests are refused and the socket goes away.
+    pub(crate) fn close(&self) {
+        self.shared.close();
+        self.reader.abort();
+        self.writer.abort();
+    }
+
     /// Monotonic time of the last byte received from the car.
     pub(crate) fn last_rx_ms(&self) -> u64 {
         self.shared.last_rx_ms.load(Ordering::Relaxed)
@@ -449,6 +457,8 @@ pub(crate) enum CarEvent {
         screen_was_cars: bool,
         /// The car held MainAudio before the change.
         audio_was_cars: bool,
+        /// Fingers cancelled because the car took the screen.
+        cancelled: Vec<InputEvent>,
     },
     /// `requestSiri` with this action value.
     Siri(i64),
@@ -463,7 +473,8 @@ pub(crate) enum CarEvent {
 /// Decides the reply to each car command. Sans-IO.
 pub(crate) struct CarCommands {
     arbiter: Arc<Mutex<ModesArbiter>>,
-    hid: HidDecoder,
+    /// Shared with the session, which releases what is held when it ends.
+    hid: Arc<Mutex<HidDecoder>>,
     first: FirstContact,
     last_siri_ms: Option<u64>,
 }
@@ -477,7 +488,7 @@ impl std::fmt::Debug for CarCommands {
 impl CarCommands {
     pub(crate) fn new(
         arbiter: Arc<Mutex<ModesArbiter>>,
-        hid: HidDecoder,
+        hid: Arc<Mutex<HidDecoder>>,
         first: FirstContact,
     ) -> Self {
         Self {
@@ -512,7 +523,12 @@ impl CarCommands {
                 match (uuid, report) {
                     (Some(uuid), Some(report)) => {
                         self.first.hid_report(uuid, report);
-                        let events = self.hid.decode(uuid, report, mono_ms());
+                        let ours = !lock(&self.arbiter).screen_held_by_car();
+                        let now = mono_ms();
+                        let mut hid = lock(&self.hid);
+                        let mut events = hid.set_touch_enabled(ours, now);
+                        events.extend(hid.decode(uuid, report, now));
+                        drop(hid);
                         (!events.is_empty()).then_some(CarEvent::Input(events))
                     }
                     _ => {
@@ -528,7 +544,9 @@ impl CarCommands {
                 let screen_was_cars = arbiter.screen_held_by_car();
                 let audio_was_cars = arbiter.audio_held_by_car();
                 let outcome = arbiter.on_change_modes(params);
+                let ours = !arbiter.screen_held_by_car();
                 drop(arbiter);
+                let cancelled = lock(&self.hid).set_touch_enabled(ours, mono_ms());
                 tracing::info!(
                     reason = params.dict_str("reasonStr").unwrap_or(""),
                     audio_taken = outcome.audio_taken_by_car,
@@ -540,6 +558,7 @@ impl CarCommands {
                     mentions: ModesArbiter::mentions_state(params),
                     screen_was_cars,
                     audio_was_cars,
+                    cancelled,
                 })
             }
             "requestSiri" => {
@@ -763,9 +782,32 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn close_ends_the_connection_for_every_holder() {
+        let (client, mut car) = pair().await;
+        let (fatal_tx, _fatal_rx) = mpsc::channel(4);
+        let ctl = Arc::new(Control::spawn(client, "x".into(), false, fatal_tx));
+        // An audio helper that still waits for its SETUP reply.
+        let helper = Arc::clone(&ctl);
+        let pending = helper.send(Request::new("SETUP", "/", 0)).expect("send");
+        let waiting = tokio::spawn(async move {
+            let wait = Duration::from_secs(60);
+            pending.wait(&helper, wait, "audio SETUP").await
+        });
+        let _ = read_request(&mut car, &mut Parser::default()).await;
+        ctl.close();
+        let limit = Duration::from_secs(5);
+        let result = timeout(limit, waiting).await.expect("ends").expect("join");
+        assert!(matches!(result, Err(AirPlayError::Closed)));
+        assert!(ctl.send(Request::new("SETUP", "/", 0)).is_err());
+        let mut buf = [0u8; 16];
+        let read = timeout(limit, car.read(&mut buf)).await.expect("closed");
+        assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
     fn commands() -> (CarCommands, Arc<Mutex<ModesArbiter>>) {
         let arbiter = Arc::new(Mutex::new(ModesArbiter::new(false)));
-        let hid = HidDecoder::new(DisplayInfo::new(800, 480, 30));
+        let hid = Arc::new(Mutex::new(HidDecoder::new(DisplayInfo::new(800, 480, 30))));
         (
             CarCommands::new(Arc::clone(&arbiter), hid, FirstContact::disabled()),
             arbiter,
@@ -850,7 +892,8 @@ mod tests {
             Some(CarEvent::Modes {
                 mentions: true,
                 screen_was_cars: false,
-                audio_was_cars: false
+                audio_was_cars: false,
+                cancelled: Vec::new(),
             })
         );
         assert!(lock(&arbiter).screen_held_by_car());
@@ -865,7 +908,8 @@ mod tests {
             Some(CarEvent::Modes {
                 mentions: false,
                 screen_was_cars: true,
-                audio_was_cars: false
+                audio_was_cars: false,
+                cancelled: Vec::new(),
             })
         );
     }

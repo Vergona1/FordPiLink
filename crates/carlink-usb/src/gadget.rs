@@ -362,6 +362,15 @@ pub fn discover_udc(usb: &UsbConfig) -> Result<String, UsbError> {
     }
 }
 
+/// `true` once the kernel has the (configured) UDC.
+pub fn udc_present(usb: &UsbConfig) -> bool {
+    let all = Path::new("/sys/class/udc");
+    match &usb.udc {
+        Some(name) => all.join(name).exists(),
+        None => !crate::sysfs::list_names(all).is_empty(),
+    }
+}
+
 /// Writes `connect` or `disconnect` to the UDC's soft_connect (re-presenting).
 pub fn set_soft_connect(udc: &str, connected: bool) -> Result<(), UsbError> {
     let p = Path::new("/sys/class/udc").join(udc).join("soft_connect");

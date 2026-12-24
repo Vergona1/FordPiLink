@@ -1,0 +1,33 @@
+[Unit]
+Description=FordPiLink on-screen UI
+# Restarted with the compositor. Reconnects to carlinkd by itself.
+BindsTo=carlink-compositor.service
+After=carlink-compositor.service
+ConditionFileIsExecutable=/usr/local/bin/carlink-shell
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=carlink
+Group=carlink
+Environment=HOME=/var/lib/carlink
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=XDG_CACHE_HOME=/var/cache/carlink-shell
+Environment=WAYLAND_DISPLAY=wayland-carlink
+CacheDirectory=carlink-shell
+CacheDirectoryMode=0700
+ExecStart=/usr/local/bin/carlink-shell --config /etc/carlink/carlink.toml
+Restart=always
+RestartSec=1
+TimeoutStopSec=5
+# The UI needs the Wayland socket, the GPU and one loopback connection.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+InaccessiblePaths=-/etc/carlink/secrets
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+# The second entry brings the shell back when only the compositor was restarted.
+WantedBy=multi-user.target carlink-compositor.service

@@ -14,6 +14,18 @@ pub fn io_err(what: impl Into<String>, source: std::io::Error) -> UsbError {
     }
 }
 
+/// Runs `work` on a blocking thread, so the async runtime does not wait on the
+/// kernel.
+pub async fn blocking<T, F>(what: &'static str, work: F) -> Result<T, UsbError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| UsbError::Kernel(format!("{what} thread: {e}")))
+}
+
 /// Reads a sysfs attribute, trimmed of surrounding whitespace and newline.
 pub fn read_trim(path: &Path) -> Result<String, UsbError> {
     fs::read_to_string(path)

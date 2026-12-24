@@ -799,6 +799,12 @@ mod tests {
         async fn set_location(&self, _: GeoPoint, _: f64) -> Result<String, ServiceError> {
             Ok("ok".into())
         }
+        async fn companion_installed(&self) -> Result<bool, ServiceError> {
+            Ok(false)
+        }
+        async fn start_companion(&self, _: std::net::Ipv4Addr) -> Result<(), ServiceError> {
+            Ok(())
+        }
     }
 
     fn service(dir: &std::path::Path, host: Arc<RecordingHost>) -> NavigationService {

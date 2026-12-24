@@ -17,15 +17,18 @@
 //! * [`features`]: NMEA checks, vehicle status, now playing, call and
 //!   communications answers, CarPlay start parsing.
 //! * [`identification`]: [`CarIdentification`], the car's self-description.
-//! * [`driver`]: [`run`], a thin tokio task that pumps a session over a
-//!   [`carlink_core::BytePipe`].
+//! * `driver`: [`run`], a thin tokio task that pumps a session over a
+//!   [`carlink_core::BytePipe`]. It also owns the files of `[iap2]`: the
+//!   start strategy that worked and the device UUID.
 //! * [`testing`]: a fake car for tests of this crate and of `carlinkd`.
 //!
-//! Everything except [`driver`] is platform neutral and needs no I/O.
+//! Everything except `driver` is platform neutral and needs no I/O.
 
 use bytes::Bytes;
 use carlink_core::config::Iap2StartStrategy;
-use carlink_core::{CallStatus, CarPlayStartHint, Iap2VehicleStatus};
+use carlink_core::{
+    CallStatus, CarCallCommand, CarHidMessage, CarPlayStartHint, Iap2VehicleStatus, SeekTo,
+};
 
 pub mod csm;
 pub mod features;
@@ -36,6 +39,7 @@ pub mod session;
 pub mod testing;
 
 mod driver;
+mod persist;
 
 pub use driver::{run, run_with_tunables};
 pub use identification::CarIdentification;
@@ -99,7 +103,8 @@ pub enum LinkDownReason {
     /// Identification did not finish in time.
     IdentificationTimeout,
     /// The car ignored our IdentificationRejected and never sent a revised
-    /// identification. Persist `Modern` for the next attempt on this car.
+    /// identification. With `iap2.persist_strategy` the driver has stored
+    /// `Modern` for the next attempt.
     RejectionNotHonoured,
     /// The car's authentication was missing or empty.
     AuthenticationFailed,
@@ -142,7 +147,8 @@ pub enum Iap2Event {
     },
     /// The car's identification, decoded and raw (first-contact log).
     Identified(Box<CarIdentification>),
-    /// Bring-up finished; `used_strategy` is what worked (persist it).
+    /// Bring-up finished; `used_strategy` is what worked. The driver stores
+    /// it when `iap2.persist_strategy` is on.
     Ready {
         /// The start path in use.
         used_strategy: Iap2StartStrategy,
@@ -158,12 +164,14 @@ pub enum Iap2Event {
         /// Maximum current the car offers, mA.
         max_current_ma: u16,
     },
-    /// A message this crate does not act on: id and raw bytes.
-    ///
-    /// Action messages from the car are reported every time they arrive, so
-    /// the daemon can act on each one: call control 0x415A..=0x4161, 0x5003
-    /// (seek and queue requests), HID 0x6800/0x6802/0x6803 and USB host mode
-    /// 0x7E00/0x7E02. Any other id is reported once per session.
+    /// 0x415A..=0x4161: call control from the car, every time it arrives.
+    CallControl(CarCallCommand),
+    /// 0x5003: the car seeks in the current track.
+    Seek(SeekTo),
+    /// 0x6800, 0x6802 and 0x6803: HID from the car over iAP2.
+    Hid(CarHidMessage),
+    /// A message this crate does not act on, or one it could not decode: id
+    /// and raw bytes, once per id and session.
     Unhandled {
         /// Message id.
         id: u16,

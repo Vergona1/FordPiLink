@@ -1,0 +1,748 @@
+//! The car screen's connection: commands in, events out.
+//!
+//! A command must never hold up the next one of another kind, and a slow
+//! player must not delay hanging up a call. So each kind of command has its
+//! own queue, worked through in order, while searches and everything about
+//! ending a call run on their own. Pings are answered at once.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use carlink_apps::{DestinationRouter, PairingManager, SpotifyAccounts};
+use carlink_core::ipc::{
+    CallCommand, DestinationInput, DictationCommand, IPC_VERSION, LineBuffer, MusicCommand,
+    PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
+};
+use carlink_core::{
+    AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
+    MusicPlayer, NavDelivery, NavOutcome, NavRequest, Navigator, ServiceError, ServiceResult,
+    ShellCommand, ShellEvent, Shutdown, Telephony, ToastLevel, VideoPlayer, VoiceTrigger,
+};
+use carlink_phone::BluetoothPairing;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+
+use crate::hub::{Hub, Snapshot};
+use crate::settings::Settings;
+use crate::watch::gate;
+
+/// A shell that says nothing at first, or stops reading, is dropped.
+const HELLO_WAIT: Duration = Duration::from_secs(5);
+const WRITE_WAIT: Duration = Duration::from_secs(5);
+
+/// Commands waiting in one queue, and searches running at once.
+const QUEUE: usize = 16;
+
+const RECENTS: usize = 50;
+const RESULTS: usize = 20;
+
+/// Everything a command can reach.
+pub struct Services {
+    pub hub: Arc<Hub>,
+    pub events: EventBus,
+    pub settings: Arc<Settings>,
+    /// Asks for a new settings summary.
+    pub refresh: Arc<Notify>,
+    pub triggers: mpsc::Sender<VoiceTrigger>,
+    pub navigator: Arc<dyn Navigator>,
+    pub music: Arc<dyn MusicPlayer>,
+    pub video: Arc<dyn VideoPlayer>,
+    pub launcher: Arc<dyn AppLauncher>,
+    pub telephony: Arc<dyn Telephony>,
+    pub router: DestinationRouter,
+    pub pairing: PairingManager,
+    pub bluetooth: BluetoothPairing,
+    pub spotify: SpotifyAccounts,
+}
+
+/// Opens the listener. Only a loopback address is accepted: the protocol has
+/// no password.
+pub async fn bind(addr: &str) -> anyhow::Result<TcpListener> {
+    let addr: SocketAddr = addr.parse()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "shell.ipc_addr must be a loopback address"
+    );
+    Ok(TcpListener::bind(addr).await?)
+}
+
+/// Serves shells until shutdown.
+pub async fn serve(to: Arc<Services>, listener: TcpListener, mut shutdown: Shutdown) {
+    loop {
+        tokio::select! {
+            () = shutdown.wait() => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let (to, mut stop) = (to.clone(), shutdown.clone());
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            () = stop.wait() => {}
+                            ended = connection(to, stream) => match ended {
+                                Ok(()) => tracing::info!("the shell disconnected"),
+                                Err(e) => tracing::warn!(error = %e, "shell connection closed"),
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "accepting a shell failed");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn connection(to: Arc<Services>, stream: TcpStream) -> Result<(), CoreError> {
+    let failed = |e: std::io::Error| CoreError::Ipc(e.to_string());
+    stream.set_nodelay(true).map_err(failed)?;
+    let (mut reader, mut writer) = stream.into_split();
+    let mut lines = LineBuffer::new();
+    let mut buf = vec![0_u8; 16 * 1024];
+
+    // Hello first. Anything else, such as a web page trying its luck with an
+    // HTTP request, is closed without an answer.
+    let hello = tokio::time::timeout(HELLO_WAIT, async {
+        loop {
+            if let Some(line) = lines.next_line()? {
+                return Ok::<_, CoreError>(line);
+            }
+            match reader.read(&mut buf).await.map_err(failed)? {
+                0 => return Err(CoreError::Ipc("closed before Hello".into())),
+                n => lines.push(&buf[..n]),
+            }
+        }
+    })
+    .await
+    .map_err(|_| CoreError::Ipc("no Hello in time".into()))??;
+    let Some(ShellCommand::Hello { version }) = decode_line(&hello)? else {
+        return Err(CoreError::Ipc("the first message was not Hello".into()));
+    };
+    write(
+        &mut writer,
+        &ShellEvent::Hello {
+            version: IPC_VERSION,
+        },
+    )
+    .await?;
+    if version != IPC_VERSION {
+        return Err(CoreError::Ipc(format!(
+            "the shell speaks protocol {version}, this daemon {IPC_VERSION}"
+        )));
+    }
+    tracing::info!("the shell is connected");
+
+    let (reply, replies) = mpsc::channel(64);
+    let lanes = Lanes::start(&to, &reply);
+    lanes.dispatch(ShellCommand::GetRecents).await;
+    let hub = to.hub.clone();
+    let mut sender = tokio::spawn(send(hub, writer, replies));
+    loop {
+        tokio::select! {
+            ended = &mut sender => {
+                return ended.unwrap_or_else(|e| Err(CoreError::Ipc(e.to_string())));
+            }
+            read = reader.read(&mut buf) => {
+                let n = read.map_err(failed)?;
+                if n == 0 {
+                    sender.abort();
+                    return Ok(());
+                }
+                lines.push(&buf[..n]);
+                loop {
+                    match lines.next_line() {
+                        Ok(Some(line)) => match decode_line::<ShellCommand>(&line) {
+                            Ok(Some(command)) => lanes.dispatch(command).await,
+                            Ok(None) => {}
+                            // The parser's text can quote what was typed.
+                            Err(_) => tracing::warn!(bytes = line.len(), "ignored a malformed command"),
+                        },
+                        Ok(None) => break,
+                        Err(e) => tracing::warn!(error = %e, "ignored a malformed line"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes the state, then every change and every answer.
+async fn send(
+    hub: Arc<Hub>,
+    mut writer: OwnedWriteHalf,
+    mut replies: mpsc::Receiver<ShellEvent>,
+) -> Result<(), CoreError> {
+    let mut changes = replay(&hub, &mut writer).await?;
+    loop {
+        tokio::select! {
+            reply = replies.recv() => match reply {
+                Some(event) => write(&mut writer, &event).await?,
+                None => return Ok(()),
+            },
+            change = changes.recv() => match change {
+                Ok(event) => write(&mut writer, &event).await?,
+                Err(RecvError::Lagged(lost)) => {
+                    tracing::warn!(lost, "the shell is behind; sending the whole state");
+                    changes = replay(&hub, &mut writer).await?;
+                }
+                Err(RecvError::Closed) => return Ok(()),
+            },
+        }
+    }
+}
+
+async fn replay(
+    hub: &Hub,
+    writer: &mut OwnedWriteHalf,
+) -> Result<broadcast::Receiver<Arc<ShellEvent>>, CoreError> {
+    let (state, changes) = hub.attach();
+    for event in &state {
+        write(writer, event).await?;
+    }
+    Ok(changes)
+}
+
+async fn write(writer: &mut OwnedWriteHalf, event: &ShellEvent) -> Result<(), CoreError> {
+    let line = match encode_line(event) {
+        Ok(line) => line,
+        Err(e) => {
+            // One answer that is too long must not cost the connection.
+            tracing::warn!(error = %e, "event not sent");
+            return Ok(());
+        }
+    };
+    match tokio::time::timeout(WRITE_WAIT, writer.write_all(line.as_bytes())).await {
+        Ok(done) => done.map_err(|e| CoreError::Ipc(e.to_string())),
+        Err(_) => Err(CoreError::Ipc("the shell stopped reading".into())),
+    }
+}
+
+/// Which queue a command waits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Done on the spot.
+    Now,
+    /// Runs beside everything else.
+    Free,
+    Music,
+    Video,
+    Phone,
+    /// Screens, navigation and typing.
+    Screen,
+    Setup,
+}
+
+fn lane(command: &ShellCommand) -> Lane {
+    use ShellCommand as C;
+    match command {
+        C::Hello { .. }
+        | C::Ping
+        | C::ScreenChanged { .. }
+        | C::Assistant { .. }
+        | C::Dictate { .. }
+        | C::GetSettings
+        | C::Spotify(SpotifyCommand::GetStatus) => Lane::Now,
+        C::Suggest { .. }
+        | C::FindFuel { .. }
+        | C::GetRecents
+        | C::Music(MusicCommand::Search { .. })
+        | C::Video(VideoCommand::Search { .. })
+        | C::Spotify(SpotifyCommand::SignIn { .. })
+        | C::Call(
+            CallCommand::FindContacts { .. }
+            | CallCommand::Answer
+            | CallCommand::HangUp
+            | CallCommand::HangUpAll
+            | CallCommand::RejectWaiting,
+        ) => Lane::Free,
+        C::Music(_) => Lane::Music,
+        C::Video(_) => Lane::Video,
+        C::Call(_) => Lane::Phone,
+        C::Launch { .. }
+        | C::GoHome
+        | C::Navigate { .. }
+        | C::CancelNavigation
+        | C::ResolveArrival { .. }
+        | C::TypeText { .. } => Lane::Screen,
+        C::Pairing(_) | C::SetSetting { .. } => Lane::Setup,
+    }
+}
+
+/// The name in `CommandFailed` and in the log; never what was typed.
+fn name(command: &ShellCommand) -> &'static str {
+    use ShellCommand as C;
+    match command {
+        C::Hello { .. } => "hello",
+        C::Launch { .. } => "launch",
+        C::GoHome => "go_home",
+        C::ScreenChanged { .. } => "screen_changed",
+        C::Suggest { .. } => "suggest",
+        C::Navigate { .. } => "navigate",
+        C::CancelNavigation => "cancel_navigation",
+        C::FindFuel { .. } => "find_fuel",
+        C::GetRecents => "get_recents",
+        C::ResolveArrival { .. } => "resolve_arrival",
+        C::TypeText { .. } => "type_text",
+        C::Music(m) => match m {
+            MusicCommand::Search { .. } => "music.search",
+            MusicCommand::Play { .. } => "music.play",
+            MusicCommand::Queue { .. } => "music.queue",
+            MusicCommand::Pause => "music.pause",
+            MusicCommand::Resume => "music.resume",
+            MusicCommand::Next => "music.next",
+            MusicCommand::Previous => "music.previous",
+            MusicCommand::Seek { .. } => "music.seek",
+            MusicCommand::SetVolume { .. } => "music.set_volume",
+            MusicCommand::SetLiked { .. } => "music.set_liked",
+        },
+        C::Video(v) => match v {
+            VideoCommand::Search { .. } => "video.search",
+            VideoCommand::Play { .. } => "video.play",
+            VideoCommand::Pause => "video.pause",
+            VideoCommand::Resume => "video.resume",
+            VideoCommand::SetMuted { .. } => "video.set_muted",
+            VideoCommand::SetVolume { .. } => "video.set_volume",
+            VideoCommand::Seek { .. } => "video.seek",
+            VideoCommand::Next => "video.next",
+            VideoCommand::Previous => "video.previous",
+            VideoCommand::Back => "video.back",
+            VideoCommand::LeaveField => "video.leave_field",
+            VideoCommand::SetFullscreen { .. } => "video.set_fullscreen",
+            VideoCommand::Close => "video.close",
+        },
+        C::Call(c) => match c {
+            CallCommand::Dial { .. } => "call.dial",
+            CallCommand::Answer => "call.answer",
+            CallCommand::HangUp => "call.hang_up",
+            CallCommand::RejectWaiting => "call.reject_waiting",
+            CallCommand::Swap => "call.swap",
+            CallCommand::HangUpAll => "call.hang_up_all",
+            CallCommand::Dtmf { .. } => "call.dtmf",
+            CallCommand::SetMuted { .. } => "call.set_muted",
+            CallCommand::FindContacts { .. } => "call.find_contacts",
+        },
+        C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
+        C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
+        C::Pairing(_) => "pairing",
+        C::Assistant { .. } => "assistant",
+        C::Dictate { .. } => "dictate",
+        C::SetSetting { .. } => "set_setting",
+        C::GetSettings => "get_settings",
+        C::Ping => "ping",
+    }
+}
+
+/// The queues of one connection. They end with it, after their last command.
+struct Lanes {
+    to: Arc<Services>,
+    reply: mpsc::Sender<ShellEvent>,
+    free: Arc<Semaphore>,
+    music: mpsc::Sender<ShellCommand>,
+    video: mpsc::Sender<ShellCommand>,
+    phone: mpsc::Sender<ShellCommand>,
+    screen: mpsc::Sender<ShellCommand>,
+    setup: mpsc::Sender<ShellCommand>,
+}
+
+impl Lanes {
+    fn start(to: &Arc<Services>, reply: &mpsc::Sender<ShellEvent>) -> Self {
+        let queue = || {
+            let (tx, mut rx) = mpsc::channel(QUEUE);
+            let (to, reply) = (to.clone(), reply.clone());
+            tokio::spawn(async move {
+                while let Some(command) = rx.recv().await {
+                    run(&to, command, &reply).await;
+                }
+            });
+            tx
+        };
+        Self {
+            to: to.clone(),
+            reply: reply.clone(),
+            free: Arc::new(Semaphore::new(QUEUE)),
+            music: queue(),
+            video: queue(),
+            phone: queue(),
+            screen: queue(),
+            setup: queue(),
+        }
+    }
+
+    async fn dispatch(&self, command: ShellCommand) {
+        let queue = match lane(&command) {
+            Lane::Now => return at_once(&self.to, command, &self.reply).await,
+            Lane::Free => {
+                let what = name(&command);
+                let Ok(permit) = self.free.clone().try_acquire_owned() else {
+                    return self.busy(what).await;
+                };
+                let (to, reply) = (self.to.clone(), self.reply.clone());
+                tokio::spawn(async move {
+                    run(&to, command, &reply).await;
+                    drop(permit);
+                });
+                return;
+            }
+            Lane::Music => &self.music,
+            Lane::Video => &self.video,
+            Lane::Phone => &self.phone,
+            Lane::Screen => &self.screen,
+            Lane::Setup => &self.setup,
+        };
+        if let Err(e) = queue.try_send(command) {
+            self.busy(name(&e.into_inner())).await;
+        }
+    }
+
+    async fn busy(&self, command: &str) {
+        tracing::warn!(command, "command dropped: too many are waiting");
+        let failed = ShellEvent::CommandFailed {
+            command: command.to_owned(),
+            error: ServiceError::unavailable("still busy with the last tap"),
+        };
+        let _ = self.reply.send(failed).await;
+    }
+}
+
+/// Commands that only pass something on.
+async fn at_once(to: &Services, command: ShellCommand, reply: &mpsc::Sender<ShellEvent>) {
+    let trigger = match command {
+        ShellCommand::Ping => {
+            let _ = reply.send(ShellEvent::Pong).await;
+            return;
+        }
+        ShellCommand::ScreenChanged { app } => return to.hub.own_screen(app, &to.events),
+        ShellCommand::GetSettings => {
+            if let Some(settings) = to.hub.read(|s| s.settings.clone()) {
+                let _ = reply.send(ShellEvent::Settings(settings)).await;
+            }
+            return to.refresh.notify_one();
+        }
+        ShellCommand::Spotify(SpotifyCommand::GetStatus) => {
+            let _ = reply.send(ShellEvent::Spotify(to.spotify.status())).await;
+            return;
+        }
+        ShellCommand::Assistant { start: true } => VoiceTrigger::Activate,
+        ShellCommand::Dictate {
+            op: DictationCommand::Start,
+        } => VoiceTrigger::Dictate,
+        ShellCommand::Dictate {
+            op: DictationCommand::Stop,
+        } => VoiceTrigger::DictateStop,
+        ShellCommand::Assistant { start: false }
+        | ShellCommand::Dictate {
+            op: DictationCommand::Cancel,
+        } => VoiceTrigger::Cancel,
+        // A second Hello, and the commands of the other lanes.
+        _ => return,
+    };
+    if to.triggers.try_send(trigger).is_err() {
+        to.events
+            .toast(ToastLevel::Warning, "The assistant is not ready");
+    }
+}
+
+/// Runs one command and reports a failure that has no answer of its own.
+async fn run(to: &Services, command: ShellCommand, reply: &mpsc::Sender<ShellEvent>) {
+    let what = name(&command);
+    let result = match command {
+        // The answers of these carry the failure themselves.
+        ShellCommand::Navigate {
+            request_id,
+            input,
+            app,
+            action,
+        } => {
+            let result = navigate(to, input, app, action).await;
+            if let Err(e) = &result {
+                tracing::warn!(error = %e, "navigation failed");
+            }
+            let _ = reply
+                .send(ShellEvent::NavResult { request_id, result })
+                .await;
+            recents(to, reply).await
+        }
+        ShellCommand::Spotify(SpotifyCommand::SignIn { account }) => {
+            if let Err(e) = to.spotify.sign_in(account).await {
+                tracing::warn!(error = %e, "Spotify sign-in failed");
+                to.events.toast(ToastLevel::Error, e.message());
+            }
+            Ok(())
+        }
+        command => perform(to, command, reply).await,
+    };
+    if let Err(error) = result {
+        tracing::warn!(command = what, error = %error, "command failed");
+        let failed = ShellEvent::CommandFailed {
+            command: what.to_owned(),
+            error,
+        };
+        let _ = reply.send(failed).await;
+    }
+}
+
+async fn perform(
+    to: &Services,
+    command: ShellCommand,
+    reply: &mpsc::Sender<ShellEvent>,
+) -> ServiceResult<()> {
+    let answer = match command {
+        ShellCommand::Launch { app } => {
+            if app.is_video() {
+                gate(&to.hub, |g| g.1, "Video")?;
+            }
+            return to.launcher.launch(app).await;
+        }
+        ShellCommand::GoHome => return to.launcher.go_home().await,
+        ShellCommand::Suggest {
+            request_id,
+            text,
+            session,
+        } => ShellEvent::Suggestions {
+            request_id,
+            items: to.navigator.suggest(&text, &session, None).await?,
+        },
+        ShellCommand::FindFuel { request_id } => ShellEvent::Places {
+            request_id,
+            items: to.navigator.find_fuel(FuelQuery::default()).await?,
+        },
+        ShellCommand::GetRecents => return recents(to, reply).await,
+        ShellCommand::CancelNavigation => return to.navigator.cancel().await,
+        ShellCommand::ResolveArrival { id, accept } => {
+            to.hub.arrival_done();
+            let outcome = to.router.resolve_arrival(id, accept).await?;
+            return match outcome.status {
+                NavDelivery::Failed => Err(ServiceError::Backend(
+                    outcome
+                        .reason
+                        .unwrap_or_else(|| "navigation did not start".into()),
+                )),
+                _ => recents(to, reply).await,
+            };
+        }
+        ShellCommand::TypeText { text } => return type_text(to, &text).await,
+        ShellCommand::Music(command) => return music(to, command, reply).await,
+        ShellCommand::Video(command) => return video(to, command, reply).await,
+        ShellCommand::Call(command) => return call(to, command, reply).await,
+        ShellCommand::Pairing(command) => return pairing(to, command).await,
+        ShellCommand::SetSetting { key, value } => {
+            let result = to.settings.set(&key, value).await;
+            to.refresh.notify_one();
+            return result;
+        }
+        // Done in `at_once` and `run`.
+        ShellCommand::Hello { .. }
+        | ShellCommand::Ping
+        | ShellCommand::ScreenChanged { .. }
+        | ShellCommand::Assistant { .. }
+        | ShellCommand::Dictate { .. }
+        | ShellCommand::GetSettings
+        | ShellCommand::Spotify(_)
+        | ShellCommand::Navigate { .. } => return Ok(()),
+    };
+    let _ = reply.send(answer).await;
+    Ok(())
+}
+
+async fn recents(to: &Services, reply: &mpsc::Sender<ShellEvent>) -> ServiceResult<()> {
+    let items = to.navigator.recents(RECENTS).await?;
+    let _ = reply.send(ShellEvent::Recents { items }).await;
+    Ok(())
+}
+
+async fn navigate(
+    to: &Services,
+    input: DestinationInput,
+    app: Option<carlink_core::NavApp>,
+    action: carlink_core::NavAction,
+) -> ServiceResult<NavOutcome> {
+    let source = DestinationSource::Screen;
+    let destination = match input {
+        DestinationInput::Text { text } => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(ServiceError::invalid("no destination given"));
+            }
+            Destination::from_query(text, source)
+        }
+        DestinationInput::Suggestion {
+            suggestion,
+            session,
+        } => match suggestion.location {
+            Some(point) => Destination::from_coords(suggestion.title, point, source),
+            None => to
+                .navigator
+                .resolve_suggestion(&suggestion, &session)
+                .await?
+                .to_destination(source),
+        },
+        DestinationInput::Place { place } => place.to_destination(source),
+        DestinationInput::Known { destination } => destination,
+    };
+    to.navigator
+        .navigate(NavRequest {
+            destination,
+            app: app.or(Some(to.settings.current().nav.default_app)),
+            action,
+            // Tapped on the screen: that is the confirmation.
+            replace_active: true,
+        })
+        .await
+}
+
+async fn type_text(to: &Services, text: &str) -> ServiceResult<()> {
+    gate(&to.hub, |g| g.0, "The keyboard")?;
+    match to.hub.read(Snapshot::front) {
+        AppId::YouTube => to.video.type_text(text).await,
+        AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => to.router.type_text(text).await,
+        AppId::Browser => to.launcher.type_into_sign_in(text).await,
+        _ => Err(ServiceError::invalid("no app with a text field is open")),
+    }
+}
+
+async fn music(
+    to: &Services,
+    command: MusicCommand,
+    reply: &mpsc::Sender<ShellEvent>,
+) -> ServiceResult<()> {
+    let music = &to.music;
+    match command {
+        MusicCommand::Search { request_id, query } => {
+            let items = music.search(&query, &[], RESULTS).await?;
+            let _ = reply
+                .send(ShellEvent::MusicResults { request_id, items })
+                .await;
+            Ok(())
+        }
+        MusicCommand::Play { target } => music.play(target).await.map(drop),
+        MusicCommand::Queue { target } => {
+            let item = music.queue(target).await?;
+            to.events
+                .toast(ToastLevel::Info, format!("Added to queue: {}", item.title));
+            Ok(())
+        }
+        MusicCommand::Pause => music.pause().await,
+        MusicCommand::Resume => music.resume().await,
+        MusicCommand::Next => music.next().await,
+        MusicCommand::Previous => music.previous().await,
+        MusicCommand::Seek { to } => music.seek(to).await,
+        MusicCommand::SetVolume { percent } => music.set_volume(percent).await,
+        MusicCommand::SetLiked { liked } => music.set_liked(liked).await,
+    }
+}
+
+async fn video(
+    to: &Services,
+    command: VideoCommand,
+    reply: &mpsc::Sender<ShellEvent>,
+) -> ServiceResult<()> {
+    let video = &to.video;
+    match command {
+        VideoCommand::Search { request_id, query } => {
+            let items = video.search(&query, RESULTS).await?;
+            let _ = reply
+                .send(ShellEvent::VideoResults { request_id, items })
+                .await;
+            Ok(())
+        }
+        VideoCommand::Play { target } => {
+            gate(&to.hub, |g| g.1, "Video")?;
+            video.play(target).await?;
+            to.launcher.launch(AppId::YouTube).await
+        }
+        VideoCommand::Resume => {
+            gate(&to.hub, |g| g.1, "Video")?;
+            video.resume().await
+        }
+        VideoCommand::Pause => video.pause().await,
+        VideoCommand::SetMuted { muted } => video.set_muted(muted).await,
+        VideoCommand::SetVolume { percent } => video.set_volume(percent).await,
+        VideoCommand::Seek { to } => video.seek(to).await,
+        VideoCommand::Next => video.next().await,
+        VideoCommand::Previous => video.previous().await,
+        VideoCommand::Back => {
+            if video.back().await? {
+                Ok(())
+            } else {
+                to.launcher.go_home().await
+            }
+        }
+        VideoCommand::LeaveField if to.hub.read(Snapshot::front) == AppId::Browser => {
+            to.launcher.leave_sign_in_field().await
+        }
+        VideoCommand::LeaveField => video.leave_field().await,
+        VideoCommand::SetFullscreen { fullscreen } => video.set_fullscreen(fullscreen).await,
+        // Through the launcher, so that home shows when it was in front.
+        VideoCommand::Close => to.launcher.close(AppId::YouTube).await,
+    }
+}
+
+async fn call(
+    to: &Services,
+    command: CallCommand,
+    reply: &mpsc::Sender<ShellEvent>,
+) -> ServiceResult<()> {
+    let phone = &to.telephony;
+    match command {
+        CallCommand::Dial { number } => phone.dial(&number).await,
+        CallCommand::Answer => phone.answer().await,
+        CallCommand::HangUp => phone.hang_up().await,
+        CallCommand::RejectWaiting => phone.reject_waiting().await,
+        CallCommand::Swap => phone.swap_calls().await,
+        CallCommand::HangUpAll => phone.hang_up_all().await,
+        CallCommand::Dtmf { digits } => phone.send_dtmf(&digits).await,
+        CallCommand::SetMuted { muted } => phone.set_muted(muted).await,
+        CallCommand::FindContacts { request_id, query } => {
+            let items = phone.find_contacts(&query, RECENTS).await?;
+            let _ = reply.send(ShellEvent::Contacts { request_id, items }).await;
+            Ok(())
+        }
+    }
+}
+
+async fn pairing(to: &Services, command: PairingCommand) -> ServiceResult<()> {
+    match command {
+        // The code reaches the screen through the pairing state.
+        PairingCommand::StartHttpPairing => to.pairing.start_pairing().await.map(drop),
+        PairingCommand::CancelHttpPairing => {
+            to.pairing.cancel_pairing().await;
+            Ok(())
+        }
+        PairingCommand::RevokeHttpDevice { device_id } => to.pairing.revoke(&device_id).await,
+        PairingCommand::StartBluetoothPairing => to.bluetooth.start_pairing().await,
+        PairingCommand::CancelBluetoothPairing => to.bluetooth.cancel_pairing().await,
+        PairingCommand::ConfirmBluetoothPasskey { accept } => {
+            to.bluetooth.confirm_passkey(accept).await
+        }
+        PairingCommand::ForgetBluetoothDevice { address } => to.bluetooth.forget(&address).await,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanging_up_never_waits_behind_another_command() {
+        assert_eq!(lane(&ShellCommand::Call(CallCommand::HangUp)), Lane::Free);
+        assert_eq!(
+            lane(&ShellCommand::Call(CallCommand::Dial {
+                number: "1".into()
+            })),
+            Lane::Phone
+        );
+        assert_eq!(lane(&ShellCommand::Ping), Lane::Now);
+        assert_eq!(lane(&ShellCommand::Music(MusicCommand::Next)), Lane::Music);
+    }
+
+    #[tokio::test]
+    async fn only_loopback_is_served() {
+        assert!(bind("0.0.0.0:0").await.is_err());
+        assert!(bind("127.0.0.1:0").await.is_ok());
+    }
+}

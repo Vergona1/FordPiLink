@@ -10,13 +10,17 @@
 
 pub mod app;
 pub mod args;
+pub mod arrange;
+pub mod background;
 pub mod demo;
+pub mod dictation;
 pub mod format;
 pub mod icons;
 pub mod inbox;
 pub mod ipc_client;
 pub mod keyboard;
 pub mod layout;
+pub mod power;
 pub mod screen;
 pub mod search;
 pub mod state;

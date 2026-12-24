@@ -39,7 +39,7 @@ use crate::channel::{
 use crate::discovery::{DialTarget, mac_text};
 use crate::first_contact::{self, FirstContact};
 use crate::hid::HidDecoder;
-use crate::modes::ModesArbiter;
+use crate::modes::{Entity, ModesArbiter};
 use crate::pairing::{
     Identity, PairSetup, PairVerify, PairedCar, PairingError, PairingStore, VerifiedSession,
     control_keys, data_stream_keys, event_keys, hex, pair_setup_m1, tlv_decode, tlv_error,
@@ -298,7 +298,12 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
         "limitedUI",
     ] {
         if let Some(value) = info.get(key) {
-            extra.insert(key.to_owned(), text_of(value));
+            let text = match value {
+                // Bit masks may use all 64 bits.
+                Value::Int(mask) if *mask < 0 => mask.cast_unsigned().to_string(),
+                other => text_of(other),
+            };
+            extra.insert(key.to_owned(), text);
         }
     }
     let car = CarInfo {
@@ -349,6 +354,15 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
 // ---------------------------------------------------------------------------
 // Bootstrap
 // ---------------------------------------------------------------------------
+
+/// A helper task that ends with its owner, on every way out of a session.
+struct TaskGuard(JoinHandle<()>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// One control connection and the channel its tasks report fatal errors on.
 struct Conn {
@@ -428,15 +442,16 @@ struct Live<'a> {
     fatal_rx: mpsc::Receiver<AirPlayError>,
     arbiter: Arc<Mutex<ModesArbiter>>,
     voice: VoiceButton,
+    hid: Arc<Mutex<HidDecoder>>,
     car_events: mpsc::Receiver<CarEvent>,
     _events: EventChannel,
     screen: Option<ScreenLink>,
     packetizer: ScreenPacketizer,
     display_uuid: String,
     keepalive_stats: bool,
-    keepalive: Option<JoinHandle<()>>,
+    keepalive: Option<TaskGuard>,
     audio: mpsc::Sender<AudioCmd>,
-    audio_task: JoinHandle<()>,
+    audio_task: TaskGuard,
     feedback: Option<Pending>,
     feedback_misses: u32,
     screen_paused: bool,
@@ -486,7 +501,11 @@ pub(crate) async fn run(
         }
     };
     let timing_port = timing_socket.local_addr().map(|a| a.port()).unwrap_or(0);
-    let timing_task = tokio::spawn(timing::serve(timing_socket, timing_shutdown));
+    let timing_task = TaskGuard(tokio::spawn(async move {
+        if let Err(error) = timing::serve(timing_socket, timing_shutdown).await {
+            tracing::warn!(%error, "timing responder stopped");
+        }
+    }));
 
     let boot = Boot {
         ports,
@@ -513,7 +532,7 @@ pub(crate) async fn run(
     };
     let finished = match booted {
         Ok(mut live) => {
-            shared.streaming.store(true, Ordering::SeqCst);
+            live.catch_up();
             let end = live.steady_state(ended, shutdown).await;
             shared.streaming.store(false, Ordering::SeqCst);
             let graceful = !matches!(end, End::Failed(_));
@@ -530,7 +549,7 @@ pub(crate) async fn run(
     };
     // Local cleanup, whatever happened (spec 03 §12 Closing).
     stop_timing.trigger();
-    timing_task.abort();
+    drop(timing_task);
     shared.streaming.store(false, Ordering::SeqCst);
     shared.end_session();
     let _ = video_requests.try_send(VideoRequest::Stop);
@@ -561,7 +580,7 @@ impl<'a> Boot<'a> {
         let ctl = Arc::new(Control::spawn(
             stream,
             self.cfg.identity.user_agent.clone(),
-            self.ports.always_length,
+            self.cfg.always_content_length,
             fatal_tx.clone(),
         ));
         Ok(Conn {
@@ -585,10 +604,22 @@ impl<'a> Boot<'a> {
         if stored {
             // A car we paired with: straight to pair-verify (step 2).
             tracing::info!("stored pairing found; pair-verify");
-            let conn = conn.take().ok_or(AirPlayError::Closed)?;
-            let shared = self.homekit(&conn).await?;
-            let reply = self.first_setup(&conn, false).await?;
-            return Ok((conn, Profile::Paired { shared }, reply));
+            let paired = conn.take().ok_or(AirPlayError::Closed)?;
+            let result = match self.homekit(&paired).await {
+                Ok(shared) => self
+                    .first_setup(&paired, false)
+                    .await
+                    .map(|reply| (Profile::Paired { shared }, reply)),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok((profile, reply)) => return Ok((paired, profile, reply)),
+                // The car may have been reset or replaced since: go through
+                // the configured profiles as for a car we never met.
+                Err(error) => {
+                    tracing::warn!(%error, "the stored pairing no longer works; trying every profile");
+                }
+            }
         }
         let order = if self.cfg.security_order.is_empty() {
             vec![SecurityProfile::None, SecurityProfile::HomeKit]
@@ -947,6 +978,7 @@ impl<'a> Boot<'a> {
             let _ = arbiter.set_turn_by_turn(true);
         }
         let arbiter = Arc::new(Mutex::new(arbiter));
+        let hid = Arc::new(Mutex::new(hid));
 
         // 8. The event channel, encrypted with the Events keys in profile B.
         let stream = timeout(
@@ -960,7 +992,7 @@ impl<'a> Boot<'a> {
         let events = EventChannel::spawn(
             stream,
             profile.secret().map(|shared| event_keys(&shared)),
-            CarCommands::new(Arc::clone(&arbiter), hid, self.first.clone()),
+            CarCommands::new(Arc::clone(&arbiter), Arc::clone(&hid), self.first.clone()),
             car_tx,
             fatal_tx.clone(),
         );
@@ -1049,7 +1081,7 @@ impl<'a> Boot<'a> {
 
         // 13. Audio, on its own task: it can never stall video.
         let (audio_tx, audio_rx) = mpsc::channel(32);
-        let audio_task = audio_task::spawn(
+        let audio_task = TaskGuard(audio_task::spawn(
             AudioContext {
                 cfg: self.cfg.clone(),
                 ctl: Arc::clone(&ctl),
@@ -1064,9 +1096,12 @@ impl<'a> Boot<'a> {
             Arc::clone(&self.ports.audio),
             audio_tx.clone(),
             audio_rx,
-        );
+        ));
         shared.set_audio(Some(audio_tx.clone()));
 
+        // What the encoder still had queued for the last session is from an
+        // old stream, perhaps of another size: this one starts clean.
+        while self.ports.video.try_recv().is_ok() {}
         let screen_ours = !lock(&arbiter).screen_held_by_car();
         if self
             .ports
@@ -1080,6 +1115,8 @@ impl<'a> Boot<'a> {
             .events
             .publish(CoreEvent::ScreenOwned(screen_ours));
         self.first.step("streaming");
+        // Set before the event: who hears it may use the handle at once.
+        shared.streaming.store(true, Ordering::SeqCst);
         self.publish_link(LinkPhase::Streaming, None);
         let (width, height, fps) = (display.width_px, display.height_px, display.max_fps);
         tracing::info!(profile = ?profile, width, height, fps, "CarPlay session streaming");
@@ -1091,6 +1128,7 @@ impl<'a> Boot<'a> {
             fatal_rx,
             arbiter,
             voice,
+            hid,
             car_events,
             _events: events,
             screen: Some(screen),
@@ -1112,11 +1150,11 @@ impl<'a> Boot<'a> {
         Ok(())
     }
 
-    async fn start_keepalive(&self, port: u16) -> Result<JoinHandle<()>, AirPlayError> {
+    async fn start_keepalive(&self, port: u16) -> Result<TaskGuard, AirPlayError> {
         let socket = UdpSocket::bind(ephemeral_bind(self.addr)).await?;
         let to = socket_for(self.addr, self.ifindex, port);
         let period = Duration::from_millis(self.cfg.keepalive_interval_ms.max(1));
-        Ok(tokio::spawn(async move {
+        Ok(TaskGuard(tokio::spawn(async move {
             let mut ticker = interval(period);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
@@ -1126,7 +1164,7 @@ impl<'a> Boot<'a> {
                     tracing::debug!(%error, "UDP keepalive failed");
                 }
             }
-        }))
+        })))
     }
 }
 
@@ -1186,6 +1224,27 @@ impl Live<'_> {
         }
     }
 
+    /// Announces a call or guidance that started or ended while the session was
+    /// being set up: until now the handle could only remember it. Later
+    /// changes come as commands.
+    fn catch_up(&mut self) {
+        let (calling, guiding) = {
+            let arbiter = lock(&self.arbiter);
+            (
+                arbiter.phone_call_active(),
+                arbiter.state().turn_by_turn == Entity::Controller,
+            )
+        };
+        let shared = &self.ports.shared;
+        let (call, guidance) = (shared.phone_call(), shared.turn_by_turn());
+        if call != calling {
+            self.on_command(Command::PhoneCall(call));
+        }
+        if guidance != guiding {
+            self.on_command(Command::TurnByTurn(guidance));
+        }
+    }
+
     /// `/feedback` every tick. A reply still missing at the next tick is a
     /// miss; three in a row, or a control channel silent for longer than
     /// `liveness_timeout_ms`, end the session (spec 03 §11.6). A non-2xx
@@ -1230,6 +1289,9 @@ impl Live<'_> {
             let Some(envelope) = build(&mut arbiter) else {
                 return;
             };
+            if arbiter.voice_turn_active() {
+                tracing::info!(state = ?arbiter.state(), "modesChanged during a voice turn");
+            }
             command_request(&envelope).and_then(|request| self.ctl.send(request))
         };
         match pending {
@@ -1273,20 +1335,22 @@ impl Live<'_> {
         // Checked before packetizing: a packet that was built must be sent,
         // or the car's frame counter (the ChaCha nonce) falls out of step.
         let room = screen.tx.capacity() >= 2;
-        if !room && matches!(frame, EncodedVideo::Frame { .. }) {
-            if !self.packetizer.waiting_for_idr() {
+        if !room && let EncodedVideo::Frame { keyframe, .. } = frame {
+            if drop_needs_keyframe(self.packetizer.waiting_for_idr(), *keyframe) {
                 tracing::warn!("screen queue full; dropping frames until the next IDR");
                 self.video_request(VideoRequest::ForceKeyframe);
             }
             self.packetizer.request_keyframe();
             return;
         }
+        let mut lost = false;
         for packet in self.packetizer.push(frame) {
-            if screen.tx.try_send(packet).is_err() {
-                // Only a plaintext VideoConfig can land here; the next IDR
-                // carries it again.
-                self.packetizer.request_keyframe();
-            }
+            lost |= screen.tx.try_send(packet).is_err();
+        }
+        if lost {
+            // Only a plaintext VideoConfig can land here; the next IDR
+            // carries it again.
+            self.force_keyframe();
         }
     }
 
@@ -1298,6 +1362,27 @@ impl Live<'_> {
         self.input(InputEvent::Voice { trigger });
     }
 
+    /// The lift and release reports of a car that is gone never come: nothing
+    /// may stay pressed in the UI, and no push-to-talk may hang open.
+    fn release_inputs(&mut self) {
+        let now = mono_ms();
+        // Presses still queued come first, so their release is not lost.
+        while let Ok(event) = self.car_events.try_recv() {
+            match event {
+                CarEvent::Input(_) => self.on_car_event(event),
+                CarEvent::Modes { cancelled, .. } => {
+                    self.on_car_event(CarEvent::Input(cancelled));
+                }
+                _ => {}
+            }
+        }
+        let held = lock(&self.hid).release_all(now);
+        self.on_car_event(CarEvent::Input(held));
+        for trigger in self.voice.cancel(now) {
+            self.voice_trigger(trigger);
+        }
+    }
+
     fn force_keyframe(&mut self) {
         self.packetizer.request_keyframe();
         self.video_request(VideoRequest::ForceKeyframe);
@@ -1307,7 +1392,8 @@ impl Live<'_> {
     fn on_car_event(&mut self, event: CarEvent) {
         match event {
             CarEvent::Input(events) => {
-                let screen_is_cars = lock(&self.arbiter).screen_held_by_car();
+                // Touches on a screen the car is using were already held back
+                // by the decoder.
                 for event in events {
                     match event {
                         InputEvent::Button(b) if b.button == Button::Voice => {
@@ -1317,8 +1403,6 @@ impl Live<'_> {
                                 }
                             }
                         }
-                        // Touches on a screen the car is using are not ours.
-                        InputEvent::Touch(_) if screen_is_cars => {}
                         other => self.input(other),
                     }
                 }
@@ -1327,7 +1411,11 @@ impl Live<'_> {
                 mentions,
                 screen_was_cars,
                 audio_was_cars,
+                cancelled,
             } => {
+                for event in cancelled {
+                    self.input(event);
+                }
                 if !mentions {
                     return;
                 }
@@ -1405,6 +1493,10 @@ impl Live<'_> {
                         a.end_phone_call()
                     })
                 });
+                if active {
+                    // A call outranks the assistant (spec 07 §7.3).
+                    self.audio(AudioCmd::PhoneCall);
+                }
             }
             Command::TurnByTurn(active) => {
                 self.post_modes(|a| Some(a.set_turn_by_turn(active)));
@@ -1416,12 +1508,11 @@ impl Live<'_> {
     /// failed: then nothing is said on the wire.
     async fn close(mut self, graceful: bool) {
         self.video_request(VideoRequest::Stop);
+        self.release_inputs();
         self.ports.shared.set_audio(None);
         // The screen socket closes before its TEARDOWN is sent.
         self.screen = None;
-        if let Some(handle) = self.keepalive.take() {
-            handle.abort();
-        }
+        self.keepalive = None;
         // Ask the audio task which streams the car still has, and stop it.
         let (reply, open) = oneshot::channel();
         let asked = self.audio.try_send(AudioCmd::Shutdown { reply }).is_ok();
@@ -1434,14 +1525,17 @@ impl Live<'_> {
         } else {
             Vec::new()
         };
-        self.audio_task.abort();
+        self.audio_task.0.abort();
         if graceful {
             let goodbye = self.goodbye(&audio_streams);
             if timeout(TEARDOWN_BUDGET, goodbye).await.is_err() {
                 tracing::debug!("the car did not finish the TEARDOWN sequence in time");
             }
         }
-        // Dropping `self` closes the event and control sockets.
+        // An audio helper may hold the control channel for as long as it waits
+        // for a late reply; the socket closes now all the same. Dropping
+        // `self` closes the event socket.
+        self.ctl.close();
     }
 
     /// Screen TEARDOWN, each audio TEARDOWN, a final `modesChanged` that
@@ -1479,6 +1573,13 @@ impl Live<'_> {
             .request(Request::new("TEARDOWN", "/", 0), wait, "TEARDOWN")
             .await;
     }
+}
+
+/// Whether a frame dropped for lack of room calls for a new keyframe request:
+/// the first one dropped, and every keyframe, since the encoder sends no other
+/// one by itself (`carplay.video.keyframe_interval` 0).
+fn drop_needs_keyframe(waiting_for_idr: bool, keyframe: bool) -> bool {
+    keyframe || !waiting_for_idr
 }
 
 /// Sleeps until the voice button's next deadline, or forever when none is pending.
@@ -1701,6 +1802,16 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_keyframe_is_requested_again() {
+        assert!(drop_needs_keyframe(false, false), "the first dropped frame");
+        assert!(!drop_needs_keyframe(true, false), "one request is enough");
+        assert!(
+            drop_needs_keyframe(true, true),
+            "the requested IDR itself was lost: without a new request the picture stays frozen"
+        );
+    }
+
+    #[test]
     fn profile_ciphers_and_debug_never_show_the_secret() {
         let plain = Profile::Plain;
         assert!(matches!(
@@ -1717,5 +1828,24 @@ mod tests {
             matches!(paired.screen_cipher(77), ScreenCipher::ChaCha { key } if key == expected)
         );
         assert_eq!(format!("{paired:?}"), "Paired");
+    }
+
+    #[test]
+    fn a_feature_mask_with_the_top_bit_set_is_shown_unsigned() {
+        let info = Value::dict([
+            ("features", Value::Int(i64::MIN | 2)),
+            (
+                "displays",
+                Value::Array(vec![Value::dict([
+                    ("widthPixels", Value::Int(800)),
+                    ("heightPixels", Value::Int(480)),
+                ])]),
+            ),
+        ]);
+        let d = digest_info(&info, &cfg()).expect("digest");
+        assert_eq!(
+            d.car.extra.get("features").map(String::as_str),
+            Some("9223372036854775810")
+        );
     }
 }

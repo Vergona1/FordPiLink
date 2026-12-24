@@ -1,0 +1,190 @@
+//! Draws a screen of the demo into a picture file, without opening a window:
+//!
+//! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
+//!
+//! The screen is `home`, `arrange`, `opening` or a name `--screen` knows; the
+//! colours are `day` or `night`. Tilted edges look rougher than on the car's
+//! screen, and colours are blended a little differently.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context as _, bail};
+use carlink_core::config::{Config, ThemeMode};
+use carlink_core::{AppId, ShellCommand};
+use carlink_shell::app::{UiAction, demo_app};
+use carlink_shell::args::Options;
+use eframe::App as _;
+use egui::epaint::{ImageData, Primitive, Vertex};
+use egui::{Event, PointerButton, RawInput, Rect, TextureId, pos2, vec2};
+
+/// A texture: width and premultiplied RGBA.
+type Texture = (usize, usize, Vec<[f32; 4]>);
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [size, screen, colours, out] = args.as_slice() else {
+        bail!("usage: snapshot WxH SCREEN day|night FILE.ppm");
+    };
+    let (w, h) = size.split_once('x').context("size")?;
+    let (w, h): (usize, usize) = (w.parse()?, h.parse()?);
+
+    let mut config = Config::default();
+    config.shell.theme = if colours == "day" {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    let mut argv = vec!["carlink-shell", "--demo", "--size", size.as_str()];
+    if !matches!(screen.as_str(), "home" | "arrange" | "opening") {
+        argv.extend(["--screen", screen.as_str()]);
+    }
+    let options = Options::parse_from(argv).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let mut app = demo_app(&options, Arc::new(config.clone()));
+    app.send(ShellCommand::SetSetting {
+        key: "shell.theme".into(),
+        value: serde_json::to_value(config.shell.theme)?,
+    });
+
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut textures: HashMap<TextureId, Texture> = HashMap::new();
+    let mut shapes = Vec::new();
+    // Something to hold: the second icon of the first row.
+    let at = if w as f32 > h as f32 * 2.2 {
+        pos2(w as f32 * 0.29, h as f32 * 0.22)
+    } else {
+        pos2(w as f32 * 0.36, h as f32 * 0.25)
+    };
+    let holding = screen == "arrange";
+    for i in 0..16 {
+        let mut events = Vec::new();
+        if holding && i >= 1 {
+            let along = vec2(i as f32 * w as f32 * 0.012, h as f32 * 0.02 * i as f32);
+            events.push(Event::PointerMoved(if i > 12 { at + along } else { at }));
+        }
+        if holding && i == 1 {
+            events.push(Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        if screen == "opening" && i == 5 {
+            app.apply(UiAction::OpenApp {
+                app: AppId::Settings,
+                from: None,
+            });
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(w as f32, h as f32),
+            )),
+            time: Some(f64::from(i) * 0.06),
+            events,
+            ..RawInput::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        let set = std::mem::take(&mut full.textures_delta.set);
+        for (id, delta) in set
+            .into_iter()
+            .flat_map(|(id, all)| all.into_iter().map(move |d| (id, d)))
+        {
+            let ImageData::Color(image) = &delta.image;
+            let [iw, ih] = image.resolution();
+            let pixels = image.pixels().iter().map(|c| c.to_array().map(f32::from));
+            match delta.pos {
+                None => {
+                    textures.insert(id, (iw, ih, pixels.collect()));
+                }
+                Some([x, y]) => {
+                    if let Some((tw, _, data)) = textures.get_mut(&id) {
+                        for (i, pixel) in pixels.enumerate() {
+                            data[(y + i / iw) * *tw + x + i % iw] = pixel;
+                        }
+                    }
+                }
+            }
+        }
+        full.textures_delta.clear();
+        shapes = ctx.tessellate(full.shapes, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+
+    let mut picture = vec![[0.0_f32; 3]; w * h];
+    for clipped in &shapes {
+        let Primitive::Mesh(mesh) = &clipped.primitive else {
+            continue;
+        };
+        let Some(texture) = textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let corner = |i: usize| mesh.vertices[t[i] as usize];
+            let corners = [corner(0), corner(1), corner(2)];
+            triangle(&mut picture, w, h, clipped.clip_rect, corners, texture);
+        }
+    }
+    let mut file = format!("P6\n{w} {h}\n255\n").into_bytes();
+    file.extend(picture.iter().flatten().map(|v| v.clamp(0.0, 255.0) as u8));
+    std::fs::write(out, file)?;
+    Ok(())
+}
+
+fn triangle(
+    picture: &mut [[f32; 3]],
+    w: usize,
+    h: usize,
+    clip: Rect,
+    v: [Vertex; 3],
+    (tw, th, texels): &Texture,
+) {
+    let [a, b, c] = v.map(|v| v.pos);
+    let area = (b - a).x * (c - a).y - (b - a).y * (c - a).x;
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let bounds = Rect::from_points(&[a, b, c])
+        .intersect(clip)
+        .intersect(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            vec2(w as f32, h as f32),
+        ));
+    if !bounds.is_positive() {
+        return;
+    }
+    for y in bounds.top() as usize..(bounds.bottom().ceil() as usize).min(h) {
+        for x in bounds.left() as usize..(bounds.right().ceil() as usize).min(w) {
+            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+            if !clip.contains(p) {
+                continue;
+            }
+            let side = |a: egui::Pos2, b: egui::Pos2| {
+                ((b - a).x * (p - a).y - (b - a).y * (p - a).x) / area
+            };
+            let k = [side(b, c), side(c, a), side(a, b)];
+            // Points on a shared edge belong to one triangle only.
+            if k.iter().any(|k| *k < 0.0) || (k[0] == 0.0 && area < 0.0) {
+                continue;
+            }
+            let mix = |f: fn(&Vertex) -> f32| k[0] * f(&v[0]) + k[1] * f(&v[1]) + k[2] * f(&v[2]);
+            let (u, q) = (mix(|v| v.uv.x), mix(|v| v.uv.y));
+            let tx = ((u * *tw as f32) as usize).min(tw - 1);
+            let ty = ((q * *th as f32) as usize).min(th - 1);
+            let texel = texels[ty * tw + tx];
+            let colour = [
+                mix(|v| f32::from(v.color.r())),
+                mix(|v| f32::from(v.color.g())),
+                mix(|v| f32::from(v.color.b())),
+                mix(|v| f32::from(v.color.a())),
+            ];
+            let alpha = colour[3] * texel[3] / 65_025.0;
+            let pixel = &mut picture[y * w + x];
+            for i in 0..3 {
+                pixel[i] = pixel[i] * (1.0 - alpha) + colour[i] * texel[i] / 255.0;
+            }
+        }
+    }
+}

@@ -1,9 +1,11 @@
 //! A minimal Chrome DevTools Protocol client (JSON over WebSocket).
 //!
-//! Only what the YouTube player needs: the target list on `127.0.0.1`, one
-//! page session, request/response matching by id, `Runtime.evaluate`, and
-//! `Page.navigate`. Events are read and ignored. The DevTools port is
-//! loopback-only by construction: [`CdpSocket::connect`] refuses other hosts.
+//! Only what the YouTube player and the sign-in window need: the target list
+//! on `127.0.0.1`, one page session, request/response matching by id,
+//! `Runtime.evaluate`, and events for a caller that asks for them
+//! ([`CdpSocket::next_event`]; [`CdpSocket::call`] skips them). The DevTools
+//! port is loopback-only by construction: [`CdpSocket::connect`] refuses
+//! other hosts.
 
 use std::time::Duration;
 
@@ -63,6 +65,27 @@ pub fn match_reply(text: &str, id: u64) -> Option<Reply> {
     Some(Reply::Result(
         v.get("result").cloned().unwrap_or(Value::Null),
     ))
+}
+
+/// An event the browser sent on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    /// `Fetch.requestPaused`, ...
+    pub method: String,
+    /// The `params` member.
+    pub params: Value,
+}
+
+/// Parses an event; replies and other text give `None`.
+pub fn parse_event(text: &str) -> Option<Event> {
+    let mut v: Value = serde_json::from_str(text).ok()?;
+    if v.get("id").is_some() {
+        return None;
+    }
+    Some(Event {
+        method: v.get("method")?.as_str()?.to_string(),
+        params: v.get_mut("params").map(Value::take).unwrap_or(Value::Null),
+    })
 }
 
 /// One entry of `/json/list`.
@@ -238,6 +261,34 @@ impl CdpSocket {
             .unwrap_or(Err(CdpError::Timeout))
     }
 
+    /// Sends one command without waiting; its reply is skipped later. For
+    /// commands whose reply only comes after events were answered.
+    pub async fn send(&mut self, method: &str, params: Value) -> Result<(), CdpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.ws
+            .send(Message::Text(encode_request(id, method, &params).into()))
+            .await
+            .map_err(|e| CdpError::Io(e.to_string()))
+    }
+
+    /// Waits for the next event. Dropping the future loses nothing.
+    pub async fn next_event(&mut self) -> Result<Event, CdpError> {
+        loop {
+            let frame = self
+                .ws
+                .next()
+                .await
+                .ok_or_else(|| CdpError::Io("socket closed".into()))?
+                .map_err(|e| CdpError::Io(e.to_string()))?;
+            if let Message::Text(body) = frame
+                && let Some(event) = parse_event(body.as_ref())
+            {
+                return Ok(event);
+            }
+        }
+    }
+
     /// Evaluates a script in the page and returns its JSON value.
     /// `userGesture` lets fullscreen and playback calls through autoplay rules.
     pub async fn evaluate(
@@ -300,6 +351,10 @@ mod tests {
         assert!(match_reply(r#"{"method":"Page.loadEventFired","params":{}}"#, 7).is_none());
         assert!(match_reply(r#"{"id":8,"result":{}}"#, 7).is_none());
         assert!(match_reply("not json", 7).is_none());
+        let event = parse_event(r#"{"method":"Fetch.requestPaused","params":{"a":1}}"#).unwrap();
+        assert_eq!(event.method, "Fetch.requestPaused");
+        assert_eq!(event.params["a"], 1);
+        assert!(parse_event(r#"{"id":7,"result":{}}"#).is_none());
     }
 
     #[test]

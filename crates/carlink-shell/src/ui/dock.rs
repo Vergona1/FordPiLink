@@ -1,22 +1,43 @@
 //! The side dock: clock, status, vehicle readouts (outside temperature, range,
-//! fuel, speed), the live bar (navigation, video) and the persistent buttons
-//! (assistant, phone, home, back; over an external app the keyboard fallback; with
-//! a navigation app in front or guidance running, destination search).
+//! fuel, speed), the live bar (navigation, video), and at the bottom Home, the
+//! pinned apps and what the moment needs (see [`ShellApp::dock_items`]).
 //!
 //! Everything is placed from the dock's own rectangle, so a safe area that does
 //! not start at the top-left of the window moves the whole dock with it.
 
-use egui::{Align2, Rect, Ui, pos2, vec2};
+use egui::{Align2, Rect, Stroke, Ui, pos2, vec2};
 
-use carlink_core::{CallStatus, LinkPhase, MotionState};
+use carlink_core::{AppId, CallStatus, HomeLayout, LinkPhase, MotionState};
 
 use crate::app::{ShellApp, UiAction};
+use crate::dictation::Target;
 use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::theme::Palette;
+use crate::tiles;
+use crate::ui::home::{paint_app, paint_badge};
 use crate::ui::widgets::{self, Look};
+
+/// One place of the dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockItem {
+    /// Back to the launcher.
+    Home,
+    /// One screen or page back.
+    Back,
+    /// Type into the app in front.
+    Keyboard,
+    /// Speak into the app in front.
+    Mic,
+    /// An app to open.
+    App(AppId),
+    /// A pinned app while arranging.
+    Pin(AppId),
+    /// A free place while arranging.
+    Empty,
+}
 
 /// Colour of the link indicator for a phase.
 pub fn link_colour(phase: LinkPhase, p: &Palette) -> egui::Color32 {
@@ -47,21 +68,6 @@ impl ShellApp {
         let imperial = self.imperial();
         let unix = crate::app::unix_ms();
 
-        // The buttons are placed first (stacked from the bottom); the readouts above
-        // them are only drawn where they do not run into the top button.
-        let size = l.dock_button();
-        let buttons = self.dock_buttons();
-        let mut bottom = area.bottom() - gap;
-        let mut rects = Vec::new();
-        for _ in &buttons {
-            let top = bottom - size.y;
-            rects.push(Rect::from_min_size(pos2(area.left() + gap, top), size));
-            bottom = top - gap;
-        }
-        let button_top = bottom + gap;
-        let line = l.touch_px * 0.45;
-        let fits = |y: f32| y + line / 2.0 <= button_top;
-
         // Clock.
         let clock = format::clock_text(unix, imperial);
         let mut y = l.dock_header_y(area);
@@ -70,7 +76,7 @@ impl ShellApp {
             pos2(cx, y),
             Align2::CENTER_CENTER,
             &clock,
-            l.title_text,
+            widgets::fit_size(&painter, &clock, l.title_text, area.width() - gap),
             p.text,
         );
         y += l.touch_px * 0.6;
@@ -111,6 +117,24 @@ impl ShellApp {
         }
         y += l.touch_px * 0.55;
 
+        // The buttons, stacked from the bottom; the readouts above them are only
+        // drawn where they do not run into the top button.
+        let size = l.dock_button();
+        let live = if self.state.nav.navigating { 1.3 } else { 0.0 };
+        let room = area.bottom() - (y - l.touch_px * 0.25) - l.touch_px * live;
+        let slots = (room / (size.y + gap)).floor().max(1.0) as usize;
+        let items = self.dock_items(slots);
+        let place = |i: usize| {
+            let bottom = area.bottom() - gap - (size.y + gap) * i as f32;
+            Rect::from_min_max(
+                pos2(area.left() + gap, bottom - size.y),
+                pos2(area.left() + gap + size.x, bottom),
+            )
+        };
+        let button_top = place(items.len().saturating_sub(1)).top();
+        let line = l.touch_px * 0.45;
+        let fits = |y: f32| y + line / 2.0 <= button_top;
+
         // Vehicle readouts (only what is known): outside temperature, range (the
         // value the car is most likely to report itself), fuel level.
         let vehicle = &self.state.vehicle;
@@ -126,6 +150,13 @@ impl ShellApp {
         }
         if let Some(fuel) = vehicle.fuel_level_pct.as_ref() {
             readouts.push((IconKind::Fuel, format::percent(fuel.value)));
+        }
+        // On a wide launcher they are on a card already.
+        let on_card = self.stack.current() == Screen::Home
+            && self.centre_is_ours()
+            && l.home(l.content_rect(), false, 1).side.is_some();
+        if on_card {
+            readouts.clear();
         }
         for (kind, text) in &readouts {
             if !fits(y) {
@@ -245,40 +276,13 @@ impl ShellApp {
         }
         let _ = bar_y;
 
-        // The buttons themselves (rects[0] is the bottom one).
-        for ((icon, screen), rect) in buttons.iter().zip(rects.iter()) {
-            let label = "";
-            let (look, enabled) = match (icon, screen) {
-                (IconKind::Assistant, _) => (
-                    if self.assistant_open {
-                        Look::Selected
-                    } else {
-                        Look::Normal
-                    },
-                    true,
-                ),
-                (IconKind::Phone, _) if self.state.in_call() => (Look::Ok, true),
-                (IconKind::Keyboard, _) if self.type_sheet.is_some() => (Look::Selected, true),
-                _ => (Look::Normal, true),
-            };
-            let pressed =
-                widgets::button(ui, *rect, label, Some(*icon), look, enabled, p, l.body_text);
-            if !pressed {
-                continue;
+        self.home.pin_slots.clear();
+        for (i, item) in items.iter().enumerate() {
+            let rect = place(i);
+            if matches!(item, DockItem::Pin(_) | DockItem::Empty) {
+                self.home.pin_slots.push(rect);
             }
-            match (icon, screen) {
-                (IconKind::Assistant, _) => a.push(UiAction::Assistant(!self.assistant_open)),
-                (IconKind::Home, _) => a.push(UiAction::Home),
-                (IconKind::Back, _) => a.push(UiAction::Back),
-                (IconKind::Keyboard, _) => a.push(UiAction::TypeSheet(self.type_sheet.is_none())),
-                // Opening a screen over an external app brings the launcher back first.
-                (_, Some(screen))
-                    if self.stack.current() != *screen || self.state.external_foreground() =>
-                {
-                    a.push(UiAction::Open(*screen));
-                }
-                _ => {}
-            }
+            self.draw_dock_item(ui, l, p, a, item, rect);
         }
 
         // Call indicator and motion hint above the buttons.
@@ -307,32 +311,132 @@ impl ShellApp {
         }
     }
 
-    /// The dock buttons, bottom one first: assistant, phone, home, then back (when
-    /// there is a screen to go back to), the keyboard fallback (over an external
-    /// app, for its text fields) and destination search (while a navigation app is
-    /// in front or guidance is running: spec 09 section 4.3 wants Search one tap
-    /// away from the map).
-    pub(crate) fn dock_buttons(&self) -> Vec<(IconKind, Option<Screen>)> {
-        let mut buttons = vec![
-            (IconKind::Assistant, None),
-            (IconKind::Phone, Some(Screen::Phone)),
-            (IconKind::Home, None),
-        ];
-        if self.stack.depth() > 1 {
-            buttons.push((IconKind::Back, None));
+    fn draw_dock_item(
+        &self,
+        ui: &Ui,
+        l: &Layout,
+        p: &Palette,
+        a: &mut Vec<UiAction>,
+        item: &DockItem,
+        rect: Rect,
+    ) {
+        let button =
+            |kind, look| widgets::button(ui, rect, "", Some(kind), look, true, p, l.body_text);
+        let selected = |on: bool| if on { Look::Selected } else { Look::Normal };
+        match item {
+            DockItem::Home => {
+                if button(IconKind::Home, Look::Normal) {
+                    a.push(UiAction::Home);
+                }
+            }
+            DockItem::Back => {
+                if button(IconKind::Back, Look::Normal) {
+                    a.push(UiAction::Back);
+                }
+            }
+            DockItem::Keyboard => {
+                if button(IconKind::Keyboard, selected(self.type_sheet.is_some())) {
+                    a.push(UiAction::TypeSheet(self.type_sheet.is_none()));
+                }
+            }
+            DockItem::Mic => {
+                if button(IconKind::Mic, selected(self.mic_on(Target::Sheet))) {
+                    a.push(UiAction::Dictate);
+                }
+            }
+            DockItem::Empty => {
+                let line = Stroke::new(2.0, p.surface_hi);
+                let radius = l.touch_px * 0.2;
+                ui.painter()
+                    .rect_stroke(rect, radius, line, egui::StrokeKind::Inside);
+            }
+            DockItem::App(app) | DockItem::Pin(app) => {
+                let arranging = self.home.arranging.is_some();
+                let response = widgets::hit(ui, rect, ("dock-app", app));
+                let pressed = response.is_pointer_button_down_on();
+                let mark = if *app == AppId::Phone && self.state.in_call() {
+                    Some(p.ok)
+                } else if *app == AppId::Assistant && self.assistant_open {
+                    Some(p.surface_hi)
+                } else {
+                    None
+                };
+                if let Some(colour) = mark {
+                    ui.painter().rect_filled(rect, l.touch_px * 0.2, colour);
+                }
+                let side = l.touch_px * if pressed { 0.86 } else { 0.92 };
+                let icon = Rect::from_center_size(rect.center(), vec2(side, side));
+                let opacity = if pressed { 0.8 } else { 1.0 };
+                paint_app(ui.painter(), app, tiles::icon_for(app), icon, opacity, p);
+                if arranging {
+                    paint_badge(ui.painter(), icon, IconKind::Minus, l, p);
+                }
+                if response.clicked() {
+                    a.push(if arranging {
+                        UiAction::Unpin(app.clone())
+                    } else {
+                        UiAction::OpenApp {
+                            app: app.clone(),
+                            from: Some(icon),
+                        }
+                    });
+                }
+            }
         }
-        if self.state.external_foreground() && self.state.gates.keyboard_allowed {
-            buttons.push((IconKind::Keyboard, None));
+    }
+
+    /// What the dock shows in `slots` places, the lowest first. Home is always
+    /// there. The pinned apps follow and give way, the last one first, to what the
+    /// moment needs: Back, the keyboard over another app, search beside a map (spec
+    /// 09 section 4.3), and the phone during a call. YouTube has its own set.
+    pub(crate) fn dock_items(&self, slots: usize) -> Vec<DockItem> {
+        if let Some(arranging) = &self.home.arranging {
+            let pins = &arranging.layout.pins;
+            let shown = HomeLayout::MAX_PINS.min(slots.saturating_sub(1));
+            let pin = |i: usize| pins.get(i).cloned().map_or(DockItem::Empty, DockItem::Pin);
+            return std::iter::once(DockItem::Home)
+                .chain((0..shown).map(pin))
+                .collect();
         }
-        let nav_in_front = self
-            .state
-            .foreground
-            .as_ref()
-            .is_some_and(|app| app.nav_app().is_some());
-        if nav_in_front || self.state.nav.navigating {
-            buttons.push((IconKind::Search, Some(Screen::Search)));
+        let youtube = self.youtube_page_visible();
+        let typing = self.state.external_foreground() && self.state.gates.keyboard_allowed;
+        let nav = !youtube
+            && (self.state.nav.navigating
+                || self
+                    .state
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|app| app.nav_app().is_some()));
+        let pins = if youtube {
+            Vec::new()
+        } else {
+            self.look().home.pins
+        };
+        let mut most = pins.len().min(HomeLayout::MAX_PINS);
+        loop {
+            let pins = &pins[..most];
+            let mut items = vec![DockItem::Home];
+            items.extend(pins.iter().cloned().map(DockItem::App));
+            if self.stack.depth() > 1 || youtube {
+                items.push(DockItem::Back);
+            }
+            if typing {
+                items.push(DockItem::Keyboard);
+            }
+            if typing && youtube {
+                items.push(DockItem::Mic);
+            }
+            for (wanted, app) in [(self.state.in_call(), AppId::Phone), (nav, AppId::Search)] {
+                if wanted && !pins.contains(&app) {
+                    items.push(DockItem::App(app));
+                }
+            }
+            if items.len() <= slots || most == 0 {
+                items.truncate(slots.max(1));
+                return items;
+            }
+            most -= 1;
         }
-        buttons
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -348,6 +452,8 @@ impl ShellApp {
     ) {
         let icon = l.touch_px * 0.3;
         let left = area.left() + l.gap;
+        let text_x = left + icon * 1.4;
+        let room = area.right() - l.gap * 0.5 - text_x;
         icons::paint(
             painter,
             kind,
@@ -356,10 +462,10 @@ impl ShellApp {
         );
         widgets::text(
             painter,
-            pos2(left + icon * 1.4, y),
+            pos2(text_x, y),
             Align2::LEFT_CENTER,
             text,
-            l.body_text * 0.85,
+            widgets::fit_size(painter, text, l.body_text * 0.85, room),
             p.text,
         );
     }

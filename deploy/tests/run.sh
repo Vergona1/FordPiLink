@@ -1,0 +1,170 @@
+#!/bin/bash
+# Checks of the install scripts that need neither root nor a Pi:
+#   bash deploy/tests/run.sh
+# Runs the text edits against sample files, then the whole installer and
+# uninstaller against an empty directory tree (FPL_DESTDIR). When shellcheck,
+# dtc, visudo, xmllint or systemd-analyze exist they are used too.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+. lib/text.sh
+
+fails=0
+check() { # <name> <expected> <actual>
+    if [ "$2" = "$3" ]; then echo "ok    $1"; else
+        echo "FAIL  $1"; diff <(printf '%s\n' "$2") <(printf '%s\n' "$3") || true; fails=$((fails + 1))
+    fi
+}
+check_ok() { local n=$1; shift; if "$@"; then echo "ok    $n"; else echo "FAIL  $n"; fails=$((fails + 1)); fi; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+for f in install.sh uninstall.sh waydroid-setup.sh lib/*.sh bin/* tests/run.sh wifi/firstrun.sh; do
+    check_ok "bash -n $f" bash -n "$f"
+done
+for f in $(git ls-files -co --exclude-standard . 2>/dev/null | grep -vE '\.ps1$|^carlink.example.toml$'); do
+    if [ -f "$f" ] && grep -q $'\r' "$f"; then check "no CR in $f" none CR; fi
+done
+
+config='# stock
+dtparam=audio=on
+dtoverlay=vc4-kms-v3d
+dtoverlay=dwc2,dr_mode=peripheral
+[cm5]
+dtoverlay=dwc2,dr_mode=host
+[all]
+dtoverlay=dwc2
+dtoverlay=dwc2x'
+once=$(config_txt_apply $'dtoverlay=carlink-dwc2\narm_freq=1500' <<<"$config")
+check "config.txt twice = once" "$once" "$(config_txt_apply $'dtoverlay=carlink-dwc2\narm_freq=1500' <<<"$once")"
+check "config.txt strip restores" "$config" "$(config_txt_strip <<<"$once")"
+check "config.txt [cm5] line kept" 1 "$(grep -c '^dtoverlay=dwc2,dr_mode=host' <<<"$once")"
+check "config.txt own dwc2 lines off" 2 "$(grep -c '^#fordpilink-off# dtoverlay=dwc2' <<<"$once")"
+check "config.txt HDMI line kept" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d$' <<<"$once")"
+check "config.txt block is in [all]" "[all]" "$(grep -A1 '^# BEGIN fordpilink' <<<"$once" | tail -1)"
+hdmi=$(config_txt_apply 'dtoverlay=vc4-kms-v3d,nohdmi' <<<"$config")
+check "config.txt HDMI swapped" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d' <<<"$hdmi")"
+
+line='console=serial0,115200 console=tty1 root=PARTUUID=x-02 rootwait cfg80211.ieee80211_regdom=GB'
+want='console=tty1 root=PARTUUID=x-02 rootwait quiet cfg80211.ieee80211_regdom=US'
+got=$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<"$line")
+check "cmdline edit" "$want" "$got"
+check "cmdline twice = once" "$want" "$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<"$got")"
+
+check "cmdline with an empty first line" "$want" "$(cmdline_edit -console=serial0,115200 +quiet +cfg80211.ieee80211_regdom=US <<<$'\n'"$line")"
+check "cmdline refuses an empty file" refused "$(cmdline_edit +quiet <<<'' >/dev/null && echo accepted || echo refused)"
+
+ini=$'[General]\n#Class = 0x000100\n# Class comment\nName=x\n\n[Policy]\n#AutoEnable=true'
+want=$'[General]\nClass=0x200408\n# Class comment\nName=x\n\n[Policy]\n#AutoEnable=true'
+got=$(ini_set General Class 0x200408 <<<"$ini")
+check "ini replaces a commented default" "$want" "$got"
+check "ini twice = once" "$want" "$(ini_set General Class 0x200408 <<<"$got")"
+check "ini adds a key before the next section" $'[a]\nx=1\nnew=2\n[b]' "$(ini_set a new 2 <<<$'[a]\nx=1\n[b]')"
+check "ini adds a section" $'[a]\n[b]\nk=v' "$(ini_set b k v <<<'[a]')"
+
+toml=$'[usb]\nncm = "kernel" # note\n[shell]\nspawn = false # x'
+check "toml string" kernel "$(toml_get usb ncm <<<"$toml")"
+check "toml bool" false "$(toml_get shell spawn <<<"$toml")"
+check "toml missing" "" "$(toml_get shell ncm <<<"$toml")"
+
+# --- fast start: nothing slow in front of the daemon ---
+after=$(sed -n 's/^After=//p' systemd/carlinkd.service)
+check "carlinkd waits for modules and configfs only" "systemd-modules-load.service sys-kernel-config.mount" "$after"
+
+# --- probe guard ---
+echo 2 >"$work/left"
+runs=0
+while bash bin/probe-guard "$work/left" >/dev/null; do runs=$((runs + 1)); [ $runs -lt 9 ] || break; done
+check "probe guard allows exactly the runs given" 2 "$runs"
+
+# --- stale Wayland sockets are gone before wait-wayland can take them for ready ---
+mkdir "$work/run"
+touch "$work/run/wayland-0" "$work/run/wayland-0.lock" "$work/run/wayland-carlink" "$work/run/wayland-carlink.lock"
+pre=$(sed -n 's/^ExecStartPre=//p' systemd/carlink-compositor.service)
+read -ra pre_words <<<"${pre//\/run\/user\/@UID@/$work/run}"
+check_ok "compositor unit cleans up before it starts" "${pre_words[@]}"
+check "no stale Wayland socket is left" "" "$(ls "$work/run")"
+
+# --- root and the directories of the carlink user ---
+check "probe unit reads nothing of the carlink user" "" "$(grep -E '^(ExecCondition|EnvironmentFile)=.*/var/lib/carlink/' systemd/carlink-probe.service || true)"
+check "fordpilink writes nothing there as root" "" "$(grep -nE '(>|chown|install -d|mktemp|rm -f).*(/var/lib/carlink|/etc/carlink/secrets)/' bin/fordpilink || true)"
+# With a fake runuser that only records who does what.
+(
+    . lib/common.sh
+    DEST="" CARLINK_HOME=$work/home STATE=$work/state MANIFEST=$work/state/manifest
+    runuser() { echo "$2: $4 $5" >>"$work/runuser"; }
+    echo x >"$work/src"
+    put_ready 0644 carlink:carlink "$work/src" "$work/home/.config/a.conf"
+    unput "$work/home/.config/a.conf"
+) >/dev/null
+check "installer handles files there as carlink" $'carlink: sh -euc\ncarlink: rm -f' "$(cat "$work/runuser" 2>/dev/null || true)"
+
+# --- whole installer in a scratch tree ---
+export FPL_DESTDIR=$work/root
+root=$FPL_DESTDIR
+mkdir -p "$root"/{boot/firmware/overlays,etc/avahi,etc/bluetooth,etc/sysctl.d}
+printf '%s\n' "$config" >"$root/boot/firmware/config.txt"
+printf '%s\n' "$line" >"$root/boot/firmware/cmdline.txt"
+printf '[server]\n#allow-interfaces=eth0\n' >"$root/etc/avahi/avahi-daemon.conf"
+printf '%s\n' "$ini" >"$root/etc/bluetooth/main.conf"
+echo "owner's file" >"$root/etc/sysctl.d/90-carlink.conf"
+snapshot() { (cd "$root" && find . -type f ! -path './var/lib/fordpilink-install*' ! -name '*.fordpilink-orig' -exec cksum {} + | sort -k3); }
+before=$(snapshot)
+
+bash install.sh --arm-freq 1500 --hdmi off --dock-width 120 >"$work/log1" 2>&1 ||
+    { cat "$work/log1"; fails=$((fails + 1)); }
+first=$(snapshot)
+bash install.sh >"$work/log2" 2>&1 || { cat "$work/log2"; fails=$((fails + 1)); }
+check "second install changes nothing (stored options stay)" "$first" "$(snapshot)"
+check "second install is quiet" "" "$(grep -E '^(installed|changed|backup):' "$work/log2" || true)"
+check "arm_freq reached config.txt" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"
+check "one display overlay is active" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d' "$root/boot/firmware/config.txt")"
+check "boot file copy for a PC" "$config" "$(cat "$root/boot/firmware/config.txt.fordpilink-orig")"
+check "dock width" 1 "$(grep -c 'margin left="120"' "$root/etc/carlink/labwc/rc.xml")"
+check "no placeholder left" "" "$(grep -rlE '@(UID|DOCK)@' "$root" || true)"
+check "sudoers has one rule" 'carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent' "$(grep NOPASSWD "$root/etc/sudoers.d/carlink-intent")"
+check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes)"
+check "nothing reboots" "" "$(grep -E 'would run: .*(reboot|poweroff|overlayfs|overlayroot)' "$work/log1" "$work/log2" || true)"
+
+printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"
+bash install.sh --steps modules >/dev/null
+check "cdc_ncm is free in kernel mode" no "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes || echo no)"
+check "carlink.toml is the owner's" 1 "$(grep -c 'ncm = "kernel"' "$root/etc/carlink/carlink.toml")"
+
+bash waydroid-setup.sh kernel >/dev/null
+check "4 KiB kernel" 1 "$(grep -c '^kernel=kernel8.img$' "$root/boot/firmware/config.txt")"
+check "PSI on" 1 "$(grep -cw 'psi=1' "$root/boot/firmware/cmdline.txt")"
+check "location app is installed as carlink" 1 "$(bash waydroid-setup.sh location x.apk | grep -c 'runuser -u carlink .*waydroid app install .*fordpilink-location.apk')"
+check "clock cap kept" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"
+
+bash uninstall.sh >"$work/log3" 2>&1 || { cat "$work/log3"; fails=$((fails + 1)); }
+rm -f "$root/etc/carlink/carlink.toml"
+# In the scratch tree edited system files are only "would run: cp".
+cp "$root/var/lib/fordpilink-install/original/etc/avahi/avahi-daemon.conf" "$root/etc/avahi/"
+cp "$root/var/lib/fordpilink-install/original/etc/bluetooth/main.conf" "$root/etc/bluetooth/"
+# Word order of cmdline.txt does not matter to the kernel, and only it may differ.
+check "cmdline.txt words restored" "$(tr ' ' '\n' <<<"$line" | sort)" "$(tr ' ' '\n' <"$root/boot/firmware/cmdline.txt" | sort)"
+printf '%s\n' "$line" >"$root/boot/firmware/cmdline.txt"
+check "uninstall restores everything else" "$before" "$(snapshot)"
+unset FPL_DESTDIR
+
+for bad in '--steps nope' '--arm-freq 9000' '--dock-width x' '--wifi-country usa' '--hdmi maybe' '--steps'; do
+    # shellcheck disable=SC2086
+    if bash install.sh --dry-run $bad >/dev/null 2>&1; then check "refuses $bad" refused accepted; else echo "ok    refuses $bad"; fi
+done
+
+# --- real tools, when they are here ---
+have() { if command -v "$1" >/dev/null; then return 0; fi; echo "skip  $1 is not installed"; return 1; }
+if have shellcheck; then check_ok shellcheck shellcheck -x install.sh uninstall.sh waydroid-setup.sh lib/*.sh bin/* tests/run.sh; fi
+if have dtc; then check_ok "dtc overlay" dtc -q -@ -I dts -O dtb -o "$work/o.dtbo" overlays/carlink-dwc2.dts; fi
+if have visudo; then check_ok "visudo" visudo -c -q -f sudoers/carlink-intent; fi
+if have xmllint; then check_ok "rc.xml is well-formed" xmllint --noout labwc/rc.xml; fi
+if have systemd-analyze; then
+    # Programs and the user do not exist here, so only syntax complaints count.
+    mkdir "$work/units"
+    for u in systemd/*.service; do sed 's/@UID@/990/g' "$u" >"$work/units/$(basename "$u")"; done
+    check "units have no unknown keys" "" "$(systemd-analyze verify "$work"/units/*.service 2>&1 | grep -iE 'unknown|failed to parse|invalid' || true)"
+fi
+
+echo
+if [ $fails = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

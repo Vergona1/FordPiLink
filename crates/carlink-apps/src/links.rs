@@ -26,6 +26,9 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_documentation()
                 || v4.is_unspecified()
+                // Benchmarking, multicast and reserved ranges.
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 224
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
                 || o[0] == 0)
         }
@@ -35,7 +38,19 @@ pub fn is_public(ip: IpAddr) -> bool {
                 return is_public(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            // NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4
+            // address that is what the connection ends up at.
+            let embedded = match seg {
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => Some((hi, lo)),
+                _ => None,
+            };
+            if let Some((hi, lo)) = embedded {
+                let [a, b] = hi.to_be_bytes();
+                let [c, d] = lo.to_be_bytes();
+                return is_public(IpAddr::from([a, b, c, d]));
+            }
             !(v6.is_loopback()
+                || v6.is_multicast()
                 || v6.is_unspecified()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80)
@@ -247,6 +262,9 @@ mod tests {
             "169.254.1.1",
             "100.64.0.1",
             "0.0.0.0",
+            "198.18.0.1",
+            "224.0.0.251",
+            "255.255.255.255",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be refused");
         }
@@ -258,6 +276,9 @@ mod tests {
             "::ffff:192.168.1.1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
+            "64:ff9b::c0a8:101",
+            "2002:7f00:1::1",
+            "ff02::fb",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be refused");
         }
@@ -266,6 +287,7 @@ mod tests {
             "8.8.8.8",
             "2606:4700::1111",
             "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
         ] {
             assert!(is_public(ip.parse().unwrap()), "{ip} should be allowed");
         }

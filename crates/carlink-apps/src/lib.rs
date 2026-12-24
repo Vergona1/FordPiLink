@@ -13,29 +13,33 @@ use std::time::Duration;
 
 use carlink_core::Shutdown;
 use carlink_core::ShutdownHandle;
+use carlink_core::ToastLevel;
 use carlink_core::config::Config;
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::vehicle::VehicleBus;
-use carlink_core::{ServiceError, ServiceResult, ToastLevel};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub mod accounts;
 pub mod cdp;
 #[cfg(feature = "librespot")]
 mod connect;
 pub mod encode;
+mod field;
 pub mod focus;
 pub mod geocode;
 pub mod http;
 pub mod launcher;
 pub mod links;
 pub mod location;
+pub mod location_feed;
 pub mod navigation;
 pub mod pairing;
 pub mod process;
 pub mod router;
+pub mod signin;
 pub mod spotify;
 pub mod spotify_device;
 pub mod store;
@@ -43,8 +47,10 @@ pub mod store;
 mod testkit;
 pub mod uri;
 pub mod waydroid;
+pub mod windows;
 pub mod youtube;
 
+pub use accounts::SpotifyAccounts;
 pub use pairing::{PairError, PairingManager};
 pub use router::{DestinationRouter, Submission};
 
@@ -53,10 +59,6 @@ use process::ChildEnv;
 use spotify::SpotifyPlayer;
 use waydroid::{AndroidHost, Waydroid};
 use youtube::YouTubePlayer;
-
-/// Where the nominatim last-resort geocoder is queried. Its base URL is not
-/// a configuration key yet (see the report): this is the public instance.
-pub const NOMINATIM_BASE: &str = "https://nominatim.openstreetmap.org";
 
 /// How often the phone API checks which address the Wi-Fi interface has.
 pub const HTTP_POLL: Duration = Duration::from_secs(5);
@@ -101,54 +103,8 @@ pub struct Apps {
     pub pairing: PairingManager,
     /// Destination router used by the phone API and the shell.
     pub router: DestinationRouter,
-    /// The Spotify player itself, for the sign-in calls below.
-    spotify: Arc<SpotifyPlayer>,
-    /// The Connect device on this Pi, when it runs.
-    #[cfg(feature = "librespot")]
-    device: Option<Arc<connect::ConnectDevice>>,
-}
-
-impl Apps {
-    /// Starts the Spotify sign-in and returns the authorize URL. The URL must
-    /// be opened in the browser **on the Pi** (the kiosk browser): Spotify
-    /// redirects to `http://127.0.0.1:<port>/...`, where a listener started by
-    /// this call completes the sign-in and stores the refresh token. Calling
-    /// it again cancels a sign-in that is still waiting.
-    pub async fn spotify_login_url(&self) -> ServiceResult<String> {
-        self.spotify.begin_login().await
-    }
-
-    /// `true` when a Spotify refresh token is stored on this Pi.
-    pub async fn spotify_signed_in(&self) -> bool {
-        self.spotify.signed_in().await
-    }
-
-    /// Starts the sign-in of the Spotify Connect device on this Pi and returns
-    /// the authorize URL, to be opened in the browser **on the Pi** like
-    /// [`Apps::spotify_login_url`]. The device has its own sign-in because it
-    /// logs in to Spotify's playback service, which does not accept the Web
-    /// API token. Fails with `Unavailable` when the device does not run (the
-    /// build lacks the cargo feature `librespot`, or
-    /// `apps.spotify.connect_device` is off).
-    pub async fn spotify_device_login_url(&self) -> ServiceResult<String> {
-        #[cfg(feature = "librespot")]
-        if let Some(device) = &self.device {
-            return device.begin_login().await;
-        }
-        Err(ServiceError::unavailable(
-            "the Spotify Connect device does not run in this build or configuration",
-        ))
-    }
-
-    /// `true` when the Connect device on this Pi has a stored sign-in.
-    /// Always `false` when the device does not run.
-    pub async fn spotify_device_signed_in(&self) -> bool {
-        #[cfg(feature = "librespot")]
-        if let Some(device) = &self.device {
-            return device.signed_in().await;
-        }
-        false
-    }
+    /// The two Spotify sign-ins for the Settings screen.
+    pub spotify: SpotifyAccounts,
 }
 
 impl std::fmt::Debug for Apps {
@@ -299,7 +255,7 @@ pub async fn start(
     ));
     let last_resort = Arc::new(geocode::NominatimGeocoder::new(
         client.clone(),
-        NOMINATIM_BASE,
+        &cfg.nav.geocoder.nominatim_base,
         &cfg.nav.geocoder.language,
     ));
 
@@ -331,12 +287,26 @@ pub async fn start(
         spotify_client,
         deps.events.clone(),
     ));
+    let sign_in = Arc::new(signin::SignInWindow::new(
+        cfg.apps.youtube.clone(),
+        session_env.clone(),
+        sign_in_hosts(&cfg),
+        return_ports(&cfg),
+    ));
     let launcher = Arc::new(launcher::Launcher::new(
         cfg.clone(),
         host.clone(),
         youtube.clone(),
+        sign_in.clone(),
         nav.clone(),
         deps.events.clone(),
+    ));
+
+    tokio::spawn(launcher::follow_foreground(
+        launcher.clone(),
+        Arc::new(windows::Compositor::new(&cfg.media)),
+        deps.events.subscribe(),
+        shutdown.clone(),
     ));
 
     if cfg.http.enabled {
@@ -365,15 +335,25 @@ pub async fn start(
         spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, shutdown.clone());
     }
     #[cfg(feature = "librespot")]
-    let device = (cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device).then(|| {
-        connect::ConnectDevice::spawn(
+    let device: accounts::Slot = if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
+        Ok(Arc::new(connect::ConnectDevice::spawn(
             cfg.clone(),
             session_env.clone(),
             deps.events.clone(),
             device_client,
             shutdown.clone(),
-        )
-    });
+        )))
+    } else {
+        Err(DEVICE_OFF)
+    };
+    #[cfg(not(feature = "librespot"))]
+    let device: accounts::Slot = Err(
+        if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
+            "The Spotify player is not part of this build"
+        } else {
+            DEVICE_OFF
+        },
+    );
     #[cfg(not(feature = "librespot"))]
     if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
         tracing::warn!(
@@ -395,6 +375,27 @@ pub async fn start(
         });
     }
 
+    let web_api: accounts::Slot = if !cfg.apps.spotify.enabled {
+        Err("Spotify is turned off")
+    } else if !spotify.configured() {
+        Err("apps.spotify.client_id is not set")
+    } else {
+        Ok(Arc::new(spotify.clone()))
+    };
+    let accounts = SpotifyAccounts::new(
+        web_api,
+        device,
+        launcher.clone(),
+        sign_in.watch(),
+        deps.events.clone(),
+    )
+    .await;
+    tokio::spawn(watch_refusal(
+        spotify.refused(),
+        accounts.clone(),
+        shutdown.clone(),
+    ));
+
     let music: Arc<dyn MusicPlayer> = Arc::new(FocusedMusic::new(spotify.clone(), youtube.clone()));
     let video: Arc<dyn VideoPlayer> = Arc::new(FocusedVideo::new(youtube.clone(), spotify.clone()));
     Ok(Apps {
@@ -404,10 +405,53 @@ pub async fn start(
         launcher,
         pairing,
         router,
-        spotify,
-        #[cfg(feature = "librespot")]
-        device,
+        spotify: accounts,
     })
+}
+
+/// Why the Connect device cannot be signed in when it is not configured.
+const DEVICE_OFF: &str = "The Spotify player on this Pi is turned off";
+
+/// Hosts a sign-in page may be on: Spotify's, and the configured one.
+fn sign_in_hosts(cfg: &Config) -> Vec<String> {
+    let configured = url::Url::parse(&cfg.apps.spotify.accounts_base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let mut hosts = vec![signin::SPOTIFY_ACCOUNTS_HOST.to_string()];
+    hosts.extend(configured.filter(|h| h != signin::SPOTIFY_ACCOUNTS_HOST));
+    hosts
+}
+
+/// The loopback ports a sign-in returns to.
+fn return_ports(cfg: &Config) -> Vec<u16> {
+    let web_api = url::Url::parse(&cfg.apps.spotify.redirect_uri)
+        .ok()
+        .and_then(|u| u.port());
+    web_api
+        .into_iter()
+        .chain([spotify_device::DEVICE_LOGIN_PORT])
+        .collect()
+}
+
+/// Shows the account as signed out when Spotify refuses the stored sign-in.
+async fn watch_refusal(
+    mut refused: watch::Receiver<bool>,
+    accounts: SpotifyAccounts,
+    mut stop: Shutdown,
+) {
+    loop {
+        tokio::select! {
+            _ = stop.wait() => return,
+            changed = refused.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if *refused.borrow_and_update() {
+                    accounts.web_api_lost();
+                }
+            }
+        }
+    }
 }
 
 /// `true` when the container just became ready (it was not at the last check).
@@ -463,6 +507,7 @@ fn spawn_container_tasks(
             host.clone(),
             deps.vehicle.clone(),
             cfg.vehicle.max_age_ms,
+            cfg.apps.waydroid.mock_location_method,
             shutdown,
         );
     }
@@ -561,6 +606,13 @@ async fn bind_and_serve(
     ))
 }
 
+/// The answer of `pause`, or `false` when it takes longer than `budget`. Each
+/// player has its own budget: a slow Spotify reply must not make the guard
+/// forget that it paused the video, which would then never go on.
+async fn within(budget: Duration, pause: impl Future<Output = bool>) -> bool {
+    tokio::time::timeout(budget, pause).await.unwrap_or(false)
+}
+
 /// Pauses playing media while the assistant or a phone call holds the audio,
 /// and resumes what it paused one second after the interruption ends
 /// (spec 06 section 5). A new interruption cancels a pending resume.
@@ -592,31 +644,24 @@ async fn media_guard(
             ev = rx.recv() => match ev {
                 Ok(CoreEvent::MediaInterrupted(true)) => {
                     resume_at = None;
-                    let pause_video = {
-                        let video = video.clone();
-                        async move {
-                            match video.status().await {
-                                Ok(s) if s.playing => video.pause().await.is_ok(),
-                                _ => false,
-                            }
+                    let pause_video = async {
+                        match video.status().await {
+                            Ok(s) if s.playing => video.pause().await.is_ok(),
+                            _ => false,
                         }
                     };
-                    let pause_music = {
-                        let music = music.clone();
-                        async move {
-                            match music.now_playing().await {
-                                Ok(Some(np)) if np.playing => music.pause().await.is_ok(),
-                                _ => false,
-                            }
+                    let pause_music = async {
+                        match music.now_playing().await {
+                            Ok(Some(np)) if np.playing => music.pause().await.is_ok(),
+                            _ => false,
                         }
                     };
-                    if let Ok((v, m)) = tokio::time::timeout(
-                        PAUSE_BUDGET,
-                        async { tokio::join!(pause_video, pause_music) },
-                    ).await {
-                        paused_video |= v;
-                        paused_music |= m;
-                    }
+                    let (v, m) = tokio::join!(
+                        within(PAUSE_BUDGET, pause_video),
+                        within(PAUSE_BUDGET, pause_music)
+                    );
+                    paused_video |= v;
+                    paused_music |= m;
                 }
                 Ok(CoreEvent::MediaInterrupted(false)) => {
                     if paused_video || paused_music {
@@ -665,8 +710,108 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_may_start_and_return_only_where_configured() {
+        let mut cfg = Config::default();
+        assert_eq!(sign_in_hosts(&cfg), ["accounts.spotify.com"]);
+        cfg.apps.spotify.accounts_base = "https://accounts.example.com".into();
+        cfg.apps.spotify.redirect_uri = "http://127.0.0.1:4321/cb".into();
+        assert_eq!(
+            sign_in_hosts(&cfg),
+            ["accounts.spotify.com", "accounts.example.com"]
+        );
+        assert_eq!(return_ports(&cfg), [4321, 5588]);
+    }
+
+    #[tokio::test]
+    async fn started_service_reports_what_spotify_is_missing() {
+        use carlink_core::apps::{SignInState, SpotifyAccount};
+        install_test_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = testkit::config_in(dir.path());
+        cfg.http.enabled = false;
+        cfg.apps.waydroid.enabled = false;
+        cfg.apps.spotify.connect_device = false;
+        cfg.apps.spotify.client_id = String::new();
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let deps = AppsDeps {
+            vehicle: VehicleBus::new(5_000),
+            events,
+        };
+        let (_handle, stop) = ShutdownHandle::new();
+        let apps = start(Arc::new(cfg), deps, stop).await.unwrap();
+        let status = apps.spotify.status();
+        assert_eq!(status.web_api, SignInState::Unavailable);
+        assert!(status.detail.as_deref().unwrap().contains("client_id"));
+        assert!(matches!(rx.try_recv(), Ok(CoreEvent::Spotify(s)) if s == status));
+        assert!(apps.spotify.sign_in(SpotifyAccount::WebApi).await.is_err());
+    }
+
+    #[test]
     fn loopback_bind_skips_the_subnet_check() {
         assert_eq!(peer_net("127.0.0.1".parse().unwrap()), http::PeerNet::Any);
+    }
+
+    /// A Spotify API that accepts connections and never answers.
+    async fn silent_api() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_paused_video_goes_on_even_when_spotify_does_not_answer() {
+        install_test_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let browser = testkit::FakeBrowser::start(Box::new(|method, params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let value = if method != "Runtime.evaluate" {
+                return serde_json::json!({});
+            } else if script.contains("position_s") {
+                serde_json::json!({"open": true, "playing": true})
+            } else {
+                // Neither a blank page nor one without the codec guard.
+                serde_json::json!(false)
+            };
+            serde_json::json!({"result": {"value": value}})
+        }))
+        .await;
+        let mut cfg = testkit::config_in(dir.path());
+        cfg.apps.youtube.devtools_port = browser.port();
+        cfg.apps.spotify.enabled = true;
+        cfg.apps.spotify.client_id = "cid".into();
+        cfg.apps.spotify.accounts_base = silent_api().await;
+        cfg.general.secrets_dir = dir.path().to_path_buf();
+        cfg.general.enforce_secret_permissions = false;
+        cfg.apps.spotify.refresh_token_file = "rt".into();
+        std::fs::write(dir.path().join("rt"), "RT").unwrap();
+        let events = EventBus::new(16);
+        let video = Arc::new(YouTubePlayer::new(
+            cfg.apps.youtube.clone(),
+            ChildEnv::inherit(),
+            events.clone(),
+        ));
+        video.open().await.unwrap();
+        let client = geocode::build_client(Duration::from_secs(30)).unwrap();
+        let music = Arc::new(SpotifyPlayer::new(Arc::new(cfg), client, events.clone()));
+        let (_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(media_guard(events.clone(), video, music, stop));
+        tokio::task::yield_now().await;
+        let ran = |what: &'static str| {
+            move |_: &str, p: &serde_json::Value| {
+                p["expression"].as_str().is_some_and(|e| e.contains(what))
+            }
+        };
+        events.publish(CoreEvent::MediaInterrupted(true));
+        browser.wait_for(ran("v.pause()")).await;
+        events.publish(CoreEvent::MediaInterrupted(false));
+        browser.wait_for(ran("v.play()")).await;
     }
 
     #[test]

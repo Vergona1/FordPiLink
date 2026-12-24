@@ -67,6 +67,14 @@ impl I420Buffer {
         &self.data
     }
 
+    /// Limited-range black.
+    fn fill_black(&mut self) {
+        let (y, u, v) = self.planes_mut();
+        y.fill(16);
+        u.fill(128);
+        v.fill(128);
+    }
+
     fn planes_mut(&mut self) -> (&mut [u8], &mut [u8], &mut [u8]) {
         let w = self.width as usize;
         let h = self.height as usize;
@@ -131,8 +139,29 @@ fn chroma(r: i32, g: i32, b: i32) -> (u8, u8) {
 /// is the last row of the source. It is supported for packed RGB, which is what the
 /// compositor produces; planar input with `flip` is refused rather than converted wrongly.
 pub fn to_i420(frame: &VideoFrame<'_>, flip: bool, out: &mut I420Buffer) -> Result<(), MediaError> {
+    to_i420_padded(frame, flip, frame.width, frame.height, out)
+}
+
+/// Like [`to_i420`], into a picture of `width` x `height`: the frame goes to the top-left
+/// corner and the rest is black. The frame must not be larger than the picture.
+pub fn to_i420_padded(
+    frame: &VideoFrame<'_>,
+    flip: bool,
+    width: u32,
+    height: u32,
+    out: &mut I420Buffer,
+) -> Result<(), MediaError> {
     check_even(frame.width, frame.height)?;
-    out.resize(frame.width, frame.height)?;
+    if frame.width > width || frame.height > height {
+        return Err(MediaError::InvalidFrame(format!(
+            "a {}x{} frame does not fit a {width}x{height} picture",
+            frame.width, frame.height
+        )));
+    }
+    out.resize(width, height)?;
+    if (frame.width, frame.height) != (width, height) {
+        out.fill_black();
+    }
     match frame.format {
         PixelFormat::I420 if flip => Err(flip_unsupported("I420")),
         PixelFormat::Nv12 if flip => Err(flip_unsupported("NV12")),
@@ -186,6 +215,8 @@ fn convert_packed(frame: &VideoFrame<'_>, order: RgbOrder, flip: bool, out: &mut
     let h = frame.height as usize;
     let cw = w / 2;
     let row_bytes = w * 4;
+    let out_w = out.width as usize;
+    let out_cw = out_w / 2;
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     let source_row = |y: usize| if flip { h - 1 - y } else { y };
     for row_pair in 0..h / 2 {
@@ -198,9 +229,9 @@ fn convert_packed(frame: &VideoFrame<'_>, order: RgbOrder, flip: bool, out: &mut
         let (Some(top), Some(bottom)) = (top.get(..row_bytes), bottom.get(..row_bytes)) else {
             continue;
         };
-        let luma_pair = &mut y_plane[row_pair * 2 * w..(row_pair * 2 + 2) * w];
-        let (luma_top, luma_bottom) = luma_pair.split_at_mut(w);
-        let chroma_start = row_pair * cw;
+        let luma_pair = &mut y_plane[row_pair * 2 * out_w..(row_pair * 2 + 2) * out_w];
+        let (luma_top, luma_bottom) = luma_pair.split_at_mut(out_w);
+        let chroma_start = row_pair * out_cw;
         let u_row = &mut u_plane[chroma_start..chroma_start + cw];
         let v_row = &mut v_plane[chroma_start..chroma_start + cw];
 
@@ -243,9 +274,12 @@ fn copy_i420(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
     let cw = w / 2;
     let ch = h / 2;
     let cs = frame.stride.div_ceil(2);
+    let out_w = out.width as usize;
+    let out_cw = out_w / 2;
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     for y in 0..h {
-        if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(y * w..(y + 1) * w)) {
+        let at = y * out_w;
+        if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(at..at + w)) {
             dst.copy_from_slice(src);
         }
     }
@@ -256,13 +290,13 @@ fn copy_i420(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
             frame.data,
             u_base + y * cs,
             cw,
-            &mut u_plane[y * cw..(y + 1) * cw],
+            &mut u_plane[y * out_cw..y * out_cw + cw],
         );
         copy_chroma_row(
             frame.data,
             v_base + y * cs,
             cw,
-            &mut v_plane[y * cw..(y + 1) * cw],
+            &mut v_plane[y * out_cw..y * out_cw + cw],
         );
     }
 }
@@ -272,9 +306,12 @@ fn convert_nv12(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
     let h = frame.height as usize;
     let cw = w / 2;
     let ch = h / 2;
+    let out_w = out.width as usize;
+    let out_cw = out_w / 2;
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     for y in 0..h {
-        if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(y * w..(y + 1) * w)) {
+        let at = y * out_w;
+        if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(at..at + w)) {
             dst.copy_from_slice(src);
         }
     }
@@ -285,8 +322,8 @@ fn convert_nv12(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
             continue;
         };
         for x in 0..cw {
-            u_plane[y * cw + x] = row[2 * x];
-            v_plane[y * cw + x] = row[2 * x + 1];
+            u_plane[y * out_cw + x] = row[2 * x];
+            v_plane[y * out_cw + x] = row[2 * x + 1];
         }
     }
 }
@@ -331,6 +368,29 @@ mod tests {
 
     fn y_at(buf: &I420Buffer, x: usize, y: usize) -> u8 {
         buf.bytes()[y * buf.width() as usize + x]
+    }
+
+    #[test]
+    fn a_small_frame_is_padded_with_black_in_every_layout() {
+        for (format, stride, data) in [
+            (PixelFormat::Xrgb8888, 8, vec![255u8; 16]),
+            (PixelFormat::I420, 2, vec![235, 235, 235, 235, 128, 128]),
+            (PixelFormat::Nv12, 2, vec![235, 235, 235, 235, 128, 128]),
+        ] {
+            let mut out = I420Buffer::new();
+            // Old content must not shine through the padding.
+            out.resize(4, 4).unwrap();
+            out.data.fill(200);
+            to_i420_padded(&frame(format, 2, 2, stride, &data), false, 4, 4, &mut out).unwrap();
+            assert_eq!((out.width(), out.height()), (4, 4));
+            assert_eq!(out.bytes()[..4], [235, 235, 16, 16], "{format:?}");
+            assert_eq!(out.bytes()[4..8], [235, 235, 16, 16], "{format:?}");
+            assert_eq!(out.bytes()[8..16], [16; 8], "{format:?}");
+            assert_eq!(out.bytes()[16..], [128; 8], "{format:?}");
+        }
+        let big = vec![0u8; 4 * 4 * 4];
+        let big = frame(PixelFormat::Xrgb8888, 4, 4, 16, &big);
+        assert!(to_i420_padded(&big, false, 2, 4, &mut I420Buffer::new()).is_err());
     }
 
     #[test]

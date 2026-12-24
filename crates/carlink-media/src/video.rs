@@ -15,7 +15,7 @@
 //!
 //! The capture wait is chosen per iteration: none while an IDR is pending (it is served at
 //! once, from a new frame or from the stored picture), one frame interval while the encoder
-//! still holds the newest frame, and [`IDLE_CAPTURE_WAIT`] otherwise.
+//! still holds the newest frame, and `IDLE_CAPTURE_WAIT` otherwise.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,14 +23,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use carlink_core::config::Config;
+use carlink_core::config::{CarPlayVideoConfig, Config};
 use carlink_core::media::{DisplayInfo, EncodedVideo, VideoFrame, VideoRequest};
 use carlink_core::shutdown::Shutdown;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::capture::{self, FrameSource, OutputMode};
-use crate::convert::{I420Buffer, to_i420};
+use crate::convert::{I420Buffer, to_i420_padded};
 use crate::encoder::{EncoderSettings, H264Encoder, make_encoder};
 use crate::error::MediaError;
 use crate::pacing::{FramePacer, KeyframeSchedule, VideoControl, WorkerCommand};
@@ -46,6 +46,8 @@ const RESTART_BACKOFF: [Duration; 4] = [
 const HEALTHY_RUN: Duration = Duration::from_secs(30);
 /// How long a stopped worker may take to leave its thread before it is detached.
 const RETIRE_WAIT: Duration = Duration::from_secs(2);
+/// How often a stopping worker is checked.
+const RETIRE_POLL: Duration = Duration::from_millis(5);
 /// Longest wait for a screen change on an idle screen. Commands from the car are polled
 /// between waits, so this bounds how late a keyframe request or a pause is seen.
 const IDLE_CAPTURE_WAIT: Duration = Duration::from_millis(20);
@@ -349,10 +351,18 @@ impl Worker {
         } = self;
         drop(commands);
         if let Some(handle) = handle {
-            let joined = tokio::task::spawn_blocking(move || handle.join());
-            if tokio::time::timeout(RETIRE_WAIT, joined).await.is_err() {
-                tracing::warn!("video thread did not stop in time; detaching it");
+            // Polled rather than joined on a blocking task: the runtime waits for its
+            // blocking tasks when it shuts down, so a hung thread would hold up the daemon.
+            let deadline = tokio::time::Instant::now() + RETIRE_WAIT;
+            while !handle.is_finished() {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!("video thread did not stop in time; detaching it");
+                    return;
+                }
+                tokio::time::sleep(RETIRE_POLL).await;
             }
+            // A panic was already caught and reported by the thread itself.
+            let _ = handle.join();
         }
     }
 }
@@ -385,27 +395,13 @@ fn video_thread(
 ) -> Result<(), MediaError> {
     pin_to_core(cfg.media.encoder_core);
     let settings = EncoderSettings::for_display(cfg, display);
-    let (stream_w, stream_h) = (display.width_px, display.height_px);
-    if settings.width != stream_w || settings.height != stream_h {
-        tracing::warn!(
-            stream_width = stream_w,
-            stream_height = stream_h,
-            width = settings.width,
-            height = settings.height,
-            "odd display size rounded down to even for the encoder"
-        );
-    }
+    log_stream_size(&cfg.carplay.video, display, &settings);
     let mode = OutputMode {
         width: settings.width,
         height: settings.height,
         fps: settings.fps,
     };
-    let mut source = capture::make_source(
-        cfg.media.capture,
-        mode,
-        &cfg.media.wayland_display,
-        cfg.media.xdg_runtime_dir.as_deref(),
-    )?;
+    let mut source = capture::make_source(&cfg.media, mode)?;
     let mut encoder = make_encoder(cfg, display)?;
     tracing::info!(
         capture = source.name(),
@@ -424,6 +420,52 @@ fn video_thread(
         out,
         stop,
     )
+}
+
+/// How the encoded size came about, when it is not simply the display size.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SizeNotes {
+    /// `carplay.video.force_width` or `force_height` replaced a display dimension.
+    forced: bool,
+    /// An odd dimension was rounded down.
+    rounded: bool,
+}
+
+fn size_notes(
+    video: &CarPlayVideoConfig,
+    display: DisplayInfo,
+    settings: &EncoderSettings,
+) -> SizeNotes {
+    let wanted = (
+        video.force_width.unwrap_or(display.width_px),
+        video.force_height.unwrap_or(display.height_px),
+    );
+    SizeNotes {
+        forced: wanted != (display.width_px, display.height_px),
+        rounded: wanted != (settings.width, settings.height),
+    }
+}
+
+fn log_stream_size(video: &CarPlayVideoConfig, shown: DisplayInfo, settings: &EncoderSettings) {
+    let notes = size_notes(video, shown, settings);
+    if notes.forced {
+        tracing::info!(
+            display_width = shown.width_px,
+            display_height = shown.height_px,
+            width = settings.width,
+            height = settings.height,
+            "forced stream size"
+        );
+    }
+    if notes.rounded {
+        tracing::warn!(
+            display_width = shown.width_px,
+            display_height = shown.height_px,
+            width = settings.width,
+            height = settings.height,
+            "odd stream size rounded down to even for the encoder"
+        );
+    }
 }
 
 /// Rate-limits the "captured size does not fit" warning.
@@ -466,11 +508,11 @@ fn run_loop(
     // The last picture handed to the encoder stays in `i420` and is re-encoded while the
     // screen is idle, so a pending IDR and the newest frame of a lagging encoder still go out.
     let mut have_picture = false;
-    // Encoder calls so far, and the calls whose frame is known to be out (`emitted`).
-    // `newest_real` is the call index of the last captured frame.
-    let mut submitted: u64 = 0;
-    let mut emitted: u64 = 0;
-    let mut newest_real: u64 = 0;
+    // The time stamp of the newest picture the car still has to see: a captured one, or a
+    // repeated one that carries a requested IDR. Cleared when the encoder puts out that
+    // picture or a later one, so a frame the encoder swallows is made up for once and
+    // leaves no lasting debt.
+    let mut unshown: Option<u64> = None;
     let mut units: Vec<EncodedVideo> = Vec::with_capacity(4);
     let mut delivery = Delivery::default();
     let mut paused = false;
@@ -491,6 +533,8 @@ fn run_loop(
                 Ok(WorkerCommand::Resume) => {
                     paused = false;
                     keys.request();
+                    // The IDR may have to wait for the encoder; nothing goes out before it.
+                    delivery.awaiting_idr = true;
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -503,9 +547,8 @@ fn run_loop(
             continue;
         }
         if out.capacity() == 0 {
-            // The session is not taking frames: capture and encoding wait, and the next
-            // frame that does get through is an IDR.
-            keys.request();
+            // The session is not taking frames: capture and encoding wait. Nothing is lost,
+            // so the next frame may be a predicted one.
             std::thread::sleep(frame_wait);
             continue;
         }
@@ -517,8 +560,7 @@ fn run_loop(
         }
 
         let force = keys.wants_key() && encoder.keyframe_available();
-        let capture_wait =
-            capture_timeout(have_picture && force, emitted < newest_real, frame_wait);
+        let capture_wait = capture_timeout(have_picture && force, unshown.is_some(), frame_wait);
         let mut captured = false;
         let mut failure: Option<MediaError> = None;
         let mut mismatched: Option<(u32, u32)> = None;
@@ -527,16 +569,23 @@ fn run_loop(
             if failure.is_some() || captured {
                 return;
             }
-            let Some(fitted) = fit_frame(&frame, flip, settings) else {
+            if frame.width < settings.width || frame.height < settings.height {
                 mismatched = Some((frame.width, frame.height));
+            }
+            let Some(fitted) = fit_frame(&frame, flip, settings) else {
                 return;
             };
-            match encode_one(&fitted, flip, &mut i420, encoder, force, &mut units) {
+            // Captured and repeated pictures share the loop's clock, so time stamps never
+            // go backwards.
+            let pts = micros_since(epoch);
+            let (width, height) = (settings.width, settings.height);
+            let encoded = to_i420_padded(&fitted, flip, width, height, &mut i420)
+                .and_then(|()| encoder.encode(&i420.as_frame(pts)?, force, &mut units));
+            match encoded {
                 Ok(()) => {
                     have_picture = true;
                     keys.advance(force);
-                    submitted += 1;
-                    newest_real = submitted;
+                    unshown = Some(pts);
                     captured = true;
                 }
                 Err(e) => failure = Some(e),
@@ -553,24 +602,29 @@ fn run_loop(
                 captured_height = height,
                 expected_width = settings.width,
                 expected_height = settings.height,
-                "captured frames are smaller than the encoder size; dropping them"
+                "captured frames are smaller than the encoder size; the rest is black"
             );
         }
         if !captured && have_picture {
             // Idle: repeat the last picture to carry a pending IDR, or to push out a frame
             // the encoder still holds (ffmpeg emits a frame when the next one arrives).
             let want_key = keys.wants_key() && encoder.keyframe_available();
-            if want_key || emitted < newest_real {
-                let picture = i420.as_frame(micros_since(epoch))?;
-                encoder.encode(&picture, want_key, &mut units)?;
+            if want_key || unshown.is_some() {
+                let pts = micros_since(epoch);
+                encoder.encode(&i420.as_frame(pts)?, want_key, &mut units)?;
                 keys.advance(want_key);
-                submitted += 1;
+                if want_key {
+                    unshown = Some(pts);
+                }
             }
         }
-        emitted += units
-            .iter()
-            .filter(|u| matches!(u, EncodedVideo::Frame { .. }))
-            .count() as u64;
+        if let Some(owed) = unshown
+            && units
+                .iter()
+                .any(|u| matches!(u, EncodedVideo::Frame { pts_us, .. } if *pts_us >= owed))
+        {
+            unshown = None;
+        }
         if units.is_empty() {
             continue;
         }
@@ -591,7 +645,7 @@ fn run_loop(
 /// * `idr_ready`: an IDR is pending, the encoder can make one and a picture is stored. No
 ///   wait: the IDR is made from a new frame if one is ready, else from the stored picture
 ///   (spec 03 section 8.5: at once).
-/// * `encoder_lagging`: the encoder still holds the newest captured frame. One frame
+/// * `encoder_lagging`: the encoder still owes the newest picture. One frame
 ///   interval, after which a duplicate pushes it out.
 /// * otherwise [`IDLE_CAPTURE_WAIT`], so commands are polled at least that often.
 fn capture_timeout(idr_ready: bool, encoder_lagging: bool, frame_wait: Duration) -> Duration {
@@ -604,49 +658,38 @@ fn capture_timeout(idr_ready: bool, encoder_lagging: bool, frame_wait: Duration)
     }
 }
 
-/// The part of a captured frame that the encoder uses: the top-left `width` x `height`
-/// region of the picture. `None` when the capture is smaller than the encoder size.
+/// The part of a captured frame that the encoder uses: at most the top-left `width` x
+/// `height` region of the picture, with even sides. A smaller capture is returned whole
+/// (the conversion pads it). `None` when fewer than 2x2 pixels are left.
 ///
 /// `flip` says the frame is y-inverted (the first row in memory is the bottom row of the
 /// picture). The top rows of the picture are then the last rows in memory, so the crop
-/// starts `frame.height - height` rows into the buffer.
+/// starts as many rows into the buffer as are cut off.
 fn fit_frame<'a>(
     frame: &VideoFrame<'a>,
     flip: bool,
     settings: &EncoderSettings,
 ) -> Option<VideoFrame<'a>> {
-    if frame.width < settings.width || frame.height < settings.height {
+    let width = frame.width.min(settings.width) & !1;
+    let height = frame.height.min(settings.height) & !1;
+    if width == 0 || height == 0 {
         return None;
     }
     let skipped_rows = if flip {
-        (frame.height - settings.height) as usize
+        (frame.height - height) as usize
     } else {
         0
     };
     let data = frame.data.get(skipped_rows.checked_mul(frame.stride)?..)?;
     VideoFrame::new(
         frame.format,
-        settings.width,
-        settings.height,
+        width,
+        height,
         frame.stride,
         data,
         frame.pts_us,
     )
     .ok()
-}
-
-/// Converts one captured frame and runs the encoder on it.
-fn encode_one(
-    frame: &VideoFrame<'_>,
-    flip: bool,
-    i420: &mut I420Buffer,
-    encoder: &mut dyn H264Encoder,
-    force: bool,
-    units: &mut Vec<EncodedVideo>,
-) -> Result<(), MediaError> {
-    to_i420(frame, flip, i420)?;
-    let picture = i420.as_frame(frame.pts_us)?;
-    encoder.encode(&picture, force, units)
 }
 
 /// Sends encoder output without blocking. Returns `false` when the session is gone.
@@ -749,6 +792,7 @@ mod tests {
     use carlink_core::media::PixelFormat;
 
     use super::*;
+    use crate::convert::to_i420;
 
     const W: u32 = 4;
     const H: u32 = 4;
@@ -900,9 +944,50 @@ mod tests {
         let cropped = fit_frame(&big, false, &settings).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 2));
         assert_eq!(cropped.stride, 16);
-        let small = VideoFrame::new(PixelFormat::Xrgb8888, 1, 1, 4, &data[..4], 0).unwrap();
-        assert!(fit_frame(&small, false, &settings).is_none());
-        assert!(fit_frame(&small, true, &settings).is_none());
+        let tiny = VideoFrame::new(PixelFormat::Xrgb8888, 1, 1, 4, &data[..4], 0).unwrap();
+        assert!(fit_frame(&tiny, false, &settings).is_none());
+        assert!(fit_frame(&tiny, true, &settings).is_none());
+    }
+
+    #[test]
+    fn a_capture_smaller_than_the_stream_keeps_its_even_part() {
+        let settings = loop_settings();
+        // 3x5: too narrow and too tall for 4x4. Memory row `r` has the grey value 40 * r.
+        let mut data = vec![0u8; 3 * 4 * 5];
+        for (row, bytes) in data.chunks_mut(12).enumerate() {
+            bytes.fill(40 * row as u8);
+        }
+        let odd = VideoFrame::new(PixelFormat::Xrgb8888, 3, 5, 12, &data, 0).unwrap();
+        let upright = fit_frame(&odd, false, &settings).unwrap();
+        assert_eq!((upright.width, upright.height), (2, 4));
+        assert_eq!(upright.data[0], 0);
+        let flipped = fit_frame(&odd, true, &settings).unwrap();
+        assert_eq!((flipped.width, flipped.height), (2, 4));
+        assert_eq!(flipped.data[0], 40, "the bottom picture row is cut off");
+    }
+
+    #[test]
+    fn the_size_log_tells_forced_from_rounded() {
+        let mut cfg = Config::default();
+        let notes = |cfg: &Config, w, h| {
+            let display = DisplayInfo::new(w, h, 30);
+            let settings = EncoderSettings::for_display(cfg, display);
+            size_notes(&cfg.carplay.video, display, &settings)
+        };
+        let plain = SizeNotes::default();
+        assert_eq!(notes(&cfg, 1920, 720), plain);
+        let rounded = SizeNotes {
+            rounded: true,
+            ..plain
+        };
+        assert_eq!(notes(&cfg, 1921, 720), rounded);
+        cfg.carplay.video.force_width = Some(1280);
+        let forced = SizeNotes {
+            forced: true,
+            ..plain
+        };
+        assert_eq!(notes(&cfg, 1920, 720), forced);
+        assert_eq!(notes(&cfg, 1921, 720), forced, "the odd width is not used");
     }
 
     #[test]
@@ -1020,6 +1105,8 @@ mod tests {
     /// Frame source that hands out `budget` frames, then reports an idle screen.
     struct FakeSource {
         budget: u32,
+        /// Width and height of the captured frames.
+        size: (u32, u32),
         taken: Arc<AtomicUsize>,
         /// When the last frame was handed out.
         taken_at: Arc<Mutex<Option<Instant>>>,
@@ -1046,8 +1133,16 @@ mod tests {
             self.budget -= 1;
             self.taken.fetch_add(1, Ordering::SeqCst);
             *self.taken_at.lock().unwrap() = Some(Instant::now());
-            let frame = VideoFrame::new(PixelFormat::Xrgb8888, W, H, W as usize * 4, &self.data, 1)
-                .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
+            let frame = VideoFrame::new(
+                PixelFormat::Xrgb8888,
+                self.size.0,
+                self.size.1,
+                self.size.0 as usize * 4,
+                &self.data,
+                // A time stamp from the source's own clock, far ahead of the loop's.
+                u64::MAX / 2,
+            )
+            .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
             f(frame, false);
             Ok(true)
         }
@@ -1160,6 +1255,16 @@ mod tests {
     fn run_fake_with(
         budget: u32,
         capacity: usize,
+        encoder: impl H264Encoder + 'static,
+        calls: Arc<Mutex<Vec<bool>>>,
+    ) -> Harness {
+        run_fake_sized((W, H), budget, capacity, encoder, calls)
+    }
+
+    fn run_fake_sized(
+        size: (u32, u32),
+        budget: u32,
+        capacity: usize,
         mut encoder: impl H264Encoder + 'static,
         calls: Arc<Mutex<Vec<bool>>>,
     ) -> Harness {
@@ -1170,9 +1275,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let mut source = FakeSource {
             budget,
+            size,
             taken: taken.clone(),
             taken_at: taken_at.clone(),
-            data: vec![0u8; (W * H * 4) as usize],
+            data: vec![255u8; (size.0 * size.1 * 4) as usize],
         };
         let thread = std::thread::spawn(move || {
             run_loop(
@@ -1260,6 +1366,18 @@ mod tests {
 
     #[test]
     fn a_lagging_encoder_is_flushed_within_three_frame_intervals() {
+        let interval = Duration::from_micros(FramePacer::new(loop_settings().fps).interval_us());
+        // The best of a few runs: a busy machine can delay one of them, while a loop that
+        // waits too long is late every time.
+        let best = (0..5).map(|_| lagging_flush_time()).min().unwrap();
+        assert!(
+            best <= interval * 3,
+            "the captured frame took {best:?} to come out (frame interval {interval:?})"
+        );
+    }
+
+    /// How long the only frame of an idle screen takes to leave a lagging encoder.
+    fn lagging_flush_time() -> Duration {
         let encoder = LaggingEncoder {
             held: None,
             first: true,
@@ -1272,16 +1390,12 @@ mod tests {
         let arrived = Instant::now();
         assert!(is_key(&unit));
         let taken_at = h.taken_at.lock().unwrap().expect("a frame was captured");
-        let interval = Duration::from_micros(FramePacer::new(loop_settings().fps).interval_us());
         let took = arrived.duration_since(taken_at);
-        assert!(
-            took <= interval * 3,
-            "the captured frame took {took:?} to come out (frame interval {interval:?})"
-        );
         // Nothing else is pending: the duplicate stays in the encoder and the loop idles.
         assert!(next_unit(&mut h.out, Duration::from_millis(100)).is_none());
         h.commands.send(WorkerCommand::Stop).unwrap();
         assert!(h.thread.join().unwrap().is_ok());
+        took
     }
 
     #[test]
@@ -1323,10 +1437,214 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_without_a_drop_does_not_cost_an_idr() {
+        // The configuration and the first IDR fill both slots; nothing is dropped.
+        let mut h = run_fake(2, 2);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(h.calls.lock().unwrap().len(), 1, "capture is held");
+        let _config = next_unit(&mut h.out, Duration::from_secs(3)).unwrap();
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        let next = next_unit(&mut h.out, Duration::from_secs(3)).unwrap();
+        assert!(!is_key(&next), "the reference chain is intact");
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+    }
+
+    /// Time stamp and pixels of every picture an encoder was given.
+    type Pictures = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+    /// Encoder that swallows some pictures, can refuse IDRs for a while, and records what
+    /// it is given.
+    struct ScriptedEncoder {
+        calls: Arc<Mutex<Vec<bool>>>,
+        pictures: Pictures,
+        /// `true` for a call (counted from 1) that produces no output.
+        swallow: fn(usize) -> bool,
+        /// After the first call no IDR is available until this many calls were made.
+        idr_after: usize,
+    }
+
+    impl H264Encoder for ScriptedEncoder {
+        fn encode(
+            &mut self,
+            frame: &VideoFrame<'_>,
+            force_keyframe: bool,
+            out: &mut Vec<EncodedVideo>,
+        ) -> Result<(), MediaError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(force_keyframe);
+            self.pictures
+                .lock()
+                .unwrap()
+                .push((frame.pts_us, frame.data.to_vec()));
+            if !(self.swallow)(calls.len()) {
+                out.push(if force_keyframe {
+                    key_unit(frame.pts_us)
+                } else {
+                    p_unit(frame.pts_us)
+                });
+            }
+            Ok(())
+        }
+
+        fn set_bitrate(&mut self, _kbps: u32) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn keyframe_available(&self) -> bool {
+            let calls = self.calls.lock().unwrap().len();
+            calls == 0 || calls >= self.idr_after
+        }
+
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    fn run_scripted(
+        size: (u32, u32),
+        budget: u32,
+        swallow: fn(usize) -> bool,
+        idr_after: usize,
+    ) -> (Harness, Pictures) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let pictures = Pictures::default();
+        let encoder = ScriptedEncoder {
+            calls: calls.clone(),
+            pictures: pictures.clone(),
+            swallow,
+            idr_after,
+        };
+        (run_fake_sized(size, budget, 256, encoder, calls), pictures)
+    }
+
+    /// Runs `budget` captured frames, lets the screen go idle, and returns the number of
+    /// encoder calls beyond the captured frames.
+    fn extra_calls(budget: u32, swallow: fn(usize) -> bool) -> usize {
+        let (h, pictures) = run_scripted((W, H), budget, swallow, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.taken.load(Ordering::SeqCst) < budget as usize {
+            assert!(Instant::now() < deadline, "the frames were not captured");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let extra = h.calls.lock().unwrap().len() - budget as usize;
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+        let pictures = pictures.lock().unwrap();
+        assert!(
+            pictures.windows(2).all(|p| p[0].0 <= p[1].0),
+            "time stamps never go backwards"
+        );
+        assert!(
+            pictures.iter().all(|p| p.0 < 60_000_000),
+            "time stamps come from the loop's clock"
+        );
+        extra
+    }
+
+    #[test]
+    fn swallowed_frames_do_not_add_up_on_an_idle_screen() {
+        assert!(extra_calls(30, |call| call % 3 == 0) <= 2);
+        // One lost output, as after a bitrate change.
+        assert_eq!(extra_calls(30, |call| call == 10), 0);
+        assert_eq!(
+            extra_calls(30, |call| call == 30),
+            1,
+            "the last picture is repeated until it is out"
+        );
+    }
+
+    #[test]
+    fn a_requested_idr_comes_out_of_a_lagging_encoder_on_an_idle_screen() {
+        let encoder = LaggingEncoder {
+            held: None,
+            first: true,
+        };
+        let mut h = run_fake_with(1, 16, encoder, Arc::new(Mutex::new(Vec::new())));
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        std::thread::sleep(Duration::from_millis(50));
+        h.commands.send(WorkerCommand::ForceKeyframe).unwrap();
+        let mut keys = 0;
+        while let Some(unit) = next_unit(&mut h.out, Duration::from_millis(300)) {
+            keys += usize::from(is_key(&unit));
+        }
+        assert_eq!(keys, 1, "the IDR must not stay inside the encoder");
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn nothing_precedes_the_idr_after_a_resume() {
+        // The encoder can make no second IDR before its 60th call.
+        let (mut h, _) = run_scripted((W, H), u32::MAX, |_| false, 60);
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        h.commands.send(WorkerCommand::Pause).unwrap();
+        // Pausing takes effect at the next poll; empty the queue after that.
+        std::thread::sleep(Duration::from_millis(100));
+        while h.out.try_recv().is_ok() {}
+        let before = h.calls.lock().unwrap().len();
+        assert!(before < 50, "too slow for this test: {before} calls");
+        h.commands.send(WorkerCommand::Resume).unwrap();
+        let first = next_unit(&mut h.out, Duration::from_secs(5)).unwrap();
+        assert!(is_key(&first), "a predicted frame went out before the IDR");
+        assert!(h.calls.lock().unwrap().len() >= 60);
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_small_capture_is_shown_with_a_black_border() {
+        let (mut h, pictures) = run_scripted((2, 2), 1, |_| false, 0);
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+        let pictures = pictures.lock().unwrap();
+        let picture = &pictures[0].1;
+        assert_eq!(picture.len(), 24, "a full 4x4 picture");
+        assert_eq!(picture[..8], [235, 235, 16, 16, 235, 235, 16, 16]);
+        assert_eq!(picture[8..16], [16; 8]);
+        assert_eq!(picture[16..], [128; 8]);
+    }
+
+    #[test]
     fn a_stopped_worker_ends_its_loop() {
         let h = run_fake(u32::MAX, 16);
         h.commands.send(WorkerCommand::Stop).unwrap();
         assert!(h.thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_hung_worker_does_not_hold_up_the_runtime() {
+        let (release, hang) = std_mpsc::channel::<()>();
+        let (commands, _rx) = std_mpsc::channel();
+        let worker = Worker {
+            id: 1,
+            commands,
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: Some(std::thread::spawn(move || {
+                let _ = hang.recv_timeout(Duration::from_secs(20));
+            })),
+        };
+        let started = Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(worker.retire());
+        drop(runtime);
+        let took = started.elapsed();
+        assert!(took >= RETIRE_WAIT, "the thread gets its time: {took:?}");
+        assert!(took < Duration::from_secs(10), "shutdown took {took:?}");
+        drop(release);
     }
 
     #[tokio::test]

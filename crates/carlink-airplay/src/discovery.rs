@@ -826,29 +826,30 @@ impl TriggerMachine {
     }
 
     /// iAP2 delivered (or still holds) a start hint.
+    #[must_use = "the machine counts a returned target as being dialled"]
     pub fn on_hint(&mut self, hint: CarPlayStartHint, now_ms: u64) -> Option<DialTarget> {
         self.hint = Some(hint);
         self.evaluate(now_ms)
     }
 
-    /// The car asked us to connect. Dropped while connecting or streaming.
-    pub fn on_invite(&mut self, now_ms: u64) -> Option<DialTarget> {
+    /// Notes that the car asked us to connect; the next [`Self::poll`] acts on
+    /// it. Dropped while connecting or streaming.
+    pub fn note_invite(&mut self) {
         if self.busy() {
             tracing::debug!("invite dropped: a dial or session is in progress");
-            return None;
+        } else {
+            self.invite_waiting = true;
         }
-        self.invite_waiting = true;
-        self.evaluate(now_ms)
     }
 
-    /// The car's `_airplay._tcp` record was seen or refreshed.
-    pub fn on_record(&mut self, record: AirPlayRecord, now_ms: u64) -> Option<DialTarget> {
+    /// Notes the car's `_airplay._tcp` record; the next [`Self::poll`] acts on it.
+    pub fn note_record(&mut self, record: AirPlayRecord) {
         self.record = Some(record);
-        self.evaluate(now_ms)
     }
 
-    /// Another node was seen on the link (the car is the only one).
-    pub fn on_neighbour(&mut self, addr: IpAddr, now_ms: u64) -> Option<DialTarget> {
+    /// Notes another node on the link (the car is the only one); the next
+    /// [`Self::poll`] acts on it.
+    pub fn note_neighbour(&mut self, addr: IpAddr) {
         let better = matches!(
             (self.neighbour, addr),
             (None, _) | (Some(IpAddr::V4(_)), IpAddr::V6(_))
@@ -856,10 +857,31 @@ impl TriggerMachine {
         if better {
             self.neighbour = Some(addr);
         }
+    }
+
+    /// [`Self::note_invite`] and [`Self::poll`] in one.
+    #[must_use = "the machine counts a returned target as being dialled"]
+    pub fn on_invite(&mut self, now_ms: u64) -> Option<DialTarget> {
+        self.note_invite();
         self.evaluate(now_ms)
     }
 
-    /// Timer check.
+    /// [`Self::note_record`] and [`Self::poll`] in one.
+    #[must_use = "the machine counts a returned target as being dialled"]
+    pub fn on_record(&mut self, record: AirPlayRecord, now_ms: u64) -> Option<DialTarget> {
+        self.note_record(record);
+        self.evaluate(now_ms)
+    }
+
+    /// [`Self::note_neighbour`] and [`Self::poll`] in one.
+    #[must_use = "the machine counts a returned target as being dialled"]
+    pub fn on_neighbour(&mut self, addr: IpAddr, now_ms: u64) -> Option<DialTarget> {
+        self.note_neighbour(addr);
+        self.evaluate(now_ms)
+    }
+
+    /// Timer check, and the decision on everything noted since the last one.
+    #[must_use = "the machine counts a returned target as being dialled"]
     pub fn poll(&mut self, now_ms: u64) -> Option<DialTarget> {
         self.evaluate(now_ms)
     }
@@ -1034,6 +1056,43 @@ pub fn link_local_from_if_inet6(text: &str, ifname: &str) -> Option<Ipv6Addr> {
 // The runner
 // ---------------------------------------------------------------------------
 
+/// Whether the link names a kernel interface. Index 0 never does: a simulated
+/// link (`carlinkd --simulate`) has it, and then there is nothing to configure,
+/// no address to wait for and nobody to answer.
+#[cfg(any(target_os = "linux", test))]
+fn is_real_interface(link: &NetLink) -> bool {
+    link.ifindex != 0
+}
+
+/// Takes in one datagram from port 5353 of the link: who sent it and what it
+/// says about the car go into `record` and `trigger`. Returns `true` when it
+/// asks for our announcement. The trigger is only told, never asked: whoever
+/// waits for a dial target polls it, so no target can get lost in here.
+#[cfg(any(target_os = "linux", test))]
+fn on_packet(
+    data: &[u8],
+    source: IpAddr,
+    own: Ipv6Addr,
+    host_name: &str,
+    record: &mut AirPlayRecord,
+    trigger: &mut TriggerMachine,
+) -> bool {
+    if source == IpAddr::V6(own) {
+        return false;
+    }
+    // The car is the only other node: any packet tells us its address.
+    if matches!(source, IpAddr::V6(v6) if is_link_local(&v6)) || source.is_ipv4() {
+        trigger.note_neighbour(source);
+    }
+    let Some(msg) = parse_message(data) else {
+        return false;
+    };
+    if record.merge(&msg, Some(source)) {
+        trigger.note_record(record.clone());
+    }
+    wants_our_answer(&msg, host_name)
+}
+
 /// Advertises, listens and hands out dial targets for one link.
 #[derive(Debug)]
 pub(crate) struct Discovery {
@@ -1054,7 +1113,12 @@ impl Discovery {
         shutdown: &mut Shutdown,
     ) -> Self {
         #[cfg(target_os = "linux")]
-        let responder = net::Responder::start(cfg, link, ended, shutdown).await;
+        let responder = if is_real_interface(link) {
+            net::Responder::start(cfg, link, ended, shutdown).await
+        } else {
+            tracing::info!(ifname = %link.ifname, "no network interface behind this link; waiting for the start hint only");
+            None
+        };
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (link, ended, shutdown);
@@ -1175,12 +1239,11 @@ async fn sleep_until_ms(deadline: Option<u64>) {
 /// Linux I/O for discovery, bound to the car's network interface.
 #[cfg(target_os = "linux")]
 mod net {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::time::Duration;
 
     use carlink_core::config::link::CarPlayConfig;
     use carlink_core::shutdown::Shutdown;
-    use carlink_core::time::mono_ms;
     use carlink_core::transport::NetLink;
     use socket2::{Domain, InterfaceIndexOrAddress, Protocol, Socket, Type};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1190,8 +1253,7 @@ mod net {
 
     use super::{
         AirPlayRecord, Announcement, CtrlOutcome, MDNS_PORT, TriggerMachine, airplay_query,
-        is_link_local, link_local_from_if_inet6, mac_text, netif_sysctls, parse_ctrl_request,
-        parse_message, wants_our_answer,
+        link_local_from_if_inet6, mac_text, netif_sysctls, on_packet, parse_ctrl_request,
     };
 
     const MDNS_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
@@ -1202,6 +1264,11 @@ mod net {
     /// The first announcements, then the steady repeat (spec 03 §3.2).
     const ANNOUNCE_BURST: Duration = Duration::from_millis(250);
     const ANNOUNCE_REPEAT: Duration = Duration::from_millis(1500);
+    /// Pause after a socket error, which may persist (no file descriptors
+    /// left, the interface gone): the loop must not spin on it.
+    const ERROR_PAUSE: Duration = Duration::from_millis(100);
+    /// Longest wait for the peer of a ctrl connection, in each direction.
+    const CTRL_WAIT: Duration = Duration::from_secs(2);
 
     /// Writes the §2.2 sysctls. Failures are logged: deploy-time configuration
     /// may already have done the work, or we may lack CAP_NET_ADMIN.
@@ -1387,29 +1454,21 @@ mod net {
             from: SocketAddr,
             trigger: &mut TriggerMachine,
         ) {
-            let source = from.ip();
-            if source == IpAddr::V6(self.own) {
-                return;
+            let answer = on_packet(
+                data,
+                from.ip(),
+                self.own,
+                &self.host_name,
+                &mut self.record,
+                trigger,
+            );
+            if !self.record_logged && self.record.port.is_some() {
+                self.record_logged = true;
+                tracing::info!(record = %self.record.describe(), "first contact: _airplay._tcp record");
             }
-            let now = mono_ms();
-            // The car is the only other node: any packet tells us its address.
-            if matches!(source, IpAddr::V6(v6) if is_link_local(&v6)) || source.is_ipv4() {
-                let _ = trigger.on_neighbour(source, now);
-            }
-            let Some(msg) = parse_message(data) else {
-                return;
-            };
-            if wants_our_answer(&msg, &self.host_name) {
-                let announcement = std::mem::take(&mut self.announcement);
-                self.multicast(&announcement).await;
-                self.announcement = announcement;
-            }
-            if self.record.merge(&msg, Some(source)) {
-                if !self.record_logged && self.record.port.is_some() {
-                    self.record_logged = true;
-                    tracing::info!(record = %self.record.describe(), "first contact: _airplay._tcp record");
-                }
-                let _ = trigger.on_record(self.record.clone(), now);
+            // Last, because the caller may cancel this step at any await.
+            if answer {
+                self.multicast(&self.announcement).await;
             }
         }
 
@@ -1420,24 +1479,31 @@ mod net {
             let mut buf4 = [0u8; 2048];
             tokio::select! {
                 received = self.v6.recv_from(&mut buf6) => {
-                    if let Ok((len, from)) = received {
-                        let data = buf6.get(..len).unwrap_or_default().to_vec();
-                        self.on_datagram(&data, from, trigger).await;
+                    match received {
+                        Ok((len, from)) => {
+                            let data = buf6.get(..len).unwrap_or_default();
+                            self.on_datagram(data, from, trigger).await;
+                        }
+                        Err(error) => pause("mDNS over IPv6", &error).await,
                     }
                 }
                 received = recv_optional(self.v4.as_ref(), &mut buf4) => {
-                    if let Ok((len, from)) = received {
-                        let data = buf4.get(..len).unwrap_or_default().to_vec();
-                        self.on_datagram(&data, from, trigger).await;
+                    match received {
+                        Ok((len, from)) => {
+                            let data = buf4.get(..len).unwrap_or_default();
+                            self.on_datagram(data, from, trigger).await;
+                        }
+                        Err(error) => pause("mDNS over IPv4", &error).await,
                     }
                 }
-                accepted = self.ctrl.accept() => {
-                    if let Ok((mut stream, peer)) = accepted {
+                accepted = self.ctrl.accept() => match accepted {
+                    Err(error) => pause("ctrl listener", &error).await,
+                    Ok((mut stream, peer)) => {
                         let tx = self.invites_tx.clone();
                         tokio::spawn(async move {
                             let mut head = Vec::with_capacity(512);
                             let mut chunk = [0u8; 512];
-                            let read = timeout(Duration::from_secs(2), async {
+                            let read = timeout(CTRL_WAIT, async {
                                 while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 4096 {
                                     match stream.read(&mut chunk).await {
                                         Ok(0) | Err(_) => break,
@@ -1450,17 +1516,20 @@ mod net {
                                 Ok(()) => parse_ctrl_request(&head),
                                 Err(_) => CtrlOutcome::NotFound,
                             };
-                            let _ = stream.write_all(outcome.reply()).await;
-                            let _ = stream.shutdown().await;
+                            let _ = timeout(CTRL_WAIT, async {
+                                stream.write_all(outcome.reply()).await?;
+                                stream.shutdown().await
+                            })
+                            .await;
                             tracing::info!(%peer, ?outcome, "ctrl request");
                             let _ = tx.send(outcome).await;
                         });
                     }
-                }
+                },
                 outcome = self.invites_rx.recv() => {
                     if let Some(CtrlOutcome::Invite(mac)) = outcome {
                         tracing::info!(car = %mac_text(&mac), "connect invite from the car");
-                        let _ = trigger.on_invite(mono_ms());
+                        trigger.note_invite();
                     }
                 }
                 () = tokio::time::sleep_until(self.next_announce), if announcing => {
@@ -1474,6 +1543,11 @@ mod net {
                 }
             }
         }
+    }
+
+    async fn pause(what: &str, error: &std::io::Error) {
+        tracing::debug!(what, %error, "discovery socket error");
+        tokio::time::sleep(ERROR_PAUSE).await;
     }
 
     async fn recv_optional(
@@ -1850,6 +1924,59 @@ mod tests {
         }
     }
 
+    /// What the Linux responder does with datagrams and invites, without its
+    /// sockets: the target must come out of the poll that follows.
+    #[test]
+    fn what_the_responder_hears_reaches_the_next_poll() {
+        const HOST: &str = "iphone.local";
+        let own: Ipv6Addr = "fe80::1".parse().expect("addr");
+        let car: IpAddr = "fe80::2e0:4cff:fe02:8a67".parse().expect("addr");
+        let start = || {
+            (
+                AirPlayRecord::default(),
+                TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0),
+            )
+        };
+
+        // Bit 37 set: the car invites us. No iAP2 hint is involved.
+        let (mut record, mut t) = start();
+        let heard = car_response(Some("0x4A7FCA00,0xBC354BF0"));
+        assert!(!on_packet(&heard, car, own, HOST, &mut record, &mut t));
+        assert_eq!(t.poll(10), None, "the car will invite us");
+        t.note_invite();
+        assert!(!t.busy(), "noting alone dials nothing");
+        let target = t.poll(20).expect("the invite leads to a dial");
+        assert_eq!((target.addr, target.port), (car, 7000));
+        assert_eq!(target.source, DialSource::Invite);
+
+        // Bit 37 clear: we invite ourselves as soon as the record is seen.
+        let (mut record, mut t) = start();
+        let heard = car_response(Some("0x4A7FCA00,0x0"));
+        on_packet(&heard, car, own, HOST, &mut record, &mut t);
+        assert!(!t.busy(), "hearing the record alone dials nothing");
+        assert_eq!(t.poll(10).map(|t| t.source), Some(DialSource::SelfInvite));
+
+        // A query is answered, and its sender is the fallback target even when
+        // it is first heard after the deadline.
+        let (mut record, mut t) = start();
+        let mut query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        push_name(&mut query, &["_carplay-ctrl", "_tcp", "local"]);
+        query.extend_from_slice(&[0, 12, 0, 1]);
+        assert_eq!(t.poll(4_000), None);
+        assert!(on_packet(&query, car, own, HOST, &mut record, &mut t));
+        let target = t.poll(4_010).expect("fallback dial");
+        assert_eq!(
+            (target.addr, target.source),
+            (car, DialSource::LegacyFallback)
+        );
+
+        // Our own packets say nothing about the car.
+        let (mut record, mut t) = start();
+        let us = IpAddr::V6(own);
+        assert!(!on_packet(&query, us, own, HOST, &mut record, &mut t));
+        assert_eq!(t.poll(10_000), None);
+    }
+
     #[test]
     fn address_choice_prefers_link_local_ipv6() {
         let pick =
@@ -1896,8 +2023,8 @@ mod tests {
             .expect("dial");
         assert_eq!((target.port, target.source), (7000, DialSource::Iap2Hint));
         let mut t = TriggerMachine::new(StartTrigger::Iap2, 3_000, 7000, 0);
-        t.on_neighbour("fe80::5".parse().expect("addr"), 0);
-        t.on_record(record(Some(1 << 37)), 0);
+        t.note_neighbour("fe80::5".parse().expect("addr"));
+        t.note_record(record(Some(1 << 37)));
         let target = t.on_hint(bare, 1).expect("dial");
         assert_eq!(
             target.addr,
@@ -1976,14 +2103,14 @@ mod tests {
         assert_eq!(target.addr, "fe80::7".parse::<IpAddr>().expect("addr"));
         // Iap2 mode never falls back.
         let mut t = TriggerMachine::new(StartTrigger::Iap2, 3_000, 7000, 0);
-        t.on_neighbour("fe80::7".parse().expect("addr"), 0);
+        t.note_neighbour("fe80::7".parse().expect("addr"));
         assert!(t.poll(10_000).is_none());
     }
 
     #[test]
     fn invites_are_dropped_while_streaming_and_accepted_again_after() {
         let mut t = TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0);
-        t.on_record(record(Some(1 << 37)), 0);
+        t.note_record(record(Some(1 << 37)));
         assert!(t.on_invite(1).is_some());
         t.session_up();
         assert!(t.on_invite(2).is_none());
@@ -2022,5 +2149,17 @@ mod tests {
         );
         assert_eq!(link_local_from_if_inet6(text, "eth9"), None);
         assert_eq!(link_local_from_if_inet6("garbage line\n", "usb0"), None);
+    }
+
+    #[test]
+    fn a_simulated_link_has_no_interface() {
+        let mut link = NetLink {
+            ifname: "sim0".into(),
+            ifindex: 0,
+            mac: [2, 0, 0, 0, 0, 1],
+        };
+        assert!(!is_real_interface(&link));
+        link.ifindex = 3;
+        assert!(is_real_interface(&link));
     }
 }

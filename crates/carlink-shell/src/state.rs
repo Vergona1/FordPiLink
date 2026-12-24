@@ -10,9 +10,10 @@ use std::collections::VecDeque;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
-    AppId, AppInfo, AssistantUiState, CallState, Contact, Destination, DisplayInfo, LinkStatus,
-    MusicItem, NavOutcome, NavStatus, NowPlaying, Place, PlaceSuggestion, ServiceError, ShellEvent,
-    ToastLevel, VideoItem, VideoStatus,
+    AppId, AppInfo, AssistantUiState, CallState, Contact, Destination, DictationPhase,
+    DictationState, DisplayInfo, LinkStatus, MusicItem, NavOutcome, NavStatus, NowPlaying, Place,
+    PlaceSuggestion, ServiceError, ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem,
+    VideoStatus,
 };
 
 /// Toasts stay this long, ms.
@@ -98,6 +99,8 @@ pub struct ShellState {
     /// drained in one go (disconnect, connect and hello between two frames) still
     /// changes this, where `hello` alone would look unchanged.
     pub hello_count: u64,
+    /// `launch` commands that failed.
+    pub launch_failures: u64,
     /// The daemon sent a `Foreground` on this connection (its replay after `Hello`).
     pub foreground_known: bool,
     /// Why the link last went down, for the "connecting" cover. Cleared by `Hello`.
@@ -136,6 +139,8 @@ pub struct ShellState {
     pub music_results: Vec<MusicItem>,
     /// YouTube player status.
     pub video: VideoStatus,
+    /// The text field the user tapped on the sign-in page.
+    pub sign_in_field: Option<TextField>,
     /// Latest YouTube search results.
     pub video_results: Vec<VideoItem>,
     /// Phone and call state.
@@ -144,6 +149,13 @@ pub struct ShellState {
     pub contacts: Vec<Contact>,
     /// Assistant overlay state.
     pub assistant: AssistantUiState,
+    /// Speech for a text field.
+    pub dictation: DictationState,
+    /// Dictations seen starting. One that starts and ends between two frames
+    /// still changes this.
+    pub dictations: u64,
+    /// Spotify sign-ins.
+    pub spotify: SpotifyStatus,
     /// Pairing state.
     pub pairing: PairingState,
     /// Settings summary; `None` until the daemon has sent one.
@@ -160,6 +172,7 @@ impl Default for ShellState {
             connected: false,
             hello: false,
             hello_count: 0,
+            launch_failures: 0,
             foreground_known: false,
             last_disconnect: None,
             link: LinkStatus::default(),
@@ -179,10 +192,14 @@ impl Default for ShellState {
             now_playing: None,
             music_results: Vec::new(),
             video: VideoStatus::default(),
+            sign_in_field: None,
             video_results: Vec::new(),
             call: CallState::default(),
             contacts: Vec::new(),
             assistant: AssistantUiState::default(),
+            dictation: DictationState::default(),
+            dictations: 0,
+            spotify: SpotifyStatus::default(),
             pairing: PairingState::default(),
             settings: None,
             expected: Expected::default(),
@@ -213,6 +230,12 @@ impl ShellState {
                 // The car-link status came from the daemon that is now gone; the
                 // next one replays its own.
                 self.link = LinkStatus::default();
+                // Events and answers are not replayed: a new daemon does not know
+                // this arrival, nor the requests the old one was working on.
+                self.arrival = None;
+                self.suggestions = None;
+                self.nav_answer = None;
+                self.dictation = DictationState::default();
                 self.last_disconnect = Some(reason);
             }
             ShellInput::Event(event) => self.apply_event(*event, now_ms),
@@ -278,6 +301,7 @@ impl ShellState {
                 }
             }
             ShellEvent::Video(status) => self.video = status,
+            ShellEvent::SignInField { field } => self.sign_in_field = field,
             ShellEvent::VideoResults { request_id, items } => {
                 if self.expected.videos == Some(request_id) {
                     self.video_results = items;
@@ -290,10 +314,20 @@ impl ShellState {
                 }
             }
             ShellEvent::Assistant(state) => self.assistant = state,
+            ShellEvent::Dictation(state) => {
+                if self.dictation.phase == DictationPhase::Idle
+                    && state.phase != DictationPhase::Idle
+                {
+                    self.dictations = self.dictations.wrapping_add(1);
+                }
+                self.dictation = state;
+            }
+            ShellEvent::Spotify(status) => self.spotify = status,
             ShellEvent::Pairing(state) => self.pairing = state,
             ShellEvent::Settings(snapshot) => self.settings = Some(snapshot),
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
+                self.launch_failures += u64::from(command == "launch");
                 let text = format!("{command}: {}", error.message());
                 self.push_toast(ToastLevel::Error, text, now_ms);
             }
@@ -409,8 +443,43 @@ mod tests {
         assert!(s.connected);
         s.apply(event(ShellEvent::Hello { version: 1 }), 0);
         assert!(s.hello);
+        s.apply(
+            event(ShellEvent::Arrival {
+                destination: Destination::from_query("coffee", DestinationSource::Shortcut),
+                timeout_s: 20,
+            }),
+            0,
+        );
+        s.apply(
+            event(ShellEvent::Suggestions {
+                request_id: 1,
+                items: vec![],
+            }),
+            0,
+        );
+        s.apply(
+            event(ShellEvent::NavResult {
+                request_id: 2,
+                result: Err(ServiceError::unavailable("starting")),
+            }),
+            0,
+        );
+        assert!(s.arrival.is_some() && s.suggestions.is_some() && s.nav_answer.is_some());
         s.apply(ShellInput::Disconnected("eof".into()), 0);
         assert!(!s.connected && !s.hello);
+        assert!(s.arrival.is_none(), "a new daemon does not know this id");
+        assert!(s.suggestions.is_none() && s.nav_answer.is_none());
+    }
+
+    #[test]
+    fn spotify_status_is_kept() {
+        let mut s = ShellState::new();
+        let status = SpotifyStatus {
+            web_api: carlink_core::SignInState::SignedIn,
+            ..SpotifyStatus::default()
+        };
+        s.apply(event(ShellEvent::Spotify(status.clone())), 0);
+        assert_eq!(s.spotify, status);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Data types for the apps: launcher, music, video, phone and the assistant UI.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::nav::NavApp;
@@ -29,6 +31,9 @@ pub enum AppId {
     NowPlaying,
     /// Settings and pairing.
     Settings,
+    /// A sign-in page in the kiosk browser. Opened by the daemon only, never a
+    /// launcher entry.
+    Browser,
     /// Any other Android app by package name.
     Android(String),
 }
@@ -106,6 +111,95 @@ pub struct AppInfo {
     pub available: bool,
     /// Currently running.
     pub running: bool,
+}
+
+/// How the user arranged the launcher. Ids that no longer exist are kept, so an
+/// Android app that is not up yet does not lose its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeLayout {
+    /// Apps in the order of the grid. Apps that are missing here come last.
+    pub order: Vec<AppId>,
+    /// Apps in the dock, the lowest first; at most [`HomeLayout::MAX_PINS`].
+    pub pins: Vec<AppId>,
+    /// Apps that are not in the grid.
+    pub hidden: Vec<AppId>,
+}
+
+impl Default for HomeLayout {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            pins: vec![AppId::Assistant, AppId::Phone, AppId::Search],
+            hidden: Vec::new(),
+        }
+    }
+}
+
+impl HomeLayout {
+    /// Most apps in the dock.
+    pub const MAX_PINS: usize = 3;
+    /// Most entries kept in a list.
+    const MAX_ENTRIES: usize = 64;
+
+    /// `true` for an app that can have an icon.
+    pub const fn can_place(app: &AppId) -> bool {
+        !matches!(app, AppId::Home | AppId::NowPlaying | AppId::Browser)
+    }
+
+    /// `true` for an app that may be hidden: without Settings nothing could be
+    /// brought back, and the phone must stay reachable.
+    pub const fn can_hide(app: &AppId) -> bool {
+        Self::can_place(app) && !matches!(app, AppId::Settings | AppId::Phone)
+    }
+
+    /// Drops doubles and entries that are not allowed.
+    #[must_use]
+    pub fn tidy(self) -> Self {
+        fn clean(list: Vec<AppId>, max: usize, allowed: fn(&AppId) -> bool) -> Vec<AppId> {
+            let mut out: Vec<AppId> = Vec::new();
+            for app in list {
+                if out.len() < max && allowed(&app) && !out.contains(&app) {
+                    out.push(app);
+                }
+            }
+            out
+        }
+        Self {
+            order: clean(self.order, Self::MAX_ENTRIES, Self::can_place),
+            pins: clean(self.pins, Self::MAX_PINS, Self::can_place),
+            hidden: clean(self.hidden, Self::MAX_ENTRIES, Self::can_hide),
+        }
+    }
+
+    /// Puts `apps` in the user's order: first those in the grid, then the hidden.
+    pub fn arrange(&self, apps: &[AppId]) -> (Vec<AppId>, Vec<AppId>) {
+        let place = |app: &AppId| self.order.iter().position(|o| o == app);
+        let mut all = apps.to_vec();
+        all.sort_by_key(|app| place(app).unwrap_or(usize::MAX));
+        all.into_iter().partition(|app| !self.hidden.contains(app))
+    }
+
+    /// Moves `app` to position `index` of the grid that `apps` make up.
+    pub fn move_to(&mut self, apps: &[AppId], app: &AppId, index: usize) {
+        let (mut shown, hidden) = self.arrange(apps);
+        shown.retain(|a| a != app);
+        // Apps that are unknown right now stay behind the one they followed.
+        let mut order = std::mem::take(&mut self.order);
+        for a in shown.iter().chain(&hidden) {
+            if !order.contains(a) {
+                order.push(a.clone());
+            }
+        }
+        order.retain(|a| a != app);
+        let at = |a: &AppId| order.iter().position(|o| o == a);
+        let to = match shown.get(index) {
+            Some(next) => at(next),
+            None => shown.last().and_then(at).map(|i| i + 1),
+        };
+        order.insert(to.unwrap_or(0), app.clone());
+        self.order = order;
+    }
 }
 
 /// Kinds of Spotify items.
@@ -270,6 +364,25 @@ pub enum SeekTo {
     },
 }
 
+/// The text field that has the focus on the page in front.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextField {
+    /// A password field: its text is never reported, and it is not dictated to.
+    pub secret: bool,
+    /// What it holds now. Empty for a password field.
+    pub text: String,
+}
+
+impl fmt::Debug for TextField {
+    /// Never prints the text: it is something the user typed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextField")
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
 /// State of the video player.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -292,6 +405,8 @@ pub struct VideoStatus {
     pub duration_s: Option<f64>,
     /// Fullscreen.
     pub fullscreen: bool,
+    /// The text field the user tapped on the page, if any.
+    pub text_field: Option<TextField>,
 }
 
 /// Phase of the phone call.
@@ -325,6 +440,16 @@ impl CallStatus {
     }
 }
 
+/// A second call that rings while another one is in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaitingCall {
+    /// Remote number.
+    pub number: Option<String>,
+    /// Remote name from the contacts.
+    pub name: Option<String>,
+}
+
 /// Phone and call state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,6 +472,45 @@ pub struct CallState {
     pub signal: Option<u8>,
     /// Phone battery 0..=5 from HFP indicators.
     pub battery: Option<u8>,
+    /// A second call that rings while `status` describes the current one.
+    pub waiting: Option<WaitingCall>,
+}
+
+/// Spotify has two sign-ins, because it has two services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotifyAccount {
+    /// The Web API: library, search and transport commands.
+    WebApi,
+    /// The Connect device: the player on this Pi.
+    ConnectDevice,
+}
+
+/// Where one sign-in stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInState {
+    /// Cannot be used: turned off, not configured or not in this build.
+    #[default]
+    Unavailable,
+    /// Nobody is signed in.
+    SignedOut,
+    /// The sign-in page is open and waits for the owner.
+    InProgress,
+    /// Signed in.
+    SignedIn,
+}
+
+/// Both Spotify sign-ins, for the Settings screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpotifyStatus {
+    /// The Web API sign-in.
+    pub web_api: SignInState,
+    /// The sign-in of the player on this Pi.
+    pub connect_device: SignInState,
+    /// Why the last sign-in failed, or what is missing. Never a token or code.
+    pub detail: Option<String>,
 }
 
 /// One number of a contact.
@@ -390,6 +554,25 @@ pub enum AssistantPhase {
     Error,
 }
 
+/// Estimated assistant cost, for the Settings screen.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssistantSpend {
+    /// Since local midnight, US dollars.
+    pub today_usd: f32,
+    /// Since the first of the month, US dollars.
+    pub month_usd: f32,
+    /// `assistant.daily_budget_usd` (0: no limit).
+    pub daily_budget_usd: f32,
+}
+
+impl AssistantSpend {
+    /// `true` when the budget of the day is used up.
+    pub fn is_exhausted(&self) -> bool {
+        self.daily_budget_usd > 0.0 && self.today_usd >= self.daily_budget_usd
+    }
+}
+
 /// What the assistant overlay shows.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -408,6 +591,45 @@ pub struct AssistantUiState {
     pub mic_level: f32,
 }
 
+/// Where a dictation stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationPhase {
+    /// Not running. After a dictation the state holds its final text.
+    #[default]
+    Idle,
+    /// Opening the microphone and the connection.
+    Opening,
+    /// Listening; the text grows.
+    Listening,
+    /// The user stopped speaking; waiting for the final text.
+    Finishing,
+}
+
+/// Speech typed into a text field (the microphone button beside it).
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DictationState {
+    /// Phase.
+    pub phase: DictationPhase,
+    /// What was understood so far. Empty after a cancel.
+    pub text: String,
+    /// Why it failed, for the user.
+    pub detail: Option<String>,
+    /// Microphone level 0.0..=1.0.
+    pub mic_level: f32,
+}
+
+impl fmt::Debug for DictationState {
+    /// Never prints the text: dictated text is not logged.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DictationState")
+            .field("phase", &self.phase)
+            .field("detail", &self.detail)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +643,9 @@ mod tests {
         assert_eq!(AppId::from_nav_app(NavApp::GoogleMaps), AppId::GoogleMaps);
         assert!(AppId::YouTube.is_video());
         assert!(!AppId::Waze.is_shell_screen());
+        // The sign-in page is an external window, and no voice command opens it.
+        assert!(!AppId::Browser.is_shell_screen() && !AppId::Browser.is_video());
+        assert_eq!(AppId::parse_loose("browser"), None);
         let json = serde_json::to_string(&AppId::Android("com.example".into())).unwrap();
         assert_eq!(json, r#"{"app":"android","arg":"com.example"}"#);
         assert_eq!(
@@ -442,6 +667,26 @@ mod tests {
     }
 
     #[test]
+    fn call_state_without_the_waiting_field_still_parses() {
+        let s: CallState = serde_json::from_str(r#"{"status":"active"}"#).unwrap();
+        assert_eq!(s.waiting, None);
+    }
+
+    #[test]
+    fn budget_zero_means_no_limit() {
+        let mut spend = AssistantSpend {
+            today_usd: 5.0,
+            month_usd: 9.0,
+            daily_budget_usd: 0.0,
+        };
+        assert!(!spend.is_exhausted());
+        spend.daily_budget_usd = 5.0;
+        assert!(spend.is_exhausted());
+        spend.daily_budget_usd = 5.5;
+        assert!(!spend.is_exhausted());
+    }
+
+    #[test]
     fn targets_round_trip() {
         let t = MusicTarget::Search {
             query: "Wildflowers".into(),
@@ -458,5 +703,38 @@ mod tests {
         );
         let s: SeekTo = serde_json::from_str(r#"{"type":"relative","seconds":-10}"#).unwrap();
         assert_eq!(s, SeekTo::Relative { seconds: -10.0 });
+    }
+
+    #[test]
+    fn the_home_layout_keeps_places_and_refuses_nonsense() {
+        let podcasts = AppId::Android("com.example.podcasts".into());
+        let apps = [AppId::Search, AppId::Waze, AppId::YouTube, AppId::Settings];
+        let mut layout = HomeLayout {
+            order: vec![AppId::Waze, podcasts.clone(), AppId::Search],
+            ..HomeLayout::default()
+        };
+        // Not in the list: last, in the usual order.
+        let (shown, _) = layout.arrange(&apps);
+        assert_eq!(
+            shown,
+            [AppId::Waze, AppId::Search, AppId::YouTube, AppId::Settings]
+        );
+        layout.move_to(&apps, &AppId::Settings, 0);
+        layout.move_to(&apps, &AppId::Waze, 9);
+        layout.hidden.push(AppId::YouTube);
+        let (shown, hidden) = layout.arrange(&apps);
+        assert_eq!(shown, [AppId::Settings, AppId::Search, AppId::Waze]);
+        assert_eq!(hidden, [AppId::YouTube]);
+        assert!(layout.order.contains(&podcasts), "it comes back in place");
+
+        let wild = HomeLayout {
+            order: vec![AppId::Waze, AppId::Browser, AppId::Waze],
+            pins: vec![AppId::Waze; 9],
+            hidden: vec![AppId::Settings, AppId::Phone, AppId::Waze],
+        }
+        .tidy();
+        assert_eq!(wild.order, [AppId::Waze]);
+        assert_eq!(wild.pins, [AppId::Waze]);
+        assert_eq!(wild.hidden, [AppId::Waze]);
     }
 }

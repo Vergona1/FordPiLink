@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use carlink_core::Contact;
+use carlink_core::{Contact, ServiceError};
 
 /// Call phase as reported by the telephony service (the `State` vocabulary
 /// shared by PipeWire's `Call1` and oFono's `VoiceCall`).
@@ -46,6 +46,21 @@ impl RemoteState {
     }
 }
 
+/// Maps a D-Bus error of `org.pipewire.Telephony` that says why the phone link
+/// refuses a request. `None` for every other error.
+pub fn telephony_refusal(error_name: &str) -> Option<ServiceError> {
+    match error_name.strip_prefix("org.pipewire.Telephony.Error.")? {
+        "NotSupported" => Some(ServiceError::not_supported(
+            "the phone does not offer this on its hands-free link",
+        )),
+        "InProgress" => Some(ServiceError::denied(
+            "the phone is still busy with the last request",
+        )),
+        "InvalidState" => Some(ServiceError::denied("not possible in this call state")),
+        _ => None,
+    }
+}
+
 /// The connected phone.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PhoneLink {
@@ -66,6 +81,22 @@ pub struct RemoteCall {
     pub name: Option<String>,
 }
 
+/// Levels of the phone on the 0 to 5 scale of the HFP indicators. `None` when
+/// the service does not report one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhoneLevels {
+    /// Cellular signal.
+    pub signal: Option<u8>,
+    /// Battery charge.
+    pub battery: Option<u8>,
+}
+
+/// Maps a percentage onto the 0 to 5 scale of [`PhoneLevels`], rounded to the
+/// nearest step. Values above 100 count as 100.
+pub fn level_from_percent(percent: u8) -> u8 {
+    (percent.min(100) + 10) / 20
+}
+
 /// Everything the telephony service currently reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HfpSnapshot {
@@ -73,6 +104,8 @@ pub struct HfpSnapshot {
     pub phone: Option<PhoneLink>,
     /// Calls by service object id (a D-Bus object path or oFono call path).
     pub calls: BTreeMap<String, RemoteCall>,
+    /// Signal and battery of the phone.
+    pub levels: PhoneLevels,
 }
 
 /// A change reported by a backend.
@@ -87,6 +120,8 @@ pub enum HfpEvent {
     },
     /// The phone went away; all its calls are gone.
     PhoneDisconnected,
+    /// The phone's signal or battery level changed.
+    Levels(PhoneLevels),
     /// A call appeared.
     CallAdded {
         /// Service object id.
@@ -143,6 +178,12 @@ pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
             });
         }
         _ => {}
+    }
+
+    // A disconnect clears the levels in the tracker, so only a phone that is
+    // still there has any to report.
+    if new.phone.is_some() && old.levels != new.levels {
+        out.push(HfpEvent::Levels(new.levels));
     }
 
     let phone_gone = old.phone.is_some() && new.phone.is_none();
@@ -206,6 +247,7 @@ mod tests {
         let mut new = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         new.calls.insert(
             "/c/0".into(),
@@ -225,6 +267,7 @@ mod tests {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -243,6 +286,7 @@ mod tests {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Dialing, Some("1")));
@@ -265,6 +309,7 @@ mod tests {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -282,6 +327,7 @@ mod tests {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Incoming, Some("9")));
@@ -300,10 +346,51 @@ mod tests {
     }
 
     #[test]
+    fn refusals_of_the_telephony_service_keep_their_meaning() {
+        let kind = |name: &str| telephony_refusal(name).map(|e| e.kind());
+        let ours = "org.pipewire.Telephony.Error";
+        assert_eq!(kind(&format!("{ours}.NotSupported")), Some("not_supported"));
+        assert_eq!(kind(&format!("{ours}.InProgress")), Some("denied"));
+        assert_eq!(kind(&format!("{ours}.InvalidState")), Some("denied"));
+        assert_eq!(kind(&format!("{ours}.CME")), None);
+        assert_eq!(kind("org.freedesktop.DBus.Error.Failed"), None);
+    }
+
+    #[test]
+    fn percentages_map_onto_the_five_step_scale() {
+        for (percent, level) in [(0, 0), (9, 0), (10, 1), (50, 3), (89, 4), (90, 5), (255, 5)] {
+            assert_eq!(level_from_percent(percent), level, "{percent}%");
+        }
+    }
+
+    #[test]
+    fn level_changes_are_reported_without_a_new_connection() {
+        let levels = PhoneLevels {
+            signal: Some(4),
+            battery: Some(2),
+        };
+        let old = HfpSnapshot {
+            phone: Some(phone()),
+            ..HfpSnapshot::default()
+        };
+        let new = HfpSnapshot {
+            levels,
+            ..old.clone()
+        };
+        assert_eq!(diff(&old, &new), vec![HfpEvent::Levels(levels)]);
+        // Going away reports the disconnect only.
+        assert_eq!(
+            diff(&new, &HfpSnapshot::default()),
+            vec![HfpEvent::PhoneDisconnected]
+        );
+    }
+
+    #[test]
     fn identical_snapshots_produce_nothing() {
         let s = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
+            levels: PhoneLevels::default(),
         };
         assert!(diff(&s, &s.clone()).is_empty());
     }

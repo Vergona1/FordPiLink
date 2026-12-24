@@ -25,6 +25,7 @@ use crate::UsbError;
 use crate::boot::represent_delay_ms;
 use crate::ep0::{self, Answer, AnswerPolicy, Decision, EVENT_SIZE, Event, Setup};
 use crate::gadget;
+use crate::probe_log::{ROLE_SWITCH_CANCELLED, ROLE_SWITCH_SUFFIX};
 use crate::sysfs::io_err;
 
 /// How often the loop wakes up to check the UDC state (spec 01 section 3.5 rule 8).
@@ -45,6 +46,9 @@ pub enum Ep0Outcome {
     /// The stop flag was raised.
     Stopped,
 }
+
+/// Work that must be finished before the ACK of the role-switch request.
+pub type BeforeAck = Arc<dyn Fn() + Send + Sync>;
 
 /// Receives every log line of the device phase (the probe's fsynced log).
 pub type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -79,6 +83,14 @@ pub struct Ep0Settings {
     /// the car configured it but never asked for the role switch). Readable
     /// by the caller whatever way the phase ends, an error included.
     pub represents: Option<Arc<AtomicU32>>,
+    /// Runs on the ep0 thread when the car asks for the role switch, after the
+    /// request was logged and before it is ACKed. The car may cut VBUS as soon
+    /// as it sees the ACK, so this is where the switch marker is written. The
+    /// ACK follows whatever happens in here.
+    pub before_role_switch_ack: Option<BeforeAck>,
+    /// Runs on the ep0 thread when the car cancelled a role-switch request
+    /// before its ACK and did not ask again: undoes `before_role_switch_ack`.
+    pub role_switch_abandoned: Option<BeforeAck>,
 }
 
 /// Runs the device phase until the car asks for the role switch or `stop` is
@@ -101,6 +113,8 @@ pub fn run(
     let mut represent_attempt: u32 = 0;
     let mut last_check = Instant::now();
     let mut stay_requested = false;
+    // The car cancelled its role-switch request before our ACK.
+    let mut switch_cancelled = false;
     let mut read_failures = vec![0u32; files.len()];
 
     loop {
@@ -180,10 +194,20 @@ pub fn run(
                 }
                 Some(Event::Setup(setup)) => {
                     let decision = ep0::classify(&setup, &policy);
-                    log_request(settings, started, i, &setup, &decision);
-                    apply(files[i].as_raw_fd(), &setup, &decision.answer);
-                    if decision.role_switch {
+                    let on_the_wire = ep0::carry_out(
+                        &decision,
+                        || log_request(settings, started, i, &setup, &decision),
+                        settings.before_role_switch_ack.as_deref(),
+                        || apply(files[i].as_raw_fd(), &setup, &decision.answer),
+                    );
+                    if decision.role_switch && on_the_wire {
                         return Ok(Ep0Outcome::RoleSwitch { at: Instant::now() });
+                    }
+                    if decision.role_switch {
+                        // The car never saw an ACK, so it is still our host and
+                        // may ask again.
+                        switch_cancelled = true;
+                        emit(settings, started, ROLE_SWITCH_CANCELLED);
                     }
                     if decision.stay_device && !stay_requested {
                         stay_requested = true;
@@ -239,6 +263,11 @@ pub fn run(
                             represent_attempt + 1
                         ),
                     );
+                    if std::mem::take(&mut switch_cancelled)
+                        && let Some(hook) = &settings.role_switch_abandoned
+                    {
+                        hook();
+                    }
                     gadget::set_soft_connect(&settings.udc, false)?;
                     if let Some(counter) = &settings.represents {
                         counter.fetch_add(1, Ordering::Relaxed);
@@ -293,7 +322,11 @@ fn log_request(settings: &Ep0Settings, started: Instant, instance: usize, s: &Se
         s.length,
         answer,
         d.label,
-        if d.role_switch { " ROLE SWITCH" } else { "" }
+        if d.role_switch {
+            format!(" {ROLE_SWITCH_SUFFIX}")
+        } else {
+            String::new()
+        }
     );
     emit(settings, started, &text);
 }
@@ -323,7 +356,9 @@ fn raw_write(fd: RawFd, bytes: &[u8]) -> std::io::Result<usize> {
 
 /// Performs the single syscall the answer calls for, on the descriptor the
 /// event came from. Errors are logged, not fatal: the car decides what next.
-fn apply(fd: RawFd, s: &Setup, answer: &Answer) {
+/// Returns `false` when the car had already cancelled the request (`EIDRM`: a
+/// bus reset or a newer request came first), so it saw no answer.
+fn apply(fd: RawFd, s: &Setup, answer: &Answer) -> bool {
     let result = match (answer, s.is_in()) {
         (Answer::Data(bytes), _) => raw_write(fd, bytes),
         (Answer::Ack, true) => raw_write(fd, &[]),
@@ -338,11 +373,12 @@ fn apply(fd: RawFd, s: &Setup, answer: &Answer) {
         (Answer::Stall, false) => raw_write(fd, &[]),
     };
     match result {
-        Ok(_) => {}
+        Ok(_) => true,
         // The kernel halts ep0 on a wrong-direction transfer (spec 01 section 3.5 rule 5).
-        Err(e) if e.raw_os_error() == Some(libc::EL2HLT) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EL2HLT) => true,
         Err(e) => {
             tracing::warn!("usb: ep0 answer failed for req {:02x}: {e}", s.request);
+            e.raw_os_error() != Some(libc::EIDRM)
         }
     }
 }

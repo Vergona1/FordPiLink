@@ -1,0 +1,19 @@
+# Installed as /etc/udev/rules.d/70-carlink.rules (after 60-gpsd.rules).
+
+# Virtual touchscreen: carlinkd creates it without being root.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
+
+# TAP device of the car's network link. Same access as the systemd default;
+# creating an interface still needs CAP_NET_ADMIN.
+KERNEL=="tun", SUBSYSTEM=="misc", MODE="0666", OPTIONS+="static_node=net/tun"
+
+# OBD-II adapters (ELM327) on the usual USB serial chips: a stable name for
+# vehicle.obd.device, and hands off for ModemManager and for gpsd, whose own
+# rules claim three of these chips as GPS receivers.
+SUBSYSTEM!="tty", GOTO="carlink_end"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ENV{CARLINK_OBD}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001|6015", ENV{CARLINK_OBD}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{CARLINK_OBD}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="067b", ATTRS{idProduct}=="2303", ENV{CARLINK_OBD}="1"
+ENV{CARLINK_OBD}=="1", SYMLINK+="carlink-obd", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{SYSTEMD_WANTS}=""
+LABEL="carlink_end"

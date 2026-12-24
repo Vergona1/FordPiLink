@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use carlink_core::apps::SeekTo;
 use carlink_core::apps::{CallStatus, MediaSource, MusicKind};
+use carlink_core::ipc::DictationCommand;
 use carlink_core::ipc::{
-    CallCommand, DestinationInput, MusicCommand, PairingCommand, VideoCommand,
+    CallCommand, DestinationInput, MusicCommand, PairingCommand, SpotifyCommand, VideoCommand,
 };
 use carlink_core::ipc::{PairedDevice, PairingState, SettingsSnapshot};
 use carlink_core::media::DisplayInfo;
@@ -21,16 +22,22 @@ use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
 use carlink_core::{
-    AppId, AppInfo, AssistantPhase, AssistantUiState, CallState, Contact, Destination,
-    DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem, NavApp, NavDelivery, NavOutcome,
-    NavStatus, NowPlaying, PhoneNumber, Place, PlaceSuggestion, ServiceError, ShellCommand,
-    ShellEvent, Stamp, ToastLevel, VideoItem, VideoStatus, VideoTarget,
+    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, Contact,
+    Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem, NavApp,
+    NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber, Place, PlaceSuggestion,
+    ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount, SpotifyStatus, Stamp,
+    ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
+use carlink_core::{DictationPhase, DictationState};
 
 /// Ticks (seconds) after which the demo rings with an incoming call.
 const INCOMING_CALL_TICK: u64 = 15;
 /// Tick at which a phone "sends" a destination.
 const ARRIVAL_TICK: u64 = 25;
+/// Seconds into the first connected call at which a second one rings.
+const WAITING_CALL_AFTER_S: u8 = 8;
+/// Seconds a demo sign-in page stays open before it "succeeds".
+const SIGN_IN_S: u8 = 4;
 
 /// Canned places used by autocomplete and fuel.
 const PLACES: &[(&str, &str, f64, f64)] = &[
@@ -79,14 +86,36 @@ pub struct FakeDaemon {
     video_index: usize,
     call: CallState,
     call_ticks_left: u8,
+    /// The call on hold behind the current one.
+    held: Option<WaitingCall>,
+    /// Seconds the first call has been connected; `None` once the second one rang.
+    waiting_in: Option<u8>,
+    spotify: SpotifyStatus,
+    /// The sign-in whose page is open, and the seconds left.
+    sign_in: Option<(SpotifyAccount, u8)>,
+    /// The sign-in page is in front.
+    browser_front: bool,
     assistant_step: u8,
     assistant_active: bool,
     nav_app: NavApp,
     navigating: bool,
+    /// The microphone button is listening.
+    dictating: bool,
     tick_no: u64,
     arrival_sent: bool,
     incoming_sent: bool,
     unix_ms: u64,
+}
+
+/// Puts a setting's new value in place. `false` when it has the wrong type.
+fn put<T: serde::de::DeserializeOwned>(slot: &mut T, value: &serde_json::Value) -> bool {
+    match serde_json::from_value(value.clone()) {
+        Ok(new) => {
+            *slot = new;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 impl FakeDaemon {
@@ -101,10 +130,16 @@ impl FakeDaemon {
                 imperial_units: true,
                 assistant_enabled: true,
                 openai_key: Some("not used in demo mode".into()),
-                spotify_account: Some("demo account".into()),
+                assistant_spend: Some(AssistantSpend {
+                    today_usd: 0.35,
+                    month_usd: 4.1,
+                    daily_budget_usd: 2.0,
+                }),
+                spotify_account: None,
                 wifi_ssid: Some("demo network".into()),
                 online: true,
                 version: env!("CARGO_PKG_VERSION").into(),
+                look: Default::default(),
             },
             pairing: PairingState::default(),
             recents: vec![Destination::from_coords(
@@ -127,10 +162,20 @@ impl FakeDaemon {
                 ..CallState::default()
             },
             call_ticks_left: 0,
+            held: None,
+            waiting_in: Some(WAITING_CALL_AFTER_S),
+            spotify: SpotifyStatus {
+                web_api: SignInState::SignedOut,
+                connect_device: SignInState::SignedOut,
+                detail: None,
+            },
+            sign_in: None,
+            browser_front: false,
             assistant_step: 0,
             assistant_active: false,
             nav_app: NavApp::Waze,
             navigating: false,
+            dictating: false,
             tick_no: 0,
             arrival_sent: false,
             incoming_sent: false,
@@ -160,6 +205,7 @@ impl FakeDaemon {
         daemon.push(ShellEvent::Apps { apps: demo_apps() });
         daemon.push(ShellEvent::Foreground { app: AppId::Home });
         daemon.push(ShellEvent::Settings(daemon.settings.clone()));
+        daemon.push(ShellEvent::Spotify(daemon.spotify.clone()));
         daemon.push(ShellEvent::Pairing(daemon.pairing.clone()));
         daemon.push(ShellEvent::Recents {
             items: daemon.recents.clone(),
@@ -223,8 +269,12 @@ impl FakeDaemon {
             ShellCommand::Hello { .. }
             | ShellCommand::ScreenChanged { .. }
             | ShellCommand::TypeText { .. } => {}
+            ShellCommand::Dictate { op } => self.dictate(op),
             ShellCommand::Launch { app } => self.launch(app),
-            ShellCommand::GoHome => self.push(ShellEvent::Foreground { app: AppId::Home }),
+            ShellCommand::GoHome => {
+                self.browser_front = false;
+                self.push(ShellEvent::Foreground { app: AppId::Home });
+            }
             ShellCommand::Suggest {
                 request_id, text, ..
             } => {
@@ -272,6 +322,22 @@ impl FakeDaemon {
             ShellCommand::Music(cmd) => self.music(cmd),
             ShellCommand::Video(cmd) => self.video(cmd),
             ShellCommand::Call(cmd) => self.call(cmd),
+            // Every demo sign-in succeeds after a few seconds of an empty "page".
+            ShellCommand::Spotify(SpotifyCommand::SignIn { account }) => {
+                if let Some((other, _)) = self.sign_in.take() {
+                    self.set_sign_in(other, SignInState::SignedOut);
+                }
+                self.sign_in = Some((account, SIGN_IN_S));
+                self.set_sign_in(account, SignInState::InProgress);
+                self.push(ShellEvent::Spotify(self.spotify.clone()));
+                self.push(ShellEvent::Foreground {
+                    app: AppId::Browser,
+                });
+                self.browser_front = true;
+            }
+            ShellCommand::Spotify(SpotifyCommand::GetStatus) => {
+                self.push(ShellEvent::Spotify(self.spotify.clone()));
+            }
             ShellCommand::Pairing(cmd) => self.pairing_cmd(cmd),
             ShellCommand::Assistant { start } => {
                 if start {
@@ -304,8 +370,18 @@ impl FakeDaemon {
         }
     }
 
+    fn set_sign_in(&mut self, account: SpotifyAccount, state: SignInState) {
+        match account {
+            SpotifyAccount::WebApi => self.spotify.web_api = state,
+            SpotifyAccount::ConnectDevice => self.spotify.connect_device = state,
+        }
+    }
+
     fn launch(&mut self, app: AppId) {
+        self.browser_front = false;
         match app {
+            // A running player only comes to the front, as with the real daemon.
+            AppId::YouTube if self.video.open => self.push(ShellEvent::Foreground { app }),
             AppId::YouTube => {
                 self.video.open = true;
                 self.video.playing = true;
@@ -505,6 +581,9 @@ impl FakeDaemon {
                 let title = VIDEOS[self.video_index % VIDEOS.len()].0;
                 self.set_video(|v| v.title = Some(title.into()));
             }
+            // The demo has one page, so there is nothing to go back to.
+            VideoCommand::Back => self.push(ShellEvent::Foreground { app: AppId::Home }),
+            VideoCommand::LeaveField => self.set_video(|v| v.text_field = None),
             VideoCommand::SetFullscreen { fullscreen } => {
                 self.set_video(|v| v.fullscreen = fullscreen)
             }
@@ -538,11 +617,41 @@ impl FakeDaemon {
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             CallCommand::Answer => {
-                if self.call.status == CallStatus::Incoming {
+                if let Some(next) = self.call.waiting.take() {
+                    self.held = Some(self.current_party());
+                    self.set_party(next);
+                    self.begin_active();
+                } else if self.call.status == CallStatus::Incoming {
                     self.begin_active();
                 }
             }
-            CallCommand::HangUp => {
+            CallCommand::RejectWaiting => {
+                self.call.waiting = None;
+                self.push(ShellEvent::Call(self.call.clone()));
+            }
+            CallCommand::Swap => {
+                if let Some(other) = self.held.take() {
+                    self.held = Some(self.current_party());
+                    self.set_party(other);
+                } else {
+                    self.call.status = match self.call.status {
+                        CallStatus::Active => CallStatus::Held,
+                        CallStatus::Held => CallStatus::Active,
+                        other => other,
+                    };
+                }
+                self.push(ShellEvent::Call(self.call.clone()));
+            }
+            // Ending one of two calls goes on with the other.
+            CallCommand::HangUp if self.held.is_some() => {
+                if let Some(other) = self.held.take() {
+                    self.set_party(other);
+                }
+                self.push(ShellEvent::Call(self.call.clone()));
+            }
+            CallCommand::HangUp | CallCommand::HangUpAll => {
+                self.held = None;
+                self.call.waiting = None;
                 self.call.status = CallStatus::Idle;
                 self.call.number = None;
                 self.call.name = None;
@@ -576,6 +685,18 @@ impl FakeDaemon {
                 self.push(ShellEvent::Contacts { request_id, items });
             }
         }
+    }
+
+    fn current_party(&self) -> WaitingCall {
+        WaitingCall {
+            number: self.call.number.clone(),
+            name: self.call.name.clone(),
+        }
+    }
+
+    fn set_party(&mut self, party: WaitingCall) {
+        self.call.number = party.number;
+        self.call.name = party.name;
     }
 
     fn begin_active(&mut self) {
@@ -652,6 +773,10 @@ impl FakeDaemon {
                 }
                 Err(_) => false,
             },
+            "shell.theme" => put(&mut self.settings.look.theme, value),
+            "shell.moving_background" => put(&mut self.settings.look.moving_background, value),
+            "shell.reduce_motion" => put(&mut self.settings.look.reduce_motion, value),
+            "shell.home" => put(&mut self.settings.look.home, value),
             _ => {
                 self.push(ShellEvent::CommandFailed {
                     command: "set_setting".into(),
@@ -676,6 +801,26 @@ impl FakeDaemon {
         }
     }
 
+    /// The demo hears the same words every time.
+    fn dictate(&mut self, op: DictationCommand) {
+        let steps: &[(DictationPhase, &str)] = match op {
+            DictationCommand::Start => &[
+                (DictationPhase::Opening, ""),
+                (DictationPhase::Listening, "bronco"),
+            ],
+            DictationCommand::Stop => &[(DictationPhase::Idle, "bronco trail")],
+            DictationCommand::Cancel => &[(DictationPhase::Idle, "")],
+        };
+        for (phase, text) in steps {
+            self.push(ShellEvent::Dictation(DictationState {
+                phase: *phase,
+                text: (*text).into(),
+                ..DictationState::default()
+            }));
+        }
+        self.dictating = op == DictationCommand::Start;
+    }
+
     fn push_assistant(
         &mut self,
         phase: AssistantPhase,
@@ -698,6 +843,9 @@ impl FakeDaemon {
     pub fn tick(&mut self, unix_ms: u64) {
         self.unix_ms = unix_ms;
         self.tick_no += 1;
+        if self.dictating && self.tick_no.is_multiple_of(3) {
+            self.dictate(DictationCommand::Stop);
+        }
         let t = self.tick_no;
 
         // Vehicle: parked for a minute, then driving for a minute.
@@ -750,7 +898,37 @@ impl FakeDaemon {
             self.call.name = Some("Alex Demo".into());
             self.push(ShellEvent::Call(self.call.clone()));
         }
+        if self.call.status == CallStatus::Active
+            && let Some(left) = self.waiting_in
+        {
+            self.waiting_in = left.checked_sub(1);
+            if self.waiting_in.is_none() {
+                self.call.waiting = Some(WaitingCall {
+                    number: Some("+15125550199".into()),
+                    name: Some("Sam Sample".into()),
+                });
+                self.push(ShellEvent::Call(self.call.clone()));
+            }
+        }
+        if let Some((account, left)) = self.sign_in {
+            if left > 1 {
+                self.sign_in = Some((account, left - 1));
+            } else {
+                self.finish_sign_in(account);
+            }
+        }
         self.after_tick(t, unix_ms);
+    }
+
+    fn finish_sign_in(&mut self, account: SpotifyAccount) {
+        self.sign_in = None;
+        self.set_sign_in(account, SignInState::SignedIn);
+        self.push(ShellEvent::Spotify(self.spotify.clone()));
+        self.settings.spotify_account = Some("demo account".into());
+        self.push(ShellEvent::Settings(self.settings.clone()));
+        if std::mem::take(&mut self.browser_front) {
+            self.push(ShellEvent::Foreground { app: AppId::Home });
+        }
     }
 
     fn after_tick(&mut self, t: u64, unix_ms: u64) {
@@ -991,6 +1169,55 @@ mod tests {
         assert_eq!(d.call.status, CallStatus::Incoming);
         d.handle(ShellCommand::Call(CallCommand::Answer));
         assert_eq!(d.call.status, CallStatus::Active);
+    }
+
+    #[test]
+    fn a_second_call_waits_is_answered_and_swapped() {
+        let mut d = daemon();
+        d.handle(ShellCommand::Call(CallCommand::Dial {
+            number: "+15125550100".into(),
+        }));
+        for second in 1..=30 {
+            d.tick(1_700_000_000_000 + second * 1000);
+        }
+        assert!(d.call.waiting.is_some());
+        d.handle(ShellCommand::Call(CallCommand::Answer));
+        assert_eq!(d.call.waiting, None);
+        assert_eq!(d.call.name.as_deref(), Some("Sam Sample"));
+        d.handle(ShellCommand::Call(CallCommand::Swap));
+        assert_eq!(d.call.number.as_deref(), Some("+15125550100"));
+        d.handle(ShellCommand::Call(CallCommand::HangUp));
+        assert_eq!(d.call.name.as_deref(), Some("Sam Sample"));
+        assert_eq!(d.call.status, CallStatus::Active);
+        d.handle(ShellCommand::Call(CallCommand::HangUp));
+        assert_eq!(d.call.status, CallStatus::Idle);
+    }
+
+    #[test]
+    fn a_sign_in_shows_the_browser_and_then_comes_home() {
+        let mut d = daemon();
+        drain(&mut d);
+        d.handle(ShellCommand::Spotify(SpotifyCommand::SignIn {
+            account: SpotifyAccount::ConnectDevice,
+        }));
+        let events = drain(&mut d);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShellEvent::Foreground {
+                app: AppId::Browser
+            }
+        )));
+        assert_eq!(d.spotify.connect_device, SignInState::InProgress);
+        assert_eq!(d.spotify.web_api, SignInState::SignedOut);
+        for second in 1..=u64::from(SIGN_IN_S) {
+            d.tick(1_700_000_000_000 + second * 1000);
+        }
+        assert_eq!(d.spotify.connect_device, SignInState::SignedIn);
+        assert!(
+            drain(&mut d)
+                .iter()
+                .any(|e| matches!(e, ShellEvent::Foreground { app: AppId::Home }))
+        );
     }
 
     #[test]

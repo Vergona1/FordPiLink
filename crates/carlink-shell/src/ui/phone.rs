@@ -11,6 +11,7 @@ use carlink_core::ipc::CallCommand;
 use carlink_core::{CallStatus, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
+use crate::dictation::Target;
 use crate::format;
 use crate::icons::IconKind;
 use crate::layout::Layout;
@@ -189,6 +190,11 @@ impl ShellApp {
             field.max.x = rect.left() - l.gap;
             rect
         });
+        // During a call the microphone belongs to the call.
+        if !in_call {
+            let filter = self.contact_filter.clone();
+            self.draw_mic(ui, l, p, &mut field, Target::Contacts, &filter, now_ms);
+        }
         widgets::text_field(
             &painter,
             field,
@@ -281,8 +287,9 @@ impl ShellApp {
         }
     }
 
-    /// The card for a call in progress or ringing: name, status, keypad, and the
-    /// call buttons.
+    /// The card for a call in progress or ringing: name, status, keypad, hold (or
+    /// swap), and the call buttons. A call that waits meanwhile has its own card,
+    /// drawn over every screen (`ui::overlay`).
     fn draw_call_card(
         &mut self,
         ui: &mut Ui,
@@ -332,10 +339,13 @@ impl ShellApp {
         );
 
         let button_top = left.bottom() - l.touch_px * 1.1;
-        let w = (left.width() - l.gap) / 2.0;
+        // A third button, End all, when a second call is on hold behind this one.
+        let columns = if self.second_call { 3.0 } else { 2.0 };
+        let w = (left.width() - l.gap * (columns - 1.0)) / columns;
         let h = l.touch_px * 1.0;
         let first = Rect::from_min_size(pos2(left.left(), button_top), vec2(w, h));
-        let second = Rect::from_min_size(pos2(left.left() + w + l.gap, button_top), vec2(w, h));
+        let second = first.translate(vec2(w + l.gap, 0.0));
+        let third = second.translate(vec2(w + l.gap, 0.0));
 
         if call.status == CallStatus::Incoming {
             if widgets::button(
@@ -393,12 +403,44 @@ impl ShellApp {
         ) {
             a.push(UiAction::Send(ShellCommand::Call(CallCommand::HangUp)));
         }
+        if self.second_call
+            && widgets::button(
+                ui,
+                third,
+                "End all",
+                None,
+                Look::Danger,
+                true,
+                p,
+                l.body_text,
+            )
+        {
+            a.push(UiAction::Send(ShellCommand::Call(CallCommand::HangUpAll)));
+        }
 
         // The DTMF keypad, for phone menus during the call.
         let toggle = Rect::from_min_size(
             pos2(left.left(), left.top() + l.title_text * 2.2),
-            vec2(l.touch_px * 2.6, l.touch_px * 0.8),
+            vec2(
+                (l.touch_px * 2.6).min((left.width() - l.gap) / 2.0),
+                l.touch_px * 0.8,
+            ),
         );
+        if let Some(label) = hold_label(call.status, self.second_call) {
+            let hold = toggle.translate(vec2(toggle.width() + l.gap, 0.0));
+            if widgets::button(
+                ui,
+                hold,
+                label,
+                None,
+                Look::Normal,
+                true,
+                p,
+                l.body_text * 0.9,
+            ) {
+                a.push(UiAction::Send(ShellCommand::Call(CallCommand::Swap)));
+            }
+        }
         if widgets::button(
             ui,
             toggle,
@@ -580,6 +622,19 @@ impl ShellApp {
     }
 }
 
+/// The button that sends `Swap`: with one call that holds or resumes it, with two it
+/// changes over. A call that is still being placed has none.
+pub fn hold_label(status: CallStatus, second_call: bool) -> Option<&'static str> {
+    match status {
+        CallStatus::Active | CallStatus::Held if second_call => Some("Swap"),
+        CallStatus::Active => Some("Hold"),
+        CallStatus::Held => Some("Resume"),
+        CallStatus::Idle | CallStatus::Incoming | CallStatus::Dialing | CallStatus::Alerting => {
+            None
+        }
+    }
+}
+
 /// A `+` may only start a number (the international prefix).
 pub fn plus_allowed(digits: &str) -> bool {
     digits.is_empty()
@@ -602,6 +657,43 @@ mod tests {
         assert!(!plus_allowed("+"));
         assert!(!plus_allowed("44"));
         assert_eq!(format::phone_digits("+44 20 7946 0000"), "+442079460000");
+    }
+
+    #[test]
+    fn the_hold_button_says_what_swap_will_do() {
+        assert_eq!(hold_label(CallStatus::Active, false), Some("Hold"));
+        assert_eq!(hold_label(CallStatus::Held, false), Some("Resume"));
+        assert_eq!(hold_label(CallStatus::Active, true), Some("Swap"));
+        assert_eq!(hold_label(CallStatus::Held, true), Some("Swap"));
+        assert_eq!(hold_label(CallStatus::Dialing, false), None);
+        assert_eq!(hold_label(CallStatus::Incoming, true), None);
+    }
+
+    #[test]
+    fn two_calls_can_be_swapped_and_ended_together() {
+        let mut app = crate::ui::testing::demo();
+        app.state.call.status = CallStatus::Active;
+        let l = app.layout(800, 480);
+        let palette = app.palette();
+        let content = l.content_rect();
+        let right = content.left() + content.width() * 0.46 - l.gap;
+        // The right end of the button row, and the button beside Keypad.
+        let last = pos2(right - l.gap, content.bottom() - l.touch_px * 0.6);
+        let hold = pos2(
+            content.left() + l.touch_px * 3.2,
+            content.top() + l.title_text * 2.2 + l.touch_px * 0.4,
+        );
+        for (second_call, last_command) in
+            [(false, CallCommand::HangUp), (true, CallCommand::HangUpAll)]
+        {
+            app.second_call = second_call;
+            for (at, command) in [(last, last_command), (hold, CallCommand::Swap)] {
+                let actions = crate::ui::testing::tap(&l, at, |ui, a| {
+                    app.draw_phone(ui, &l, &palette, a, 0);
+                });
+                assert_eq!(actions, [UiAction::Send(ShellCommand::Call(command))]);
+            }
+        }
     }
 
     #[test]

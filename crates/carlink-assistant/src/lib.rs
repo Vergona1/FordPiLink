@@ -1,22 +1,26 @@
-//! OpenAI voice assistant: transcription, Responses tool loop, text-to-speech, MCP tool server and bridge.
+//! OpenAI voice assistant: GPT-Live, transcription, Responses tool loop, text-to-speech, MCP tool server and bridge.
 //!
 //! The assistant turns a steering-wheel voice press into a spoken conversation:
 //!
-//! 1. [`session`] owns the voice-session state machine and the turn loop.
-//! 2. [`openai`] talks to OpenAI: streaming transcription, the Responses API with function
+//! 1. [`session`] owns the voice-session state machine: the GPT-Live conversation, and the
+//!    pipeline (transcription, Responses, speech) as its fallback.
+//! 2. [`openai`] talks to OpenAI: GPT-Live, streaming transcription, the Responses API with function
 //!    tools and hosted web search, and text to speech.
 //! 3. [`tools`] implements the car tools on the `carlink-core` service traits and serves them
 //!    as an in-process MCP server; [`bridge`] is the MCP client that runs the model's calls
 //!    with timeouts and truncation.
-//! 4. [`prompt`] builds the instructions with the vehicle state; [`vad`], [`audio`] and
+//! 4. [`budget`] adds up the estimated spend against `assistant.daily_budget_usd`.
+//! 5. [`prompt`] builds the instructions with the vehicle state; [`vad`], [`audio`] and
 //!    [`schema`] are the pure helpers (end-of-speech detection, resampling and tones,
 //!    argument validation).
 //!
-//! The public entry points are [`Assistant::new`], [`Assistant::run`] and [`key_status`].
+//! The public entry points are [`Assistant::new`], [`Assistant::run`], [`key_status`] and
+//! [`spend()`].
 //! Nothing in this crate prints the API key.
 
 pub mod audio;
 pub mod bridge;
+pub mod budget;
 pub mod openai;
 pub mod prompt;
 pub mod schema;
@@ -35,6 +39,9 @@ use carlink_core::services::{
 };
 use carlink_core::{ServiceError, Shutdown, ToastLevel, VehicleBus, VoiceTrigger};
 
+pub use crate::budget::spend;
+
+use crate::budget::SpendMeter;
 use crate::openai::HostPolicy;
 use tokio::sync::mpsc;
 
@@ -53,6 +60,9 @@ pub enum AssistantError {
     /// Rate limit or quota (429).
     #[error("OpenAI rate limit or quota reached")]
     RateLimited,
+    /// The estimated spend of the day reached `assistant.daily_budget_usd`.
+    #[error("the daily assistant budget is used up")]
+    BudgetReached,
     /// A network or HTTP failure. The text never contains the key.
     #[error("network: {0}")]
     Network(String),
@@ -77,6 +87,7 @@ impl AssistantError {
             Self::Config(_) | Self::KeyMissing => "The assistant key is not set up.",
             Self::Unauthorized => "The assistant key is not valid.",
             Self::RateLimited => "The assistant limit has been reached. Try again in a minute.",
+            Self::BudgetReached => "The assistant budget for today is used up.",
             Self::Network(_) => "I lost the connection. Please try again.",
             Self::Timeout(_) => "The connection is slow. Please try again.",
             Self::Protocol(_) => "Something went wrong. Please try again.",
@@ -124,13 +135,21 @@ pub struct Assistant {
     cfg: Arc<Config>,
     deps: AssistantDeps,
     policy: HostPolicy,
+    /// Shared by every runtime, so a changed key file does not forget unsaved totals.
+    meter: SpendMeter,
 }
 
 impl Assistant {
     /// Never fails for a missing key: the assistant then answers every trigger with a toast.
     pub fn new(cfg: Arc<Config>, deps: AssistantDeps) -> Self {
         let policy = HostPolicy::from_config(&cfg.assistant);
-        Self { cfg, deps, policy }
+        let meter = SpendMeter::from_config(&cfg.assistant);
+        Self {
+            cfg,
+            deps,
+            policy,
+            meter,
+        }
     }
 
     /// Replaces the host policy. The default ([`HostPolicy::from_config`]) only lets the key
@@ -162,7 +181,7 @@ impl Assistant {
             self.deps.clone(),
             self.policy.clone(),
         )?;
-        *runtime = Some(rt);
+        *runtime = Some(rt.metered(self.meter.clone()));
         *key_stamp = stamp;
         Ok(())
     }
@@ -179,24 +198,30 @@ impl Assistant {
         mut shutdown: Shutdown,
     ) -> Result<(), AssistantError> {
         let a = &self.cfg.assistant;
-        if !matches!(a.backend, AssistantBackend::Pipeline) {
-            tracing::warn!(backend = ?a.backend, "only the pipeline backend is implemented; using it");
+        if a.backend == AssistantBackend::Realtime {
+            tracing::warn!("assistant.backend = realtime is not implemented; using the pipeline");
             self.deps.events.toast(
                 ToastLevel::Warning,
-                "Only the pipeline assistant backend is available",
+                "The realtime assistant backend is not available; using the pipeline",
             );
         }
-        if !a.half_duplex {
+        if !a.half_duplex && a.backend != AssistantBackend::Live {
             tracing::warn!(
-                "assistant.half_duplex = false is not implemented; the microphone stays closed while the assistant speaks"
+                "assistant.half_duplex = false only works with the live backend; the microphone stays closed while the assistant speaks"
             );
         }
         let mut runtime: Option<session::Runtime> = None;
         let mut key_stamp: Option<KeyStamp> = None;
+        // A press that ended a dictation and asks for the assistant.
+        let mut pressed = false;
         loop {
-            let trigger = tokio::select! {
-                _ = shutdown.wait() => break,
-                trigger = triggers.recv() => trigger,
+            let trigger = if std::mem::take(&mut pressed) {
+                Some(VoiceTrigger::Activate)
+            } else {
+                tokio::select! {
+                    _ = shutdown.wait() => break,
+                    trigger = triggers.recv() => trigger,
+                }
             };
             let Some(trigger) = trigger else { break };
             match trigger {
@@ -231,7 +256,23 @@ impl Assistant {
                         Err(e) => tracing::debug!(error = %e, "prewarm skipped"),
                     }
                 }
-                VoiceTrigger::PrewarmExpired
+                VoiceTrigger::Dictate => {
+                    let ready = if self.cfg.assistant.enabled {
+                        self.refresh_runtime(&mut runtime, &mut key_stamp)
+                            .map_err(|e| e.spoken())
+                    } else {
+                        Err("The assistant is turned off")
+                    };
+                    if let Err(reason) = ready {
+                        session::dictation_failed(&self.deps.events, reason);
+                        continue;
+                    }
+                    if let Some(rt) = &runtime {
+                        pressed = rt.run_dictation(&mut triggers, &mut shutdown).await;
+                    }
+                }
+                VoiceTrigger::DictateStop
+                | VoiceTrigger::PrewarmExpired
                 | VoiceTrigger::Release { .. }
                 | VoiceTrigger::Cancel => {}
             }

@@ -7,46 +7,40 @@
 //! 255-byte string fetch wedges some cars (spec 01 section 4.4). The car is
 //! recognised by interface class codes, never by its VID:PID.
 //!
-//! Pumps report their end to a supervisor. A stall is retried after
-//! `clear_halt`. When a pump ends or the car's device vanishes, the supervisor
-//! waits up to [`REACQUIRE_WAIT`] for the car to re-present and re-claims it
-//! (the role is not touched), at most [`REACQUIRE_MAX`] times per session.
-//! Each attachment has a generation, so a late report from a pump of a
-//! replaced attachment is ignored (see [`crate::reclaim`]).
+//! A stalled transfer is retried after `clear_halt`. When a pump gives up or
+//! the car's device vanishes, [`crate::reclaim::supervise`] drops the
+//! attachment and its byte pipe and asks for a new one: [`HostCar`] waits up to
+//! `usb.reattach_wait_ms` for the car to re-present and claims it again (the
+//! role is not touched), at most `usb.reattach_max` times per session.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use carlink_core::config::{NcmMode, UsbConfig};
-use carlink_core::transport::{BytePipe, NetLink};
+use carlink_core::shutdown::Shutdown;
+use carlink_core::transport::{BYTE_PIPE_DEPTH, BytePipe, NetLink};
 use nusb::transfer::{
-    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient,
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient, TransferError,
 };
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::car::{self, CarShape, Iap2Pair, Interface, NcmFunction};
+use crate::car::{self, CarShape, Iap2Pair, Interface, NcmFunction, interface_dir};
 pub use crate::ncm::rx_buffer_size;
 use crate::ncm::{self, NcmDecoder, NcmEncoder, NtbFormat, NtbParameters, round_up};
-use crate::reclaim::{Generation, PumpReport};
-use crate::sysfs::{io_err, list_names, read_optional};
+use crate::reclaim::{Attacher, Generation, PumpEnd, PumpReport, ReattachSignal, supervise};
+use crate::sysfs::{blocking, io_err, list_names, read_optional};
 use crate::tap::{self, Tap};
 use crate::{CarUsbInfo, HostEnd, HostSession, UsbError};
 
 /// iAP2 IN transfer size.
 const IN_BUF: usize = 16_384;
-/// Poll interval of the supervisor's presence check.
-const PRESENCE_POLL: Duration = Duration::from_millis(500);
-/// How long a lost car may take to re-present before the session ends.
-pub const REACQUIRE_WAIT: Duration = Duration::from_millis(1_500);
-/// Re-claims allowed per session (after a lost device or a failed pump).
-pub const REACQUIRE_MAX: u32 = 3;
-/// Consecutive failed transfers on one endpoint before its pump gives up.
-const STALL_RETRIES: u32 = 3;
+/// How long the first claim of the car is retried. The kernel shows the device
+/// before all of its interface nodes exist.
+const FIRST_CLAIM_WAIT: Duration = Duration::from_millis(1_000);
 /// Timeout of each NCM class request on the control interface.
 const NCM_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Payloads up to this size are copied out of the transfer buffer, which is
@@ -56,8 +50,6 @@ const COPY_LIMIT: usize = 1024;
 const MIN_FRAME: usize = 14;
 /// Longest frame from the car: 1514 bytes plus a VLAN tag and FCS.
 const MAX_FRAME_IN: usize = 1518;
-/// Interrupt IN transfer size; the data is discarded.
-const INTERRUPT_BUF: usize = 64;
 /// Poll interval while waiting for a kernel netdev to appear.
 const NETDEV_POLL: Duration = Duration::from_millis(10);
 
@@ -77,7 +69,9 @@ pub struct CarCandidate {
     pub vid: u16,
     /// idProduct.
     pub pid: u16,
-    /// Parsed configuration.
+    /// `bConfigurationValue` of the active configuration.
+    pub config_value: u8,
+    /// Interfaces of the active configuration.
     pub interfaces: Vec<Interface>,
     /// Recognised shape.
     pub shape: CarShape,
@@ -112,7 +106,8 @@ fn device_name(path: &Path) -> Option<String> {
 
 /// Scans sysfs once for devices under `controller`. Every device seen for the
 /// first time is logged and its line kept for the probe, whether or not it is
-/// the car. Returns the first device that carries the iAP2 pair.
+/// the car. Returns the first device that carries the iAP2 pair and that the
+/// kernel has configured (before that it cannot be claimed).
 pub fn scan_once(controller: &str, scanner: &mut Scanner) -> Option<CarCandidate> {
     let root = Path::new("/sys/bus/usb/devices");
     let mut found = None;
@@ -135,12 +130,14 @@ pub fn scan_once(controller: &str, scanner: &mut Scanner) -> Option<CarCandidate
             continue;
         };
         let blob = std::fs::read(dir.join("descriptors")).unwrap_or_default();
-        let interfaces = car::parse_interfaces(&blob);
+        let config_value = read_optional(&dir.join("bConfigurationValue"))
+            .and_then(|t| car::parse_configuration_value(&t));
+        let interfaces = car::parse_configuration(&blob, config_value);
         let shape = car::shape_of(&interfaces);
         let speed = read_optional(&real.join("speed"));
         if scanner.seen.insert(dir.clone()) {
             let line = format!(
-                "{vid:04x}:{pid:04x} at {} speed {speed:?} iap2 {} ncm {} descriptors[{}] {}",
+                "{vid:04x}:{pid:04x} at {} speed {speed:?} config {config_value:?} iap2 {} ncm {} descriptors[{}] {}",
                 dir.display(),
                 shape.iap2.is_some(),
                 shape.ncm.is_some(),
@@ -155,11 +152,15 @@ pub fn scan_once(controller: &str, scanner: &mut Scanner) -> Option<CarCandidate
                 scanner.sightings.push(text);
             }
         }
-        if found.is_none() && shape.iap2.is_some() {
+        if let Some(config_value) = config_value
+            && found.is_none()
+            && shape.iap2.is_some()
+        {
             found = Some(CarCandidate {
                 sysfs: dir,
                 vid,
                 pid,
+                config_value,
                 interfaces,
                 shape,
                 speed,
@@ -175,6 +176,7 @@ fn parse_hex(text: &str) -> Option<u16> {
 }
 
 /// Waits for the car's device, polling every `car_enum_poll_ms` up to `timeout`.
+/// Each scan runs on a blocking thread.
 pub async fn wait_for_car(
     usb: &UsbConfig,
     controller: &str,
@@ -184,7 +186,14 @@ pub async fn wait_for_car(
     let poll = Duration::from_millis(usb.car_enum_poll_ms.max(5));
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(c) = scan_once(controller, scanner) {
+        let (name, mut own) = (controller.to_owned(), std::mem::take(scanner));
+        let (found, own) = blocking("device scan", move || {
+            let found = scan_once(&name, &mut own);
+            (found, own)
+        })
+        .await?;
+        *scanner = own;
+        if let Some(c) = found {
             return Ok(c);
         }
         if Instant::now() >= deadline {
@@ -196,102 +205,69 @@ pub async fn wait_for_car(
     }
 }
 
-/// What the attachment of the car needs, from one sysfs view of it.
-#[derive(Debug, Clone)]
-struct Attachment {
-    sysfs: PathBuf,
-    iap2: Iap2Pair,
-    ncm: Option<NcmFunction>,
-    mode: NcmMode,
+/// Reports the end of a pump to the supervisor.
+#[derive(Clone)]
+struct Reporter {
+    tx: mpsc::UnboundedSender<PumpReport>,
+    generation: u32,
 }
 
-impl Attachment {
-    fn new(sysfs: &Path, shape: &CarShape, mode: NcmMode) -> Result<Self, UsbError> {
-        let iap2 = shape
-            .iap2
-            .clone()
-            .ok_or_else(|| UsbError::Car("candidate has no iAP2 pair".into()))?;
-        Ok(Self {
-            sysfs: sysfs.to_path_buf(),
-            iap2,
-            ncm: shape.ncm.clone(),
-            mode,
-        })
+impl Reporter {
+    /// A pump that returns without an error stopped because the consumer
+    /// closed its side of the pipe. Call this while the pump still holds its
+    /// own end: once that is dropped the consumer closes the other direction,
+    /// and that pump's report must not overtake this one.
+    fn done(&self, pump: &'static str, result: Result<(), UsbError>) {
+        let end = match result {
+            Ok(()) => PumpEnd::ConsumerGone,
+            Err(e) => PumpEnd::Failed(e.to_string()),
+        };
+        let _ = self.tx.send(PumpReport {
+            generation: self.generation,
+            pump,
+            end,
+        });
     }
 }
 
-/// The byte-pipe ends the pumps move data through. Shared by every attachment
-/// of one session, so a re-claim keeps the same pipe.
-#[derive(Clone)]
-struct PumpIo {
-    /// Car to consumer.
-    from_car: mpsc::Sender<Bytes>,
-    /// Consumer to car. Locked by the one live `pump_out`.
-    to_car: Arc<Mutex<mpsc::Receiver<Bytes>>>,
-    /// Where a pump reports its end.
-    report: mpsc::UnboundedSender<PumpReport>,
+/// The claimed car before its pumps run. Dropping it releases the interfaces.
+struct Claimed {
+    iap2_in: nusb::Endpoint<Bulk, In>,
+    iap2_out: nusb::Endpoint<Bulk, Out>,
+    interrupt: Option<nusb::Endpoint<Interrupt, In>>,
+    ncm: Option<NcmLink>,
+    ifaces: Vec<nusb::Interface>,
+    device: nusb::Device,
 }
 
-/// The task handles of one attachment. Dropping them aborts every pump.
-struct Pumps {
-    /// Generation of the attachment these pumps belong to.
-    generation: u32,
-    /// Where the watched pumps report their end.
-    report: mpsc::UnboundedSender<PumpReport>,
+/// One live attachment: its pumps and the interfaces and device they run on.
+/// Dropping it aborts every pump. Field order matters: the pumps go before the
+/// claims are released.
+struct Session {
     tasks: Vec<JoinHandle<()>>,
+    _ifaces: Vec<nusb::Interface>,
+    _device: nusb::Device,
 }
 
-impl Pumps {
-    fn new(generation: u32, report: mpsc::UnboundedSender<PumpReport>) -> Self {
-        Self {
-            generation,
-            report,
-            tasks: Vec::new(),
+impl Session {
+    /// Aborts the pumps and waits until each has dropped its endpoint and its
+    /// end of the byte pipe, then releases the claims.
+    async fn close(mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        for t in std::mem::take(&mut self.tasks) {
+            let _ = t.await;
         }
     }
-
-    /// Runs `fut` as a task that reports its end, with this attachment's
-    /// generation, to the supervisor.
-    fn watch<F>(&mut self, name: &'static str, fut: F)
-    where
-        F: Future<Output = Result<(), UsbError>> + Send + 'static,
-    {
-        let report = self.report.clone();
-        let generation = self.generation;
-        self.tasks.push(tokio::spawn(async move {
-            let why = match fut.await {
-                Ok(()) => "finished".to_owned(),
-                Err(e) => e.to_string(),
-            };
-            let _ = report.send((generation, name, why));
-        }));
-    }
-
-    /// Runs `fut` as a task whose end is not reported (it does not end the
-    /// attachment). The task is still aborted with the others on drop, so it
-    /// cannot keep an endpoint and its interface claim alive.
-    fn spawn_unreported<F>(&mut self, fut: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.tasks.push(tokio::spawn(fut));
-    }
 }
 
-impl Drop for Pumps {
+impl Drop for Session {
     fn drop(&mut self) {
         for t in &self.tasks {
             t.abort();
         }
     }
-}
-
-/// One live attachment: its pumps and the interfaces and device they run on.
-/// Field order matters: the pumps stop before the claims are released.
-struct Session {
-    _pumps: Pumps,
-    _ifaces: Vec<nusb::Interface>,
-    _device: nusb::Device,
 }
 
 /// The NCM bulk pair after negotiation.
@@ -302,10 +278,8 @@ struct NcmLink {
     rx_buf: usize,
     /// Largest NTB we send.
     tx_cap: u32,
-    /// Max packet size of the OUT endpoint (short-packet padding).
-    out_max_packet: u16,
-    /// The car's `wNdpOutAlignment` (4 when it gave none).
-    ndp_alignment: u16,
+    /// Set up for the car's limits and alignment.
+    encoder: NcmEncoder,
 }
 
 /// The NCM transmit cap: the configured cap, the device's limit when it gave
@@ -320,27 +294,64 @@ pub fn frame_len_ok(len: usize) -> bool {
     (MIN_FRAME..=MAX_FRAME_IN).contains(&len)
 }
 
-/// Claims the car's iAP2 pair and, in userspace NCM mode, its NCM interfaces,
-/// and starts the pumps. Every fallible step runs before a pump is spawned, so
-/// a failure leaves nothing running.
-async fn attach(
-    att: &Attachment,
-    usb: &UsbConfig,
-    tap: Option<&Arc<Tap>>,
-    io: &PumpIo,
-    generation: u32,
-) -> Result<Session, UsbError> {
-    let info = nusb_info(&att.sysfs).await?;
+/// The transmit encoder for a car with these parameters. A value the encoder
+/// cannot follow is logged, because the car may then refuse our blocks.
+fn tx_encoder(cap: u32, out_max_packet: u16, params: Option<NtbParameters>) -> NcmEncoder {
+    let mut encoder = NcmEncoder::new(NtbFormat::Ntb16, cap);
+    encoder.set_max_packet(out_max_packet);
+    encoder.set_max_datagrams(params.map_or(ncm::MAX_DATAGRAMS, |p| p.datagram_limit()));
+    let Some(p) = params else {
+        return encoder;
+    };
+    let ndp = encoder.set_ndp_alignment(p.out_alignment);
+    if ndp != p.out_alignment {
+        tracing::warn!(
+            "usb: the car's wNdpOutAlignment {} is not a power of two from 4 to 64; NDPs are aligned to {ndp}",
+            p.out_alignment
+        );
+    }
+    let wanted = p.datagram_alignment();
+    let used = encoder.set_datagram_alignment(wanted.0, wanted.1);
+    if used != wanted || p.out_payload_remainder >= p.out_divisor {
+        tracing::warn!(
+            "usb: the car's wNdpOutDivisor {} and wNdpOutPayloadRemainder {} are not usable; datagrams start at {} modulo {}",
+            p.out_divisor,
+            p.out_payload_remainder,
+            used.1,
+            used.0
+        );
+    } else {
+        tracing::info!(
+            "usb: datagrams to the car start at {} modulo {}, NDPs at multiples of {ndp}",
+            used.1,
+            used.0
+        );
+    }
+    encoder
+}
+
+/// Claims the car's iAP2 pair and, in userspace NCM mode, its NCM interfaces.
+/// Nothing runs yet, so a failure leaves nothing behind.
+async fn claim_car(c: &CarCandidate, usb: &UsbConfig) -> Result<Claimed, UsbError> {
+    let iap2 = c
+        .shape
+        .iap2
+        .as_ref()
+        .ok_or_else(|| UsbError::Car("candidate has no iAP2 pair".into()))?;
+    let info = nusb_info(&c.sysfs).await?;
     let device = info
         .open()
         .await
-        .map_err(|e| UsbError::Car(format!("open {}: {e}", att.sysfs.display())))?;
+        .map_err(|e| UsbError::Car(format!("open {}: {e}", c.sysfs.display())))?;
     // Keep the car's device out of autosuspend while we hold it (spec 01 section 4.3).
-    if let Err(e) = crate::role::pin_awake(&att.sysfs) {
+    let sysfs = c.sysfs.clone();
+    if let Err(e) = blocking("power/control", move || crate::role::pin_awake(&sysfs))
+        .await
+        .and_then(|r| r)
+    {
         tracing::warn!("usb: could not set power/control=on on the car: {e}");
     }
 
-    let iap2 = &att.iap2;
     let iface = device
         .detach_and_claim_interface(iap2.interface)
         .await
@@ -351,10 +362,10 @@ async fn attach(
             .await
             .map_err(|e| UsbError::Car(format!("iAP2 alt {}: {e}", iap2.alt)))?;
     }
-    let ep_in = iface
+    let iap2_in = iface
         .endpoint::<Bulk, In>(iap2.bulk_in)
         .map_err(|e| UsbError::Car(format!("iAP2 bulk IN {:#04x}: {e}", iap2.bulk_in)))?;
-    let ep_out = iface
+    let iap2_out = iface
         .endpoint::<Bulk, Out>(iap2.bulk_out)
         .map_err(|e| UsbError::Car(format!("iAP2 bulk OUT {:#04x}: {e}", iap2.bulk_out)))?;
     let interrupt =
@@ -368,48 +379,22 @@ async fn attach(
             });
     let mut ifaces = vec![iface];
 
-    let ncm = match (&att.ncm, att.mode) {
+    let ncm = match (&c.shape.ncm, usb.ncm) {
         (Some(n), NcmMode::Userspace) => {
-            let (claimed, link) = claim_ncm(&device, &att.sysfs, n, usb).await?;
+            let (claimed, link) = claim_ncm(&device, c, n, usb).await?;
             ifaces.extend(claimed);
             Some(link)
         }
         // Kernel mode: the cdc_ncm driver owns the NCM interfaces.
         _ => None,
     };
-    if ncm.is_some() && tap.is_none() {
-        return Err(UsbError::Config(
-            "NCM link negotiated without a TAP interface".into(),
-        ));
-    }
-
-    let mut pumps = Pumps::new(generation, io.report.clone());
-    pumps.watch("iap2-in", pump_in(ep_in, io.from_car.clone(), IN_BUF));
-    pumps.watch("iap2-out", pump_out(ep_out, Arc::clone(&io.to_car)));
-    if let Some(ep) = interrupt {
-        pumps.spawn_unreported(async move {
-            if let Err(e) = interrupt_pump(ep).await {
-                tracing::warn!("usb: iAP2 interrupt pump stopped: {e}");
-            }
-        });
-    }
-    if let (Some(link), Some(tap)) = (ncm, tap) {
-        pumps.watch("ncm-rx", ncm_rx(link.rx, Arc::clone(tap), link.rx_buf));
-        pumps.watch(
-            "ncm-tx",
-            ncm_tx(
-                link.tx,
-                Arc::clone(tap),
-                link.tx_cap,
-                link.out_max_packet,
-                link.ndp_alignment,
-            ),
-        );
-    }
-    Ok(Session {
-        _pumps: pumps,
-        _ifaces: ifaces,
-        _device: device,
+    Ok(Claimed {
+        iap2_in,
+        iap2_out,
+        interrupt,
+        ncm,
+        ifaces,
+        device,
     })
 }
 
@@ -418,17 +403,22 @@ async fn attach(
 /// configured caps are used.
 async fn claim_ncm(
     device: &nusb::Device,
-    device_sysfs: &Path,
+    c: &CarCandidate,
     n: &NcmFunction,
     usb: &UsbConfig,
 ) -> Result<(Vec<nusb::Interface>, NcmLink), UsbError> {
-    for number in [n.control_interface, n.data_interface] {
-        if let Some(driver) = bound_driver(&interface_dir(device_sysfs, number)) {
-            tracing::warn!(
-                "usb: NCM interface {number} is bound to kernel driver {driver}; detaching it, so the {} ms alt-setting delay cannot prevent the role-switch race",
-                usb.ncm_alt_setting_delay_ms
-            );
-        }
+    let dirs = [n.control_interface, n.data_interface]
+        .map(|number| interface_dir(&c.sysfs, c.config_value, number));
+    let drivers = blocking("driver check", move || {
+        dirs.map(|dir| bound_driver(&dir).map(|driver| (dir, driver)))
+    })
+    .await?;
+    for (dir, driver) in drivers.into_iter().flatten() {
+        tracing::warn!(
+            "usb: NCM interface {} is bound to kernel driver {driver}; detaching it, so the {} ms alt-setting delay cannot prevent the role-switch race",
+            dir.display(),
+            usb.ncm_alt_setting_delay_ms
+        );
     }
     let ctl = device
         .detach_and_claim_interface(n.control_interface)
@@ -515,14 +505,13 @@ async fn claim_ncm(
             );
         }
     }
-    let device_out_max = params.map(|p| p.out_max_size);
+    let tx_cap = tx_cap(usb.ncm_tx_ntb_max, params.map(|p| p.out_max_size));
     let link = NcmLink {
         rx: ep_in,
         tx: ep_out,
         rx_buf,
-        tx_cap: tx_cap(usb.ncm_tx_ntb_max, device_out_max),
-        out_max_packet: n.bulk_out_max_packet,
-        ndp_alignment: params.map_or(ncm::NDP_ALIGNMENT_DEFAULT, |p| p.out_alignment),
+        tx_cap,
+        encoder: tx_encoder(tx_cap, n.bulk_out_max_packet, params),
     };
     Ok((vec![ctl, data], link))
 }
@@ -569,17 +558,11 @@ async fn ncm_request_out(
     .map_err(|e| e.to_string())
 }
 
-/// Logs a driver bound to the interface directory, for the NCM interfaces.
+/// The kernel driver bound to an interface directory.
 fn bound_driver(interface_dir: &Path) -> Option<String> {
     std::fs::read_link(interface_dir.join("driver"))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-}
-
-/// The sysfs directory of one interface of a device: `1-1.2` gives `1-1.2:1.<n>`.
-pub fn interface_dir(device_sysfs: &Path, interface: u8) -> PathBuf {
-    let name = device_name(device_sysfs).unwrap_or_default();
-    device_sysfs.with_file_name(format!("{name}:1.{interface}"))
 }
 
 /// The first network device name in a sorted directory listing.
@@ -600,37 +583,32 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
+/// The kernel netdev on one of these interface directories, once its index and
+/// address can be read.
+fn find_netdev(dirs: &[PathBuf]) -> Option<NetLink> {
+    dirs.iter().find_map(|dir| {
+        let ifname = netdev_name(&list_names(&dir.join("net")))?;
+        let base = Path::new("/sys/class/net").join(&ifname);
+        Some(NetLink {
+            ifindex: read_optional(&base.join("ifindex"))?.parse().ok()?,
+            mac: parse_mac(&read_optional(&base.join("address"))?)?,
+            ifname,
+        })
+    })
+}
+
 /// Waits for the kernel `cdc_ncm` netdev on the car's NCM interfaces (kernel
 /// mode). Returns `None` on timeout.
-async fn wait_for_netdev(
-    device_sysfs: &Path,
-    n: &NcmFunction,
-    settle: Duration,
-) -> Option<NetLink> {
-    let dirs = [
-        interface_dir(device_sysfs, n.control_interface),
-        interface_dir(device_sysfs, n.data_interface),
-    ];
+async fn wait_for_netdev(c: &CarCandidate, n: &NcmFunction, settle: Duration) -> Option<NetLink> {
+    let dirs = [n.control_interface, n.data_interface]
+        .map(|number| interface_dir(&c.sysfs, c.config_value, number));
     let deadline = Instant::now() + settle;
     loop {
-        for dir in &dirs {
-            if let Some(ifname) = netdev_name(&list_names(&dir.join("net"))) {
-                let base = Path::new("/sys/class/net").join(&ifname);
-                let ifindex =
-                    read_optional(&base.join("ifindex")).and_then(|t| t.parse::<u32>().ok());
-                let mac = read_optional(&base.join("address")).and_then(|t| parse_mac(&t));
-                return match (ifindex, mac) {
-                    (Some(ifindex), Some(mac)) => Some(NetLink {
-                        ifname,
-                        ifindex,
-                        mac,
-                    }),
-                    _ => {
-                        tracing::warn!("usb: netdev {ifname} has no readable ifindex or address");
-                        None
-                    }
-                };
-            }
+        let look = dirs.clone();
+        match blocking("netdev lookup", move || find_netdev(&look)).await {
+            Ok(Some(link)) => return Some(link),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("usb: {e}"),
         }
         if Instant::now() >= deadline {
             return None;
@@ -647,95 +625,254 @@ fn empty_netlink(mac: [u8; 6]) -> NetLink {
     }
 }
 
+/// Why no attachment came about in time.
+enum AcquireError {
+    /// No device to claim at the deadline.
+    NotFound(UsbError),
+    /// A device was there but could not be claimed.
+    Claim(UsbError),
+}
+
+/// The USB side of one host phase: finds and claims the car, and runs the
+/// pumps of the current attachment.
+struct HostCar {
+    usb: UsbConfig,
+    controller: String,
+    tap_name: String,
+    mac: [u8; 6],
+    scanner: Scanner,
+    /// Open from the first attachment with an NCM function to the end of the
+    /// host phase, so the interface index stays the same.
+    tap: Option<Arc<Tap>>,
+    reports: mpsc::UnboundedSender<PumpReport>,
+    /// Sysfs directory of the attached device.
+    sysfs: PathBuf,
+    session: Option<Session>,
+}
+
+impl HostCar {
+    /// Opens the TAP when this car needs it, then claims the car.
+    async fn claim(&mut self, candidate: &CarCandidate) -> Result<Claimed, UsbError> {
+        let needs_tap = self.usb.ncm == NcmMode::Userspace && candidate.shape.ncm.is_some();
+        if needs_tap && self.tap.is_none() {
+            let (name, mac) = (self.tap_name.clone(), self.mac);
+            let tap = blocking("TAP", move || Tap::open(&name, mac)).await??;
+            self.tap = Some(Arc::new(tap));
+        }
+        claim_car(candidate, &self.usb).await
+    }
+
+    /// Claims the car within `window`: `first`, or whatever a scan finds. A
+    /// failed claim (a stale sysfs node, or a car that is still enumerating) is
+    /// retried with a new scan after `car_enum_poll_ms`.
+    async fn acquire(
+        &mut self,
+        mut first: Option<CarCandidate>,
+        window: Duration,
+    ) -> Result<(CarCandidate, Claimed), AcquireError> {
+        let poll = Duration::from_millis(self.usb.car_enum_poll_ms.max(5));
+        let deadline = Instant::now() + window;
+        let mut claim_error = None;
+        loop {
+            let candidate = match first.take() {
+                Some(c) => c,
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    wait_for_car(&self.usb, &self.controller, left, &mut self.scanner)
+                        .await
+                        .map_err(|e| AcquireError::NotFound(claim_error.take().unwrap_or(e)))?
+                }
+            };
+            match self.claim(&candidate).await {
+                Ok(claimed) => return Ok((candidate, claimed)),
+                Err(e) if Instant::now() < deadline => {
+                    tracing::debug!(
+                        "usb: claim of {} not possible yet ({e}); retrying",
+                        candidate.sysfs.display()
+                    );
+                    claim_error = Some(e);
+                    tokio::time::sleep(poll).await;
+                }
+                Err(e) => return Err(AcquireError::Claim(e)),
+            }
+        }
+    }
+
+    /// Starts the pumps of a claimed car on a fresh byte pipe and returns the
+    /// consumer's end of it.
+    fn start(&mut self, candidate: &CarCandidate, claimed: Claimed, generation: u32) -> BytePipe {
+        let (host, consumer) = BytePipe::pair(BYTE_PIPE_DEPTH);
+        let retries = self.usb.transfer_retries;
+        let report = Reporter {
+            tx: self.reports.clone(),
+            generation,
+        };
+        let mut tasks = Vec::new();
+
+        let (done, from_car, ep) = (report.clone(), host.tx, claimed.iap2_in);
+        tasks.push(tokio::spawn(async move {
+            done.done("iap2-in", pump_in(ep, &from_car, IN_BUF, retries).await);
+        }));
+        let (done, mut to_car) = (report.clone(), host.rx);
+        let out = OutPipe::new(claimed.iap2_out, "iAP2 bulk OUT", retries, 0);
+        tasks.push(tokio::spawn(async move {
+            done.done("iap2-out", pump_out(out, &mut to_car).await);
+        }));
+        if let Some(ep) = claimed.interrupt {
+            // Its end does not end the attachment.
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = interrupt_pump(ep, retries).await {
+                    tracing::warn!("usb: iAP2 interrupt pump stopped: {e}");
+                }
+            }));
+        }
+        if let (Some(link), Some(tap)) = (claimed.ncm, &self.tap) {
+            let (done, rx_tap) = (report.clone(), Arc::clone(tap));
+            tasks.push(tokio::spawn(async move {
+                done.done(
+                    "ncm-rx",
+                    ncm_rx(link.rx, rx_tap, link.rx_buf, retries).await,
+                );
+            }));
+            let tx_tap = Arc::clone(tap);
+            let out = OutPipe::new(link.tx, "NCM bulk OUT", retries, link.tx_cap as usize);
+            tasks.push(tokio::spawn(async move {
+                report.done("ncm-tx", ncm_tx(out, tx_tap, link.encoder).await);
+            }));
+        }
+        self.sysfs = candidate.sysfs.clone();
+        self.session = Some(Session {
+            tasks,
+            _ifaces: claimed.ifaces,
+            _device: claimed.device,
+        });
+        consumer
+    }
+
+    /// The IP link of the current attachment: the TAP, or in kernel mode the
+    /// netdev `cdc_ncm` made for this enumeration of the car.
+    async fn net(&self, candidate: &CarCandidate) -> NetLink {
+        match (&self.tap, self.usb.ncm, &candidate.shape.ncm) {
+            (Some(tap), NcmMode::Userspace, Some(_)) => NetLink {
+                ifname: tap.name.clone(),
+                ifindex: tap.ifindex,
+                mac: self.mac,
+            },
+            (_, NcmMode::Kernel, Some(n)) => {
+                let settle = Duration::from_millis(self.usb.ncm_settle_timeout_ms);
+                match wait_for_netdev(candidate, n, settle).await {
+                    Some(link) => {
+                        tracing::info!(
+                            "usb: kernel NCM netdev {} (ifindex {}, car MAC {:02x?})",
+                            link.ifname,
+                            link.ifindex,
+                            link.mac
+                        );
+                        link
+                    }
+                    None => {
+                        tracing::warn!(
+                            "usb: no kernel NCM netdev within {} ms; the IP link is not up (start iAP2 anyway)",
+                            self.usb.ncm_settle_timeout_ms
+                        );
+                        empty_netlink(self.mac)
+                    }
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    "usb: car exposes no CDC-NCM function; the IP link will not come up and CarPlay cannot run"
+                );
+                empty_netlink(self.mac)
+            }
+        }
+    }
+}
+
+impl Attacher for HostCar {
+    fn present(&self) -> bool {
+        self.sysfs.exists()
+    }
+
+    async fn detach(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.close().await;
+        }
+    }
+
+    async fn reattach(&mut self, generation: u32) -> Result<(BytePipe, NetLink), HostEnd> {
+        let window = Duration::from_millis(self.usb.reattach_wait_ms);
+        // Every device seen from now on is logged again.
+        self.scanner = Scanner::new();
+        match self.acquire(None, window).await {
+            Ok((candidate, claimed)) => {
+                tracing::info!("usb: car is back: {}", describe(&candidate));
+                let pipe = self.start(&candidate, claimed, generation);
+                let net = self.net(&candidate).await;
+                Ok((pipe, net))
+            }
+            Err(AcquireError::NotFound(e)) => {
+                tracing::warn!("usb: car not back within {window:?}: {e}");
+                Err(HostEnd::Disconnected)
+            }
+            Err(AcquireError::Claim(e)) => {
+                tracing::warn!("usb: re-claim failed for {window:?}: {e}");
+                Err(HostEnd::TransferError)
+            }
+        }
+    }
+}
+
 /// Claims the car and starts the pumps. The returned session ends (through
-/// `ended`) when the car's device is gone for good, a pump fails beyond its
-/// budget, or the consumer drops the pipe.
+/// `ended`) when the car's device is gone for good, the re-claims are used up,
+/// the consumer drops the pipe or the session, or `shutdown` fires.
 pub async fn open(
     usb: &UsbConfig,
     candidate: CarCandidate,
     controller: &str,
     tap_name: &str,
     mac: [u8; 6],
+    shutdown: Shutdown,
 ) -> Result<HostSession, UsbError> {
-    let attachment = Attachment::new(&candidate.sysfs, &candidate.shape, usb.ncm)?;
     log_first_contact(&candidate);
-    let tap = match (usb.ncm, candidate.shape.ncm.is_some()) {
-        (NcmMode::Userspace, true) => Some(Arc::new(Tap::open(tap_name, mac)?)),
-        _ => None,
-    };
-
-    let (host_end, consumer_end) = BytePipe::pair(carlink_core::transport::BYTE_PIPE_DEPTH);
-    let (report_tx, report_rx) = mpsc::unbounded_channel();
-    let io = PumpIo {
-        from_car: host_end.tx,
-        to_car: Arc::new(Mutex::new(host_end.rx)),
-        report: report_tx,
-    };
-    let generation = Generation::first();
-    let session = attach(&attachment, usb, tap.as_ref(), &io, generation.current()).await?;
-
-    let net = match (&tap, usb.ncm, &candidate.shape.ncm) {
-        (Some(t), _, _) => NetLink {
-            ifname: t.name.clone(),
-            ifindex: t.ifindex,
-            mac,
-        },
-        (None, NcmMode::Kernel, Some(n)) => {
-            let settle = Duration::from_millis(usb.ncm_settle_timeout_ms);
-            match wait_for_netdev(&candidate.sysfs, n, settle).await {
-                Some(link) => {
-                    tracing::info!(
-                        "usb: kernel NCM netdev {} (ifindex {}, car MAC {:02x?})",
-                        link.ifname,
-                        link.ifindex,
-                        link.mac
-                    );
-                    link
-                }
-                None => {
-                    tracing::warn!(
-                        "usb: no kernel NCM netdev within {} ms; the IP link is not up (start iAP2 anyway)",
-                        usb.ncm_settle_timeout_ms
-                    );
-                    empty_netlink(mac)
-                }
-            }
-        }
-        _ => {
-            tracing::warn!(
-                "usb: car exposes no CDC-NCM function; the IP link will not come up and CarPlay cannot run"
-            );
-            empty_netlink(mac)
-        }
-    };
-
-    let (ended_tx, ended_rx) = watch::channel(None);
-    let sup = Supervisor {
-        usb: Arc::new(usb.clone()),
+    let (reports, report_rx) = mpsc::unbounded_channel();
+    let mut car = HostCar {
+        usb: usb.clone(),
         controller: controller.to_owned(),
-        attachment,
-        tap,
-        io,
-        reports: report_rx,
-        session: Some(session),
-        generation,
-        reattaches: 0,
+        tap_name: tap_name.to_owned(),
+        mac,
+        scanner: Scanner::new(),
+        tap: None,
+        reports,
+        sysfs: candidate.sysfs.clone(),
+        session: None,
     };
-    tokio::spawn(supervise(sup, ended_tx));
+    let (candidate, claimed) = car
+        .acquire(Some(candidate), FIRST_CLAIM_WAIT)
+        .await
+        .map_err(|e| match e {
+            AcquireError::NotFound(e) | AcquireError::Claim(e) => e,
+        })?;
+    let iap2 = car.start(&candidate, claimed, Generation::first().current());
+    let net = car.net(&candidate).await;
 
-    let car = CarUsbInfo {
-        vid: candidate.vid,
-        pid: candidate.pid,
-        interfaces: candidate.interfaces,
-        speed: candidate.speed,
-        shape: candidate.shape,
-        sysfs_path: candidate.sysfs.display().to_string(),
-    };
+    let (ended_tx, ended) = watch::channel(None);
+    let (signal, reattached) = ReattachSignal::new(usb.reattach_max);
+    tokio::spawn(supervise(car, report_rx, signal, ended_tx, shutdown));
+
     Ok(HostSession {
-        iap2: consumer_end,
+        iap2,
         net,
-        car,
-        ended: ended_rx,
+        car: CarUsbInfo {
+            vid: candidate.vid,
+            pid: candidate.pid,
+            interfaces: candidate.interfaces,
+            speed: candidate.speed,
+            shape: candidate.shape,
+            sysfs_path: candidate.sysfs.display().to_string(),
+        },
+        ended,
+        reattached,
     })
 }
 
@@ -764,27 +901,30 @@ async fn nusb_info(sysfs: &Path) -> Result<nusb::DeviceInfo, UsbError> {
         .ok_or_else(|| UsbError::Car(format!("{want} vanished before it could be opened")))
 }
 
-/// Counts a failed transfer. Once [`STALL_RETRIES`] failures came in a row this
-/// returns the error and the pump ends; otherwise the caller clears the halt
-/// on the endpoint and retries.
+/// Counts a failed transfer. Returns the error, and the pump ends, once
+/// `retries` transfers failed in a row or at once when the device is gone;
+/// otherwise the caller clears the halt on the endpoint and retries.
 fn count_failure(
     name: &str,
     failures: &mut u32,
-    error: &dyn std::fmt::Display,
+    retries: u32,
+    error: TransferError,
 ) -> Result<(), UsbError> {
     *failures += 1;
     tracing::warn!("usb: {name} transfer error ({failures} in a row): {error}");
-    if *failures >= STALL_RETRIES {
+    if error == TransferError::Disconnected || *failures >= retries {
         return Err(UsbError::Kernel(format!("{name}: {error}")));
     }
     Ok(())
 }
 
-/// Reads the car's iAP2 bytes and sends them to the consumer.
+/// Reads the car's iAP2 bytes and sends them to the consumer. Returns `Ok`
+/// when the consumer is gone.
 async fn pump_in(
     mut ep: nusb::Endpoint<Bulk, In>,
-    tx: mpsc::Sender<Bytes>,
+    tx: &mpsc::Sender<Bytes>,
     size: usize,
+    retries: u32,
 ) -> Result<(), UsbError> {
     let mut buf = Buffer::new(size);
     let mut failures = 0u32;
@@ -794,7 +934,7 @@ async fn pump_in(
         let status = done.status;
         let mut data = done.buffer;
         if let Err(e) = status {
-            count_failure("iAP2 bulk IN", &mut failures, &e)?;
+            count_failure("iAP2 bulk IN", &mut failures, retries, e)?;
             if let Err(ce) = ep.clear_halt().await {
                 tracing::warn!("usb: iAP2 bulk IN clear-halt failed: {ce}");
             }
@@ -820,45 +960,72 @@ async fn pump_in(
             Bytes::from(data.into_vec())
         };
         if tx.send(payload).await.is_err() {
-            tracing::info!("usb: consumer of the iAP2 pipe is gone");
             return Ok(());
         }
     }
 }
 
-/// Sends the consumer's iAP2 bytes to the car. Only one pump holds the receiver.
-async fn pump_out(
-    mut ep: nusb::Endpoint<Bulk, Out>,
-    shared: Arc<Mutex<mpsc::Receiver<Bytes>>>,
-) -> Result<(), UsbError> {
-    let mut rx = shared.lock().await;
+/// Sends the consumer's iAP2 bytes to the car. Returns `Ok` when the consumer
+/// is gone.
+async fn pump_out(mut out: OutPipe, rx: &mut mpsc::Receiver<Bytes>) -> Result<(), UsbError> {
     while let Some(data) = rx.recv().await {
-        if data.is_empty() {
-            continue;
+        if !data.is_empty() {
+            out.send(&data).await?;
         }
-        send_out(&mut ep, "iAP2 bulk OUT", &data).await?;
     }
     Ok(())
 }
 
-/// One OUT transfer, retried after a clear-halt on a stall.
-async fn send_out(
-    ep: &mut nusb::Endpoint<Bulk, Out>,
-    name: &str,
-    data: &[u8],
-) -> Result<(), UsbError> {
-    let mut failures = 0u32;
-    loop {
-        let mut buf = Buffer::new(data.len());
+/// A bulk OUT endpoint with the one transfer buffer it keeps reusing.
+struct OutPipe {
+    ep: nusb::Endpoint<Bulk, Out>,
+    name: &'static str,
+    retries: u32,
+    /// Smallest buffer to allocate.
+    capacity: usize,
+    spare: Option<Buffer>,
+}
+
+impl OutPipe {
+    fn new(
+        ep: nusb::Endpoint<Bulk, Out>,
+        name: &'static str,
+        retries: u32,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            ep,
+            name,
+            retries,
+            capacity,
+            spare: None,
+        }
+    }
+
+    /// One transfer, repeated after a clear-halt when it fails. The buffer that
+    /// comes back still holds the data, so a retry copies nothing.
+    async fn send(&mut self, data: &[u8]) -> Result<(), UsbError> {
+        let mut buf = match self.spare.take() {
+            Some(b) if b.capacity() >= data.len() => b,
+            _ => Buffer::new(data.len().max(self.capacity)),
+        };
+        buf.clear();
         buf.extend_from_slice(data);
-        ep.submit(buf);
-        let done = ep.next_complete().await;
-        match done.status {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                count_failure(name, &mut failures, &e)?;
-                if let Err(ce) = ep.clear_halt().await {
-                    tracing::warn!("usb: {name} clear-halt failed: {ce}");
+        let mut failures = 0u32;
+        loop {
+            self.ep.submit(buf);
+            let done = self.ep.next_complete().await;
+            buf = done.buffer;
+            match done.status {
+                Ok(()) => {
+                    self.spare = Some(buf);
+                    return Ok(());
+                }
+                Err(e) => {
+                    count_failure(self.name, &mut failures, self.retries, e)?;
+                    if let Err(ce) = self.ep.clear_halt().await {
+                        tracing::warn!("usb: {} clear-halt failed: {ce}", self.name);
+                    }
                 }
             }
         }
@@ -866,8 +1033,12 @@ async fn send_out(
 }
 
 /// Keeps one interrupt IN transfer submitted and discards what arrives.
-async fn interrupt_pump(mut ep: nusb::Endpoint<Interrupt, In>) -> Result<(), UsbError> {
-    let size = ep.max_packet_size().clamp(1, INTERRUPT_BUF);
+async fn interrupt_pump(
+    mut ep: nusb::Endpoint<Interrupt, In>,
+    retries: u32,
+) -> Result<(), UsbError> {
+    // nusb refuses an IN length that is not a whole number of packets.
+    let size = ep.max_packet_size().max(1);
     let mut failures = 0u32;
     loop {
         ep.submit(Buffer::new(size));
@@ -875,7 +1046,7 @@ async fn interrupt_pump(mut ep: nusb::Endpoint<Interrupt, In>) -> Result<(), Usb
         match done.status {
             Ok(()) => failures = 0,
             Err(e) => {
-                count_failure("iAP2 interrupt IN", &mut failures, &e)?;
+                count_failure("iAP2 interrupt IN", &mut failures, retries, e)?;
                 if let Err(ce) = ep.clear_halt().await {
                     tracing::warn!("usb: iAP2 interrupt clear-halt failed: {ce}");
                 }
@@ -929,6 +1100,7 @@ async fn ncm_rx(
     mut ep: nusb::Endpoint<Bulk, In>,
     tap: Arc<Tap>,
     size: usize,
+    retries: u32,
 ) -> Result<(), UsbError> {
     let mut decoder = NcmDecoder::new();
     let mut drops = DropLog::default();
@@ -941,7 +1113,7 @@ async fn ncm_rx(
         let status = done.status;
         let mut block = done.buffer;
         if let Err(e) = status {
-            count_failure("NCM bulk IN", &mut failures, &e)?;
+            count_failure("NCM bulk IN", &mut failures, retries, e)?;
             if let Err(ce) = ep.clear_halt().await {
                 tracing::warn!("usb: NCM bulk IN clear-halt failed: {ce}");
             }
@@ -990,188 +1162,22 @@ async fn ncm_rx(
     }
 }
 
-/// TAP frames out: one frame per NTB. Batching is a measured follow-up.
-async fn ncm_tx(
-    mut ep: nusb::Endpoint<Bulk, Out>,
-    tap: Arc<Tap>,
-    cap: u32,
-    out_max_packet: u16,
-    ndp_alignment: u16,
-) -> Result<(), UsbError> {
+/// TAP frames out. Every frame that is already waiting goes into the same NTB,
+/// so a burst costs one transfer and a single frame never waits for company.
+async fn ncm_tx(mut out: OutPipe, tap: Arc<Tap>, mut encoder: NcmEncoder) -> Result<(), UsbError> {
     let mut buf = vec![0u8; tap::MAX_FRAME];
-    let mut encoder = NcmEncoder::new(NtbFormat::Ntb16, cap);
-    encoder.set_max_packet(out_max_packet);
-    let used = encoder.set_ndp_alignment(ndp_alignment);
-    if used != ndp_alignment {
-        tracing::warn!(
-            "usb: the car's wNdpOutAlignment {ndp_alignment} is not a power of two from 4 to 64; NDPs are aligned to {used}"
-        );
-    } else if used != ncm::NDP_ALIGNMENT_DEFAULT {
-        tracing::info!("usb: NDPs to the car are aligned to {used} bytes (wNdpOutAlignment)");
-    }
+    // A frame in `buf` that did not fit the previous block.
+    let mut carried: Option<usize> = None;
     loop {
-        let n = tap.read_frame(&mut buf).await?;
-        if !encoder.push(&buf[..n]) {
-            continue; // oversize or empty frame
-        }
-        let Some(ntb) = encoder.finish() else {
-            continue;
+        let n = match carried.take() {
+            Some(n) => n,
+            None => tap.read_frame(&mut buf).await?,
         };
-        send_out(&mut ep, "NCM bulk OUT", &ntb).await?;
-    }
-}
-
-/// What the supervisor waits for.
-enum Event {
-    PumpEnded(PumpReport),
-    Tick,
-}
-
-/// Everything the supervisor owns for one host phase.
-struct Supervisor {
-    usb: Arc<UsbConfig>,
-    controller: String,
-    attachment: Attachment,
-    tap: Option<Arc<Tap>>,
-    io: PumpIo,
-    reports: mpsc::UnboundedReceiver<PumpReport>,
-    session: Option<Session>,
-    /// Generation of `session`; reports with another one are stale.
-    generation: Generation,
-    reattaches: u32,
-}
-
-impl Supervisor {
-    /// Drops the current attachment (aborting its pumps and releasing the
-    /// claims) and makes every report it may still send stale.
-    fn drop_session(&mut self) {
-        self.session = None;
-        self.generation.bump();
-    }
-}
-
-/// Watches the pumps and the car's presence; re-claims the car when it can,
-/// ends the session when it cannot.
-async fn supervise(mut sup: Supervisor, ended: watch::Sender<Option<HostEnd>>) {
-    let end = loop {
-        let event = tokio::select! {
-            Some(report) = sup.reports.recv() => Event::PumpEnded(report),
-            () = tokio::time::sleep(PRESENCE_POLL) => Event::Tick,
-        };
-        let stop = match event {
-            Event::PumpEnded(report) if !sup.generation.accepts(&report) => {
-                // A pump of an attachment that was already replaced.
-                tracing::debug!(
-                    "usb: ignoring late report of pump {} (generation {}, current {}): {}",
-                    report.1,
-                    report.0,
-                    sup.generation.current(),
-                    report.2
-                );
-                None
-            }
-            Event::PumpEnded((_, name, why)) => {
-                tracing::warn!(
-                    "usb: host pump {name} ended: {why}; re-claiming the car within {} ms",
-                    REACQUIRE_WAIT.as_millis()
-                );
-                sup.drop_session();
-                recover(&mut sup, false).await
-            }
-            Event::Tick => {
-                if sup.attachment.sysfs.exists() {
-                    None
-                } else {
-                    tracing::warn!(
-                        "usb: car device {} disappeared; waiting {} ms for it to return",
-                        sup.attachment.sysfs.display(),
-                        REACQUIRE_WAIT.as_millis()
-                    );
-                    sup.drop_session();
-                    recover(&mut sup, true).await
-                }
-            }
-        };
-        if let Some(end) = stop {
-            break end;
-        }
-    };
-    let _ = ended.send(Some(end));
-}
-
-/// Re-claims the car after its attachment was dropped (spec 01 section 5.2).
-/// The car typically falls off the bus and re-presents 0.3 to 0.5 s later, so
-/// both callers get the same treatment: until [`REACQUIRE_WAIT`] has passed,
-/// wait for a device with the iAP2 pair and try to claim it; a failed claim
-/// (a stale sysfs node, or the car still enumerating) is retried after
-/// `car_enum_poll_ms`. Returns the end when the session must stop;
-/// `after_disconnect` only selects which end is reported once the re-claim
-/// budget is used up. The role is never touched here.
-async fn recover(sup: &mut Supervisor, after_disconnect: bool) -> Option<HostEnd> {
-    if sup.io.from_car.is_closed() {
-        tracing::info!("usb: the consumer dropped the iAP2 pipe; ending the host phase");
-        return Some(HostEnd::TransferError);
-    }
-    if sup.reattaches >= REACQUIRE_MAX {
-        tracing::warn!("usb: {REACQUIRE_MAX} re-claims used in this session; ending it");
-        return Some(if after_disconnect {
-            HostEnd::Disconnected
-        } else {
-            HostEnd::TransferError
-        });
-    }
-    sup.reattaches += 1;
-    let poll = Duration::from_millis(sup.usb.car_enum_poll_ms.max(5));
-    let deadline = Instant::now() + REACQUIRE_WAIT;
-    let mut scanner = Scanner::new();
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let candidate = match wait_for_car(&sup.usb, &sup.controller, remaining, &mut scanner).await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("usb: car not back: {e}");
-                return Some(HostEnd::Disconnected);
-            }
-        };
-        let claimed = match Attachment::new(&candidate.sysfs, &candidate.shape, sup.usb.ncm) {
-            Ok(attachment) => attach(
-                &attachment,
-                &sup.usb,
-                sup.tap.as_ref(),
-                &sup.io,
-                sup.generation.current(),
-            )
-            .await
-            .map(|session| (attachment, session)),
-            Err(e) => Err(e),
-        };
-        match claimed {
-            Ok((attachment, session)) => {
-                tracing::info!(
-                    "usb: car re-claimed at {} (re-claim {} of {REACQUIRE_MAX})",
-                    attachment.sysfs.display(),
-                    sup.reattaches
-                );
-                sup.attachment = attachment;
-                sup.session = Some(session);
-                return None;
-            }
-            Err(e) if Instant::now() < deadline => {
-                // The node may be the stale one, or the car is still enumerating.
-                tracing::debug!(
-                    "usb: re-claim of {} not possible yet ({e}); retrying",
-                    candidate.sysfs.display()
-                );
-                tokio::time::sleep(poll).await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "usb: re-claim failed for {} ms: {e}",
-                    REACQUIRE_WAIT.as_millis()
-                );
-                return Some(HostEnd::TransferError);
-            }
+        carried = ncm::fill_block(&mut encoder, &mut buf, n, |b| tap.try_read_frame(b))
+            .map_err(|e| io_err("read TAP", e))?;
+        // Empty when the frame was too large for any block.
+        if let Some(ntb) = encoder.finish() {
+            out.send(&ntb).await?;
         }
     }
 }
@@ -1220,6 +1226,7 @@ mod tests {
             sysfs: PathBuf::from("/sys/bus/usb/devices/1-1"),
             vid: 0x1234,
             pid: 0xABCD,
+            config_value: 1,
             interfaces: Vec::new(),
             shape: CarShape {
                 iap2: None,
@@ -1228,14 +1235,6 @@ mod tests {
             speed: None,
         };
         assert!(describe(&c).ends_with("ncm none"));
-    }
-
-    #[test]
-    fn interface_directories_are_siblings_of_the_device() {
-        assert_eq!(
-            interface_dir(Path::new("/sys/bus/usb/devices/1-1.2"), 1),
-            PathBuf::from("/sys/bus/usb/devices/1-1.2:1.1")
-        );
     }
 
     #[test]
@@ -1273,12 +1272,13 @@ mod tests {
     }
 
     #[test]
-    fn stale_pump_reports_do_not_match_the_current_generation() {
-        let mut generation = Generation::first();
-        let old: PumpReport = (generation.current(), "iap2-out", "ENODEV".into());
-        generation.bump();
-        assert!(!generation.accepts(&old));
-        assert!(generation.accepts(&(generation.current(), "iap2-in", "stall".into())));
+    fn a_missing_device_ends_a_pump_without_retries() {
+        let mut failures = 0;
+        assert!(count_failure("x", &mut failures, 3, TransferError::Stall).is_ok());
+        assert!(count_failure("x", &mut failures, 3, TransferError::Fault).is_ok());
+        assert!(count_failure("x", &mut failures, 3, TransferError::Stall).is_err());
+        let mut failures = 0;
+        assert!(count_failure("x", &mut failures, 3, TransferError::Disconnected).is_err());
     }
 
     #[test]

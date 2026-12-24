@@ -82,7 +82,16 @@ impl SearchModel {
         if text == self.text {
             return;
         }
-        self.rows = self.cached(&text).map(<[_]>::to_vec).unwrap_or_default();
+        self.rows = match self.cached(&text) {
+            Some(index) => {
+                // Used again: the entry moves to the young end of the cache.
+                let entry = self.cache.remove(index);
+                let rows = entry.1.clone();
+                self.cache.push(entry);
+                rows
+            }
+            None => Vec::new(),
+        };
         self.text = text;
         self.dirty_since = Some(now_ms);
     }
@@ -162,11 +171,10 @@ impl SearchModel {
         })
     }
 
-    fn cached(&self, text: &str) -> Option<&[PlaceSuggestion]> {
-        self.cache
-            .iter()
-            .find(|(t, _)| t == text)
-            .map(|(_, items)| items.as_slice())
+    /// Index of the cached answer for `text`. The cache runs from the least to the
+    /// most recently used entry.
+    fn cached(&self, text: &str) -> Option<usize> {
+        self.cache.iter().position(|(t, _)| t == text)
     }
 
     fn cache_put(&mut self, text: String, items: Vec<PlaceSuggestion>) {
@@ -293,6 +301,28 @@ mod tests {
         assert!(m.cached("abc0000").is_none());
         assert!(m.cached(&format!("abc{:04}", CACHE_CAP + 4)).is_some());
         assert!(m.cache.len() <= CACHE_CAP);
+    }
+
+    #[test]
+    fn a_text_that_is_used_again_stays_cached() {
+        let mut m = SearchModel::new("s");
+        let ask = |m: &mut SearchModel, i: usize| {
+            let text = format!("abc{i:04}");
+            typed(m, &text, 0);
+            m.due_request(DEBOUNCE_MS, i as u64).expect("request");
+            m.on_answer(i as u64, vec![row(&text)]);
+        };
+        for i in 0..CACHE_CAP {
+            ask(&mut m, i);
+        }
+        // Back to the oldest text, then one more answer: the second oldest goes.
+        typed(&mut m, "abc0000", 0);
+        assert_eq!(m.rows()[0].title, "abc0000");
+        ask(&mut m, CACHE_CAP);
+        assert_eq!(m.cache.len(), CACHE_CAP);
+        assert!(m.cached("abc0000").is_some());
+        assert!(m.cached("abc0001").is_none());
+        assert!(m.cached("abc0002").is_some());
     }
 
     #[test]

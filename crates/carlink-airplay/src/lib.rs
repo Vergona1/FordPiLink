@@ -41,10 +41,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::audio_task::{AudioCmd, AudioInputs};
 use crate::discovery::Discovery;
 
-/// Interim switch for `Content-Length: 0` on body-less requests (spec 03
-/// §4.1 allows both forms): set this environment variable to `1` or `true`.
-/// `CarPlayConfig` has no field for it yet (see the crate report, REQUESTS).
-pub const ALWAYS_CONTENT_LENGTH_ENV: &str = "CARLINK_CARPLAY_ALWAYS_CONTENT_LENGTH";
+/// Longest wait for a session to take a command of the handle.
+const COMMAND_WAIT: Duration = Duration::from_secs(2);
 
 /// Errors of the CarPlay session. Carries no key material.
 #[derive(Debug, thiserror::Error)]
@@ -157,8 +155,6 @@ pub(crate) struct Ports {
     pub(crate) shared: Arc<Shared>,
     /// The PCM inputs; the audio task of each session borrows them.
     pub(crate) audio: Arc<tokio::sync::Mutex<AudioInputs>>,
-    /// Send `Content-Length: 0` on body-less requests.
-    pub(crate) always_length: bool,
 }
 
 /// Everything the session exchanges with the rest of the daemon.
@@ -209,12 +205,6 @@ pub struct LinkUp {
     pub ended: watch::Receiver<bool>,
 }
 
-fn always_length_from_env() -> bool {
-    std::env::var(ALWAYS_CONTENT_LENGTH_ENV)
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false)
-}
-
 impl CarPlayService {
     /// Builds the service and the handle the daemon keeps.
     pub fn new(cfg: Arc<Config>, io: SessionIo) -> (CarPlayService, CarPlayHandle) {
@@ -244,7 +234,6 @@ impl CarPlayService {
                 nav: io.nav_audio,
                 alert: io.alert_audio,
             })),
-            always_length: always_length_from_env(),
         };
         let service = CarPlayService { ports };
         let handle = CarPlayHandle {
@@ -272,6 +261,8 @@ impl CarPlayService {
                 },
             };
             self.serve_link(link, &mut shutdown).await;
+            // The next link may be hours away.
+            self.drain_commands();
             if shutdown.is_triggered() {
                 return Ok(());
             }
@@ -372,10 +363,12 @@ impl CarPlayHandle {
     pub async fn request_ui(&self) -> ServiceResult<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.command(Command::RequestUi { reply: reply_tx })?;
-        match reply_rx.await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(ServiceError::unavailable("no CarPlay screen to take back")),
-            Err(_) => Err(ServiceError::unavailable("CarPlay session ended")),
+        // Limited: a command sent just as the session ends may find nobody.
+        match tokio::time::timeout(COMMAND_WAIT, reply_rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(ServiceError::unavailable("no CarPlay screen to take back")),
+            Ok(Err(_)) => Err(ServiceError::unavailable("CarPlay session ended")),
+            Err(_) => Err(ServiceError::timeout("the CarPlay session did not answer")),
         }
     }
 

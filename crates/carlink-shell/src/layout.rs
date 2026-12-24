@@ -20,6 +20,15 @@ pub const MIN_TOUCH_PX: f32 = 48.0;
 pub const MAX_TOUCH_PX: f32 = 160.0;
 /// Screens this short or shorter use the compact arrangement.
 pub const COMPACT_MAX_HEIGHT: u32 = 600;
+/// Smallest edge of a safe area that is used, px. Nothing of ours fits a smaller one,
+/// so it is taken for a wrong report from the car.
+pub const MIN_SAFE_EDGE_PX: f32 = 200.0;
+/// Columns of a launcher page.
+pub const HOME_COLUMNS: usize = 4;
+/// Icons on a launcher page.
+pub const HOME_CELLS: usize = 8;
+/// Room for the name under an icon, in touch targets.
+const HOME_LABEL: f32 = 0.5;
 /// Most suggestion rows ever shown.
 pub const MAX_SUGGESTIONS: usize = 5;
 /// Default tap movement allowance, as a share of the touch target.
@@ -90,9 +99,9 @@ impl Layout {
     }
 
     /// Limits the layout to the car's safe area (`viewAreas`, in stream pixels,
-    /// UNCONFIRMED for SYNC 4). An empty area, or one that starts outside the
-    /// window, leaves the full frame. One that runs past the window edge is clamped
-    /// to it. Everything else (dock, screen, overlays) is placed from the origin.
+    /// UNCONFIRMED for SYNC 4). One that runs past the window edge is clamped to it.
+    /// An empty area, one that starts outside the window, or one with less than
+    /// [`MIN_SAFE_EDGE_PX`] left on a side, leaves the full frame. Everything else (dock, screen, overlays) is placed from the origin.
     pub fn with_safe_area(mut self, safe: StreamRect) -> Self {
         let (window_w, window_h) = (self.width, self.height);
         if safe.width == 0 || safe.height == 0 {
@@ -105,6 +114,9 @@ impl Layout {
         let top = safe.y as f32;
         let right = (safe.x as f32 + safe.width as f32).min(window_w);
         let bottom = (safe.y as f32 + safe.height as f32).min(window_h);
+        if right - left < MIN_SAFE_EDGE_PX || bottom - top < MIN_SAFE_EDGE_PX {
+            return self;
+        }
         self.origin = pos2(left, top);
         self.width = right - left;
         self.height = bottom - top;
@@ -135,33 +147,51 @@ impl Layout {
         )
     }
 
-    /// Number of tile columns that fit in `content`.
-    pub fn grid_columns(&self, content: Rect) -> usize {
-        let tile_w = self.touch_px * 2.3;
-        let cols = ((content.width() + self.gap) / (tile_w + self.gap)).floor();
-        (cols as usize).max(2)
-    }
-
-    /// Rectangles of `count` tiles in a centred grid inside `content`.
-    pub fn grid_cells(&self, content: Rect, count: usize) -> Vec<Rect> {
-        if count == 0 {
-            return Vec::new();
+    /// Geometry of the launcher inside `content`: four by two icons, on a wide
+    /// screen a column of cards beside them, dots when there are more pages, and
+    /// while `arranging` a bar on top.
+    pub fn home(&self, content: Rect, arranging: bool, pages: usize) -> HomeGeometry {
+        let mut grid = content;
+        let side = (content.width() > content.height() * 2.2).then(|| {
+            let width = self.touch_px * 5.2;
+            grid.max.x -= width + self.gap * 2.0;
+            Rect::from_min_max(pos2(content.right() - width, content.top()), content.max)
+        });
+        let mut bar = Rect::from_min_size(grid.min, vec2(grid.width(), 0.0));
+        if arranging {
+            bar.max.y += self.touch_px;
+            grid.min.y = bar.bottom() + self.gap;
         }
-        let cols = self.grid_columns(content).min(count).max(1);
-        let rows = count.div_ceil(cols);
-        let tile_w = (content.width() - self.gap * (cols as f32 - 1.0)) / cols as f32;
-        let max_h = self.touch_px * 2.2;
-        let tile_h = ((content.height() - self.gap * (rows as f32 - 1.0)) / rows as f32).min(max_h);
-        let grid_h = tile_h * rows as f32 + self.gap * (rows as f32 - 1.0);
-        let top = content.top() + ((content.height() - grid_h) / 2.0).max(0.0);
-        (0..count)
+        let mut dots = Rect::from_min_max(grid.left_bottom(), grid.max);
+        if pages > 1 {
+            dots.min.y -= self.touch_px * 0.5;
+            grid.max.y = dots.top();
+        }
+        let cell = vec2(
+            grid.width() / HOME_COLUMNS as f32,
+            grid.height() / (HOME_CELLS / HOME_COLUMNS) as f32,
+        );
+        let cells: Vec<Rect> = (0..HOME_CELLS)
             .map(|i| {
-                let (col, row) = (i % cols, i / cols);
-                let x = content.left() + col as f32 * (tile_w + self.gap);
-                let y = top + row as f32 * (tile_h + self.gap);
-                Rect::from_min_size(pos2(x, y), vec2(tile_w, tile_h))
+                let (col, row) = (i % HOME_COLUMNS, i / HOME_COLUMNS);
+                let min = grid.min + vec2(cell.x * col as f32, cell.y * row as f32);
+                Rect::from_min_size(min, cell)
             })
-            .collect()
+            .collect();
+        let label = self.touch_px * HOME_LABEL;
+        let icon = (self.touch_px * 1.35)
+            .min(cell.x * 0.8)
+            .min(cell.y - label)
+            .max(16.0);
+        HomeGeometry {
+            bar,
+            grid,
+            cells,
+            dots,
+            side,
+            icon,
+            label,
+        }
     }
 
     /// How far a finger may move during a tap, px: [`TAP_SLOP_FACTOR`] of the touch
@@ -257,6 +287,46 @@ impl Layout {
     }
 }
 
+/// Rectangles of the launcher.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeGeometry {
+    /// The bar shown while arranging; no height otherwise.
+    pub bar: Rect,
+    /// All icons of a page.
+    pub grid: Rect,
+    /// The places of a page, row by row.
+    pub cells: Vec<Rect>,
+    /// The page dots; no height with a single page.
+    pub dots: Rect,
+    /// The cards beside the icons, on a wide screen.
+    pub side: Option<Rect>,
+    /// Edge of an icon.
+    pub icon: f32,
+    label: f32,
+}
+
+impl HomeGeometry {
+    /// The icon in place `cell` of a page; its name goes below.
+    pub fn icon_rect(&self, cell: usize) -> Rect {
+        let centre = self
+            .cells
+            .get(cell)
+            .map_or(self.grid.center(), Rect::center);
+        Rect::from_center_size(
+            centre - vec2(0.0, self.label / 2.0),
+            vec2(self.icon, self.icon),
+        )
+    }
+
+    /// The place closest to a point.
+    pub fn nearest(&self, at: Pos2) -> usize {
+        let distance = |i: &usize| self.icon_rect(*i).center().distance_sq(at);
+        (0..self.cells.len())
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .unwrap_or(0)
+    }
+}
+
 /// Rectangles of the search screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchGeometry {
@@ -346,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_cells_stay_inside_content_for_both_panels() {
+    fn launcher_icons_never_overlap_and_stay_inside() {
         for (w, h, mm) in [
             (800, 480, 0),
             (1920, 720, 288),
@@ -355,14 +425,20 @@ mod tests {
         ] {
             let l = Layout::new(w, h, mm, 12.0, None);
             let content = l.content_rect();
-            for count in [1, 3, 8, 12] {
-                let cells = l.grid_cells(content, count);
-                assert_eq!(cells.len(), count);
-                for cell in &cells {
-                    assert!(inside(content, *cell), "{w}x{h} count {count}: {cell:?}");
+            for (arranging, pages) in [(false, 1), (true, 3)] {
+                let g = l.home(content, arranging, pages);
+                assert_eq!(g.side.is_some(), w == 1920);
+                for i in 0..HOME_CELLS {
+                    let icon = g.icon_rect(i);
+                    assert!(inside(g.cells[i], icon), "{w}x{h} {i}: {icon:?}");
+                    assert!(inside(content, g.cells[i]));
+                    assert_eq!(g.nearest(icon.center()), i);
+                }
+                if arranging {
+                    assert!(g.bar.height() >= l.touch_px);
+                    assert!(g.bar.bottom() < g.grid.top());
                 }
             }
-            assert!(l.grid_columns(content) >= 2);
         }
     }
 
@@ -515,7 +591,7 @@ mod tests {
         let g = l.search(content);
         assert!(inside(l.screen(), g.keyboard));
         assert!(inside(l.screen(), g.field));
-        for cell in l.grid_cells(content, 8) {
+        for cell in l.home(content, false, 1).cells {
             assert!(inside(l.screen(), cell));
         }
     }

@@ -6,6 +6,8 @@
 
 use carlink_core::config::UnknownRequestPolicy;
 
+use crate::descriptors;
+
 /// `FUNCTIONFS_BIND` ... event types of `struct usb_functionfs_event`.
 pub const EV_BIND: u8 = 0;
 /// `FUNCTIONFS_UNBIND`.
@@ -160,6 +162,12 @@ pub fn classify(setup: &Setup, policy: &AnswerPolicy<'_>) -> Decision {
             Answer::Data(truncated(policy.hid_report.to_vec(), s.length)),
             "hid_report_descriptor",
         ),
+        // GET_DESCRIPTOR(HID): a head unit may read it before the report
+        // descriptor (UNCONFIRMED for SYNC 4).
+        (0x81, 0x06) if s.value == 0x2100 => d(
+            Answer::Data(truncated(descriptors::hid_class_desc().to_vec(), s.length)),
+            "hid_descriptor",
+        ),
         // Apple capabilities: "can you do CarPlay?" -> 01 00 00 00.
         (0xC0, 0x53) => {
             let reply = if policy.hide_carplay {
@@ -206,6 +214,26 @@ pub fn classify(setup: &Setup, policy: &AnswerPolicy<'_>) -> Decision {
         (0xC0, 0x52) | (0xC0, 0x33) | (0x40, 0x33) => d(Answer::Stall, "usbmux_or_aoa_probe"),
         _ => classify_fallback(&s, policy),
     }
+}
+
+/// Carries out one decided request in the order that survives a power cut:
+/// `log`, then, for a role-switch request only, `before_switch_ack`, then
+/// `answer` (the syscall that puts the status stage on the wire). The car may
+/// cut VBUS as soon as it sees the ACK, so whatever must be on disk by then
+/// belongs in the first two. Returns what `answer` returned.
+pub fn carry_out<R>(
+    decision: &Decision,
+    log: impl FnOnce(),
+    before_switch_ack: Option<&(dyn Fn() + Send + Sync)>,
+    answer: impl FnOnce() -> R,
+) -> R {
+    log();
+    if decision.role_switch
+        && let Some(hook) = before_switch_ack
+    {
+        hook();
+    }
+    answer()
 }
 
 fn classify_fallback(s: &Setup, policy: &AnswerPolicy<'_>) -> Decision {
@@ -286,6 +314,63 @@ mod tests {
         );
         let full = classify(&req(0x81, 0x06, 0x2200, 0, 512), &p);
         assert_eq!(full.answer, Answer::Data(vec![0xAA; 208]));
+    }
+
+    #[test]
+    fn hid_descriptor_is_served_truncated_to_wlength() {
+        let p = policy();
+        check(
+            req(0x81, 0x06, 0x2100, 0, 9),
+            &p,
+            Answer::Data(vec![0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xD0, 0x00]),
+            "hid_descriptor",
+        );
+        check(
+            req(0x81, 0x06, 0x2100, 0, 4),
+            &p,
+            Answer::Data(vec![0x09, 0x21, 0x11, 0x01]),
+            "hid_descriptor",
+        );
+    }
+
+    #[test]
+    fn the_marker_is_on_disk_before_the_role_switch_is_acked() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("state").join("role_switch.marker");
+        let hook_path = marker.clone();
+        let hook = move || {
+            crate::boot::arm_marker(&hook_path, 2).unwrap();
+        };
+        let switch = classify(&req(0x40, 0x51, 1, 0, 0), &policy());
+        let mut on_disk_at_ack = None;
+        carry_out(
+            &switch,
+            || {},
+            Some(&hook),
+            || on_disk_at_ack = std::fs::read_to_string(&marker).ok(),
+        );
+        assert_eq!(on_disk_at_ack.as_deref(), Some("2\n"));
+    }
+
+    #[test]
+    fn only_a_role_switch_runs_the_hook_and_a_missing_hook_still_acks() {
+        let armed = std::sync::atomic::AtomicBool::new(false);
+        let hook = || armed.store(true, std::sync::atomic::Ordering::Relaxed);
+        for other in [
+            req(0x40, 0x51, 0, 0, 0),
+            req(0x40, 0x40, 0, 0, 0),
+            req(0xC0, 0x53, 0, 0, 4),
+        ] {
+            let mut answered = false;
+            let d = classify(&other, &policy());
+            carry_out(&d, || {}, Some(&hook), || answered = true);
+            assert!(answered);
+        }
+        assert!(!armed.load(std::sync::atomic::Ordering::Relaxed));
+        let mut answered = false;
+        let switch = classify(&req(0x40, 0x51, 1, 0, 0), &policy());
+        carry_out(&switch, || {}, None, || answered = true);
+        assert!(answered);
     }
 
     #[test]

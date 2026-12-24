@@ -6,7 +6,7 @@ use carlink_core::AppId;
 pub const MAX_DEPTH: usize = 8;
 
 /// A screen drawn by this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
 pub enum Screen {
     /// The launcher grid.
     Home,
@@ -22,6 +22,8 @@ pub enum Screen {
     Phone,
     /// Settings summary and switches.
     Settings,
+    /// Theme, movement and the launcher's layout.
+    Display,
     /// Pairing codes for "send from iPhone" and Bluetooth.
     Pairing,
 }
@@ -37,6 +39,7 @@ impl Screen {
             Self::Video => "YouTube",
             Self::Phone => "Phone",
             Self::Settings => "Settings",
+            Self::Display => "Display",
             Self::Pairing => "Pairing",
         }
     }
@@ -52,7 +55,7 @@ impl Screen {
             Self::NowPlaying => AppId::NowPlaying,
             Self::Video => return None,
             Self::Phone => AppId::Phone,
-            Self::Settings | Self::Pairing => AppId::Settings,
+            Self::Settings | Self::Display | Self::Pairing => AppId::Settings,
         })
     }
 

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- labwc session of the car screen, read only by carlink-compositor.service. -->
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+  </core>
+
+  <!-- Room for the dock of carlink-shell; apps are maximised beside it.
+       Set by the dock-width option of install.sh. -->
+  <margin left="@DOCK@" right="0" top="0" bottom="0" />
+
+  <!-- media.touch_device_name to media.output_name -->
+  <touch deviceName="carlink-touch" mapToOutput="HEADLESS-1" mouseEmulation="no" />
+
+  <!-- One binding each, so that the defaults (menus, terminals, window moves) are off. -->
+  <keyboard>
+    <keybind key="W-F12"><action name="None" /></keybind>
+  </keyboard>
+  <mouse>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+    </context>
+  </mouse>
+
+  <windowRules>
+    <!-- The shell sizes itself: full screen, or only the dock while an app is in
+         front. It stays above the apps, so its overlays cover them. -->
+    <windowRule identifier="carlink-shell" serverDecoration="no" fixedPosition="yes">
+      <action name="MoveTo" x="0" y="0" />
+      <action name="ToggleAlwaysOnTop" />
+    </windowRule>
+    <windowRule identifier="chrom*" serverDecoration="no">
+      <action name="Maximize" />
+    </windowRule>
+    <windowRule identifier="waydroid*" serverDecoration="no">
+      <action name="Maximize" />
+    </windowRule>
+  </windowRules>
+</labwc_config>

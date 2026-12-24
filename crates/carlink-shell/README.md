@@ -60,6 +60,30 @@ Requested from `carlink-core` (not yet read by the shell): `[shell] external_mod
 `[shell] tap_slop_mm` and `[shell] tap_max_s`, so the window mode and the tap
 limits can be set in the config as well as on the command line.
 
+## Home screen and look
+
+The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
+
+- **Background** (`background.rs`): drawn ridges that drift all the time, parked or driving.
+  It rests only when the Pi is hot or gets too little voltage (`power.rs`), or when it is
+  switched off under Settings, Display.
+- **Open:** tap an app. **Arrange:** hold an app, then drag it; the minus badge hides it, the
+  dock takes up to three pinned apps, and Undo and Done are at the top.
+- **Dock:** Home at the bottom, the pinned apps above it. With YouTube in front it has Home,
+  Back, Keyboard and Microphone instead.
+- **Settings, Display:** day, night or automatic colours, moving or still background, full or
+  reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
+  (`shell.theme`, `shell.moving_background`, `shell.reduce_motion`, `shell.home`).
+- The dock is always on the left; a right-hand-drive layout is not made.
+
+To look at a screen without a window (a software-drawn PPM picture):
+
+```
+cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
+```
+
+Screens: `home`, `arrange`, `opening`, `display` and the names of `--screen`.
+
 ## Layout
 
 The window size comes from the real window. The car's display (`Display` event)
@@ -139,6 +163,8 @@ Who owns the centre of the screen:
   its first page (the daemon decides). Behind a closed motion gate Back leaves YouTube.
   The keyboard opens by itself when a text field on the page is tapped, and the microphone
   types what is said into that field. Nothing is submitted until Go is tapped.
+- Sign-in pages: the keyboard opens by itself for a tapped field there too. A password is shown
+  as dots and is never dictated. Go sends the form only when none of its fields is empty.
 - YouTube: the button beside the search field on the YouTube screen opens the player
   without a search ("Open YouTube"), or brings its window back to the front while it
   plays ("Show video"). Both send `Launch { app: YouTube }`; playback is not touched.
@@ -246,7 +272,7 @@ Search, lists and text:
 - `layout`: geometry for every screen from the window size and the safe area.
 - `screen`: screen stack (max depth 8). `Screen::app_id` is `None` for the YouTube controls.
 - `tiles`: launcher tiles; 8 fixed tiles in a fixed order, then up to 8 Android apps from the daemon's list.
-- `icons`: 38 icons drawn with egui shapes (no image files, no font glyphs).
+- `icons`: 39 icons drawn with egui shapes (no image files, no font glyphs).
 - `theme`: dark and light palettes, contrast checks, night mode.
 - `demo`: fake daemon used by `--demo`. Scripted incoming and waiting call, Spotify sign-in, arrival, assistant reply, and parked/moving vehicle.
 - `ipc_client`: tokio thread with a reconnect loop (1 s delay), sends `Hello`, checks the protocol version, pings, logs each distinct down reason once. `command_name` gives the log name of a command.

@@ -290,8 +290,8 @@ less than 5 s remain); the daemon waits 20 s for it.
   location app, and switching between the two mock GPS routes.
 - Signing in to Spotify "with Google" may be refused by Google in a browser that
   is controlled through DevTools. An e-mail and password sign-in is not affected.
-- The sign-in window needs text input: the shell's on-screen keyboard does not
-  type into Chromium, so a USB or Bluetooth keyboard is needed until it does.
+- Typing into a sign-in page works in the page itself, not in a field inside an
+  embedded frame (a captcha, for example).
 - When Spotify refuses the stored credentials of the Connect device, its status
   stays `SignedIn` until the next start or sign-in.
 - Google Places and Mapbox need their key files. Without them the chain falls
@@ -308,7 +308,6 @@ less than 5 s remain); the daemon waits 20 s for it.
 - `carlink-shell`: show the pending-arrival confirm screen from
   `CoreEvent::DestinationArrived`; the answer goes to
   `DestinationRouter::resolve_arrival`.
-- Input: a way to type into the sign-in page from the car's screen.
 - Install layer: the helper, the sudoers drop-in, the avahi service, and points
   7 and 8 of the deployment list.
 - `android/location-helper` README: gpsd on the bridge is not needed, and the

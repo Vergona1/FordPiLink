@@ -190,6 +190,7 @@ writable partition.
 
 ```sh
 sudo fordpilink status      # services, USB, voltage, which keys are stored
+sudo fordpilink boot        # how long the last start took, and what was slow
 sudo fordpilink logs        # live log
 ```
 

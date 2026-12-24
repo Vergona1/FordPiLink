@@ -14,11 +14,11 @@
 - `carlinkd --simulate-for 12` runs the whole daemon against a made-up car and exits with 0 when the session was complete.
 - The audit findings in [docs/AUDIT-FINDINGS.md](docs/AUDIT-FINDINGS.md) were worked through. The independent review of `carlink-assistant` was cut short and is still open.
 - The installer, systemd units, Waydroid setup and the Android location helper are in `deploy/` and `android/`.
-- In progress: the design of [docs/design/STYLEGUIDE.md](docs/design/STYLEGUIDE.md) in the shell, and the fast-boot setup program.
+- The design of [docs/design/STYLEGUIDE.md](docs/design/STYLEGUIDE.md) is in the shell. The fast start is part of `deploy/install.sh`; `sudo fordpilink boot` shows how long the last start took.
 - Never run on the Pi or in the car.
 
 ## Next steps
-1. Finish the shell design and the fast-boot setup, then review the whole system.
+1. Work through the findings of the whole-system review.
 2. Build and install on the Pi ([deploy/README.md](deploy/README.md)).
 3. Run `carlink-probe` in the car to see whether the Pi survives the USB role switch. The truck may cut power at that moment, which would need a battery hold-up or a second power feed.
 

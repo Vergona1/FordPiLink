@@ -825,7 +825,7 @@ Start-up order (each step logs one line; failure of an optional subsystem degrad
 exit):
 
 1. Load `Config` (`Config::default_path()`), log `unknown_keys` as warnings, init `tracing`, and put
-   the choices saved in `<data_dir>/settings.json` on top (four keys only, see `settings.rs`).
+   the choices saved in `<data_dir>/settings.json` on top (a fixed list of keys, see `settings.rs`).
 2. Install the rustls crypto provider (section 9). Create `EventBus`, `VehicleBus`,
    `ShutdownHandle` (SIGTERM / SIGINT trigger it).
 3. `usb::UsbLink::new` + spawn `run`, as early as possible: the car may give up on a phone that

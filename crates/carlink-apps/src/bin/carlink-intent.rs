@@ -207,8 +207,11 @@ fn one_call() -> Instant {
 /// All of Android in one window. `waydroid app launch` would give each app a
 /// window of its own: creating it can hang Waydroid's composer until the screen
 /// is touched, and the window of the app before takes the focus back.
+/// Android's own bars are hidden: an app gets the whole picture, and the dock
+/// has the Back button.
 const ONE_WINDOW: &str = "setprop waydroid.active_apps Waydroid\n\
-                          settings put global policy_control immersive.status=*\n";
+                          settings put secure immersive_mode_confirmations confirmed\n\
+                          settings put global policy_control immersive.full=*\n";
 
 fn open(package: &str) -> Result<String> {
     let out = shell(&open_script(package)?, one_call())?;
@@ -307,6 +310,11 @@ fn typing_script(text: &str) -> String {
     script + "exit\n"
 }
 
+/// Apps made for an upright phone stay inside the picture instead of turning
+/// it, and apps that refuse another size get it all the same.
+const ANY_SHAPE: &str = "wm set-ignore-orientation-request true\n\
+                         settings put global force_resizable_activities 1\n";
+
 fn area(width: &str, height: &str) -> Result<()> {
     shell(&area_script(width, height)?, one_call())?;
     Ok(())
@@ -321,7 +329,7 @@ fn area_script(width: &str, height: &str) -> Result<String> {
         Ok(size)
     };
     let (width, height) = (edge(width)?, edge(height)?);
-    Ok(format!("wm size {width}x{height}\nexit\n"))
+    Ok(format!("{ANY_SHAPE}wm size {width}x{height}\nexit\n"))
 }
 
 /// Everything Android draws, larger or smaller than usual. The usual density
@@ -752,7 +760,7 @@ mod tests {
         assert!(valid_typed_text("hello world"));
         assert_eq!(
             area_script("1804", "720").unwrap(),
-            "wm size 1804x720\nexit\n"
+            format!("{ANY_SHAPE}wm size 1804x720\nexit\n")
         );
         assert!(area_script("1;reboot", "720").is_err() && area_script("5", "720").is_err());
         assert_eq!(typing_script("a b"), "input text 'a%sb'\nexit\n");

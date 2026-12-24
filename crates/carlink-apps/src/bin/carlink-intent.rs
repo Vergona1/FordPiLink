@@ -324,23 +324,32 @@ fn area_script(width: &str, height: &str) -> Result<String> {
     Ok(format!("wm size {width}x{height}\nexit\n"))
 }
 
-/// Everything Android draws, larger or smaller than its usual density.
+/// Everything Android draws, larger or smaller than usual. The usual density
+/// follows from the size of Android's picture (see [`zoom_script`]).
 fn zoom(percent: &str) -> Result<()> {
     shell(&zoom_script(percent)?, one_call())?;
     Ok(())
 }
 
+/// 200 dpi on a picture 882 px high, less on a lower one, so that a prompt
+/// has room for its buttons; never below 140, where text gets too small. And no
+/// more than 1187 dp wide: above that Google Play squeezes the page of an app
+/// until its Install button is gone.
 fn zoom_script(percent: &str) -> Result<String> {
     let percent: u32 = percent.parse().context("not a number")?;
     if !(50..=200).contains(&percent) {
         bail!("not a useful zoom");
     }
-    if percent == 100 {
-        return Ok("wm density reset\nexit\n".to_owned());
-    }
-    // `wm density` alone prints "Physical density: 200", and the override below it.
+    // The last line of `wm size` is "Override size: 1218x882", or "Physical size: ...".
     Ok(format!(
-        "set -- $(wm density)\nwm density $(( $3 * {percent} / 100 ))\nexit\n"
+        "set -- $(wm size | tail -n 1 | tr x ' ')\n\
+         w=$3 h=$4\n\
+         d=$(( h * 200 / 882 ))\n\
+         [ $d -gt 200 ] && d=200\n\
+         [ $d -lt 140 ] && d=140\n\
+         m=$(( (w * 160 + 1186) / 1187 ))\n\
+         [ $d -lt $m ] && d=$m\n\
+         wm density $(( d * {percent} / 100 ))\nexit\n"
     ))
 }
 
@@ -706,8 +715,8 @@ mod tests {
 
     #[test]
     fn the_zoom_is_a_plain_percentage() {
-        assert_eq!(zoom_script("100").unwrap(), "wm density reset\nexit\n");
-        assert!(zoom_script("75").unwrap().contains("$3 * 75 / 100"));
+        assert!(zoom_script("100").unwrap().contains("d * 100 / 100"));
+        assert!(zoom_script("75").unwrap().contains("d * 75 / 100"));
         for bad in ["", "10", "400", "75; reboot", "-1"] {
             assert!(zoom_script(bad).is_err(), "{bad}");
         }
@@ -767,6 +776,25 @@ mod tests {
         assert!(location("30", "-97", "0").is_err());
         assert!(location("nan", "-97", "5").is_err());
         assert!(location("30", "-97", "5000").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_density_follows_the_size_of_the_picture() {
+        let density = |size: &str, percent: &str| {
+            let script = zoom_script(percent).unwrap();
+            let wm = format!(
+                "wm() {{ if [ $1 = size ]; then echo 'Physical size: 9x9'; \
+                 echo 'Override size: {size}'; else echo $2; fi; }}\n"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let out = run_script(Command::new("/bin/sh"), &(wm + &script), deadline).unwrap();
+            out.stdout.trim().to_owned()
+        };
+        assert_eq!(density("1218x882", "100"), "200");
+        assert_eq!(density("1218x882", "125"), "250");
+        assert_eq!(density("684x480", "100"), "140");
+        assert_eq!(density("1781x882", "100"), "241");
     }
 
     #[cfg(target_os = "linux")]

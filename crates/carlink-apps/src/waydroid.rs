@@ -306,6 +306,8 @@ struct State {
     fitted: bool,
     /// Android has the whole screen.
     full: bool,
+    /// How large Android draws, per cent; `None` until the owner chose.
+    zoom: Option<u16>,
     /// The apps with a tile, also while Android is off.
     tiles: Vec<(String, String)>,
     /// Where they are kept.
@@ -507,7 +509,11 @@ impl Waydroid {
         let (width, height) = (width.saturating_sub(dock).to_string(), height.to_string());
         let args = ["-n", HELPER_PATH, "area", &width, &height];
         match process::run("sudo", &args, &self.helper_env, None, LAUNCH).await {
-            Ok(out) if out.success => return true,
+            Ok(out) if out.success => {
+                // The density belongs to the size.
+                let zoom = self.lock().zoom.unwrap_or(100);
+                return self.zoom(zoom).await.is_ok();
+            }
             Ok(out) => {
                 let detail = helper_detail(&out.stderr);
                 tracing::warn!(%detail, "Android kept its size");
@@ -515,6 +521,16 @@ impl Waydroid {
             Err(e) => tracing::warn!(error = %e, "Android kept its size"),
         }
         false
+    }
+
+    async fn zoom(&self, percent: u16) -> Result<(), ServiceError> {
+        let out = self.help(&["zoom", &percent.to_string()]).await;
+        let out = out.map_err(plain)?;
+        if !out.success {
+            tracing::warn!(detail = %helper_detail(&out.stderr), "Android kept its zoom");
+            return Err(ServiceError::backend("Android did not change the size"));
+        }
+        Ok(())
     }
 
     /// Gives Android the whole screen, or leaves room for the dock. A session
@@ -1009,15 +1025,8 @@ impl AndroidHost for Waydroid {
     }
 
     async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
-        let percent = percent.to_string();
-        let args = ["-n", HELPER_PATH, "zoom", &percent];
-        let out = process::run("sudo", &args, &self.helper_env, None, LAUNCH)
-            .await
-            .map_err(plain)?;
-        if !out.success {
-            tracing::warn!(detail = %helper_detail(&out.stderr), "Android kept its zoom");
-            return Err(ServiceError::backend("Android did not change the size"));
-        }
+        self.zoom(percent).await?;
+        self.lock().zoom = Some(percent);
         Ok(())
     }
 

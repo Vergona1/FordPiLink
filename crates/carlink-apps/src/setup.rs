@@ -120,10 +120,34 @@ pub trait SetupHost: Send + Sync {
     /// Approves or refuses the phone that shows `code`. Fails when that phone
     /// no longer waits, so an old page cannot approve another one.
     async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()>;
+    /// The car screen as a JPEG picture.
+    async fn screen(&self) -> ServiceResult<Vec<u8>>;
+    /// A finger on the car screen, from one place to another; both in shares of
+    /// its width and height.
+    async fn touch(&self, from: (f32, f32), to: (f32, f32)) -> ServiceResult<()>;
+    /// Types into the app in front. The text may be a password: it is never
+    /// logged.
+    async fn type_text(&self, text: &str) -> ServiceResult<()>;
+    /// Presses a key in the app in front.
+    async fn press(&self, key: ScreenKey) -> ServiceResult<()>;
     /// A key was stored or removed.
     fn keys_changed(&self);
     /// The navigation app chosen in Settings.
     fn default_nav_app(&self) -> NavApp;
+}
+
+/// The keys and places beside the picture of the car screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenKey {
+    /// Sends what was typed.
+    Enter,
+    /// Deletes a character.
+    Backspace,
+    /// The home screen of the car.
+    Home,
+    /// Google Play.
+    Store,
 }
 
 /// What the page can ask for. The text is JSON inside a sealed message.
@@ -145,6 +169,12 @@ pub enum Action {
     PairPhone,
     /// Approve or refuse the phone that wants to pair.
     AnswerPhone,
+    /// Touch the car screen.
+    ScreenTouch,
+    /// Type into the app in front.
+    ScreenText,
+    /// Press a key there.
+    ScreenKey,
 }
 
 impl Action {
@@ -160,6 +190,9 @@ impl Action {
             "forget" => Self::Forget,
             "pair-phone" => Self::PairPhone,
             "answer-phone" => Self::AnswerPhone,
+            "screen-touch" => Self::ScreenTouch,
+            "screen-text" => Self::ScreenText,
+            "screen-key" => Self::ScreenKey,
             _ => return None,
         })
     }
@@ -193,6 +226,22 @@ struct AddressText {
 struct AnswerText {
     code: String,
     accept: bool,
+}
+
+#[derive(Deserialize)]
+struct TouchText {
+    from: (f32, f32),
+    to: (f32, f32),
+}
+
+#[derive(Deserialize)]
+struct TypedText {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct PressText {
+    key: ScreenKey,
 }
 
 #[derive(Deserialize)]
@@ -377,7 +426,37 @@ impl Setup {
                 self.host()?.answer_phone(&text.code, text.accept).await?;
                 Ok(done)
             }
+            Action::ScreenTouch => {
+                let text: TouchText = read(text)?;
+                let inside =
+                    |(x, y): (f32, f32)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+                if !inside(text.from) || !inside(text.to) {
+                    return Err(ServiceError::invalid("that is beside the screen"));
+                }
+                self.host()?.touch(text.from, text.to).await?;
+                Ok(done)
+            }
+            Action::ScreenText => {
+                let text: TypedText = read(text)?;
+                self.host()?.type_text(&text.text).await?;
+                Ok(done)
+            }
+            Action::ScreenKey => {
+                let text: PressText = read(text)?;
+                self.host()?.press(text.key).await?;
+                Ok(done)
+            }
         }
+    }
+
+    /// The car screen, for a browser that may change things here.
+    pub(crate) async fn screen(&self, device_id: &str) -> ServiceResult<Vec<u8>> {
+        if !self.inner.pairing.has_key(device_id) {
+            return Err(ServiceError::denied(
+                "This phone can only look at the settings",
+            ));
+        }
+        self.host()?.screen().await
     }
 
     fn host(&self) -> ServiceResult<&Arc<dyn SetupHost>> {
@@ -478,6 +557,13 @@ pub(crate) mod tests {
         pub(crate) answers: std::sync::Mutex<Vec<bool>>,
         pub(crate) key_changes: AtomicUsize,
         pub(crate) nav_app: std::sync::Mutex<Option<NavApp>>,
+        pub(crate) on_screen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeHost {
+        fn note(&self, what: String) {
+            self.on_screen.lock().unwrap().push(what);
+        }
     }
 
     #[async_trait]
@@ -500,6 +586,25 @@ pub(crate) mod tests {
                 return Err(ServiceError::not_found("no such phone"));
             }
             self.answers.lock().unwrap().push(accept);
+            Ok(())
+        }
+
+        async fn screen(&self) -> ServiceResult<Vec<u8>> {
+            Ok(vec![0xff, 0xd8])
+        }
+
+        async fn touch(&self, from: (f32, f32), to: (f32, f32)) -> ServiceResult<()> {
+            self.note(format!("touch {from:?} {to:?}"));
+            Ok(())
+        }
+
+        async fn type_text(&self, text: &str) -> ServiceResult<()> {
+            self.note(format!("type {text}"));
+            Ok(())
+        }
+
+        async fn press(&self, key: ScreenKey) -> ServiceResult<()> {
+            self.note(format!("press {key:?}"));
             Ok(())
         }
 

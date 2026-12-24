@@ -101,6 +101,9 @@ pub fn parse_status(text: &str) -> SessionStatus {
     status
 }
 
+/// Google Play.
+pub const STORE_PACKAGE: &str = "com.android.vending";
+
 /// Whether `waydroid app launch` reached Android. While Android still starts,
 /// the command may end without an error status and only say so.
 fn launch_reached_android(out: &CmdOutput) -> bool {
@@ -146,9 +149,7 @@ pub fn valid_package(name: &str) -> bool {
 pub fn valid_typed_text(text: &str) -> bool {
     !text.is_empty()
         && text.chars().count() <= 200
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || " .,-_@".contains(c))
+        && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
 }
 
 /// Keys the keyboard fallback can send (spec 09 section 4.5).
@@ -207,6 +208,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn is_ready(&self) -> bool;
     /// Starts an installed app in the single Android window.
     async fn launch(&self, package: &str) -> Result<(), ServiceError>;
+    /// Opens the page of an app in Google Play, to install it.
+    async fn open_store(&self, _package: &str) -> Result<(), ServiceError> {
+        Err(ServiceError::not_supported("there is no store here"))
+    }
     /// Stops an app.
     async fn force_stop(&self, package: &str) -> Result<(), ServiceError>;
     /// Fires a navigation intent (spec 09 section 3.3).
@@ -503,7 +508,15 @@ impl Waydroid {
         loop {
             let args = ["app", "launch", package];
             match process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
-                Ok(out) if launch_reached_android(&out) => return Ok(()),
+                Ok(out) if launch_reached_android(&out) => {
+                    // Android says nothing about an app that is not there.
+                    return match self.is_installed(package).await {
+                        Ok(false) => Err(ServiceError::not_found(format!(
+                            "{name} is not installed yet"
+                        ))),
+                        _ => Ok(()),
+                    };
+                }
                 Ok(out) => {
                     let missing = "not installed";
                     if out.stdout.contains(missing) || out.stderr.contains(missing) {
@@ -523,6 +536,21 @@ impl Waydroid {
             }
             tokio::time::sleep(LAUNCH_RETRY).await;
         }
+    }
+
+    /// Opens the page of an app in Google Play.
+    pub async fn open_store(&self, package: &str) -> Result<(), ServiceError> {
+        if !valid_package(package) {
+            return Err(ServiceError::invalid("bad Android package name"));
+        }
+        self.launch(STORE_PACKAGE).await?;
+        let page = format!("market://details?id={package}");
+        let args = ["app", "intent", "android.intent.action.VIEW", &page];
+        // Without its page the store itself is still open.
+        if let Err(e) = process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
+            tracing::info!(package, error = %e, "the store page did not open");
+        }
+        Ok(())
     }
 
     /// Stops an app (cancels navigation: the app loses its route).
@@ -612,7 +640,7 @@ impl Waydroid {
     pub async fn type_text(&self, text: &str) -> Result<(), ServiceError> {
         if !valid_typed_text(text) {
             return Err(ServiceError::invalid(
-                "only letters, digits, spaces and . , - _ @ can be typed",
+                "only plain letters, digits and signs can be typed",
             ));
         }
         self.ensure_ready().await?;
@@ -702,6 +730,10 @@ impl AndroidHost for Waydroid {
         Waydroid::launch(self, package).await
     }
 
+    async fn open_store(&self, package: &str) -> Result<(), ServiceError> {
+        Waydroid::open_store(self, package).await
+    }
+
     async fn force_stop(&self, package: &str) -> Result<(), ServiceError> {
         Waydroid::force_stop(self, package).await
     }
@@ -783,8 +815,9 @@ mod tests {
     #[test]
     fn typed_text_is_restricted() {
         assert!(valid_typed_text("Franklin Barbecue 2"));
-        assert!(!valid_typed_text("a'b"));
-        assert!(!valid_typed_text("a;b"));
+        assert!(valid_typed_text("a'b;c$(d)%s"));
+        assert!(!valid_typed_text("a\nb"));
+        assert!(!valid_typed_text("caf\u{e9}"));
         assert!(!valid_typed_text(""));
         assert!(!valid_typed_text(&"a".repeat(201)));
     }

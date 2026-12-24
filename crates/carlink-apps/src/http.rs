@@ -69,8 +69,11 @@ pub const SETUP_READS_PER_MINUTE: u32 = 60;
 /// Changes on the setup view per minute and device.
 pub const SETUP_WRITES_PER_MINUTE: u32 = 12;
 
+/// Pictures of the car screen, and touches on it, per minute and device.
+pub const SCREEN_PER_MINUTE: u32 = 150;
+
 /// What the page may load: nothing from anywhere else, and no inline script.
-const CONTENT_POLICY: &str = "default-src 'none'; img-src 'self'; connect-src 'self'; \
+const CONTENT_POLICY: &str = "default-src 'none'; img-src 'self' blob:; connect-src 'self'; \
      style-src 'self'; script-src 'self'; manifest-src 'self'; frame-ancestors 'none'; \
      base-uri 'none'; form-action 'none'";
 
@@ -231,6 +234,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/destinations", get(destinations))
         .route("/api/v1/status", get(status))
         .route("/api/v1/setup", get(setup_state))
+        .route("/api/v1/setup/screen", get(setup_screen))
         .route("/api/v1/setup/{action}", post(setup_action))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -361,6 +365,10 @@ async fn checked(state: ApiState, peer: SocketAddr, request: Request, next: Next
             (format!("type:{device}"), SUGGESTIONS_PER_MINUTE)
         } else if !path.starts_with("/api/v1/setup") {
             (format!("dev:{device}"), state.inner.cfg.http.rate_per_token)
+        } else if path == "/api/v1/setup/screen" {
+            (format!("screen:{device}"), SCREEN_PER_MINUTE)
+        } else if path.starts_with("/api/v1/setup/screen-") {
+            (format!("finger:{device}"), SCREEN_PER_MINUTE)
         } else if request.method() == Method::GET {
             (format!("see:{device}"), SETUP_READS_PER_MINUTE)
         } else {
@@ -744,6 +752,17 @@ async fn setup_state(State(state): State<ApiState>, headers: HeaderMap) -> Respo
     match authenticate(&state, &headers) {
         Ok(device_id) => Json(state.inner.setup.state(&device_id).await).into_response(),
         Err(resp) => resp,
+    }
+}
+
+async fn setup_screen(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let device_id = match authenticate(&state, &headers) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.inner.setup.screen(&device_id).await {
+        Ok(picture) => ([(header::CONTENT_TYPE, "image/jpeg")], picture).into_response(),
+        Err(e) => service_error(e),
     }
 }
 
@@ -1383,6 +1402,53 @@ mod serve_tests {
             browser.send("key-test", "key-test", 9, json!({})).await.0,
             401
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_scanned_browser_sees_and_uses_the_car_screen() {
+        let car = start(100).await;
+        let host = Arc::new(crate::setup::tests::FakeHost::default());
+        car.setup.attach(host.clone());
+        let mut browser = car.scan().await;
+        let look = |token: String| {
+            let request = browser
+                .http
+                .get(format!("{}/api/v1/setup/screen", car.base));
+            async move { request.bearer_auth(token).send().await.unwrap() }
+        };
+        let picture = look(browser.token.clone()).await;
+        assert_eq!(picture.status(), 200);
+        assert_eq!(picture.headers()["content-type"], "image/jpeg");
+        assert_eq!(look(car.token.clone()).await.status(), 403);
+        assert_eq!(look("nobody".into()).await.status(), 401);
+
+        let tap = json!({"from": [0.5, 0.25], "to": [0.5, 0.25]});
+        let text = json!({"text": "p$ '1"});
+        let key = json!({"key": "enter"});
+        for (n, (action, value)) in [
+            ("screen-touch", tap.clone()),
+            ("screen-text", text),
+            ("screen-key", key),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sent = browser.send(action, action, 5 + n as u64, value).await;
+            assert_eq!(sent.0, 200, "{action}: {}", sent.1);
+        }
+        assert_eq!(
+            *host.on_screen.lock().unwrap(),
+            ["touch (0.5, 0.25) (0.5, 0.25)", "type p$ '1", "press Enter"]
+        );
+        let beside = json!({"from": [0.5, 1.5], "to": [0.5, 0.25]});
+        let sent = browser
+            .send("screen-touch", "screen-touch", 9, beside)
+            .await;
+        assert_eq!(sent.0, 400);
+        browser.token = car.token.clone();
+        let sent = browser.send("screen-touch", "screen-touch", 10, tap).await;
+        assert_eq!(sent.0, 403);
+        assert_eq!(host.on_screen.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

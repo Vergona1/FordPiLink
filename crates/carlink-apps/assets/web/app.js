@@ -65,6 +65,13 @@
 
   const setup = carlinkSetup({
     get: (path) => api("GET", path),
+    picture: async (path) => {
+      const res = await fetch(path, {
+        headers: { "Authorization": "Bearer " + token() }, credentials: "omit", cache: "no-store",
+      });
+      if (!res.ok) throw new Error("The car screen could not be read.");
+      return res.blob();
+    },
     change,
     canSeal: () => Boolean(localStorage.getItem(SEAL_KEY) && localStorage.getItem(DEVICE_KEY)),
     fail,

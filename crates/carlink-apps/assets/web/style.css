@@ -134,3 +134,17 @@ dd { margin: 0 0 0.5rem; overflow-wrap: anywhere; }
 #error { color: var(--danger); }
 .hint { color: var(--muted); font-size: 0.9rem; margin-top: 2rem; }
 [hidden] { display: none !important; }
+
+/* The picture of the car screen takes the finger itself: no scrolling on it. */
+#screen-picture {
+  display: block;
+  width: 100%;
+  min-height: 6rem;
+  margin: 0.75rem 0;
+  border-radius: 0.5rem;
+  background: #000;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}

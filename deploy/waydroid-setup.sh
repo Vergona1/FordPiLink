@@ -165,6 +165,10 @@ EOF
             sleep 2
         done
         [ $ok = 1 ] || die "Android did not start within two minutes: journalctl -u carlink-waydroid-setup, waydroid log"
+        # An Android that sleeps shows a black window until it is woken.
+        as_carlink waydroid prop set persist.waydroid.suspend false
+        run waydroid shell -- settings put system screen_off_timeout 2147483647
+        run waydroid shell -- settings put global stay_on_while_plugged_in 7
         as_carlink waydroid session stop
         say "Done. Next, for Google Play: sudo deploy/waydroid-setup.sh certify"
         ;;

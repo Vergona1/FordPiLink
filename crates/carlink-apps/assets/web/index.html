@@ -130,6 +130,32 @@
         <ul id="hints"></ul>
       </section>
 
+      <section class="card" aria-labelledby="screen-title">
+        <h2 id="screen-title">Car screen</h2>
+        <p>See the car screen here and use it with your finger. This is how you sign in to Google for Waze and Google Maps: open Google Play, tap Sign in, tap a field in the picture, then type below.</p>
+        <div class="row">
+          <button id="screen-show" type="button" aria-expanded="false">Show the car screen</button>
+          <button id="screen-store" type="button">Open Google Play</button>
+        </div>
+        <div id="screen-box" hidden>
+          <img id="screen-picture" alt="The car screen. Tap it as you would in the car." draggable="false">
+          <form id="screen-form">
+            <label for="screen-text">Text for the field you tapped</label>
+            <div class="field">
+              <input id="screen-text" type="password" maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button id="screen-peek" type="button" aria-pressed="false">Show</button>
+            </div>
+            <p>The car types it and does not keep it.</p>
+            <div class="row">
+              <button type="submit">Type</button>
+              <button id="screen-enter" type="button">Enter</button>
+              <button id="screen-delete" type="button">Delete</button>
+              <button id="screen-home" type="button">Home</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="browsers-title">
         <h2 id="browsers-title">Paired browsers</h2>
         <ul id="browsers"></ul>

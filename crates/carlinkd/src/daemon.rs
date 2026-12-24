@@ -13,8 +13,8 @@ use carlink_assistant::{Assistant, AssistantDeps};
 use carlink_core::config::CurrentConfig;
 use carlink_core::task::keep_running;
 use carlink_core::{
-    Config, CoreEvent, EventBus, LocalAudio, Shutdown, ShutdownHandle, ToastLevel, VehicleBus,
-    VoiceTrigger,
+    Config, CoreEvent, DisplayInfo, EventBus, LocalAudio, Shutdown, ShutdownHandle, ToastLevel,
+    VehicleBus, VoiceTrigger,
 };
 use carlink_media::AudioGraph;
 use carlink_phone::PhoneDeps;
@@ -223,7 +223,9 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let (alert_tx, alert_audio) = mpsc::channel(16);
     let (input_tx, input_rx) = mpsc::channel(64);
     let (passthrough_tx, passthrough) = mpsc::channel(16);
-    let (display_tx, display) = watch_channel::channel(None);
+    // Without a car the screen has its standby size, for the setup page's fingers.
+    let standby = DisplayInfo::new(cfg.shell.dev_width, cfg.shell.dev_height, 30);
+    let (display_tx, display) = watch_channel::channel(Some(standby));
     tasks.needed(
         "display",
         watch::display(display_events, display_tx, shutdown.clone()),
@@ -236,7 +238,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         "touch",
         carlink_media::run_input(
             cfg.clone(),
-            display,
+            display.clone(),
             input_rx,
             passthrough_tx,
             shutdown.clone(),
@@ -458,6 +460,16 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         bluetooth: phone.bluetooth.clone(),
         refresh: refresh.clone(),
         hints: hints.clone(),
+        screen: setup::Screen {
+            media: cfg.media.clone(),
+            input: input_tx.clone(),
+            display,
+            launcher: apps.launcher.clone(),
+            video: apps.video.clone(),
+            router: apps.router.clone(),
+            drawing: tokio::sync::Mutex::default(),
+            finger: tokio::sync::Mutex::default(),
+        },
     }));
     let (bus, stop_rx) = (events.clone(), shutdown.clone());
     restarting("hints", &shutdown, move || {

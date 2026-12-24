@@ -281,8 +281,27 @@ pub fn fit_text(painter: &Painter, value: &str, size: f32, max_w: f32) -> String
     fit_in(painter, value, &FontId::proportional(size.max(1.0)), max_w)
 }
 
-fn fit_in(painter: &Painter, value: &str, font: &FontId, max_w: f32) -> String {
+/// One line without the signs no font has, such as flags, which would show as
+/// boxes.
+fn drawable(painter: &Painter, value: &str, font: &FontId) -> String {
     let line = one_line(value.chars());
+    if line.is_ascii() {
+        return line;
+    }
+    let known: String = painter.fonts_mut(|fonts| {
+        let mut has = |c: &char| *c == ' ' || *c == '\u{200D}' || fonts.has_glyph(font, *c);
+        line.chars().filter(&mut has).collect()
+    });
+    let known = known.trim();
+    if known.is_empty() {
+        line
+    } else {
+        known.to_owned()
+    }
+}
+
+fn fit_in(painter: &Painter, value: &str, font: &FontId, max_w: f32) -> String {
+    let line = drawable(painter, value, font);
     if width_in(painter, &line, font) <= max_w {
         return line;
     }
@@ -328,7 +347,7 @@ pub fn bold(
 /// Draws bold text on at most two lines, in the middle of the height of `rect`.
 pub fn bold_lines(painter: &Painter, rect: Rect, value: &str, size: f32, color: Color32) {
     let font = bold_font(painter, size);
-    let value = one_line(value.chars());
+    let value = drawable(painter, value, &font);
     let mut job = egui::text::LayoutJob::simple(value, font, color, rect.width());
     job.wrap.max_rows = 2;
     let galley = painter.layout_job(job);

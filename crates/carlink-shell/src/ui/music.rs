@@ -584,6 +584,9 @@ impl ShellApp {
             }
             (Some(track), None) => {
                 let title = &track.title;
+                // A long title gets a little smaller before it is cut.
+                let whole = widgets::width_bold(&painter, title, title_size).max(1.0);
+                let title_size = title_size * (words_w / whole * 0.98).clamp(0.72, 1.0);
                 widgets::bold(
                     &painter, title_at, middle, title, title_size, p.text, words_w,
                 );

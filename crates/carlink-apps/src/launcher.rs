@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::navigation::NavigationService;
 use crate::signin::SignInWindow;
-use crate::waydroid::{AndroidHost, valid_package};
+use crate::waydroid::{AndroidHost, STORE_PACKAGE, valid_package};
 use crate::windows::{RAISE_PAUSE, RAISE_TRIES, Window, WindowRaiser};
 use crate::youtube::YouTubePlayer;
 
@@ -86,14 +86,24 @@ impl Launcher {
         }
     }
 
-    async fn launch_android(&self, package: &str) -> ServiceResult<()> {
+    /// Starts an Android app, or opens its page in Google Play when it is not
+    /// installed. Returns the package that is in front then.
+    async fn launch_android(&self, package: &str) -> ServiceResult<String> {
         if self.cfg.apps.waydroid.enabled && !self.waydroid.is_ready().await {
             self.events.toast(
                 ToastLevel::Info,
                 "Android is starting. This can take a minute",
             );
         }
-        self.waydroid.launch(package).await
+        match self.waydroid.launch(package).await {
+            Err(ServiceError::NotFound(why)) if package != STORE_PACKAGE => {
+                self.waydroid.open_store(package).await?;
+                let text = format!("{why}. Install it from Google Play");
+                self.events.toast(ToastLevel::Info, text);
+                Ok(STORE_PACKAGE.to_owned())
+            }
+            started => started.map(|()| package.to_owned()),
+        }
     }
 
     fn package_of(app: &AppId) -> Option<String> {
@@ -123,7 +133,11 @@ impl AppLauncher for Launcher {
             }
             AppId::Waze | AppId::GoogleMaps => {
                 let pkg = Self::package_of(&app).unwrap_or_default();
-                self.launch_android(&pkg).await?;
+                let front = self.launch_android(&pkg).await?;
+                if front != pkg {
+                    self.set_foreground(AppId::Android(front));
+                    return Ok(());
+                }
             }
             _ => {}
         }

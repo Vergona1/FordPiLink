@@ -3,19 +3,24 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_apps::setup::{CarStatus, PhoneAsks, SetupHost};
+use carlink_apps::DestinationRouter;
+use carlink_apps::setup::{CarStatus, PhoneAsks, ScreenKey, SetupHost};
+use carlink_apps::waydroid::{AndroidKey, STORE_PACKAGE};
+use carlink_core::input::{InputEvent, TouchEvent, TouchPhase};
 use carlink_core::ipc::PairingState;
+use carlink_core::services::{AppLauncher, VideoPlayer};
 use carlink_core::{
-    CoreEvent, EventBus, LinkPhase, LinkStatus, NavApp, ServiceError, ServiceResult, Shutdown,
-    ToastLevel,
+    AppId, CoreEvent, DisplayInfo, EventBus, LinkPhase, LinkStatus, NavApp, ServiceError,
+    ServiceResult, Shutdown, ToastLevel,
 };
 use carlink_phone::BluetoothPairing;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::hub::Hub;
+use crate::hub::{Hub, Snapshot};
 use crate::settings::Settings;
 
 /// How many warnings the page shows.
@@ -66,6 +71,85 @@ pub struct Host {
     /// Reads the settings summary again.
     pub refresh: Arc<Notify>,
     pub hints: Arc<Hints>,
+    /// The picture of the car screen and the way into it.
+    pub screen: Screen,
+}
+
+/// Longest time for one picture of the screen.
+const PICTURE_TIME: Duration = Duration::from_secs(5);
+/// Steps of a finger that moves, and the time between them.
+const FINGER_STEPS: u16 = 12;
+const FINGER_STEP: Duration = Duration::from_millis(16);
+/// How long a tap stays down.
+const TAP: Duration = Duration::from_millis(70);
+
+/// What the setup page needs to show the car screen and to use it.
+pub struct Screen {
+    pub media: carlink_core::config::MediaConfig,
+    /// To the touch layer, as the fingers in the car.
+    pub input: tokio::sync::mpsc::Sender<InputEvent>,
+    pub display: tokio::sync::watch::Receiver<Option<DisplayInfo>>,
+    pub launcher: Arc<dyn AppLauncher>,
+    pub video: Arc<dyn VideoPlayer>,
+    pub router: DestinationRouter,
+    /// One picture and one finger at a time.
+    pub drawing: tokio::sync::Mutex<()>,
+    pub finger: tokio::sync::Mutex<()>,
+}
+
+impl Screen {
+    async fn picture(&self) -> ServiceResult<Vec<u8>> {
+        let _turn = self.drawing.lock().await;
+        let mut grim = tokio::process::Command::new("grim");
+        grim.args(["-t", "jpeg", "-q", "70", "-"])
+            .env("WAYLAND_DISPLAY", &self.media.wayland_display)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(dir) = &self.media.xdg_runtime_dir {
+            grim.env("XDG_RUNTIME_DIR", dir);
+        }
+        let failed = || ServiceError::unavailable("The car screen could not be read");
+        let out = tokio::time::timeout(PICTURE_TIME, grim.output())
+            .await
+            .map_err(|_| failed())?
+            .map_err(|_| failed())?;
+        if out.status.success() && !out.stdout.is_empty() {
+            Ok(out.stdout)
+        } else {
+            Err(failed())
+        }
+    }
+
+    async fn touch(&self, from: (f32, f32), to: (f32, f32)) -> ServiceResult<()> {
+        let _turn = self.finger.lock().await;
+        let display = *self.display.borrow();
+        let size = display.ok_or_else(|| ServiceError::unavailable("There is no screen yet"))?;
+        let send = |share: (f32, f32), phase| {
+            let at = |share: f32, whole: u32| {
+                (share * whole as f32).min(whole.saturating_sub(1) as f32) as u16
+            };
+            let (x, y) = (at(share.0, size.width_px), at(share.1, size.height_px));
+            let event = TouchEvent::single(0, x, y, phase, carlink_core::time::mono_ms());
+            self.input
+                .try_send(InputEvent::Touch(event))
+                .map_err(|_| ServiceError::unavailable("The car screen does not react"))
+        };
+        send(from, TouchPhase::Down)?;
+        if from == to {
+            tokio::time::sleep(TAP).await;
+        }
+        for step in 1..=FINGER_STEPS {
+            if from == to {
+                break;
+            }
+            tokio::time::sleep(FINGER_STEP).await;
+            let by = f32::from(step) / f32::from(FINGER_STEPS);
+            let part = |a: f32, b: f32| a + (b - a) * by;
+            send((part(from.0, to.0), part(from.1, to.1)), TouchPhase::Move)?;
+        }
+        send(to, TouchPhase::Up)
+    }
 }
 
 fn link_text(link: &LinkStatus) -> String {
@@ -149,6 +233,49 @@ impl SetupHost for Host {
             ));
         }
         self.bluetooth.confirm_passkey(accept).await
+    }
+
+    async fn screen(&self) -> ServiceResult<Vec<u8>> {
+        self.screen.picture().await
+    }
+
+    async fn touch(&self, from: (f32, f32), to: (f32, f32)) -> ServiceResult<()> {
+        self.screen.touch(from, to).await
+    }
+
+    async fn type_text(&self, text: &str) -> ServiceResult<()> {
+        match self.hub.read(Snapshot::front) {
+            AppId::YouTube => self.screen.video.type_text(text).await,
+            AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => {
+                self.screen.router.type_text(text).await
+            }
+            AppId::Browser => {
+                self.screen.launcher.type_into_sign_in(text).await?;
+                self.hub.sign_in_field_left();
+                Ok(())
+            }
+            _ => Err(ServiceError::invalid(
+                "Open an app with a text field first, and tap the field",
+            )),
+        }
+    }
+
+    async fn press(&self, key: ScreenKey) -> ServiceResult<()> {
+        let typed = match key {
+            ScreenKey::Home => return self.screen.launcher.go_home().await,
+            ScreenKey::Store => {
+                let store = AppId::Android(STORE_PACKAGE.into());
+                return self.screen.launcher.launch(store).await;
+            }
+            ScreenKey::Enter => AndroidKey::Enter,
+            ScreenKey::Backspace => AndroidKey::Backspace,
+        };
+        match self.hub.read(Snapshot::front) {
+            AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => {
+                self.screen.router.type_key(typed).await
+            }
+            _ => Err(ServiceError::invalid("This works in Android apps only")),
+        }
     }
 
     fn keys_changed(&self) {

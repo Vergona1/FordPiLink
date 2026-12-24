@@ -280,6 +280,88 @@
       }));
     });
 
+    // The car screen: a new picture about every second, and fingers on it.
+    const screen = { on: false, timer: null, url: null, from: null };
+
+    async function drawScreen() {
+      clearTimeout(screen.timer);
+      if (!screen.on || !open) return;
+      if (!document.hidden) {
+        try {
+          const url = URL.createObjectURL(await page.picture("/api/v1/setup/screen"));
+          $("screen-picture").src = url;
+          if (screen.url) URL.revokeObjectURL(screen.url);
+          screen.url = url;
+        } catch (e) {
+          page.fail(e.message);
+          unanswered = true;
+        }
+      }
+      clearTimeout(screen.timer);
+      if (screen.on && open) screen.timer = setTimeout(drawScreen, 900);
+    }
+
+    function showScreen(on) {
+      screen.on = on;
+      show($("screen-box"), on);
+      $("screen-show").textContent = on ? "Hide the car screen" : "Show the car screen";
+      $("screen-show").setAttribute("aria-expanded", String(on));
+      drawScreen();
+    }
+
+    // Sends one thing to the screen without the wait of `act`.
+    async function toScreen(action, value) {
+      page.clearError();
+      try {
+        await page.change(action, value);
+      } catch (e) {
+        page.fail(e.message);
+      }
+      setTimeout(drawScreen, 250);
+    }
+
+    function placeOn(ev) {
+      const box = $("screen-picture").getBoundingClientRect();
+      const share = (at, from, size) => Math.min(1, Math.max(0, (at - from) / size));
+      return [share(ev.clientX, box.left, box.width), share(ev.clientY, box.top, box.height)];
+    }
+
+    $("screen-show").addEventListener("click", () => showScreen(!screen.on));
+    $("screen-picture").addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      $("screen-picture").setPointerCapture(ev.pointerId);
+      screen.from = placeOn(ev);
+    });
+    $("screen-picture").addEventListener("pointercancel", () => { screen.from = null; });
+    $("screen-picture").addEventListener("pointerup", (ev) => {
+      if (!screen.from || !allowed) return;
+      const from = screen.from;
+      const to = placeOn(ev);
+      screen.from = null;
+      const still = Math.hypot(to[0] - from[0], to[1] - from[1]) < 0.02;
+      toScreen("screen-touch", { from, to: still ? from : to });
+    });
+    $("screen-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const text = $("screen-text").value;
+      if (!text) return;
+      $("screen-text").value = "";
+      if ($("screen-text").type === "text") $("screen-peek").click();
+      toScreen("screen-text", { text });
+    });
+    $("screen-peek").addEventListener("click", () => {
+      const hidden = $("screen-text").type === "password";
+      $("screen-text").type = hidden ? "text" : "password";
+      $("screen-peek").textContent = hidden ? "Hide" : "Show";
+      $("screen-peek").setAttribute("aria-pressed", String(hidden));
+    });
+    [["screen-enter", "enter"], ["screen-delete", "backspace"], ["screen-home", "home"]].forEach(
+      ([id, key]) => $(id).addEventListener("click", () => toScreen("screen-key", { key })));
+    $("screen-store").addEventListener("click", () => act($("screen-store"), async () => {
+      if (!screen.on) showScreen(true);
+      await page.change("screen-key", { key: "store" });
+    }));
+
     // Asks again and again while the view is open.
     async function follow() {
       clearTimeout(timer);
@@ -301,6 +383,7 @@
       close() {
         open = false;
         clearTimeout(timer);
+        showScreen(false);
       },
     };
   };

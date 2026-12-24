@@ -217,10 +217,24 @@ fn type_text(text: &str) -> Result<()> {
     if !valid_typed_text(text) {
         bail!("text contains characters that cannot be typed");
     }
-    // `input text` reads spaces as %s; the charset has no quote characters.
-    let escaped = text.replace(' ', "%s");
-    shell(&format!("input text '{escaped}'\nexit\n"), one_call())?;
+    shell(&typing_script(text), one_call())?;
     Ok(())
+}
+
+/// The script that types `text`. Every piece stands in single quotes, and a
+/// quote in the text ends them, comes escaped and opens them again.
+fn typing_script(text: &str) -> String {
+    let mut script = String::new();
+    // `input text` reads %s as a space, so a real "%s" is typed in two pieces.
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.find("%s").map_or(rest.len(), |at| at + 1);
+        let (piece, later) = rest.split_at(end);
+        let piece = piece.replace('\'', "'\\''").replace(' ', "%s");
+        script.push_str(&format!("input text '{piece}'\n"));
+        rest = later;
+    }
+    script + "exit\n"
 }
 
 fn key(name: &str) -> Result<()> {
@@ -561,6 +575,15 @@ mod tests {
     fn typed_text_rules() {
         // Rejections happen before any container is touched, so these are safe in tests.
         assert!(valid_typed_text("hello world"));
+        assert_eq!(typing_script("a b"), "input text 'a%sb'\nexit\n");
+        assert_eq!(
+            typing_script("';reboot $(x)`"),
+            "input text ''\\'';reboot%s$(x)`'\nexit\n"
+        );
+        assert_eq!(
+            typing_script("1%s2"),
+            "input text '1%'\ninput text 's2'\nexit\n"
+        );
         assert!(type_text("a'; reboot").is_err());
         assert!(type_text("a$(id)").is_err());
         assert!(type_text("").is_err());

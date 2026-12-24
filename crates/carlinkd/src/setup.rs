@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use carlink_apps::setup::{CarStatus, SetupHost};
+use carlink_apps::setup::{CarStatus, PhoneAsks, SetupHost};
+use carlink_core::ipc::PairingState;
 use carlink_core::{
-    CoreEvent, EventBus, LinkPhase, LinkStatus, ServiceResult, Shutdown, ToastLevel,
+    CoreEvent, EventBus, LinkPhase, LinkStatus, ServiceError, ServiceResult, Shutdown, ToastLevel,
 };
 use carlink_phone::BluetoothPairing;
 use tokio::sync::Notify;
@@ -77,6 +78,16 @@ fn link_text(link: &LinkStatus) -> String {
     }
 }
 
+/// The phone that waits for an answer.
+fn phone_asks(pairing: &PairingState) -> Option<PhoneAsks> {
+    let code = pairing.bluetooth_passkey.clone()?;
+    let name = pairing.bluetooth_candidate.clone();
+    Some(PhoneAsks {
+        name: name.unwrap_or_else(|| "A phone".into()),
+        code,
+    })
+}
+
 /// Temperature in degrees and the firmware's under-voltage alarm.
 fn health(sys: &Path) -> (Option<f32>, bool) {
     let temperature = std::fs::read_to_string(sys.join("thermal/thermal_zone0/temp"))
@@ -115,6 +126,7 @@ impl SetupHost for Host {
                 temperature_c,
                 low_voltage,
                 pairing_phone: now.pairing.bluetooth_discoverable,
+                phone_asks: phone_asks(&now.pairing),
                 hints: self.hints.list(),
             }
         })
@@ -122,6 +134,18 @@ impl SetupHost for Host {
 
     async fn pair_phone(&self) -> ServiceResult<()> {
         self.bluetooth.start_pairing().await
+    }
+
+    async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()> {
+        let waits = self
+            .hub
+            .read(|now| phone_asks(&now.pairing).is_some_and(|phone| phone.code == code));
+        if !waits {
+            return Err(ServiceError::not_found(
+                "That phone no longer waits. Tap the car on the phone again.",
+            ));
+        }
+        self.bluetooth.confirm_passkey(accept).await
     }
 
     fn keys_changed(&self) {
@@ -177,6 +201,17 @@ mod tests {
         );
         link.phase = LinkPhase::Streaming;
         assert_eq!(link_text(&link), "Connected");
+    }
+
+    #[test]
+    fn a_waiting_phone_is_shown_with_its_code() {
+        let mut pairing = PairingState::default();
+        assert_eq!(phone_asks(&pairing), None);
+        pairing.bluetooth_passkey = Some("001234".into());
+        assert_eq!(phone_asks(&pairing).unwrap().name, "A phone");
+        pairing.bluetooth_candidate = Some("iPhone".into());
+        let phone = phone_asks(&pairing).unwrap();
+        assert_eq!((&*phone.name, &*phone.code), ("iPhone", "001234"));
     }
 
     #[test]

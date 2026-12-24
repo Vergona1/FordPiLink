@@ -70,6 +70,15 @@ impl KeyName {
     }
 }
 
+/// A phone in the middle of Bluetooth pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PhoneAsks {
+    /// The name the phone gives itself.
+    pub name: String,
+    /// The six digits that the phone shows too.
+    pub code: String,
+}
+
 /// The car as the page shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct CarStatus {
@@ -89,6 +98,8 @@ pub struct CarStatus {
     pub low_voltage: bool,
     /// Whether a phone can be paired over Bluetooth right now.
     pub pairing_phone: bool,
+    /// The phone that waits for its code to be approved.
+    pub phone_asks: Option<PhoneAsks>,
     /// The last warnings that were shown on the car screen, newest first.
     pub hints: Vec<String>,
 }
@@ -100,6 +111,9 @@ pub trait SetupHost: Send + Sync {
     async fn status(&self) -> CarStatus;
     /// Makes the Pi visible for a new phone, as the button in Settings does.
     async fn pair_phone(&self) -> ServiceResult<()>;
+    /// Approves or refuses the phone that shows `code`. Fails when that phone
+    /// no longer waits, so an old page cannot approve another one.
+    async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()>;
     /// A key was stored or removed.
     fn keys_changed(&self);
 }
@@ -121,6 +135,8 @@ pub enum Action {
     Forget,
     /// Pair a phone over Bluetooth.
     PairPhone,
+    /// Approve or refuse the phone that wants to pair.
+    AnswerPhone,
 }
 
 impl Action {
@@ -135,6 +151,7 @@ impl Action {
             "spotify-finish" => Self::SpotifyFinish,
             "forget" => Self::Forget,
             "pair-phone" => Self::PairPhone,
+            "answer-phone" => Self::AnswerPhone,
             _ => return None,
         })
     }
@@ -162,6 +179,12 @@ struct AccountText {
 struct AddressText {
     account: SpotifyAccount,
     address: String,
+}
+
+#[derive(Deserialize)]
+struct AnswerText {
+    code: String,
+    accept: bool,
 }
 
 #[derive(Deserialize)]
@@ -333,15 +356,22 @@ impl Setup {
                 Ok(done)
             }
             Action::PairPhone => {
-                self.inner
-                    .host
-                    .get()
-                    .ok_or_else(|| ServiceError::unavailable("The car is still starting"))?
-                    .pair_phone()
-                    .await?;
+                self.host()?.pair_phone().await?;
+                Ok(done)
+            }
+            Action::AnswerPhone => {
+                let text: AnswerText = read(text)?;
+                self.host()?.answer_phone(&text.code, text.accept).await?;
                 Ok(done)
             }
         }
+    }
+
+    fn host(&self) -> ServiceResult<&Arc<dyn SetupHost>> {
+        self.inner
+            .host
+            .get()
+            .ok_or_else(|| ServiceError::unavailable("The car is still starting"))
     }
 
     async fn store_key(&self, name: KeyName, value: Option<String>) -> ServiceResult<()> {
@@ -428,6 +458,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct FakeHost {
         pub(crate) pairings: AtomicUsize,
+        pub(crate) answers: std::sync::Mutex<Vec<bool>>,
         pub(crate) key_changes: AtomicUsize,
     }
 
@@ -443,6 +474,14 @@ pub(crate) mod tests {
 
         async fn pair_phone(&self) -> ServiceResult<()> {
             self.pairings.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()> {
+            if code != "001234" {
+                return Err(ServiceError::not_found("no such phone"));
+            }
+            self.answers.lock().unwrap().push(accept);
             Ok(())
         }
 
@@ -637,6 +676,24 @@ pub(crate) mod tests {
         assert_eq!(models_url(&cfg), None);
         cfg.assistant.responses.url = "https://evil.example/v1/responses".into();
         assert_eq!(models_url(&cfg), None);
+    }
+
+    #[tokio::test]
+    async fn a_phone_is_approved_by_the_code_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(testkit::config_in(dir.path()));
+        let pairing = PairingManager::load(cfg.http.clone());
+        let setup = setup(cfg, pairing, None).await;
+        let answer = Action::from_name("answer-phone").unwrap();
+        let yes = br#"{"code":"001234","accept":true}"#;
+        assert!(setup.run(answer, yes).await.is_err(), "still starting");
+        let host = Arc::new(FakeHost::default());
+        setup.attach(host.clone());
+        let old = br#"{"code":"999999","accept":true}"#;
+        assert!(setup.run(answer, old).await.is_err());
+        assert!(setup.run(answer, b"{}").await.is_err());
+        setup.run(answer, yes).await.unwrap();
+        assert_eq!(*host.answers.lock().unwrap(), [true]);
     }
 
     #[tokio::test]

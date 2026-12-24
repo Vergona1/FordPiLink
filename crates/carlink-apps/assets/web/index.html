@@ -118,7 +118,14 @@
         <h2 id="car-title">Car</h2>
         <dl id="car"></dl>
         <button id="pair-phone" type="button">Pair a phone for calls</button>
-        <p id="pair-phone-help" hidden>Open Bluetooth in the settings of the phone, pick the car, and compare the number with the one on the car screen.</p>
+        <p id="pair-phone-help" hidden>Open Bluetooth in the settings of the phone and pick the car. Tap Pair on the phone, then come back here within 30 seconds to approve it.</p>
+        <div id="phone-asks" role="status" hidden>
+          <p><strong id="phone-name"></strong> wants to pair. Approve it only if the phone shows <strong id="phone-code"></strong>.</p>
+          <div class="row">
+            <button id="phone-yes" type="button">Approve</button>
+            <button id="phone-no" type="button">Refuse</button>
+          </div>
+        </div>
         <h3 id="hints-title" hidden>Last warnings</h3>
         <ul id="hints"></ul>
       </section>

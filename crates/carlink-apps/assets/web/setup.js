@@ -5,6 +5,8 @@
   "use strict";
 
   const REFRESH_MS = 5000;
+  // A phone that wants to pair waits only 30 seconds.
+  const PAIRING_MS = 1500;
 
   const KEYS = [
     { name: "openai", title: "OpenAI", use: "The voice assistant.", test: true },
@@ -32,6 +34,9 @@
   // clearError().
   globalThis.carlinkSetup = (page) => {
     let timer = null;
+    let open = false;
+    let pairing = false;
+    let asking = null;
     let mine = "";
     let allowed = false;
     const keyRows = {};
@@ -147,6 +152,13 @@
     }
 
     function showCar(car) {
+      pairing = Boolean(car && car.pairing_phone);
+      asking = (car && car.phone_asks) || null;
+      show($("phone-asks"), Boolean(asking) && allowed);
+      if (asking) {
+        $("phone-name").textContent = asking.name;
+        $("phone-code").textContent = asking.code;
+      }
       const list = $("car");
       list.replaceChildren();
       const line = (name, value) => {
@@ -254,13 +266,35 @@
       done("The car can be found over Bluetooth now.");
     }));
 
+    [["phone-yes", true], ["phone-no", false]].forEach(([id, accept]) => {
+      $(id).addEventListener("click", () => act($(id), async () => {
+        if (!asking) return;
+        await page.change("answer-phone", { code: asking.code, accept });
+        done(accept ? "Approved. The phone connects now." : "Refused.");
+      }));
+    });
+
+    // Asks again and again while the view is open.
+    async function follow() {
+      clearTimeout(timer);
+      if (!open) return;
+      if (!document.hidden) await refresh();
+      clearTimeout(timer);
+      if (open) timer = setTimeout(follow, pairing ? PAIRING_MS : REFRESH_MS);
+    }
+
+    // Back from the settings of the phone: look at once.
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) follow(); });
+
     return {
       open() {
-        refresh();
-        clearInterval(timer);
-        timer = setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
+        open = true;
+        follow();
       },
-      close() { clearInterval(timer); },
+      close() {
+        open = false;
+        clearTimeout(timer);
+      },
     };
   };
 })();

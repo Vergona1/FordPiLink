@@ -98,6 +98,7 @@ browsers. A new key works at once, without a restart.
 | `POST /api/v1/setup/spotify-finish` | `{account, address}`: the address where the browser stopped |
 | `POST /api/v1/setup/forget` | `{device_id}` |
 | `POST /api/v1/setup/pair-phone` | Bluetooth pairing, as in Settings |
+| `POST /api/v1/setup/answer-phone` | `{code, accept}`: approves or refuses the phone that shows this code (`car.phone_asks`) |
 
 All of them except `pair` need the bearer token. The `POST /setup/...` bodies
 are sealed: `{counter, nonce, box}`, and the text above is inside the box.

@@ -271,6 +271,16 @@ fn display_in(whole: DisplayInfo, area: ViewArea) -> DisplayInfo {
     display
 }
 
+/// The part of the stream our screen fills; `None` when it is the whole stream.
+fn area_in_stream(display: &DisplayInfo) -> Option<Rect> {
+    display.stream.map(|stream| Rect {
+        x: stream.x,
+        y: stream.y,
+        width: display.width_px,
+        height: display.height_px,
+    })
+}
+
 /// Failed sessions in a row in which we asked for view areas.
 static AREA_FAILURES: AtomicU32 = AtomicU32::new(0);
 const MAX_AREA_FAILURES: u32 = 2;
@@ -1231,6 +1241,7 @@ impl<'a> Boot<'a> {
         let (width, height) = display.stream_size();
         let mut packetizer =
             ScreenPacketizer::new(width, height, profile.screen_cipher(sid), extended);
+        packetizer.set_view_area(area_in_stream(&display));
         packetizer.request_keyframe();
 
         // 13. Audio, on its own task: it can never stall video.
@@ -1647,6 +1658,7 @@ impl Live<'_> {
         if self.screen_paused {
             self.video_request(VideoRequest::Pause);
         }
+        self.packetizer.set_view_area(area_in_stream(&display));
         self.packetizer.request_keyframe();
     }
 

@@ -7,6 +7,7 @@
 
 use bytes::Bytes;
 use carlink_core::media::EncodedVideo;
+use carlink_core::media::Rect;
 
 use crate::bplist::{self, Value};
 use crate::crypto::{AesCtr, aead_seal_in_place, nonce_from_counter, screen_aes_key_iv};
@@ -77,6 +78,8 @@ pub struct ScreenPacketizer {
     cipher: ScreenCipher,
     /// Paired-sender header variant (`carplay.video.extended_video_config`).
     extended: bool,
+    /// The part of the picture the car shows, when it has view areas.
+    view_area: Option<Rect>,
     aes: Option<AesCtr>,
     frame_counter: u64,
     idr_seen: bool,
@@ -116,12 +119,20 @@ impl ScreenPacketizer {
             height,
             cipher,
             extended,
+            view_area: None,
             aes,
             frame_counter: 0,
             idr_seen: false,
             config: None,
             config_dirty: true,
         }
+    }
+
+    /// Sets the part of the picture the car shows (`viewAreas`), `None` without view
+    /// areas. It goes out with the next VideoConfig.
+    pub fn set_view_area(&mut self, area: Option<Rect>) {
+        self.view_area = area;
+        self.config_dirty = true;
     }
 
     /// Feeds one encoder output. Returns the packets to write, in order.
@@ -210,6 +221,17 @@ impl ScreenPacketizer {
             packet[44..48].copy_from_slice(&h);
             packet[56..60].copy_from_slice(&w);
             packet[60..64].copy_from_slice(&h);
+        }
+        // params[3] and params[4]: corner and size of the view area.
+        if let Some(area) = self.view_area {
+            for (at, value) in [
+                (32, area.x),
+                (36, area.y),
+                (40, area.width),
+                (44, area.height),
+            ] {
+                packet[at..at + 4].copy_from_slice(&(value as f32).to_le_bytes());
+            }
         }
         packet.extend_from_slice(&avcc);
         Some(packet)
@@ -413,6 +435,33 @@ mod tests {
         assert_eq!(cfg[HEADER_LEN + 5], 0xE1);
         assert_eq!(&cfg[HEADER_LEN + 6..HEADER_LEN + 8], &6u16.to_be_bytes());
         assert_eq!(&cfg[HEADER_LEN + 8..HEADER_LEN + 14], SPS);
+    }
+
+    #[test]
+    fn the_config_names_the_view_area() {
+        let mut p = packetizer();
+        p.set_view_area(Some(Rect {
+            x: 0,
+            y: 2,
+            width: 1920,
+            height: 882,
+        }));
+        p.push(&EncodedVideo::Config {
+            sps: Bytes::from_static(SPS),
+            pps: Bytes::from_static(PPS),
+        });
+        let packets = p.push(&EncodedVideo::Frame {
+            data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x11]),
+            keyframe: true,
+            pts_us: 0,
+        });
+        let cfg = &packets[0];
+        assert_eq!(cfg[4], opcode::VIDEO_CONFIG);
+        for (at, value) in [(32, 0f32), (36, 2.0), (40, 1920.0), (44, 882.0)] {
+            assert_eq!(cfg[at..at + 4], value.to_le_bytes());
+        }
+        assert!(cfg[24..32].iter().all(|b| *b == 0));
+        assert!(cfg[48..HEADER_LEN].iter().all(|b| *b == 0));
     }
 
     #[test]

@@ -21,6 +21,7 @@
 pub mod boot;
 pub mod car;
 pub mod descriptors;
+mod dwc2;
 pub mod ep0;
 pub mod identity;
 pub mod ncm;

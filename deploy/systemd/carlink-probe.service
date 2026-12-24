@@ -12,7 +12,7 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 StateDirectory=carlink
 StateDirectoryMode=0750
-AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_RAWIO
 # "fordpilink probe" allows a few runs. If the truck cuts power at the role
 # switch, the Pi reboots and probes again, but not for ever. Both files are
 # root's ("+" runs the guard as root): this unit has nearly root's rights, so the

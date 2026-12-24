@@ -36,7 +36,7 @@ use crate::probe_log::{
 };
 pub use crate::probe_types::{ProbeMode, ProbeReport};
 use crate::role;
-use crate::sysfs::{read_optional, write_attr};
+use crate::sysfs::read_optional;
 
 /// Set by the signal handlers.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -197,15 +197,16 @@ fn after_ack(
     }
     let knob = role::find_role_knob(usb, udc)?;
     std::thread::sleep(Duration::from_millis(usb.ack_to_host_delay_ms.min(2_000)));
-    write_attr(&knob, "host")?;
-    std::thread::sleep(Duration::from_millis(role::ROLE_SETTLE_MS));
-    let back = read_optional(&knob).unwrap_or_else(|| "unreadable".into());
+    role::become_host(&knob)?;
     log_line(
         log,
         started,
         "role",
-        &format!("knob={} readback={back}", knob.display()),
+        &format!("knob={} {}", knob.display(), role::port_line(&knob)),
     );
+    // The kernel turns the port power on about 60 ms after the mode changed.
+    std::thread::sleep(Duration::from_millis(100));
+    log_line(log, started, "port", &role::port_line(&knob));
 
     let mut scanner = Scanner::new();
     let poll = Duration::from_millis(usb.car_enum_poll_ms.max(5));
@@ -240,7 +241,10 @@ fn after_ack(
             log,
             started,
             "car",
-            "not found within the enumeration timeout",
+            &format!(
+                "not found within the enumeration timeout: {}",
+                role::port_line(&knob)
+            ),
         ),
     }
     let remaining = window.saturating_sub(at.elapsed());
@@ -282,7 +286,12 @@ pub fn run(cfg: &Config, mode: ProbeMode, stop: &AtomicBool) -> Result<ProbeRepo
     log_line(&log, started, "quirks", &format!("usbcore.quirks={quirks}"));
     match role::find_role_knob(usb, &udc).and_then(|k| role::ensure_device(&k)) {
         Ok(_) => {}
-        Err(e) => log_line(&log, started, "warning", &format!("role knob: {e}")),
+        Err(e) => {
+            log_line(&log, started, "warning", &format!("role knob: {e}"));
+            if role::find_role_knob(usb, &udc).is_ok_and(|k| role::is_host_now(&k)) {
+                return Err(e);
+            }
+        }
     }
     let mut ep0s = match gadget::build(usb, &serial, &udc) {
         Ok(v) => v,
@@ -392,6 +401,20 @@ pub fn run(cfg: &Config, mode: ProbeMode, stop: &AtomicBool) -> Result<ProbeRepo
     }
     result?;
     Ok(report)
+}
+
+/// Bench test without a car: becomes host and device again, and returns what
+/// the port looked like after each step.
+pub fn role_test(usb: &carlink_core::config::UsbConfig) -> Result<Vec<String>, UsbError> {
+    let udc = gadget::discover_udc(usb)?;
+    let knob = role::find_role_knob(usb, &udc)?;
+    let mut lines = vec![format!("before: {}", role::port_line(&knob))];
+    let flipped = role::become_host(&knob);
+    std::thread::sleep(Duration::from_millis(300));
+    lines.push(format!("host:   {}", role::port_line(&knob)));
+    role::revert_to_device(&knob)?;
+    lines.push(format!("device: {}", role::port_line(&knob)));
+    flipped.map(|()| lines)
 }
 
 #[cfg(test)]

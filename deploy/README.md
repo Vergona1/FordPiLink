@@ -172,8 +172,9 @@ SSH and Tailscale are not touched.
 ### Privileges
 
 `carlinkd` does not run as root, but it is close to it: it needs `cap_sys_admin`,
-`cap_dac_override`, `cap_net_admin`, `cap_net_raw` and `cap_sys_time` for the USB gadget, the
-network link and the clock. They are attached to the program file, so the programs it starts, such
+`cap_dac_override`, `cap_net_admin`, `cap_net_raw`, `cap_sys_time` and `cap_sys_rawio` for the USB
+gadget, the network link, the clock and the USB port's registers (through `/dev/mem`: the kernel's
+role switch alone does nothing while the car powers the port). They are attached to the program file, so the programs it starts, such
 as Chromium and Waydroid, do not inherit them. Copying a new `carlinkd` by hand loses them; use the
 installer.
 

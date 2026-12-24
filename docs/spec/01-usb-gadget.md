@@ -565,7 +565,11 @@ Load it instead of (or after) `dtoverlay=dwc2`. Regardless of the default, the p
 1. ACK `40 51`, leave the ep0 loop, close the four ep0 fds.
 2. Write empty string to the gadget's `UDC`.
 3. Sleep the configured delay (default 10 ms) measured from the ACK.
-4. Write `host` to the role knob. Read back.
+4. Write `host` to the role knob. Read back. **The read-back proves nothing**: while the car feeds
+   VBUS, dwc2 takes the A-session for valid already and does not force host mode (measured on a Pi 5,
+   kernel 6.18.65; `drd.c`, `dwc2_ovr_avalid`). Check `GINTSTS` bit 0 and set `GUSBCFG` force-host
+   when needed (`carlink-usb/src/dwc2.rs`). Host mode follows after about 100 ms, port power after
+   about 160 ms.
 5. Finish gadget teardown (3.6) — may be done after step 4 to shorten the gap. orangecar's
    hardware-proven order is full teardown **before** the switch; start with that order and only
    reorder if the measured ACK-to-host latency exceeds ~100 ms. UNCONFIRMED which bound SYNC 4 needs.

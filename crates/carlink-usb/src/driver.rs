@@ -202,6 +202,8 @@ enum PrepareError {
     Udc(UsbError),
     /// The UDC has no usable role knob: the flip could never happen.
     Knob(UsbError),
+    /// The controller stays host: a gadget bound now would never show up.
+    StillHost(UsbError),
 }
 
 /// Finds the UDC and its role knob and puts the controller in device role
@@ -209,7 +211,10 @@ enum PrepareError {
 fn prepare_controller(usb: &UsbConfig) -> Result<(Controller, Option<UsbError>), PrepareError> {
     let udc = gadget::discover_udc(usb).map_err(PrepareError::Udc)?;
     let knob = role::find_role_knob(usb, &udc).map_err(PrepareError::Knob)?;
-    let device_error = role::ensure_device(&knob).err();
+    let device_error = match role::ensure_device(&knob) {
+        Err(e) if role::is_host_now(&knob) => return Err(PrepareError::StillHost(e)),
+        other => other.err(),
+    };
     Ok((Controller { udc, knob }, device_error))
 }
 
@@ -349,7 +354,7 @@ pub async fn run(
                 // Local failures: the car saw nothing, so nothing is presented
                 // and the serial is left alone.
                 let e = match reason {
-                    PrepareError::Udc(e) => e,
+                    PrepareError::Udc(e) | PrepareError::StillHost(e) => e,
                     PrepareError::Knob(e) => {
                         if !overlay_warned {
                             tracing::warn!(
@@ -666,7 +671,7 @@ async fn switch_and_host(
     if let Some(w) = ncm_warning {
         tracing::warn!("{w}");
     }
-    if let Err(e) = role::set_role(knob, "host").await {
+    if let Err(e) = role::become_host_async(knob).await {
         undo_switch(usb, knob).await;
         return Err(e);
     }
@@ -693,6 +698,10 @@ async fn switch_and_host(
     let candidate = match found {
         Ok(c) => c,
         Err(e) => {
+            let path = knob.to_path_buf();
+            if let Ok(port) = blocking("port state", move || role::port_line(&path)).await {
+                tracing::warn!("usb: no car on the bus: {port}");
+            }
             undo_switch(usb, knob).await;
             return Err(e);
         }

@@ -222,9 +222,10 @@ step_build() {
     put_ready 0755 root:root "$dir/carlink-shell" /usr/local/bin/carlink-shell
     put_ready 0755 root:root "$dir/carlink-probe" /usr/local/bin/carlink-probe
     put_ready 0755 root:root "$dir/carlink-intent" /usr/libexec/carlink-intent
-    # configfs, FunctionFS mounts and the role switch; the TAP and its sysctls;
+    # configfs, FunctionFS mounts and the role switch (rawio: the USB port's
+    # registers, crates/carlink-usb/src/dwc2.rs); the TAP and its sysctls;
     # setting the clock from GPS. Not passed on to the programs it starts.
-    setcap cap_sys_admin,cap_dac_override,cap_net_admin,cap_net_raw,cap_sys_time=ep /usr/local/bin/carlinkd
+    setcap cap_sys_admin,cap_dac_override,cap_net_admin,cap_net_raw,cap_sys_time,cap_sys_rawio=ep /usr/local/bin/carlinkd
 }
 
 step_modules() {

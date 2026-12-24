@@ -17,9 +17,10 @@ pub const ROLE_SWITCH_SUFFIX: &str = "ROLE SWITCH";
 /// cancelled it, so the ACK never went out.
 pub const ROLE_SWITCH_CANCELLED: &str = "ROLE SWITCH CANCELLED by the car before the ACK";
 
-/// Parses `vcgencmd pmic_read_adc EXT5V_V` output, e.g. `EXT5V_V volt=4.9871V`.
+/// Parses `vcgencmd pmic_read_adc EXT5V_V` output, e.g.
+/// `EXT5V_V volt(24)=5.09870000V` (a Pi 5) or `EXT5V_V volt=4.9871V`.
 pub fn parse_ext5v(text: &str) -> Option<f64> {
-    let after = text.split("volt=").nth(1)?;
+    let (_, after) = text.split_once("volt")?.1.split_once('=')?;
     let number: String = after
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -149,6 +150,7 @@ mod tests {
     #[test]
     fn parses_pmic_output() {
         assert_eq!(parse_ext5v("EXT5V_V volt=4.9871V\n"), Some(4.9871));
+        assert_eq!(parse_ext5v(" EXT5V_V volt(24)=5.09870000V\n"), Some(5.0987));
         assert_eq!(parse_ext5v("garbage"), None);
     }
 

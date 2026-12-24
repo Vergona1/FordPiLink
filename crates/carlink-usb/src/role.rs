@@ -11,14 +11,16 @@ use carlink_core::config::{NcmMode, RoleSwitchMethod, UsbConfig};
 
 use crate::UsbError;
 use crate::car;
+use crate::dwc2::{self, Outcome};
 use crate::sysfs::{list_names, read_trim, write_attr};
 
 const USB_ROLE_CLASS: &str = "/sys/class/usb_role";
 const USBCORE_QUIRKS: &str = "/sys/module/usbcore/parameters/quirks";
 const DRIVERS_AUTOPROBE: &str = "/sys/bus/usb/drivers_autoprobe";
 const CDC_NCM_MODULE: &str = "/sys/module/cdc_ncm";
-/// Settle time after a role write before the read-back (spec 01 section 4.1 step 8).
-pub const ROLE_SETTLE_MS: u64 = 300;
+/// Settle time after a role write when the mode cannot be read (spec 01
+/// section 4.1 step 8).
+const ROLE_SETTLE_MS: u64 = 300;
 
 /// Picks the role knob for `udc` among the entries of `/sys/class/usb_role`:
 /// `<udc>-role-switch` first, then anything starting with the UDC name, then
@@ -64,36 +66,83 @@ pub fn find_role_knob(usb: &UsbConfig, udc: &str) -> Result<PathBuf, UsbError> {
     }
 }
 
-/// Writes `value` to the knob, waits [`ROLE_SETTLE_MS`] and reads it back.
-/// Returns the value read back. The sysfs write and read run on a blocking
-/// thread: dwc2 forces the controller mode inside the write.
-pub async fn set_role(knob: &Path, value: &str) -> Result<String, UsbError> {
-    let join = |e: tokio::task::JoinError| UsbError::Kernel(format!("role knob thread: {e}"));
-    let (path, text) = (knob.to_path_buf(), value.to_owned());
-    tokio::task::spawn_blocking(move || write_attr(&path, &text))
-        .await
-        .map_err(join)??;
-    tokio::time::sleep(Duration::from_millis(ROLE_SETTLE_MS)).await;
-    let path = knob.to_path_buf();
-    let back = tokio::task::spawn_blocking(move || read_trim(&path))
-        .await
-        .map_err(join)??;
-    tracing::info!(
-        "usb: role knob {} written {value:?}, read back {back:?} after {ROLE_SETTLE_MS} ms",
-        knob.display()
-    );
-    if back != value {
+/// The controller a knob belongs to (`<udc>-role-switch/role`).
+pub fn controller_of(knob: &Path) -> Option<&str> {
+    knob.parent()?
+        .file_name()?
+        .to_str()?
+        .strip_suffix("-role-switch")
+}
+
+/// Whether the controller is host; `false` when that cannot be read.
+pub fn is_host_now(knob: &Path) -> bool {
+    controller_of(knob).is_some_and(|udc| dwc2::is_host(udc).unwrap_or(false))
+}
+
+/// Makes the controller follow the knob, which alone does nothing while the
+/// car feeds the port (see [`dwc2`]). A controller whose registers cannot be
+/// reached is left to the knob, after a settle time.
+fn enforce_mode(knob: &Path, host: bool, was_host: bool) -> Result<(), UsbError> {
+    let Some(udc) = controller_of(knob) else {
+        return Ok(());
+    };
+    let name = if host { "host" } else { "device" };
+    match dwc2::enforce(udc, host, was_host) {
+        Ok(Outcome::Already) => Ok(()),
+        Ok(Outcome::Changed { forced, took }) => {
+            tracing::info!(
+                "usb: {udc} is {name} after {} ms ({})",
+                took.as_millis(),
+                if forced {
+                    "forced, the kernel had left it"
+                } else {
+                    "by the kernel"
+                }
+            );
+            Ok(())
+        }
+        Err(e @ UsbError::RoleSwitch(_)) => Err(e),
+        Err(e) => {
+            tracing::warn!("usb: cannot check that {udc} is really {name}: {e}");
+            if host {
+                std::thread::sleep(Duration::from_millis(ROLE_SETTLE_MS));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Makes the controller host and checks it. Blocking, about 100 ms.
+pub fn become_host(knob: &Path) -> Result<(), UsbError> {
+    let was_host = is_host_now(knob);
+    write_attr(knob, "host")?;
+    let back = read_trim(knob)?;
+    if back != "host" {
         return Err(UsbError::RoleSwitch(format!(
-            "{} reads {back:?}, expected {value:?}",
+            "{} reads {back:?}, expected \"host\"",
             knob.display()
         )));
     }
-    Ok(back)
+    enforce_mode(knob, true, was_host)
+}
+
+/// [`become_host`] on a blocking thread.
+pub async fn become_host_async(knob: &Path) -> Result<(), UsbError> {
+    let path = knob.to_path_buf();
+    tokio::task::spawn_blocking(move || become_host(&path))
+        .await
+        .map_err(|e| UsbError::Kernel(format!("role knob thread: {e}")))?
+}
+
+/// The state of the controller's port, for the log.
+pub fn port_line(knob: &Path) -> String {
+    controller_of(knob).map_or_else(|| "unknown controller".into(), dwc2::port_line)
 }
 
 /// Writes `device` to the knob and reads it back, so the controller is a
 /// device before the gadget is bound. Returns the value read back.
 pub fn ensure_device(knob: &Path) -> Result<String, UsbError> {
+    let was_host = is_host_now(knob);
     write_attr(knob, "device")?;
     let back = read_trim(knob)?;
     tracing::info!(
@@ -106,12 +155,14 @@ pub fn ensure_device(knob: &Path) -> Result<String, UsbError> {
             knob.display()
         )));
     }
+    enforce_mode(knob, false, was_host)?;
     Ok(back)
 }
 
 /// Writes `device` back to the knob and reads it back. Errors are logged by
 /// the caller.
 pub fn revert_to_device(knob: &Path) -> Result<(), UsbError> {
+    let was_host = is_host_now(knob);
     write_attr(knob, "device")?;
     let back = read_trim(knob)?;
     if back != "device" {
@@ -120,7 +171,7 @@ pub fn revert_to_device(knob: &Path) -> Result<(), UsbError> {
             knob.display()
         )));
     }
-    Ok(())
+    enforce_mode(knob, false, was_host)
 }
 
 /// Start-up and shutdown reset: puts the knob back to `device` when the
@@ -198,6 +249,13 @@ mod tests {
             pick_role_knob(&entries, "1000480000.usb").as_deref(),
             Some("1000480000.usb-role-switch")
         );
+    }
+
+    #[test]
+    fn the_knob_names_its_controller() {
+        let knob = Path::new("/sys/class/usb_role/1000480000.usb-role-switch/role");
+        assert_eq!(controller_of(knob), Some("1000480000.usb"));
+        assert_eq!(controller_of(Path::new("/tmp/role")), None);
     }
 
     #[test]

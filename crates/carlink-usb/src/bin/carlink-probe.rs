@@ -7,6 +7,7 @@
 //! ```text
 //! carlink-probe --no-switch          # stay a device after the ACK, sample, exit
 //! carlink-probe --switch             # also flip to host and list the car's interfaces
+//! carlink-probe --role-test          # no car: become host and device again, show the port
 //! carlink-probe --config /etc/carlink/carlink.toml --switch
 //! ```
 //!
@@ -39,6 +40,10 @@ struct Args {
     /// Flip to host after the ACK and list the car's interfaces.
     #[arg(long)]
     switch: bool,
+    /// Without a car: become USB host and device again and show the port. Stop
+    /// carlinkd first.
+    #[arg(long, conflicts_with_all = ["switch", "no_switch"])]
+    role_test: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,6 +70,12 @@ fn main() -> anyhow::Result<()> {
     };
     if !cfg!(target_os = "linux") {
         bail!("carlink-probe needs Linux (run it on the Raspberry Pi)");
+    }
+    if args.role_test {
+        for line in role_test(&cfg)? {
+            println!("{line}");
+        }
+        return Ok(());
     }
     let report = probe_run(&cfg, mode)?;
     println!("carlink-probe summary");
@@ -98,6 +109,16 @@ fn main() -> anyhow::Result<()> {
 fn probe_run(cfg: &Config, mode: ProbeMode) -> anyhow::Result<ProbeReport> {
     let stop = carlink_usb::probe::install_signal_handlers();
     carlink_usb::probe::run(cfg, mode, stop).context("probe run")
+}
+
+#[cfg(target_os = "linux")]
+fn role_test(cfg: &Config) -> anyhow::Result<Vec<String>> {
+    carlink_usb::probe::role_test(&cfg.usb).context("role test")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn role_test(_cfg: &Config) -> anyhow::Result<Vec<String>> {
+    bail!("carlink-probe needs Linux")
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use carlink_core::config::link::{CarPlayConfig, StartTrigger};
+use carlink_core::event::{CoreEvent, EventBus, LinkPhase, LinkStatus};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::mono_ms;
 use carlink_core::transport::{CarPlayStartHint, NetLink};
@@ -782,6 +783,9 @@ pub struct TriggerMachine {
     neighbour: Option<IpAddr>,
     invite_waiting: bool,
     self_invited: bool,
+    /// Since when we may start by ourselves (triggers c and d): the time iAP2
+    /// became ready. `None`: not yet.
+    own_from_ms: Option<u64>,
 }
 
 impl TriggerMachine {
@@ -802,6 +806,7 @@ impl TriggerMachine {
             neighbour: None,
             invite_waiting: false,
             self_invited: false,
+            own_from_ms: Some(now_ms),
         }
     }
 
@@ -832,11 +837,24 @@ impl TriggerMachine {
         self.evaluate(now_ms)
     }
 
+    /// The car took its start hint back (iAP2 started again): the old address
+    /// and port no longer count.
+    pub fn clear_hint(&mut self) {
+        self.hint = None;
+    }
+
+    /// Since when we may start by ourselves; `None` holds that back. Hints and
+    /// invites always count: they come from the car.
+    pub fn set_own_start(&mut self, from_ms: Option<u64>) {
+        self.own_from_ms = from_ms;
+    }
+
     /// Notes that the car asked us to connect; the next [`Self::poll`] acts on
-    /// it. Dropped while connecting or streaming.
+    /// it. During a dial it only counts when that dial fails, and it is
+    /// dropped while streaming.
     pub fn note_invite(&mut self) {
-        if self.busy() {
-            tracing::debug!("invite dropped: a dial or session is in progress");
+        if self.phase == Phase::Streaming {
+            tracing::debug!("invite dropped: a session is in progress");
         } else {
             self.invite_waiting = true;
         }
@@ -855,6 +873,7 @@ impl TriggerMachine {
             (None, _) | (Some(IpAddr::V4(_)), IpAddr::V6(_))
         );
         if better {
+            tracing::info!(%addr, "first sign of the car on the network");
             self.neighbour = Some(addr);
         }
     }
@@ -894,6 +913,7 @@ impl TriggerMachine {
         if !matches!(self.mode, StartTrigger::Auto | StartTrigger::SelfStart) {
             return None;
         }
+        let since_ms = since_ms.max(self.own_from_ms?);
         let at = since_ms.saturating_add(self.self_start_after_ms);
         (at > now_ms).then_some(at)
     }
@@ -901,12 +921,41 @@ impl TriggerMachine {
     /// The dial failed or the session ended: advertise again.
     pub fn back_to_advertising(&mut self, now_ms: u64) {
         self.phase = Phase::Advertising { since_ms: now_ms };
-        self.invite_waiting = false;
     }
 
     /// The session reached streaming.
     pub fn session_up(&mut self) {
         self.phase = Phase::Streaming;
+        self.invite_waiting = false;
+    }
+
+    fn known_address(&self) -> Option<IpAddr> {
+        self.hint_address()
+            .or_else(|| self.record_address())
+            .or(self.neighbour)
+    }
+
+    /// `true` while nothing has told us where the car is.
+    pub fn needs_address(&self) -> bool {
+        self.known_address().is_none()
+    }
+
+    /// What is known about the car, for the log while we wait.
+    pub fn known(&self) -> String {
+        let yes_no = |seen: bool| if seen { "yes" } else { "no" };
+        format!(
+            "car address {}, AirPlay port {}, mDNS record {}, start hint {}, invite {}",
+            self.known_address()
+                .map_or("unknown".to_owned(), |a| a.to_string()),
+            self.hint
+                .as_ref()
+                .and_then(|h| h.port)
+                .or_else(|| self.record_port())
+                .map_or("unknown".to_owned(), |p| p.to_string()),
+            yes_no(self.record.is_some()),
+            yes_no(self.hint.is_some()),
+            yes_no(self.invite_waiting),
+        )
     }
 
     fn hint_address(&self) -> Option<IpAddr> {
@@ -949,23 +998,22 @@ impl TriggerMachine {
         };
         let iap2 = matches!(self.mode, StartTrigger::Auto | StartTrigger::Iap2);
         let invite = matches!(self.mode, StartTrigger::Auto | StartTrigger::Invite);
-        let own = matches!(self.mode, StartTrigger::Auto | StartTrigger::SelfStart);
+        let own = matches!(self.mode, StartTrigger::Auto | StartTrigger::SelfStart)
+            && self.own_from_ms.is_some();
+        let since_ms = since_ms.max(self.own_from_ms.unwrap_or(0));
         let mut chosen = None;
 
         // a) iAP2 CarPlayStartSession: address order hint, mDNS, neighbour.
-        if iap2 && let Some(hint) = &self.hint {
-            let addr = self
-                .hint_address()
-                .or_else(|| self.record_address())
-                .or(self.neighbour);
-            if let Some(addr) = addr {
-                let port = hint
-                    .port
-                    .filter(|p| *p != 0)
-                    .or_else(|| self.record_port())
-                    .unwrap_or(self.fallback_port);
-                chosen = Some(self.target(addr, port, DialSource::Iap2Hint));
-            }
+        if iap2
+            && let Some(hint) = &self.hint
+            && let Some(addr) = self.known_address()
+        {
+            let port = hint
+                .port
+                .filter(|p| *p != 0)
+                .or_else(|| self.record_port())
+                .unwrap_or(self.fallback_port);
+            chosen = Some(self.target(addr, port, DialSource::Iap2Hint));
         }
         // b) the invite: address and port from the record cache; wait for it.
         if chosen.is_none()
@@ -992,15 +1040,13 @@ impl TriggerMachine {
             }
         }
         // d) nothing happened in time and the car's address is known.
-        if chosen.is_none() && own && now_ms.saturating_sub(since_ms) >= self.self_start_after_ms {
-            let addr = self
-                .hint_address()
-                .or_else(|| self.record_address())
-                .or(self.neighbour);
-            if let Some(addr) = addr {
-                let port = self.record_port().unwrap_or(self.fallback_port);
-                chosen = Some(self.target(addr, port, DialSource::LegacyFallback));
-            }
+        if chosen.is_none()
+            && own
+            && now_ms.saturating_sub(since_ms) >= self.self_start_after_ms
+            && let Some(addr) = self.known_address()
+        {
+            let port = self.record_port().unwrap_or(self.fallback_port);
+            chosen = Some(self.target(addr, port, DialSource::LegacyFallback));
         }
         if chosen.is_some() {
             self.phase = Phase::Dialing;
@@ -1064,6 +1110,16 @@ fn is_real_interface(link: &NetLink) -> bool {
     link.ifindex != 0
 }
 
+/// An ICMPv6 echo request. The kernel fills in the checksum.
+#[cfg(any(target_os = "linux", test))]
+fn echo_request(seq: u16) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0] = 128;
+    out[4..6].copy_from_slice(b"CL");
+    out[6..8].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
 /// Takes in one datagram from port 5353 of the link: who sent it and what it
 /// says about the car go into `record` and `trigger`. Returns `true` when it
 /// asks for our announcement. The trigger is only told, never asked: whoever
@@ -1093,31 +1149,56 @@ fn on_packet(
     wants_our_answer(&msg, host_name)
 }
 
+/// How often the log says what we are waiting for.
+const STATUS_EVERY_MS: u64 = 10_000;
+/// Pause between two tries to open the network side of discovery.
+#[cfg(target_os = "linux")]
+const REOPEN_AFTER_MS: u64 = 2_000;
+
 /// Advertises, listens and hands out dial targets for one link.
 #[derive(Debug)]
 pub(crate) struct Discovery {
     trigger: TriggerMachine,
+    events: EventBus,
     hint_closed: bool,
+    ready_closed: bool,
     #[cfg(target_os = "linux")]
     responder: Option<net::Responder>,
+    #[cfg(target_os = "linux")]
+    cfg: CarPlayConfig,
+    #[cfg(target_os = "linux")]
+    link: NetLink,
+    #[cfg(target_os = "linux")]
+    reopen_at_ms: u64,
+    /// The last reason why the network side did not open.
+    #[cfg(target_os = "linux")]
+    trouble: String,
 }
 
 impl Discovery {
     /// Prepares the link: sysctls, the link-local address, the mDNS responder
     /// and the ctrl listener (Linux). Never fails: without the network parts
-    /// the iAP2 hint is still a valid trigger.
+    /// the iAP2 hint is still a valid trigger, and they are tried again while
+    /// [`Self::next_dial`] waits.
     pub(crate) async fn start(
         cfg: &CarPlayConfig,
         link: &NetLink,
+        events: EventBus,
         ended: &mut watch::Receiver<bool>,
         shutdown: &mut Shutdown,
     ) -> Self {
         #[cfg(target_os = "linux")]
-        let responder = if is_real_interface(link) {
-            net::Responder::start(cfg, link, ended, shutdown).await
+        let (responder, trouble) = if is_real_interface(link) {
+            match net::Responder::start(cfg, link, ended, shutdown).await {
+                Ok(responder) => (Some(responder), String::new()),
+                Err(reason) => {
+                    tracing::warn!(ifname = %link.ifname, %reason, "no discovery on this link yet; trying again");
+                    (None, reason)
+                }
+            }
         } else {
-            tracing::info!(ifname = %link.ifname, "no network interface behind this link; waiting for the start hint only");
-            None
+            tracing::warn!(ifname = %link.ifname, "no network interface behind this link; waiting for the start hint only");
+            (None, String::new())
         };
         #[cfg(not(target_os = "linux"))]
         {
@@ -1128,28 +1209,90 @@ impl Discovery {
         }
         Self {
             trigger: TriggerMachine::from_config(cfg, mono_ms()),
+            events,
             hint_closed: false,
+            ready_closed: false,
             #[cfg(target_os = "linux")]
             responder,
+            #[cfg(target_os = "linux")]
+            cfg: cfg.clone(),
+            #[cfg(target_os = "linux")]
+            link: link.clone(),
+            #[cfg(target_os = "linux")]
+            reopen_at_ms: mono_ms().saturating_add(REOPEN_AFTER_MS),
+            #[cfg(target_os = "linux")]
+            trouble,
         }
+    }
+
+    /// Tries to open the network side when it is missing and the time has
+    /// come. Returns when the next try is due.
+    #[cfg(target_os = "linux")]
+    async fn reopen(&mut self) -> Option<u64> {
+        if self.responder.is_some() || !is_real_interface(&self.link) {
+            return None;
+        }
+        if mono_ms() >= self.reopen_at_ms {
+            self.reopen_at_ms = mono_ms().saturating_add(REOPEN_AFTER_MS);
+            match net::Responder::reopen(&self.cfg, &self.link).await {
+                Ok(responder) => {
+                    self.responder = Some(responder);
+                    return None;
+                }
+                Err(reason) if reason != self.trouble => {
+                    tracing::warn!(%reason, "still no discovery on this link");
+                    self.trouble = reason;
+                }
+                Err(_) => {}
+            }
+        }
+        Some(self.reopen_at_ms)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn reopen(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Says what we wait for, in the log and to the screen.
+    fn report_waiting(&self, iap2_ready: bool) {
+        let detail = format!(
+            "waiting for the car: iAP2 {}, {}",
+            if iap2_ready { "ready" } else { "not ready" },
+            self.trigger.known()
+        );
+        tracing::info!("CarPlay not started yet; {detail}");
+        self.events.publish(CoreEvent::Link(LinkStatus {
+            phase: LinkPhase::NetworkUp,
+            detail: Some(detail),
+            attempt: 0,
+        }));
     }
 
     /// Waits for a start trigger. `None` when the link ended or shutdown fired.
     pub(crate) async fn next_dial(
         &mut self,
         hint: &mut watch::Receiver<Option<CarPlayStartHint>>,
+        ready: &mut watch::Receiver<Option<u64>>,
         ended: &mut watch::Receiver<bool>,
         shutdown: &mut Shutdown,
     ) -> Option<DialTarget> {
+        let mut report_at = mono_ms().saturating_add(STATUS_EVERY_MS);
         loop {
             if *ended.borrow() || shutdown.is_triggered() {
                 return None;
             }
+            let reopen_at = self.reopen().await;
             let now = mono_ms();
+            let ready_at = *ready.borrow_and_update();
+            self.trigger.set_own_start(ready_at);
             let current = hint.borrow_and_update().clone();
             let target = match current {
                 Some(value) => self.trigger.on_hint(value, now),
-                None => self.trigger.poll(now),
+                None => {
+                    self.trigger.clear_hint();
+                    self.trigger.poll(now)
+                }
             };
             if let Some(target) = target {
                 if let Some(record) = &target.record {
@@ -1158,8 +1301,15 @@ impl Discovery {
                 tracing::info!(addr = %target.addr, port = target.port, source = ?target.source, "start trigger");
                 return Some(target);
             }
-            let deadline = self.trigger.deadline_after(now);
-            let hint_closed = self.hint_closed;
+            if now >= report_at {
+                report_at = now.saturating_add(STATUS_EVERY_MS);
+                self.report_waiting(ready_at.is_some());
+            }
+            let wake = [self.trigger.deadline_after(now), reopen_at]
+                .into_iter()
+                .flatten()
+                .fold(report_at, u64::min);
+            let (hint_closed, ready_closed) = (self.hint_closed, self.ready_closed);
             tokio::select! {
                 () = shutdown.wait() => return None,
                 changed = hint.changed(), if !hint_closed => {
@@ -1167,12 +1317,17 @@ impl Discovery {
                         self.hint_closed = true;
                     }
                 }
+                changed = ready.changed(), if !ready_closed => {
+                    if changed.is_err() {
+                        self.ready_closed = true;
+                    }
+                }
                 changed = ended.changed() => {
                     if changed.is_err() {
                         return None;
                     }
                 }
-                () = sleep_until_ms(deadline) => {}
+                () = sleep_until_ms(wake) => {}
                 () = Self::network_step(
                     #[cfg(target_os = "linux")]
                     self.responder.as_mut(),
@@ -1203,6 +1358,11 @@ impl Discovery {
         }
     }
 
+    /// What is known about the car, for the log.
+    pub(crate) fn known(&self) -> String {
+        self.trigger.known()
+    }
+
     /// The dial failed or the session ended: back to advertising.
     pub(crate) fn back_to_advertising(&mut self) {
         self.trigger.back_to_advertising(mono_ms());
@@ -1226,20 +1386,16 @@ impl Discovery {
     }
 }
 
-async fn sleep_until_ms(deadline: Option<u64>) {
-    match deadline {
-        Some(at) => {
-            let wait = at.saturating_sub(mono_ms()).max(1);
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-        }
-        None => std::future::pending().await,
-    }
+async fn sleep_until_ms(at: u64) {
+    let wait = at.saturating_sub(mono_ms()).max(1);
+    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
 }
 
 /// Linux I/O for discovery, bound to the car's network interface.
 #[cfg(target_os = "linux")]
 mod net {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use carlink_core::config::link::CarPlayConfig;
@@ -1253,10 +1409,13 @@ mod net {
 
     use super::{
         AirPlayRecord, Announcement, CtrlOutcome, MDNS_PORT, TriggerMachine, airplay_query,
-        link_local_from_if_inet6, mac_text, netif_sysctls, on_packet, parse_ctrl_request,
+        echo_request, is_link_local, link_local_from_if_inet6, mac_text, netif_sysctls, on_packet,
+        parse_ctrl_request,
     };
 
     const MDNS_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
+    /// Every node on the link.
+    const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
     const MDNS_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
     /// Wait for the link-local address (spec 03 §2.2).
     const ADDRESS_WAIT: Duration = Duration::from_secs(10);
@@ -1294,9 +1453,7 @@ mod net {
     ) -> Option<Ipv6Addr> {
         let deadline = Instant::now() + ADDRESS_WAIT;
         loop {
-            if let Ok(text) = tokio::fs::read_to_string("/proc/net/if_inet6").await
-                && let Some(addr) = link_local_from_if_inet6(&text, ifname)
-            {
+            if let Some(addr) = link_local(ifname).await {
                 return Some(addr);
             }
             if Instant::now() >= deadline || *ended.borrow() {
@@ -1353,11 +1510,32 @@ mod net {
         TcpListener::from_std(socket.into())
     }
 
+    /// An ICMPv6 socket for the search with a ping (spec 03 §2.3). The raw
+    /// kind also hears what the car sends by itself, such as neighbour
+    /// solicitations; without the right to it the plain ping kind has to do.
+    fn ping_socket(link: &NetLink) -> std::io::Result<UdpSocket> {
+        let open = |kind| Socket::new(Domain::IPV6, kind, Some(Protocol::ICMPV6));
+        let socket = open(Type::RAW).or_else(|_| open(Type::DGRAM))?;
+        socket.bind_device(Some(link.ifname.as_bytes()))?;
+        socket.set_multicast_if_v6(link.ifindex)?;
+        socket.set_multicast_loop_v6(false)?;
+        socket.set_nonblocking(true)?;
+        // Only sendto and recvfrom are used, which are the same for ICMP.
+        UdpSocket::from_std(socket.into())
+    }
+
+    /// The first usable link-local address of `ifname`, if there is one now.
+    async fn link_local(ifname: &str) -> Option<Ipv6Addr> {
+        let text = tokio::fs::read_to_string("/proc/net/if_inet6").await.ok()?;
+        link_local_from_if_inet6(&text, ifname)
+    }
+
     /// The mDNS responder and the ctrl listener of one link.
     #[derive(Debug)]
     pub(super) struct Responder {
         v6: UdpSocket,
         v4: Option<UdpSocket>,
+        ping: Option<UdpSocket>,
         ctrl: TcpListener,
         ifindex: u32,
         own: Ipv6Addr,
@@ -1367,31 +1545,41 @@ mod net {
         next_announce: Instant,
         record: AirPlayRecord,
         record_logged: bool,
+        /// The first send and the first receive error were logged.
+        send_failed: AtomicBool,
+        receive_failed: AtomicBool,
         invites_tx: mpsc::Sender<CtrlOutcome>,
         invites_rx: mpsc::Receiver<CtrlOutcome>,
     }
 
     impl Responder {
+        /// Sets the interface up, waits for its address and opens the sockets.
+        /// The error says why discovery is not running.
         pub(super) async fn start(
             cfg: &CarPlayConfig,
             link: &NetLink,
             ended: &mut watch::Receiver<bool>,
             shutdown: &mut Shutdown,
-        ) -> Option<Self> {
+        ) -> Result<Self, String> {
             if cfg.configure_netif {
                 configure_netif(link.ifname.clone()).await;
             }
-            let Some(own) = wait_link_local(&link.ifname, ended, shutdown).await else {
-                tracing::warn!(ifname = %link.ifname, "no usable link-local address; discovery is off for this link");
-                return None;
-            };
-            let v6 = match mdns_v6(link) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot open the mDNS socket; discovery is off for this link");
-                    return None;
-                }
-            };
+            match wait_link_local(&link.ifname, ended, shutdown).await {
+                Some(own) => Self::open(cfg, link, own),
+                None => Err("the interface has no usable link-local address".into()),
+            }
+        }
+
+        /// A later try: one look for the address, no waiting.
+        pub(super) async fn reopen(cfg: &CarPlayConfig, link: &NetLink) -> Result<Self, String> {
+            match link_local(&link.ifname).await {
+                Some(own) => Self::open(cfg, link, own),
+                None => Err("the interface has no usable link-local address".into()),
+            }
+        }
+
+        fn open(cfg: &CarPlayConfig, link: &NetLink, own: Ipv6Addr) -> Result<Self, String> {
+            let v6 = mdns_v6(link).map_err(|e| format!("cannot open the mDNS socket: {e}"))?;
             let v4 = match mdns_v4(link) {
                 Ok(socket) => Some(socket),
                 Err(error) => {
@@ -1399,13 +1587,15 @@ mod net {
                     None
                 }
             };
-            let ctrl = match ctrl_listener(link) {
-                Ok(listener) => listener,
+            let ping = match ping_socket(link) {
+                Ok(socket) => Some(socket),
                 Err(error) => {
-                    tracing::warn!(%error, "cannot open the ctrl listener; discovery is off for this link");
-                    return None;
+                    tracing::info!(%error, "no ping socket; the car is only found when it speaks first");
+                    None
                 }
             };
+            let ctrl =
+                ctrl_listener(link).map_err(|e| format!("cannot open the ctrl listener: {e}"))?;
             let ctrl_port = ctrl.local_addr().map(|a| a.port()).unwrap_or(0);
             let announcement = Announcement {
                 name: cfg.identity.name.clone(),
@@ -1418,9 +1608,10 @@ mod net {
             };
             tracing::info!(%own, ctrl_port, ifname = %link.ifname, "advertising _carplay-ctrl._tcp");
             let (invites_tx, invites_rx) = mpsc::channel(8);
-            Some(Self {
+            Ok(Self {
                 v6,
                 v4,
+                ping,
                 ctrl,
                 ifindex: link.ifindex,
                 own,
@@ -1430,6 +1621,8 @@ mod net {
                 next_announce: Instant::now(),
                 record: AirPlayRecord::default(),
                 record_logged: false,
+                send_failed: AtomicBool::new(false),
+                receive_failed: AtomicBool::new(false),
                 invites_tx,
                 invites_rx,
             })
@@ -1438,13 +1631,37 @@ mod net {
         async fn multicast(&self, bytes: &[u8]) {
             let to = SocketAddr::V6(SocketAddrV6::new(MDNS_V6, MDNS_PORT, 0, self.ifindex));
             if let Err(error) = self.v6.send_to(bytes, to).await {
-                tracing::debug!(%error, "mDNS send failed");
+                if self.send_failed.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(%error, "mDNS send failed");
+                } else {
+                    tracing::warn!(%error, "mDNS send failed; the car may not see us (said once)");
+                }
             }
             if let Some(v4) = &self.v4 {
                 let _ = v4
                     .send_to(bytes, SocketAddr::V4(SocketAddrV4::new(MDNS_V4, MDNS_PORT)))
                     .await;
             }
+        }
+
+        /// Asks every node on the link to answer: the only other one is the car.
+        async fn ping_car(&self) {
+            if let Some(ping) = &self.ping {
+                let to = SocketAddr::V6(SocketAddrV6::new(ALL_NODES, 0, 0, self.ifindex));
+                let seq = u16::try_from(self.announced % 0xFFFF).unwrap_or(0);
+                if let Err(error) = ping.send_to(&echo_request(seq), to).await {
+                    tracing::debug!(%error, "ping to the car failed");
+                }
+            }
+        }
+
+        async fn pause(&self, what: &str, error: &std::io::Error) {
+            if self.receive_failed.swap(true, Ordering::Relaxed) {
+                tracing::debug!(what, %error, "discovery socket error");
+            } else {
+                tracing::warn!(what, %error, "discovery socket error (said once)");
+            }
+            tokio::time::sleep(ERROR_PAUSE).await;
         }
 
         /// One datagram from the link.
@@ -1477,6 +1694,7 @@ mod net {
         pub(super) async fn step(&mut self, trigger: &mut TriggerMachine, announcing: bool) {
             let mut buf6 = [0u8; 2048];
             let mut buf4 = [0u8; 2048];
+            let mut buf_ping = [0u8; 256];
             tokio::select! {
                 received = self.v6.recv_from(&mut buf6) => {
                     match received {
@@ -1484,7 +1702,7 @@ mod net {
                             let data = buf6.get(..len).unwrap_or_default();
                             self.on_datagram(data, from, trigger).await;
                         }
-                        Err(error) => pause("mDNS over IPv6", &error).await,
+                        Err(error) => self.pause("mDNS over IPv6", &error).await,
                     }
                 }
                 received = recv_optional(self.v4.as_ref(), &mut buf4) => {
@@ -1493,11 +1711,23 @@ mod net {
                             let data = buf4.get(..len).unwrap_or_default();
                             self.on_datagram(data, from, trigger).await;
                         }
-                        Err(error) => pause("mDNS over IPv4", &error).await,
+                        Err(error) => self.pause("mDNS over IPv4", &error).await,
                     }
                 }
+                received = recv_optional(self.ping.as_ref(), &mut buf_ping) => match received {
+                    // Who sent it is all that counts.
+                    Ok((_, from)) => {
+                        if let IpAddr::V6(v6) = from.ip()
+                            && is_link_local(&v6)
+                            && v6 != self.own
+                        {
+                            trigger.note_neighbour(from.ip());
+                        }
+                    }
+                    Err(error) => self.pause("ping", &error).await,
+                },
                 accepted = self.ctrl.accept() => match accepted {
-                    Err(error) => pause("ctrl listener", &error).await,
+                    Err(error) => self.pause("ctrl listener", &error).await,
                     Ok((mut stream, peer)) => {
                         let tx = self.invites_tx.clone();
                         tokio::spawn(async move {
@@ -1537,17 +1767,15 @@ mod net {
                     if self.record.port.is_none() {
                         self.multicast(&airplay_query()).await;
                     }
+                    if trigger.needs_address() && self.announced % 2 == 1 {
+                        self.ping_car().await;
+                    }
                     self.announced = self.announced.saturating_add(1);
                     let gap = if self.announced < 3 { ANNOUNCE_BURST } else { ANNOUNCE_REPEAT };
                     self.next_announce = Instant::now() + gap;
                 }
             }
         }
-    }
-
-    async fn pause(what: &str, error: &std::io::Error) {
-        tracing::debug!(what, %error, "discovery socket error");
-        tokio::time::sleep(ERROR_PAUSE).await;
     }
 
     async fn recv_optional(
@@ -2119,6 +2347,58 @@ mod tests {
         // The dropped invite is not remembered.
         assert!(t.poll(11).is_none());
         assert_eq!(t.on_invite(12).map(|d| d.source), Some(DialSource::Invite));
+    }
+
+    #[test]
+    fn an_invite_during_a_dial_counts_when_the_dial_fails() {
+        let mut t = TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0);
+        t.note_record(record(Some(1 << 37)));
+        assert!(t.on_invite(1).is_some());
+        assert!(t.on_invite(2).is_none(), "never two dials at once");
+        t.back_to_advertising(10);
+        assert_eq!(t.poll(11).map(|d| d.source), Some(DialSource::Invite));
+        t.back_to_advertising(20);
+        assert!(t.poll(21).is_none(), "each invite counts once");
+    }
+
+    #[test]
+    fn we_start_by_ourselves_only_once_iap2_is_ready() {
+        let mut t = TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0);
+        t.set_own_start(None);
+        t.note_neighbour("fe80::7".parse().expect("addr"));
+        assert!(t.on_record(record(Some(0)), 10).is_none());
+        assert!(t.poll(60_000).is_none());
+        assert_eq!(t.deadline_after(10), None);
+        // Ready: the record counts at once, the timer starts now.
+        t.set_own_start(Some(60_000));
+        assert_eq!(t.deadline_after(60_001), Some(63_000));
+        assert_eq!(
+            t.poll(60_001).map(|d| d.source),
+            Some(DialSource::SelfInvite)
+        );
+
+        // What the car itself asks for does not wait for that.
+        let mut t = TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0);
+        t.set_own_start(None);
+        assert!(t.on_hint(hint(), 5).is_some());
+    }
+
+    #[test]
+    fn a_hint_taken_back_no_longer_counts() {
+        let mut t = TriggerMachine::new(StartTrigger::Auto, 3_000, 7000, 0);
+        assert!(t.on_hint(hint(), 1).is_some());
+        t.back_to_advertising(10);
+        t.clear_hint();
+        assert!(t.poll(11).is_none());
+        assert!(t.needs_address());
+        assert!(t.known().contains("car address unknown"), "{}", t.known());
+    }
+
+    #[test]
+    fn echo_request_carries_type_and_sequence() {
+        let ping = echo_request(0x0102);
+        assert_eq!(ping[..4], [128, 0, 0, 0]);
+        assert_eq!(ping[6..8], [1, 2]);
     }
 
     #[test]

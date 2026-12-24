@@ -20,7 +20,7 @@ use carlink_core::services::{SpeechAudio, SpeechCloseReason, SpeechKind, SpeechR
 use carlink_core::shutdown::ShutdownHandle;
 use carlink_core::transport::{CarPlayStartHint, NetLink};
 use carlink_core::vehicle::VehicleBus;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const WAIT: Duration = Duration::from_secs(40);
 
@@ -131,7 +131,9 @@ async fn full_session(options: FakeCarOptions) {
                 mac: [0x02, 0, 0, 0, 0, 0x01],
             },
             hint,
+            ready: watch::channel(Some(0)).1,
             ended,
+            stuck: oneshot::channel().0,
         })
         .await
         .expect("the service takes the link");
@@ -312,7 +314,9 @@ async fn full_session(options: FakeCarOptions) {
                 mac: [0x02, 0, 0, 0, 0, 0x01],
             },
             hint,
+            ready: watch::channel(Some(0)).1,
             ended,
+            stuck: oneshot::channel().0,
         })
         .await
         .expect("second link");

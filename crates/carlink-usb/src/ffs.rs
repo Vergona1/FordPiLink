@@ -364,7 +364,18 @@ fn apply(fd: RawFd, s: &Setup, answer: &Answer) -> bool {
         (Answer::Ack, true) => raw_write(fd, &[]),
         (Answer::Ack, false) => {
             let mut buf = vec![0u8; s.length as usize];
-            raw_read(fd, &mut buf)
+            let read = raw_read(fd, &mut buf);
+            // What the car says over HID before it asks for the role switch.
+            if let Ok(n) = read
+                && n > 0
+            {
+                tracing::info!(
+                    "usb: req {:02x} carried {:02x?}",
+                    s.request,
+                    &buf[..n.min(64)]
+                );
+            }
+            read
         }
         (Answer::Stall, true) => {
             let mut buf = vec![0u8; (s.length as usize).max(1)];

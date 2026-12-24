@@ -105,6 +105,11 @@ pub struct FakeCarOptions {
     pub keepalive_port: bool,
     /// Answer the screen `SETUP` only after this long, as a slow head unit.
     pub screen_setup_delay: Duration,
+    /// Answer an audio `SETUP`, and with it everything sent after it, only
+    /// after this long.
+    pub audio_setup_delay: Duration,
+    /// Refuse a `modesChanged` that gives MainScreen to the car.
+    pub refuse_screen_sync: bool,
 }
 
 impl Default for FakeCarOptions {
@@ -120,6 +125,8 @@ impl Default for FakeCarOptions {
             max_fps: 30,
             keepalive_port: true,
             screen_setup_delay: Duration::ZERO,
+            audio_setup_delay: Duration::ZERO,
+            refuse_screen_sync: false,
         }
     }
 }
@@ -838,6 +845,20 @@ impl Car {
                     .and_then(|b| b.dict_str("type"))
                     .unwrap_or_default()
                     .to_owned();
+                let gives_screen = body
+                    .as_ref()
+                    .and_then(|b| b.get("params"))
+                    .and_then(|p| p.dict_array("resources"))
+                    .into_iter()
+                    .flatten()
+                    .any(|r| {
+                        r.dict_i64("resourceID") == Some(1) && r.dict_i64("entity") == Some(2)
+                    });
+                if self.options.refuse_screen_sync && gives_screen {
+                    conn.wire.reply(cseq, 501, None, &[]).await?;
+                    self.report(CarReport::Command(kind));
+                    return Ok(());
+                }
                 if kind == "modesChanged" {
                     lock(&self.observed).last_modes =
                         body.as_ref().and_then(|b| b.get("params")).cloned();
@@ -1042,6 +1063,7 @@ impl Car {
         if !matches!(stream_type, 100 | 101) || self.options.refuse_audio {
             return Ok(empty());
         }
+        tokio::time::sleep(self.options.audio_setup_delay).await;
         {
             let mut seen = lock(&self.observed);
             if stream_type == 100 && seen.car_holds(2) {

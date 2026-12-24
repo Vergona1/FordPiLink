@@ -18,11 +18,14 @@ use carlink_airplay::{CarPlayService, LinkUp, SessionIo};
 
 let (service, handle) = CarPlayService::new(config, SessionIo { /* channels */ });
 tokio::spawn(service.run(links_rx, shutdown));
-links_tx.send(LinkUp { net, hint, ended }).await?;
+links_tx.send(LinkUp { net, hint, ready, ended, stuck }).await?;
 ```
 
 One `LinkUp` per USB host session. The service discovers, dials, runs the
 session and, after a failure, backs off and dials again until `ended` is true.
+Before `ready` (iAP2 is up) only a start hint or an invite of the car starts a
+dial. Without a picture two minutes after `ready` it gives the link up and says
+so on `stuck`: only a new USB host phase can help then.
 `handle` is cheap to clone. It implements `SpeechAudio` (the car's microphone
 and speakers for the assistant and for calls) and has `is_streaming`,
 `display`, `car_info`, `request_ui`, `set_phone_call_active` and

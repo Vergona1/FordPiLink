@@ -76,7 +76,9 @@ fn publish(events: &EventBus, phase: LinkPhase, detail: Option<String>, attempt:
 const CONTROLLER_BUDGET: Duration = Duration::from_secs(10);
 
 /// Pause before the next try after `brownout_loop_limit` power cuts in a row.
-const BROWNOUT_PAUSE: Duration = Duration::from_secs(120);
+/// Short: a crash of ours can look like a power cut, and until the pause is over
+/// the car sees no phone.
+const BROWNOUT_PAUSE: Duration = Duration::from_secs(5);
 
 /// Waits `ms` or until shutdown. Returns `true` when shutdown fired.
 async fn pause(shutdown: &mut Shutdown, ms: u64) -> bool {
@@ -156,7 +158,12 @@ fn disarm(marker: &SwitchMarker) {
 /// or never started). Runs on a blocking thread.
 async fn clear_marker(usb: &UsbConfig) {
     let path = usb.power.switch_marker_path.clone();
-    let removed = blocking("switch marker", move || std::fs::remove_file(&path)).await;
+    let removed = blocking("switch marker", move || {
+        std::fs::remove_file(&path)?;
+        boot::sync_removal(&path);
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
     match removed {
         Ok(Ok(())) => {}
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -165,11 +172,11 @@ async fn clear_marker(usb: &UsbConfig) {
     }
 }
 
-/// Undoes a role switch that did not lead to a session: role back to device,
-/// marker gone.
+/// Undoes a role switch that did not lead to a session: marker gone, role back
+/// to device. In this order, because a car may cut the power when its host goes.
 async fn undo_switch(usb: &UsbConfig, knob: &Path) {
-    revert_blocking(knob).await;
     clear_marker(usb).await;
+    revert_blocking(knob).await;
 }
 
 /// Remembers a newly seen car, so the next attempt carries its quirk.
@@ -707,6 +714,9 @@ async fn switch_and_host(
         }
     };
     tracing::info!("usb: car found: {}", host::describe(&candidate));
+    // The power held through the switch. Not awaited: the car is waiting.
+    let marker_usb = usb.clone();
+    let cleared = tokio::spawn(async move { clear_marker(&marker_usb).await });
     let (car_vid, car_pid) = (candidate.vid, candidate.pid);
     let supervisor_stop = shutdown.clone();
     let opened = tokio::select! {
@@ -723,7 +733,7 @@ async fn switch_and_host(
             return Err(e);
         }
     };
-    clear_marker(usb).await;
+    let _ = cleared.await;
     publish(events, LinkPhase::HostAttached, None, attempt);
     publish(events, LinkPhase::Iap2Negotiating, None, attempt);
     let mut ended = session.ended.clone();
@@ -745,7 +755,6 @@ async fn switch_and_host(
     // up the session.
     let remember_usb = usb.clone();
     tokio::task::spawn_blocking(move || {
-        boot::sync_removal(&remember_usb.power.switch_marker_path);
         remember_car(&remember_usb, car_vid, car_pid);
     });
 
@@ -771,9 +780,4 @@ async fn switch_and_host(
         host_was_up: true,
         car_saw_failure: false,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 }

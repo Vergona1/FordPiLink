@@ -191,6 +191,11 @@ async fn flush(
             },
         }
     }
+    // A car may answer the rejection by leaving or by cutting our power. The
+    // next run then starts the other way; Ready stores what worked.
+    if session.rejection_is_open() {
+        store.record(Iap2StartStrategy::Modern);
+    }
     while let Some(event) = session.poll_event() {
         match event {
             Iap2Event::Down(reason) => return Some(reason),
@@ -490,6 +495,38 @@ mod tests {
         assert_eq!(reason, LinkDownReason::RejectionNotHonoured);
         assert!(rejected(&car));
         assert_eq!(std::fs::read(&cfg.strategy_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_car_that_leaves_after_the_rejection_is_not_rejected_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(&dir);
+        let options = FakeCarOptions {
+            offer_carplay_start: true,
+            ignore_rejection: true,
+            ..FakeCarOptions::default()
+        };
+        let (pipe, far) = BytePipe::pair(64);
+        let (events, _events) = mpsc::channel(64);
+        let (_commands, commands) = mpsc::channel(1);
+        let (_stop, shutdown) = ShutdownHandle::new();
+        let run = tokio::spawn(run(cfg.clone(), pipe, events, commands, shutdown));
+        let car = tokio::spawn(FakeCar::new(options.clone()).run(far, None));
+        let stored = || std::fs::read_to_string(&cfg.strategy_path).unwrap_or_default();
+        // Long before the five seconds after which the car counts as silent.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !stored().contains("modern") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        car.abort();
+        run.await.unwrap().unwrap();
+        let (events, _, _) = attach(cfg.clone(), FakeCar::new(options), is_ready).await;
+        assert!(events.contains(&Iap2Event::Ready {
+            used_strategy: Iap2StartStrategy::Modern
+        }));
     }
 
     #[tokio::test]

@@ -119,7 +119,7 @@ impl Default for UsbConfig {
             ncm_tx_ntb_max: 15_224,
             reattach_wait_ms: 1_500,
             reattach_max: 3,
-            transfer_retries: 3,
+            transfer_retries: 5,
             known_cars_path: PathBuf::from("/var/lib/carlink/known_cars"),
             car_device_ids: Vec::new(),
             trace: true,

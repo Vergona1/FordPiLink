@@ -34,7 +34,7 @@ use crate::audio_task::{
 use crate::bplist::Value;
 use crate::channel::{
     CAR_EVENT_QUEUE, CarCommands, CarEvent, Control, EventChannel, PAIRING, Peek, Pending,
-    command_request, decode_body, plist_request,
+    command_request, decode_body, plist_request, report,
 };
 use crate::discovery::{DialTarget, mac_text};
 use crate::first_contact::{self, FirstContact};
@@ -54,8 +54,13 @@ use crate::{AirPlayError, Command, Ports};
 const STREAM_TYPE_SCREEN: i64 = 110;
 /// Secondary (instrument cluster) display type (spec 03 §5.7).
 const DISPLAY_TYPE_SECONDARY: i64 = 111;
-/// Feedback misses in a row that end the session (spec 03 §11.6).
-const MAX_FEEDBACK_MISSES: u32 = 3;
+/// An unanswered `/feedback`, or a silent control channel, ends the session
+/// after this long. Spec 03 §11.6 counts three misses, but a car that answers
+/// one request after another holds the reply back for as long as an audio
+/// SETUP takes it, and 3.2 s were seen for one.
+const FEEDBACK_PATIENCE_MS: u64 = 10_000;
+/// From here on a slow `/feedback` is worth a line.
+const FEEDBACK_SLOW_MS: u64 = 3_000;
 /// A screen write blocked this long ends the session (spec 03 §11.6).
 const SCREEN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// TCP connect limit (spec 03 §5.2 steps 1 and 8).
@@ -87,6 +92,8 @@ pub(crate) struct Finished {
     pub(crate) end: End,
     /// `true` when the session reached `Streaming`.
     pub(crate) streamed: bool,
+    /// The last step that worked.
+    pub(crate) reached: String,
 }
 
 /// The security profile in force (spec 03 §5.1). Every cipher of the session
@@ -397,7 +404,7 @@ async fn screen_writer(
             Ok(Err(error)) => error.into(),
             Err(_) => AirPlayError::Timeout("screen write"),
         };
-        let _ = fatal.try_send(error);
+        report(&fatal, "screen", error);
         return;
     }
 }
@@ -407,13 +414,13 @@ async fn screen_reader(mut rd: OwnedReadHalf, fatal: mpsc::Sender<AirPlayError>)
     loop {
         match rd.read(&mut buf).await {
             Ok(0) => {
-                let _ = fatal.try_send(AirPlayError::Closed);
+                report(&fatal, "screen", AirPlayError::Closed);
                 return;
             }
             // The car sends nothing on this socket; ignore what it might.
             Ok(_) => {}
             Err(error) => {
-                let _ = fatal.try_send(error.into());
+                report(&fatal, "screen", error.into());
                 return;
             }
         }
@@ -452,8 +459,9 @@ struct Live<'a> {
     keepalive: Option<TaskGuard>,
     audio: mpsc::Sender<AudioCmd>,
     audio_task: TaskGuard,
-    feedback: Option<Pending>,
-    feedback_misses: u32,
+    /// The `/feedback` on its way and when it was sent.
+    feedback: Option<(Pending, u64)>,
+    feedback_slow: bool,
     screen_paused: bool,
 }
 
@@ -497,6 +505,7 @@ pub(crate) async fn run(
             return Finished {
                 end: End::Failed(error.into()),
                 streamed: false,
+                reached: first.reached(),
             };
         }
     };
@@ -507,6 +516,7 @@ pub(crate) async fn run(
         }
     }));
 
+    let log = first.clone();
     let boot = Boot {
         ports,
         cfg,
@@ -540,13 +550,18 @@ pub(crate) async fn run(
             Finished {
                 end,
                 streamed: true,
+                reached: log.reached(),
             }
         }
         Err(end) => Finished {
             end,
             streamed: false,
+            reached: log.reached(),
         },
     };
+    if let End::Failed(error) = &finished.end {
+        log.failed(&error.to_string());
+    }
     // Local cleanup, whatever happened (spec 03 §12 Closing).
     stop_timing.trigger();
     drop(timing_task);
@@ -564,10 +579,6 @@ impl<'a> Boot<'a> {
             detail,
             attempt: self.attempt,
         }));
-    }
-
-    fn request_wait(&self) -> Duration {
-        Duration::from_millis(self.cfg.request_timeout_ms.max(1))
     }
 
     async fn connect(&self) -> Result<Conn, AirPlayError> {
@@ -765,11 +776,19 @@ impl<'a> Boot<'a> {
             Some(car) => match self.verify(conn, &identity, &car).await {
                 Ok(verified) => verified,
                 Err(error) => {
-                    // Only a failed proof says the key is dead; a storage or
-                    // network error keeps it.
+                    // Only a failed proof says the key is dead. A busy car
+                    // gets time; a storage or network error keeps the key.
                     let forget = matches!(&error, AirPlayError::Pairing(e) if e.forgets_pairing());
-                    let refused = matches!(&error, AirPlayError::Refused("pairing", _));
-                    if !forget && !refused {
+                    let again = match &error {
+                        AirPlayError::Pairing(
+                            PairingError::Store(_) | PairingError::BadSrpValue,
+                        ) => false,
+                        AirPlayError::Pairing(e) => !e.is_temporary(),
+                        AirPlayError::Refused("pairing", _) => true,
+                        _ => false,
+                    };
+                    if !again {
+                        tracing::warn!(%error, "pair-verify failed; the stored key is kept");
                         return Err(error);
                     }
                     tracing::warn!(%error, forget, "pair-verify with the stored key failed; pairing again");
@@ -803,8 +822,40 @@ impl<'a> Boot<'a> {
         self.verify(conn, identity, &car).await
     }
 
-    /// pair-setup M1 to M6 (spec 03 §6.2). The SRP math runs off the reactor.
+    /// pair-setup, unless a refused one was too short ago.
     async fn pair_setup(
+        &self,
+        conn: &Conn,
+        identity: &Arc<Identity>,
+        store: PairingStore,
+    ) -> Result<PairedCar, AirPlayError> {
+        let gate = &self.ports.shared.pairing;
+        if let Some(ms) = lock(gate).remaining_ms(mono_ms()) {
+            return Err(AirPlayError::Protocol(format!(
+                "pair-setup was refused before; the next one is in {} s",
+                ms.div_ceil(1_000)
+            )));
+        }
+        let result = self.pair_setup_now(conn, identity, store).await;
+        match &result {
+            Ok(_) => lock(gate).succeeded(),
+            Err(error @ (AirPlayError::Pairing(_) | AirPlayError::Refused(..))) => {
+                // A plain HTTP refusal is no judged try either: the car may
+                // still be starting.
+                let busy = matches!(
+                    error,
+                    AirPlayError::Pairing(PairingError::Refused(6 | 7)) | AirPlayError::Refused(..)
+                );
+                let pause_ms = lock(gate).failed(busy, mono_ms());
+                tracing::warn!(%error, pause_s = pause_ms / 1_000, "pair-setup failed; pausing before the next one");
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// pair-setup M1 to M6 (spec 03 §6.2). The SRP math runs off the reactor.
+    async fn pair_setup_now(
         &self,
         conn: &Conn,
         identity: &Arc<Identity>,
@@ -885,14 +936,23 @@ impl<'a> Boot<'a> {
             }
         };
         if let Some(pending) = pending {
-            let reply = pending
-                .wait(ctl, self.request_wait(), "modesChanged")
-                .await?;
+            let reply = pending.wait(ctl, BOOT_WAIT, "modesChanged").await?;
             if !reply.is_success() {
                 return Err(AirPlayError::Refused("modesChanged", reply.status));
             }
         }
         Ok(())
+    }
+
+    async fn screen_sync(
+        &self,
+        ctl: &Control,
+        arbiter: &Mutex<ModesArbiter>,
+    ) -> Result<(), AirPlayError> {
+        self.post_modes_wait(ctl, arbiter, |a| Some(a.give_screen_to_car()))
+            .await?;
+        self.post_modes_wait(ctl, arbiter, |a| a.take_screen_back())
+            .await
     }
 
     /// Steps 0 to 12 of spec 03 §5.2.
@@ -1007,15 +1067,23 @@ impl<'a> Boot<'a> {
         if self.cfg.record_before_streams {
             self.record(&ctl).await?;
         }
+        let mut announced = false;
         if self.cfg.initial_screen_sync && digest.screen_take_anytime {
             // Show the car a transfer to the phone, so it switches its
             // display to CarPlay by itself (spec 03 §9.4).
             tracing::info!("initial screen sync: MainScreen 2/2, then 1/1");
-            self.post_modes_wait(&ctl, &arbiter, |a| Some(a.give_screen_to_car()))
-                .await?;
-            self.post_modes_wait(&ctl, &arbiter, |a| a.take_screen_back())
-                .await?;
-        } else {
+            match self.screen_sync(&ctl, &arbiter).await {
+                Ok(()) => announced = true,
+                Err(AirPlayError::Closed) => return Err(AirPlayError::Closed),
+                Err(error) => {
+                    // Not every car may take it; the plain message must do.
+                    tracing::warn!(%error, "initial screen sync failed; going on without it");
+                    // The screen is the phone's again.
+                    let _ = lock(&arbiter).take_screen_back();
+                }
+            }
+        }
+        if !announced {
             self.post_modes_wait(&ctl, &arbiter, |a| Some(a.modes_changed()))
                 .await?;
         }
@@ -1137,7 +1205,7 @@ impl<'a> Boot<'a> {
             audio: audio_tx,
             audio_task,
             feedback: None,
-            feedback_misses: 0,
+            feedback_slow: false,
             screen_paused: false,
         })
     }
@@ -1196,7 +1264,10 @@ impl Live<'_> {
                 },
                 frame = self.ports.video.recv() => match frame {
                     Some(frame) => self.send_frame(&frame),
-                    None => return End::Shutdown,
+                    None => {
+                        tracing::warn!("the video source is gone; ending the CarPlay session");
+                        return End::Shutdown;
+                    }
                 },
                 cmd = self.ports.commands.recv() => match cmd {
                     Some(cmd) => self.on_command(cmd),
@@ -1243,38 +1314,46 @@ impl Live<'_> {
         }
     }
 
-    /// `/feedback` every tick. A reply still missing at the next tick is a
-    /// miss; three in a row, or a control channel silent for longer than
-    /// `liveness_timeout_ms`, end the session (spec 03 §11.6). A non-2xx
-    /// reply is still a reply.
+    /// `/feedback` every tick, one at a time. The session ends when a reply, or
+    /// anything at all on the control channel, stays away for too long
+    /// (spec 03 §11.6). A non-2xx reply is still a reply.
     fn feedback_tick(&mut self) -> Result<(), AirPlayError> {
-        if let Some(mut pending) = self.feedback.take() {
+        let now = mono_ms();
+        if let Some((mut pending, sent_ms)) = self.feedback.take() {
             match pending.peek() {
                 Peek::Ready(reply) => {
                     if !reply.is_success() {
                         tracing::debug!(status = reply.status, "/feedback refused");
                     }
-                    self.feedback_misses = 0;
+                    self.feedback_slow = false;
                 }
                 Peek::Waiting => {
-                    self.feedback_misses += 1;
-                    tracing::warn!(misses = self.feedback_misses, "/feedback unanswered");
-                    if self.feedback_misses >= MAX_FEEDBACK_MISSES {
+                    let waited_ms = now.saturating_sub(sent_ms);
+                    if waited_ms >= FEEDBACK_PATIENCE_MS {
                         return Err(AirPlayError::Timeout("/feedback"));
                     }
+                    if waited_ms >= FEEDBACK_SLOW_MS && !self.feedback_slow {
+                        self.feedback_slow = true;
+                        tracing::warn!(waited_ms, "the car is slow to answer /feedback");
+                    }
+                    self.feedback = Some((pending, sent_ms));
                 }
                 Peek::Closed => return Err(AirPlayError::Closed),
             }
         }
-        let silence = mono_ms().saturating_sub(self.ctl.last_rx_ms());
+        let silence = now.saturating_sub(self.ctl.last_rx_ms());
         let limit = self
             .cfg
             .liveness_timeout_ms
-            .max(self.cfg.feedback_interval_ms.saturating_mul(2));
+            .max(self.cfg.feedback_interval_ms.saturating_mul(2))
+            .max(FEEDBACK_PATIENCE_MS);
         if silence > limit {
             return Err(AirPlayError::Timeout("any reply on the control channel"));
         }
-        self.feedback = Some(self.ctl.send(Request::new("POST", "/feedback", 0))?);
+        if self.feedback.is_none() {
+            let sent = self.ctl.send(Request::new("POST", "/feedback", 0))?;
+            self.feedback = Some((sent, now));
+        }
         Ok(())
     }
 

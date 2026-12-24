@@ -93,6 +93,30 @@ pub fn load_or_create(
     load_or_create_with(pinned, format, path, &mut os_random)
 }
 
+/// The serial the car sees: the pinned one, else the kept one. `None` when no
+/// gadget was ever presented. Reads a file.
+pub fn presented(pinned: Option<&str>, path: &Path) -> Option<String> {
+    match pinned {
+        Some(p) => Some(p.to_owned()).filter(|p| is_valid_serial(p)),
+        None => kept(path),
+    }
+}
+
+fn kept(path: &Path) -> Option<String> {
+    let unsaved = unsaved()
+        .iter()
+        .find(|(file, _)| file == path)
+        .map(|(_, serial)| serial.clone());
+    unsaved.or_else(|| {
+        carlink_core::fsutil::read_optional(path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| text.trim().to_owned())
+            .filter(|t| is_valid_serial(t))
+    })
+}
+
 /// Returns the persisted serial, or generates and persists one. A pinned value
 /// wins over the file. An unreadable or invalid file is replaced; when that
 /// fails too, the serial lasts until the process ends.
@@ -110,20 +134,8 @@ pub fn load_or_create_with(
             "pinned USB serial {p:?} is not valid"
         )));
     }
-    let kept = unsaved()
-        .iter()
-        .find(|(file, _)| file == path)
-        .map(|(_, serial)| serial.clone());
-    if let Some(serial) = kept {
+    if let Some(serial) = kept(path) {
         return Ok(serial);
-    }
-    let persisted = carlink_core::fsutil::read_optional(path)
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|text| text.trim().to_owned());
-    if let Some(text) = persisted.filter(|t| is_valid_serial(t)) {
-        return Ok(text);
     }
     let fresh = generate_with(format, random)?;
     write_serial(path, &fresh);
@@ -261,5 +273,16 @@ mod tests {
         assert_eq!(first, again);
         let rotated = rotate_with(SerialFormat::Short17, &path, &mut rnd).unwrap();
         assert_ne!(rotated, first);
+    }
+
+    #[test]
+    fn the_presented_serial_is_the_pinned_or_the_stored_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serial");
+        assert_eq!(presented(None, &path), None, "nothing is made up");
+        assert!(!path.exists());
+        std::fs::write(&path, "ABC123\n").unwrap();
+        assert_eq!(presented(None, &path).as_deref(), Some("ABC123"));
+        assert_eq!(presented(Some("PIN"), &path).as_deref(), Some("PIN"));
     }
 }

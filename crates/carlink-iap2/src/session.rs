@@ -604,6 +604,12 @@ impl Iap2Session {
         }
     }
 
+    /// Our IdentificationRejected is out and the car has not identified itself
+    /// in a way we accepted since.
+    pub(crate) fn rejection_is_open(&self) -> bool {
+        self.rejections > 0 && !self.ident_accepted
+    }
+
     fn clear_deadlines(&mut self) {
         self.ident_deadline = None;
         self.auth_deadline = None;
@@ -704,7 +710,10 @@ impl Iap2Session {
         self.assembler = ControlAssembler::new();
         self.accepts.clear();
         self.ident = None;
-        self.rejections = 0;
+        // A car that restarts in answer to our rejection must not get it again.
+        if self.ready {
+            self.rejections = 0;
+        }
         self.cert_len = 0;
         self.challenge_attempt = 0;
         self.clear_deadlines();

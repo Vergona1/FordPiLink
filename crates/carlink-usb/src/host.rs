@@ -41,8 +41,11 @@ const IN_BUF: usize = 16_384;
 /// How long the first claim of the car is retried. The kernel shows the device
 /// before all of its interface nodes exist.
 const FIRST_CLAIM_WAIT: Duration = Duration::from_millis(1_000);
-/// Timeout of each NCM class request on the control interface.
-const NCM_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Timeout of each NCM class request on the control interface. iAP2 waits for
+/// these, and the car waits only a few seconds for iAP2.
+const NCM_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
+/// Pause before a failed transfer is repeated (spec 02 section 1 rule 2).
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// Payloads up to this size are copied out of the transfer buffer, which is
 /// then reused; larger ones are handed over and a new buffer is allocated.
 const COPY_LIMIT: usize = 1024;
@@ -381,9 +384,18 @@ async fn claim_car(c: &CarCandidate, usb: &UsbConfig) -> Result<Claimed, UsbErro
 
     let ncm = match (&c.shape.ncm, usb.ncm) {
         (Some(n), NcmMode::Userspace) => {
-            let (claimed, link) = claim_ncm(&device, c, n, usb).await?;
-            ifaces.extend(claimed);
-            Some(link)
+            // Without the network there is no picture, but iAP2 still shows what
+            // the car says.
+            match claim_ncm(&device, c, n, usb).await {
+                Ok((claimed, link)) => {
+                    ifaces.extend(claimed);
+                    Some(link)
+                }
+                Err(e) => {
+                    tracing::error!("usb: NCM set-up failed, going on with iAP2 only: {e}");
+                    None
+                }
+            }
         }
         // Kernel mode: the cdc_ncm driver owns the NCM interfaces.
         _ => None,
@@ -938,6 +950,7 @@ async fn pump_in(
             if let Err(ce) = ep.clear_halt().await {
                 tracing::warn!("usb: iAP2 bulk IN clear-halt failed: {ce}");
             }
+            tokio::time::sleep(RETRY_PAUSE).await;
             data.clear();
             data.set_requested_len(size);
             buf = data;
@@ -1026,6 +1039,7 @@ impl OutPipe {
                     if let Err(ce) = self.ep.clear_halt().await {
                         tracing::warn!("usb: {} clear-halt failed: {ce}", self.name);
                     }
+                    tokio::time::sleep(RETRY_PAUSE).await;
                 }
             }
         }
@@ -1050,6 +1064,7 @@ async fn interrupt_pump(
                 if let Err(ce) = ep.clear_halt().await {
                     tracing::warn!("usb: iAP2 interrupt clear-halt failed: {ce}");
                 }
+                tokio::time::sleep(RETRY_PAUSE).await;
             }
         }
     }
@@ -1105,6 +1120,7 @@ async fn ncm_rx(
     let mut decoder = NcmDecoder::new();
     let mut drops = DropLog::default();
     let mut failures = 0u32;
+    let (mut any_block, mut any_frame) = (false, false);
     // One buffer for the life of the pump: it is resubmitted after each block.
     let mut buf = Buffer::new(size);
     loop {
@@ -1117,6 +1133,7 @@ async fn ncm_rx(
             if let Err(ce) = ep.clear_halt().await {
                 tracing::warn!("usb: NCM bulk IN clear-halt failed: {ce}");
             }
+            tokio::time::sleep(RETRY_PAUSE).await;
             block.clear();
             block.set_requested_len(size);
             buf = block;
@@ -1129,6 +1146,10 @@ async fn ncm_rx(
             buf = block;
             continue;
         }
+        if !any_block {
+            any_block = true;
+            tracing::info!("usb: first NCM block from the car ({} bytes)", block.len());
+        }
         let mut fatal: Option<std::io::Error> = None;
         let decoded = decoder.decode(&block[..], &mut |frame: &[u8]| {
             if fatal.is_some() {
@@ -1139,7 +1160,15 @@ async fn ncm_rx(
                 return;
             }
             match tap.write_frame(frame) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if !any_frame {
+                        any_frame = true;
+                        tracing::info!(
+                            "usb: first network frame from the car ({} bytes)",
+                            frame.len()
+                        );
+                    }
+                }
                 Ok(false) => drops.frame(),
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENODEV)) => {
                     fatal = Some(e);
@@ -1168,6 +1197,7 @@ async fn ncm_tx(mut out: OutPipe, tap: Arc<Tap>, mut encoder: NcmEncoder) -> Res
     let mut buf = vec![0u8; tap::MAX_FRAME];
     // A frame in `buf` that did not fit the previous block.
     let mut carried: Option<usize> = None;
+    let mut any_sent = false;
     loop {
         let n = match carried.take() {
             Some(n) => n,
@@ -1178,6 +1208,10 @@ async fn ncm_tx(mut out: OutPipe, tap: Arc<Tap>, mut encoder: NcmEncoder) -> Res
         // Empty when the frame was too large for any block.
         if let Some(ntb) = encoder.finish() {
             out.send(&ntb).await?;
+            if !any_sent {
+                any_sent = true;
+                tracing::info!("usb: first network frame sent to the car");
+            }
         }
     }
 }

@@ -47,8 +47,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Reports the first fatal error of a socket; later ones are dropped.
-fn report(fatal: &mpsc::Sender<AirPlayError>, error: AirPlayError) {
+/// Reports the first fatal error of a socket; later ones are dropped. `what`
+/// names the connection in the log.
+pub(crate) fn report(fatal: &mpsc::Sender<AirPlayError>, what: &str, error: AirPlayError) {
+    tracing::warn!(%error, "the {what} connection ended");
     let _ = fatal.try_send(error);
 }
 
@@ -369,7 +371,7 @@ async fn control_writer(
                 Ok(out) => out,
                 Err(error) => {
                     shared.close();
-                    report(&fatal, error.into());
+                    report(&fatal, "control", error.into());
                     return;
                 }
             },
@@ -377,7 +379,7 @@ async fn control_writer(
         };
         if let Err(error) = wr.write_all(&out).await {
             shared.close();
-            report(&fatal, error.into());
+            report(&fatal, "control", error.into());
             return;
         }
     }
@@ -437,7 +439,7 @@ async fn control_reader(
         }
     };
     shared.close();
-    report(&fatal, error);
+    report(&fatal, "control", error);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +669,7 @@ async fn event_reader(
             }
         }
     };
-    report(&fatal, error);
+    report(&fatal, "event", error);
 }
 
 async fn event_writer(
@@ -682,14 +684,14 @@ async fn event_writer(
             Some(sealer) => match sealer.seal(&bytes) {
                 Ok(out) => out,
                 Err(error) => {
-                    report(&fatal, error.into());
+                    report(&fatal, "event", error.into());
                     return;
                 }
             },
             None => bytes,
         };
         if let Err(error) = wr.write_all(&out).await {
-            report(&fatal, error.into());
+            report(&fatal, "event", error.into());
             return;
         }
         // Reply first, follow-up second (spec 03 §9.3).

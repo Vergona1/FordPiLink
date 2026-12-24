@@ -1633,6 +1633,19 @@ impl MusicPlayer for SpotifyPlayer {
 
     async fn queue(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
         if let (Some(player), Some(catalog)) = (self.local().await, self.catalog())
+            && let MusicTarget::Search { query, kind } = &target
+            && matches!(kind, None | Some(MusicKind::Track))
+        {
+            loaded(player)?;
+            let found = pages::search(catalog.as_ref(), query, &[MusicKind::Track], 1).await?;
+            let song = found
+                .into_iter()
+                .next()
+                .ok_or_else(|| ServiceError::not_found("Spotify found no such song"))?;
+            catalog.queue(&song.uri).await?;
+            return Ok(song);
+        }
+        if let (Some(player), Some(catalog)) = (self.local().await, self.catalog())
             && let MusicTarget::Uri { uri } = &target
             && let Some((kind @ (MusicKind::Track | MusicKind::Episode), _)) =
                 parse_spotify_uri(uri)

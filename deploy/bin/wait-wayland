@@ -1,10 +1,22 @@
 #!/bin/sh
 # Holds carlink-compositor.service in "starting" until clients can connect.
+# Then gives the screen the size of the last car, which carlinkd keeps.
+fit() {
+    size=$(cat "${LAST_SCREEN:-/var/lib/carlink/last_screen}" 2>/dev/null) || return 0
+    case $size in *[!0-9x]* | '' | x* | *x) return 0 ;; esac
+    WAYLAND_DISPLAY=wayland-carlink timeout 5 \
+        wlr-randr --output HEADLESS-1 --custom-mode "$size" || echo "the screen kept its size" >&2
+}
+
 i=0
 while [ $i -lt 200 ]; do
-    [ -S "$XDG_RUNTIME_DIR/wayland-carlink" ] && exit 0
+    if [ -S "$XDG_RUNTIME_DIR/wayland-carlink" ]; then
+        fit
+        exit 0
+    fi
     if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
         ln -s wayland-0 "$XDG_RUNTIME_DIR/wayland-carlink"
+        fit
         exit 0
     fi
     i=$((i + 1))

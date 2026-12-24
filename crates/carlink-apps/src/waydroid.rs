@@ -607,12 +607,16 @@ impl Waydroid {
             match process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
                 Ok(out) if launch_reached_android(&out) => {
                     // Android says nothing about an app that is not there.
-                    return match self.is_installed(package).await {
-                        Ok(false) => Err(ServiceError::not_found(format!(
+                    if !matches!(self.is_installed(package).await, Ok(false)) {
+                        return Ok(());
+                    }
+                    // While Android starts, its list is short: the store comes late.
+                    let whole = self.is_installed(STORE_PACKAGE).await;
+                    if whole.unwrap_or(false) || Instant::now() >= deadline {
+                        return Err(ServiceError::not_found(format!(
                             "{name} is not installed yet"
-                        ))),
-                        _ => Ok(()),
-                    };
+                        )));
+                    }
                 }
                 Ok(out) => {
                     let missing = "not installed";

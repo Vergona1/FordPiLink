@@ -16,6 +16,13 @@
   <!-- One binding each, so that the defaults (menus, terminals, window moves) are off. -->
   <keyboard>
     <keybind key="W-F12"><action name="None" /></keybind>
+    <!-- Sent by carlinkd when the dock comes back: see the rule for waydroid below. -->
+    <keybind key="W-C-m">
+      <action name="ForEach">
+        <query identifier="waydroid*" />
+        <then><action name="MoveTo" x="@HALF_DOCK@" y="0" /></then>
+      </action>
+    </keybind>
   </keyboard>
   <mouse>
     <context name="Client">

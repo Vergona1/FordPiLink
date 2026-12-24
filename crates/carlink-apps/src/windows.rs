@@ -21,6 +21,10 @@ use async_trait::async_trait;
 use carlink_core::apps::AppId;
 use carlink_core::config::MediaConfig;
 
+#[cfg(target_os = "linux")]
+use crate::process;
+use crate::process::ChildEnv;
+
 /// The external windows this crate shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Window {
@@ -95,6 +99,7 @@ pub struct Compositor {
     busy: Arc<AtomicBool>,
     /// The external windows fill the screen.
     full: Arc<AtomicBool>,
+    env: ChildEnv,
 }
 
 impl Compositor {
@@ -105,6 +110,7 @@ impl Compositor {
             runtime_dir: media.xdg_runtime_dir.clone(),
             busy: Arc::default(),
             full: Arc::default(),
+            env: ChildEnv::session(media),
         }
     }
 
@@ -136,6 +142,9 @@ impl WindowRaiser for Compositor {
         #[cfg(target_os = "linux")]
         for _ in 0..RAISE_TRIES {
             if self.request(None).await {
+                if !on {
+                    self.put_android_back().await;
+                }
                 return;
             }
             tokio::time::sleep(RAISE_PAUSE).await;
@@ -145,6 +154,17 @@ impl WindowRaiser for Compositor {
 
 #[cfg(target_os = "linux")]
 impl Compositor {
+    /// labwc puts a window that was full screen beside the dock, but Android's
+    /// belongs half under it. Only a key binding of `deploy/labwc/rc.xml` can
+    /// move it there.
+    async fn put_android_back(&self) {
+        let args = ["keyboard", "type", "m", "modifiers", "SUPER,CTRL"];
+        let moved = process::run("wlrctl", &args, &self.env, None, RAISE_BUDGET).await;
+        if !moved.as_ref().is_ok_and(|out| out.success) {
+            tracing::warn!("Android's window could not be moved back");
+        }
+    }
+
     /// Gives the windows their size and raises one of them.
     async fn request(&self, window: Option<Window>) -> bool {
         let Some(socket) = self.socket() else {

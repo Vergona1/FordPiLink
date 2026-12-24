@@ -120,7 +120,7 @@ pub trait SetupHost: Send + Sync {
     /// Approves or refuses the phone that shows `code`. Fails when that phone
     /// no longer waits, so an old page cannot approve another one.
     async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()>;
-    /// The car screen as a JPEG picture.
+    /// The car screen as a PNG picture.
     async fn screen(&self) -> ServiceResult<Vec<u8>>;
     /// A finger on the car screen, from one place to another; both in shares of
     /// its width and height.
@@ -590,7 +590,7 @@ pub(crate) mod tests {
         }
 
         async fn screen(&self) -> ServiceResult<Vec<u8>> {
-            Ok(vec![0xff, 0xd8])
+            Ok(b"\x89PNG".to_vec())
         }
 
         async fn touch(&self, from: (f32, f32), to: (f32, f32)) -> ServiceResult<()> {

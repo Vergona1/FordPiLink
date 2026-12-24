@@ -101,7 +101,8 @@ impl Screen {
     async fn picture(&self) -> ServiceResult<Vec<u8>> {
         let _turn = self.drawing.lock().await;
         let mut grim = tokio::process::Command::new("grim");
-        grim.args(["-t", "jpeg", "-q", "70", "-"])
+        // PNG: the grim of Debian writes no JPEG.
+        grim.args(["-t", "png", "-l", "3", "-s", "0.7", "-"])
             .env("WAYLAND_DISPLAY", &self.media.wayland_display)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

@@ -761,7 +761,7 @@ async fn setup_screen(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         Err(resp) => return resp,
     };
     match state.inner.setup.screen(&device_id).await {
-        Ok(picture) => ([(header::CONTENT_TYPE, "image/jpeg")], picture).into_response(),
+        Ok(picture) => ([(header::CONTENT_TYPE, "image/png")], picture).into_response(),
         Err(e) => service_error(e),
     }
 }
@@ -1418,7 +1418,7 @@ mod serve_tests {
         };
         let picture = look(browser.token.clone()).await;
         assert_eq!(picture.status(), 200);
-        assert_eq!(picture.headers()["content-type"], "image/jpeg");
+        assert_eq!(picture.headers()["content-type"], "image/png");
         assert_eq!(look(car.token.clone()).await.status(), 403);
         assert_eq!(look("nobody".into()).await.status(), 401);
 

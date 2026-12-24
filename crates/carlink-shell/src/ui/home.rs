@@ -69,7 +69,8 @@ pub struct Opening {
     pub failures: u64,
 }
 
-/// Draws an app's icon: its glyph on a rounded square in the app's colour.
+/// Draws an app's icon: its own one, or its glyph on a rounded square in the
+/// app's colour.
 pub(crate) fn paint_app(
     painter: &Painter,
     app: &AppId,
@@ -81,10 +82,18 @@ pub(crate) fn paint_app(
     let (tile, glyph) = theme::app_colours(app);
     let side = rect.width();
     let radius = CornerRadius::same((side * 0.237).clamp(4.0, 90.0) as u8);
+    let own = crate::app_icons::get(painter.ctx(), app);
+    let tile = own.as_ref().map_or(tile, |own| own.edge);
     painter.rect_filled(rect, radius, tile.gamma_multiply(opacity));
     if tile == Color32::WHITE {
         let edge = Stroke::new(1.0, p.surface_hi.gamma_multiply(opacity));
         painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
+    }
+    if let Some(own) = own {
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let white = Color32::WHITE.gamma_multiply(opacity);
+        painter.image(own.picture.id(), rect, whole, white);
+        return;
     }
     let inner = Rect::from_center_size(rect.center(), vec2(side, side) * 0.74);
     if *app == AppId::GoogleMaps {

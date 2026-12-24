@@ -8,13 +8,15 @@ use async_trait::async_trait;
 use carlink_apps::setup::{CarStatus, PhoneAsks, SetupHost};
 use carlink_core::ipc::PairingState;
 use carlink_core::{
-    CoreEvent, EventBus, LinkPhase, LinkStatus, ServiceError, ServiceResult, Shutdown, ToastLevel,
+    CoreEvent, EventBus, LinkPhase, LinkStatus, NavApp, ServiceError, ServiceResult, Shutdown,
+    ToastLevel,
 };
 use carlink_phone::BluetoothPairing;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::hub::Hub;
+use crate::settings::Settings;
 
 /// How many warnings the page shows.
 const HINTS: usize = 5;
@@ -59,6 +61,7 @@ impl Hints {
 /// The daemon as the setup page uses it.
 pub struct Host {
     pub hub: Arc<Hub>,
+    pub settings: Arc<Settings>,
     pub bluetooth: BluetoothPairing,
     /// Reads the settings summary again.
     pub refresh: Arc<Notify>,
@@ -150,6 +153,10 @@ impl SetupHost for Host {
 
     fn keys_changed(&self) {
         self.refresh.notify_one();
+    }
+
+    fn default_nav_app(&self) -> NavApp {
+        self.settings.current().nav.default_app
     }
 }
 

@@ -63,6 +63,7 @@ fn main() -> Result<()> {
         native,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            carlink_shell::theme::install_fonts(&ctx);
             let app = if demo {
                 demo_app(&options, Arc::clone(&config))
             } else {

@@ -10,10 +10,12 @@ publish.workspace = true
 [dependencies]
 carlink-core.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = { workspace = true, features = ["default_fonts"] }
+image.workspace = true
 qrcodegen = "1.8"
 serde.workspace = true
 serde_json.workspace = true

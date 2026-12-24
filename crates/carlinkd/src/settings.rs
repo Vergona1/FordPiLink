@@ -2,17 +2,18 @@
 //!
 //! The configuration file belongs to the owner and is never rewritten. What
 //! the Settings screen changes goes to `<data_dir>/settings.json` and is laid
-//! over the file at every start. The daemon itself uses a change at once; the
-//! services got their configuration at start and follow with the next one,
-//! which is the next time the truck starts.
+//! over the file at every start. A change counts at once for whoever reads it
+//! through [`Settings::watch`] or [`Settings::current`]: the car screen, the
+//! assistant and the phone page.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use carlink_core::config::Units;
+use carlink_core::config::{CurrentConfig, Units};
 use carlink_core::{Config, HomeLayout, ServiceError, ServiceResult};
 use serde_json::Value;
+use tokio::sync::watch;
 
 type Saved = BTreeMap<String, Value>;
 
@@ -75,7 +76,8 @@ pub fn overlay(cfg: &mut Config) -> (Saved, bool) {
 
 /// The settings as they are now.
 pub struct Settings {
-    state: Mutex<(Arc<Config>, Saved)>,
+    current: watch::Sender<Arc<Config>>,
+    saved: Mutex<Saved>,
     path: PathBuf,
     /// One writer at a time, so an older state never replaces a newer one.
     writing: tokio::sync::Mutex<()>,
@@ -86,7 +88,8 @@ impl Settings {
     pub fn new(cfg: Arc<Config>, saved: Saved) -> Self {
         let path = path_of(&cfg);
         Self {
-            state: Mutex::new((cfg, saved)),
+            current: watch::Sender::new(cfg),
+            saved: Mutex::new(saved),
             path,
             writing: tokio::sync::Mutex::new(()),
         }
@@ -94,25 +97,30 @@ impl Settings {
 
     /// The configuration with every change so far.
     pub fn current(&self) -> Arc<Config> {
-        self.lock().0.clone()
+        self.current.borrow().clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, (Arc<Config>, Saved)> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The same for a service that keeps running.
+    pub fn watch(&self) -> CurrentConfig {
+        self.current.subscribe().into()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Saved> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies and saves a change. A change that cannot be saved still holds
     /// until the daemon stops, and the error says so.
     pub async fn set(&self, key: &str, value: Value) -> ServiceResult<()> {
         {
-            let mut state = self.lock();
-            let mut cfg = Config::clone(&state.0);
+            let mut saved = self.lock();
+            let mut cfg = Config::clone(&self.current());
             apply(&mut cfg, key, &value)?;
-            state.0 = Arc::new(cfg);
-            state.1.insert(key.to_owned(), value);
+            self.current.send_replace(Arc::new(cfg));
+            saved.insert(key.to_owned(), value);
         }
         let _one = self.writing.lock().await;
-        let saved = self.lock().1.clone();
+        let saved = self.lock().clone();
         let path = self.path.clone();
         let written = tokio::task::spawn_blocking(move || {
             let text = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
@@ -122,7 +130,7 @@ impl Settings {
         .unwrap_or_else(|e| Err(e.to_string()));
         written.map_err(|e| {
             tracing::warn!(key, error = %e, "setting not saved");
-            ServiceError::Backend("changed, but not saved".into())
+            ServiceError::Backend("the change is lost at the next start".into())
         })
     }
 }
@@ -144,6 +152,7 @@ mod tests {
     async fn a_change_holds_now_and_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings::new(Arc::new(config(dir.path())), Saved::new());
+        let service = settings.watch();
         settings
             .set("nav.default_app", json!("google_maps"))
             .await
@@ -153,6 +162,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(settings.current().nav.default_app, NavApp::GoogleMaps);
+        assert_eq!(service.get().nav.default_app, NavApp::GoogleMaps);
 
         let home = HomeLayout {
             pins: vec![carlink_core::AppId::Waze],

@@ -1039,12 +1039,21 @@ async fn check_status(response: reqwest::Response) -> Result<reqwest::Response, 
         }
         429 => {
             tracing::warn!(code, detail = %detail, "OpenAI rate limit or quota");
-            Err(AssistantError::RateLimited)
+            Err(limit_error(&detail))
         }
         _ => {
             tracing::warn!(code, detail = %detail, "OpenAI request failed");
             Err(AssistantError::Network(format!("HTTP {code}: {detail}")))
         }
+    }
+}
+
+/// What a 429 means: waiting does not help an account without credit.
+fn limit_error(detail: &str) -> AssistantError {
+    if detail.contains("insufficient_quota") {
+        AssistantError::NoCredit
+    } else {
+        AssistantError::RateLimited
     }
 }
 
@@ -1084,7 +1093,10 @@ fn map_ws(e: &tokio_tungstenite::tungstenite::Error) -> AssistantError {
     match e {
         WsError::Http(resp) if resp.status().as_u16() == 401 => AssistantError::Unauthorized,
         WsError::Http(resp) if resp.status().as_u16() == 403 => AssistantError::Forbidden,
-        WsError::Http(resp) if resp.status().as_u16() == 429 => AssistantError::RateLimited,
+        WsError::Http(resp) if resp.status().as_u16() == 429 => {
+            let body = resp.body().as_deref().unwrap_or_default();
+            limit_error(&String::from_utf8_lossy(body))
+        }
         // The service answered and refused: not a connection problem.
         WsError::Http(resp) if resp.status().is_client_error() => {
             AssistantError::Protocol(format!("HTTP {}", resp.status().as_u16()))
@@ -1199,6 +1211,14 @@ mod tests {
         assert!(policy.check("http://api.openai.com/v1/responses").is_err());
         assert!(policy.check("https://evil.example/v1/responses").is_err());
         assert!(policy.check("not a url").is_err());
+    }
+
+    #[test]
+    fn an_account_without_credit_is_not_told_to_wait() {
+        let e = limit_error("insufficient_quota You exceeded your current quota");
+        assert!(matches!(e, AssistantError::NoCredit));
+        let e = limit_error("rate_limit_exceeded Rate limit reached");
+        assert!(matches!(e, AssistantError::RateLimited));
     }
 
     #[test]

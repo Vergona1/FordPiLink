@@ -15,8 +15,9 @@
   const show = (el, on) => { el.hidden = !on; };
 
   // A place the phone picked from the suggestions or the recents. Sent with
-  // the coordinates so the car does not geocode the text again. Cleared as
-  // soon as the text is edited by hand.
+  // the coordinates so the car does not geocode the text again, or with the
+  // address behind a name such as "Home". Cleared as soon as the text is edited
+  // by hand.
   let picked = null;
 
   function token() { return localStorage.getItem(TOKEN_KEY); }
@@ -74,21 +75,29 @@
     const headers = { "Accept": "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (token()) headers["Authorization"] = "Bearer " + token();
-    const res = await fetch(path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      credentials: "omit",
-      cache: "no-store",
-    });
+    let res;
+    try {
+      res = await fetch(path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        credentials: "omit",
+        cache: "no-store",
+      });
+    } catch (_) {
+      throw new Error("The car does not answer. Is it on, and is this phone on its Wi-Fi or on Tailscale?");
+    }
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
-    if (res.status === 401 && path !== "/api/v1/pair") {
+    const forgotten = res.status === 401 && path !== "/api/v1/pair";
+    if (forgotten) {
       remember({});
       showPairing();
     }
     if (!res.ok) {
-      const err = new Error((data && data.error) || ("Request failed (" + res.status + ")"));
+      const err = new Error(forgotten
+        ? "This phone is no longer paired with the car. Pair it again."
+        : (data && data.error) || ("Request failed (" + res.status + ")"));
       err.status = res.status;
       err.data = data;
       throw err;
@@ -251,7 +260,8 @@
         list.appendChild(li);
       });
     } catch (e) {
-      fail(e.message);
+      // Too fast for the car: the next pause in the typing asks again.
+      if (e.status !== 429) fail(e.message);
     }
   }
 
@@ -268,8 +278,11 @@
       source: "web",
     };
     if (picked && picked.label === body.input) {
-      body.lat = picked.lat;
-      body.lon = picked.lon;
+      if (picked.query) body.input = picked.query;
+      else {
+        body.lat = picked.lat;
+        body.lon = picked.lon;
+      }
       body.label = picked.label;
     }
     if (!body.input) { fail("Type an address or paste a link first."); return; }
@@ -341,10 +354,15 @@
         btn.type = "button";
         btn.textContent = row.label || "Destination";
         btn.addEventListener("click", () => {
-          const place = row.coords
-            ? { lat: row.coords.lat, lon: row.coords.lon, label: row.label || "" }
-            : null;
-          choose(row.label || "", place);
+          const label = row.label || "";
+          let place = null;
+          if (row.coords) place = { lat: row.coords.lat, lon: row.coords.lon, label };
+          else {
+            // The address, or else the link that was shared.
+            const query = row.query || (row.passthrough && row.passthrough.url);
+            if (query) place = { query, label };
+          }
+          choose(label, place);
         });
         li.appendChild(btn);
         list.appendChild(li);

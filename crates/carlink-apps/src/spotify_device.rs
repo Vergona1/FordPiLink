@@ -104,6 +104,12 @@ pub fn reconnect_delay(failures: u32) -> Duration {
     Duration::from_secs(STEPS_S[index])
 }
 
+/// Whether a failed token request means that the stored sign-in is void, and
+/// not that the network or Spotify had a problem.
+pub fn sign_in_is_void(error: &str) -> bool {
+    error.contains("invalid_grant")
+}
+
 /// Arguments of the `pw-cat` child that plays the device's audio: headerless
 /// 44.1 kHz signed 16-bit stereo from stdin into the media sink. PipeWire
 /// resamples to the graph rate.
@@ -153,6 +159,17 @@ mod tests {
         let waits: Vec<u64> = (0..9).map(|n| reconnect_delay(n).as_secs()).collect();
         assert_eq!(waits, vec![1, 1, 2, 5, 10, 30, 60, 60, 60]);
         assert_eq!(reconnect_delay(u32::MAX).as_secs(), 60);
+    }
+
+    #[test]
+    fn only_a_refused_token_ends_the_sign_in() {
+        assert!(sign_in_is_void(
+            "Failed to exchange code for access token (Server returned error response: \
+             invalid_grant: Refresh token revoked)"
+        ));
+        assert!(!sign_in_is_void(
+            "Failed to exchange code for access token (Request failed)"
+        ));
     }
 
     #[test]

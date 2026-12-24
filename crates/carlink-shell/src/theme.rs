@@ -102,14 +102,14 @@ impl Palette {
         accent: Color32::from_rgb(255, 138, 76),
         on_accent: Color32::from_rgb(36, 16, 10),
         warning: Color32::from_rgb(255, 210, 94),
-        danger: Color32::from_rgb(255, 133, 133),
+        danger: Color32::from_rgb(255, 111, 145),
         ok: Color32::from_rgb(111, 221, 160),
         sky_top: Color32::from_rgb(9, 26, 36),
         sky_bottom: Color32::from_rgb(27, 60, 74),
         ridge_far: Color32::from_rgb(29, 61, 74),
         ridge_mid: Color32::from_rgb(22, 49, 61),
         ridge_near: Color32::from_rgb(15, 37, 48),
-        celestial: Color32::from_rgb(217, 232, 234),
+        celestial: Color32::from_rgb(111, 141, 152),
     };
 
     /// Day.
@@ -123,7 +123,7 @@ impl Palette {
         accent: Color32::from_rgb(179, 63, 12),
         on_accent: Color32::from_rgb(255, 255, 255),
         warning: Color32::from_rgb(122, 82, 0),
-        danger: Color32::from_rgb(179, 38, 30),
+        danger: Color32::from_rgb(168, 18, 74),
         ok: Color32::from_rgb(27, 110, 67),
         sky_top: Color32::from_rgb(183, 213, 220),
         sky_bottom: Color32::from_rgb(237, 244, 242),
@@ -190,6 +190,35 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
         style.spacing.button_padding = egui::vec2(16.0, 10.0);
         style.spacing.interact_size.y = 40.0;
     });
+}
+
+/// Name of the bold font family.
+pub const BOLD: &str = "bold";
+
+/// Where the package `fonts-inter` puts its files.
+const INTER_DIR: &str = "/usr/share/fonts/opentype/inter";
+
+/// Uses Inter for all text when it is installed, with real bold letters. The
+/// fonts that come with the program stay behind it, for what Inter lacks.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let usual = fonts.families.get(&egui::FontFamily::Proportional).cloned();
+    let usual = usual.unwrap_or_default();
+    let mut add = |file: &str| {
+        let bytes = std::fs::read(format!("{INTER_DIR}/{file}.otf")).ok()?;
+        let data = std::sync::Arc::new(egui::FontData::from_owned(bytes));
+        fonts.font_data.insert(file.to_owned(), data);
+        Some(file.to_owned())
+    };
+    let (text, bold) = (add("Inter-Medium"), add("Inter-Bold"));
+    if text.is_none() || bold.is_none() {
+        tracing::info!("the font Inter is not installed; using the built-in one");
+    }
+    let with = |first: Option<String>| first.into_iter().chain(usual.iter().cloned()).collect();
+    let families = &mut fonts.families;
+    families.insert(egui::FontFamily::Proportional, with(text));
+    families.insert(egui::FontFamily::Name(BOLD.into()), with(bold));
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]

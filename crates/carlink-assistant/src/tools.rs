@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use carlink_core::apps::{MusicKind, MusicTarget, SeekTo, VideoTarget};
-use carlink_core::config::{Config, assistant::McpConfig};
+use carlink_core::config::{Config, CurrentConfig, assistant::McpConfig};
 use carlink_core::nav::{
     Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavDelivery, NavRequest, Place,
     PlaceQuery,
@@ -406,7 +406,10 @@ fn build_definitions() -> Vec<ToolDef> {
                 vec![
                     (
                         "destination",
-                        string("Address, place name or a short description.", 200),
+                        string(
+                            "Address, place name or a short description. Pass home or work as they are.",
+                            200,
+                        ),
                     ),
                     ("lat", number("Latitude of the destination.", -90.0, 90.0)),
                     (
@@ -609,6 +612,8 @@ impl PendingCall {
 /// external MCP transports.
 pub struct CarTools {
     cfg: Arc<Config>,
+    /// The same with what the driver has changed since.
+    current: CurrentConfig,
     deps: ToolDeps,
     /// The tool set for this configuration ([`definitions_for`]).
     defs: Vec<ToolDef>,
@@ -631,21 +636,23 @@ impl std::fmt::Debug for CarTools {
 impl CarTools {
     /// Creates the tool set of a voice session. Media actions are collected and only run by
     /// [`run_deferred`](Self::run_deferred).
-    pub fn new(cfg: Arc<Config>, deps: ToolDeps) -> Self {
-        Self::build(cfg, deps, true)
+    pub fn new(cfg: impl Into<CurrentConfig>, deps: ToolDeps) -> Self {
+        Self::build(cfg.into(), deps, true)
     }
 
     /// Creates the tool set for clients outside a voice session ([`serve_http`],
     /// [`serve_stdio`]): media actions run at once, and `phone_call` is refused while
     /// `confirm_calls` is on, because nobody can be asked.
-    pub fn immediate(cfg: Arc<Config>, deps: ToolDeps) -> Self {
-        Self::build(cfg, deps, false)
+    pub fn immediate(cfg: impl Into<CurrentConfig>, deps: ToolDeps) -> Self {
+        Self::build(cfg.into(), deps, false)
     }
 
-    fn build(cfg: Arc<Config>, deps: ToolDeps, in_session: bool) -> Self {
+    fn build(current: CurrentConfig, deps: ToolDeps, in_session: bool) -> Self {
+        let cfg = current.get();
         let defs = definitions_for(&cfg);
         Self {
             cfg,
+            current,
             deps,
             defs,
             pending: Mutex::new(None),
@@ -717,14 +724,23 @@ impl CarTools {
     }
 
     /// Runs the media actions deferred during the turn, in order. Each one gets its tool
-    /// timeout, so a service that hangs cannot hold up the next voice press. Failures are
-    /// logged only: the model was told the action was accepted.
-    pub async fn run_deferred(&self) {
+    /// timeout, so a service that hangs cannot hold up the next voice press. The model was
+    /// told that the action was accepted, so the first failure is returned as a text for the
+    /// screen.
+    pub async fn run_deferred(&self) -> Option<String> {
+        let mut failed = None;
         let items = std::mem::take(&mut *lock(&self.deferred));
         for (name, args) in items {
+            let what = if name.starts_with("youtube_") {
+                "video"
+            } else {
+                "music"
+            };
+            let could_not = |why: &str| format!("Could not start the {what}: {why}");
             // The car may have started to move since the action was accepted.
             if self.video_blocked(name, &args) {
                 tracing::info!(tool = name, "deferred video not started: the car is moving");
+                failed.get_or_insert_with(|| could_not("the car is moving"));
                 continue;
             }
             let limit = Duration::from_millis(self.cfg.assistant.tools.timeout_ms(name));
@@ -735,13 +751,16 @@ impl CarTools {
                         timeout_ms = limit.as_millis() as u64,
                         "deferred media action timed out"
                     );
+                    failed.get_or_insert_with(|| could_not("it took too long"));
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(tool = name, error = %e.message(), "deferred media action failed");
+                    failed.get_or_insert_with(|| could_not(e.message()));
                 }
                 Ok(Ok(_)) => {}
             }
         }
+        failed
     }
 
     /// Runs one tool call. Always returns a JSON object: `{"ok": true, ...}` or
@@ -809,8 +828,9 @@ impl CarTools {
             return false;
         }
         let state = self.deps.vehicle.snapshot();
-        let motion = self.cfg.motion(&state, Stamp::now());
-        !self.cfg.safety.video_allowed(motion)
+        let cfg = self.current.get();
+        let motion = cfg.motion(&state, Stamp::now());
+        !cfg.safety.video_allowed(motion)
     }
 
     async fn dispatch(&self, name: &str, args: &Value) -> ServiceResult<Value> {
@@ -901,7 +921,8 @@ impl CarTools {
             }
             "get_vehicle_state" => {
                 let state = self.deps.vehicle.snapshot();
-                let value = crate::prompt::vehicle_json_full(&state, &self.cfg, Stamp::now());
+                let value =
+                    crate::prompt::vehicle_json_full(&state, &self.current.get(), Stamp::now());
                 Ok(ok_with(value))
             }
             "open_app" => self.open_app(args).await,
@@ -1043,11 +1064,28 @@ impl CarTools {
         Ok(ok_with(json!({})))
     }
 
+    /// The place the driver named. Home and work are the addresses from the configuration.
+    fn destination(&self, text: &str) -> Destination {
+        let nav = &self.cfg.nav;
+        let known = match text.trim().to_lowercase().as_str() {
+            "home" => nav.home.as_deref().map(|address| ("Home", address)),
+            "work" => nav.work.as_deref().map(|address| ("Work", address)),
+            _ => None,
+        };
+        match known {
+            Some((label, address)) if !address.trim().is_empty() => Destination {
+                label: label.into(),
+                ..Destination::from_query(address.trim(), DestinationSource::Assistant)
+            },
+            _ => Destination::from_query(text, DestinationSource::Assistant),
+        }
+    }
+
     async fn navigate(&self, args: &Value) -> ServiceResult<Value> {
         let text = str_arg(args, "destination")?;
         let app = match opt_str(args, "app") {
             Some(a) => NavApp::parse_loose(a),
-            None => Some(self.cfg.nav.default_app),
+            None => Some(self.current.get().nav.default_app),
         };
         let destination = match (
             args.get("lat").and_then(Value::as_f64),
@@ -1058,7 +1096,7 @@ impl CarTools {
                 GeoPoint::new(lat, lon),
                 DestinationSource::Assistant,
             ),
-            _ => Destination::from_query(text, DestinationSource::Assistant),
+            _ => self.destination(text),
         };
         destination
             .validate()

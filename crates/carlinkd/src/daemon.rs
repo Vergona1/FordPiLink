@@ -10,6 +10,7 @@ use carlink_airplay::{CarPlayService, SessionIo};
 use carlink_apps::AppsDeps;
 use carlink_assistant::tools::{CarTools, ToolDeps, serve_http};
 use carlink_assistant::{Assistant, AssistantDeps};
+use carlink_core::config::CurrentConfig;
 use carlink_core::task::keep_running;
 use carlink_core::{
     Config, CoreEvent, EventBus, LocalAudio, Shutdown, ShutdownHandle, ToastLevel, VehicleBus,
@@ -76,7 +77,7 @@ fn log_end<E: std::fmt::Display>(name: &'static str, ended: Result<(), E>) {
 /// Runs the assistant. A panic in it costs one conversation, not the CarPlay
 /// session: the next voice press finds a new one.
 async fn run_assistant(
-    cfg: Arc<Config>,
+    cfg: CurrentConfig,
     deps: AssistantDeps,
     triggers: mpsc::Receiver<VoiceTrigger>,
     stop: Shutdown,
@@ -341,14 +342,14 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         events: events.clone(),
     };
     let assistant_task = tokio::spawn(run_assistant(
-        cfg.clone(),
+        settings.watch(),
         deps,
         triggers_rx,
         shutdown.clone(),
     ));
     if cfg.mcp.http_enabled {
         let tools = CarTools::immediate(
-            cfg.clone(),
+            settings.watch(),
             ToolDeps {
                 navigator: apps.navigator.clone(),
                 music: apps.music.clone(),
@@ -453,6 +454,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let hints = Arc::new(setup::Hints::default());
     apps.setup.attach(Arc::new(setup::Host {
         hub: hub.clone(),
+        settings: settings.clone(),
         bluetooth: phone.bluetooth.clone(),
         refresh: refresh.clone(),
         hints: hints.clone(),

@@ -150,8 +150,10 @@ Who owns the centre of the screen:
   is opaque.
 - The window holds its size: while it is not the one asked for (a compositor may
   shrink a new window to its usable area), the shell asks again once a second.
-- Toasts do not grow the window: in `strip` mode a toast that arrives while an
-  external app is in front is not seen unless an overlay is up.
+- Warnings and errors grow the window too, so they are seen beside a map. Other
+  toasts do not: in `strip` mode they wait behind the external app.
+- A fullscreen video hides the dock after 5 s. The strip stays, see-through: a tap
+  on the left edge brings the dock back for another 5 s.
 - Video gate, second line of defence: with the YouTube window in front and video
   not allowed, the shell takes the centre (opaque, full-size window) and shows
   "Video is hidden while the car is moving", whether or not the daemon hides the
@@ -171,6 +173,10 @@ Who owns the centre of the screen:
   without a search ("Open YouTube"), or brings its window back to the front while it
   plays ("Show video"). Both send `Launch { app: YouTube }`; playback is not touched.
   There is no button while the video gate is closed.
+- Music (`ui/music.rs`): the player and the pages behind it, each asked for with
+  `Music(Browse)` and answered by `MusicPage`. The last pages are kept, so Back shows
+  them at once. Covers are asked for with `Music(Picture)` when they are first drawn,
+  a few at a time, and unpacked on a thread of their own (`covers.rs`).
 - Spotify sign-in: Settings has a button for each of the two accounts, "Spotify
   library" (Web API) and "Spotify player" (the Connect device on this Pi), with its
   state. A tap sends `Spotify(SignIn)`. The daemon opens the page as
@@ -318,7 +324,7 @@ list below.
 14. Clock: correct local time (chrono uses the system zone; check the Pi's timezone).
 15. Long names and labels: truncation with an ellipsis does not overlap buttons.
 16. "Show video" brings the YouTube window back while it plays, and Back returns to its controls. Video in motion: the gate hides the video screen when the setting is off and the car is moving; the volume and seek buttons respond. With the YouTube window in front the shell's notice must cover it (the shell window has to stack above Chromium).
-17. Spotify: both sign-ins from Settings, in the browser on the Pi. Tapping the progress bar seeks; the plus button queues a result without leaving the search.
+17. Spotify: both sign-ins from Settings, in the browser on the Pi. Tapping the progress bar seeks; the plus button queues a song without leaving the list. Browse, artist, album, radio and search open from the player, and Back goes through them.
 18. Reconnect: restart `carlinkd` while the Phone or Search screen is open; the screen comes back with its list refreshed. Restart it with Waze in front: the daemon must not be told the launcher is in front. Check that `carlinkd` replays `Foreground` within 500 ms of `Hello`.
 19. Dock with a non-zero safe-area origin (`viewAreas`, UNCONFIRMED): clock and readouts sit inside the dock. On 800x480 with five or six dock buttons, check which readouts remain.
 20. Android tiles: an app the owner configured appears after the fixed tiles and launches; the shell treats it as an external app (transparent centre, dock only).

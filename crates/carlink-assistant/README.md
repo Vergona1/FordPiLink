@@ -179,7 +179,7 @@ after the microphone opens is the turn's item; the id of the turn before is igno
   file's modification time, length or inode changes, so a new or replaced key counts from the next
   press on and a removed file means "no key". The file is looked up where the key is loaded from
   (`$CREDENTIALS_DIRECTORY`, then `general.secrets_dir`). After a 401 new sessions are refused
-  until the file changes. After every other failure (403, 429, 5xx, no network, a timeout) there is
+  for 30 seconds, or until the file changes. After every other failure (403, 429, 5xx, no network, a timeout) there is
   one message and the next press tries again. A live session the service refused is not tried again
   for 10 minutes; the pipeline serves meanwhile.
 - Budget: every minute of an open live session (the service's running total, or our clock when no final

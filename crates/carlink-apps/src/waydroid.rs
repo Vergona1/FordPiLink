@@ -21,7 +21,7 @@ use carlink_core::nav::{GeoPoint, NavApp};
 use tokio::process::Child;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::process::{self, APP_LIST_CAPTURE, ChildEnv};
+use crate::process::{self, APP_LIST_CAPTURE, ChildEnv, CmdOutput};
 use crate::uri;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
@@ -56,6 +56,9 @@ pub fn helper_detail(stderr: &str) -> String {
 /// A session that ended while it was awaited is started again this long after
 /// its last start: without a session bus or compositor it ends at once.
 const SESSION_RETRY: Duration = Duration::from_secs(3);
+
+/// Pause between two tries to launch an app while Android is still starting.
+const LAUNCH_RETRY: Duration = Duration::from_secs(2);
 
 /// Readiness seen this long ago is no longer trusted.
 pub const READY_FRESH: Duration = Duration::from_secs(30);
@@ -96,6 +99,24 @@ pub fn parse_status(text: &str) -> SessionStatus {
         }
     }
     status
+}
+
+/// Whether `waydroid app launch` reached Android. While Android still starts,
+/// the command may end without an error status and only say so.
+fn launch_reached_android(out: &CmdOutput) -> bool {
+    let no_service = "Failed to access IPlatform";
+    out.success && !out.stdout.contains(no_service) && !out.stderr.contains(no_service)
+}
+
+/// What the driver reads when a command could not be run or did not end; the
+/// technical words go to the log.
+fn plain(error: ServiceError) -> ServiceError {
+    tracing::warn!(%error, "an Android command failed");
+    match error {
+        ServiceError::Timeout(_) => ServiceError::timeout("Android did not answer. Try again"),
+        ServiceError::Unavailable(_) => ServiceError::unavailable("Android is not installed"),
+        _ => ServiceError::backend("Android had a problem. Try again"),
+    }
 }
 
 /// Package names from `waydroid app list` (lines `packageName: x`).
@@ -300,13 +321,12 @@ impl Waydroid {
     /// Starts the session if needed and waits until apps can run.
     pub async fn ensure_ready(&self) -> Result<(), ServiceError> {
         if !self.cfg.enabled {
-            return Err(ServiceError::not_supported(
-                "Waydroid is disabled in the configuration",
-            ));
+            return Err(ServiceError::not_supported("Android apps are turned off"));
         }
         // One start at a time. Callers that queue here do not block is_ready().
         let _turn = self.starting.lock().await;
-        if self.status().await?.ready() {
+        // A failed query says nothing: the start below settles it.
+        if self.status().await.is_ok_and(SessionStatus::ready) {
             self.mark_ready();
             return self.show_ui();
         }
@@ -325,12 +345,26 @@ impl Waydroid {
                 return self.show_ui();
             }
             if Instant::now() >= deadline {
-                return Err(ServiceError::timeout("Waydroid did not become ready"));
+                self.stop_stuck_session().await;
+                return Err(ServiceError::timeout("Android did not start. Try again"));
             }
             if started.elapsed() >= SESSION_RETRY {
                 self.start_session()?;
                 started = Instant::now();
             }
+        }
+    }
+
+    /// Ends a session that never became ready, so the next start is a new one.
+    async fn stop_stuck_session(&self) {
+        tracing::warn!("Waydroid did not become ready; stopping its session");
+        let args = ["session", "stop"];
+        if let Err(e) = process::run(&self.command(), &args, &self.env, None, QUICK).await {
+            tracing::warn!(error = %e, "the Waydroid session could not be stopped");
+        }
+        let session = self.lock().session.take();
+        if let Some(mut session) = session {
+            let _ = tokio::time::timeout(QUICK, session.kill()).await;
         }
     }
 
@@ -343,11 +377,8 @@ impl Waydroid {
             None => true,
         };
         if gone {
-            st.session = Some(process::spawn_detached(
-                &command,
-                &["session", "start"],
-                &self.env,
-            )?);
+            let session = process::spawn_detached(&command, &["session", "start"], &self.env);
+            st.session = Some(session.map_err(plain)?);
             // A new session may have different apps; forget the cached list.
             st.apps = None;
         }
@@ -364,11 +395,8 @@ impl Waydroid {
             .map(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false))
             .unwrap_or(false);
         if !alive {
-            st.ui = Some(process::spawn_detached(
-                &command,
-                &["show-full-ui"],
-                &self.env,
-            )?);
+            let ui = process::spawn_detached(&command, &["show-full-ui"], &self.env);
+            st.ui = Some(ui.map_err(plain)?);
         }
         Ok(())
     }
@@ -387,7 +415,8 @@ impl Waydroid {
             QUICK,
             APP_LIST_CAPTURE,
         )
-        .await?;
+        .await
+        .map_err(plain)?;
         let apps = parse_app_list(&out.stdout);
         if !out.success || apps.is_empty() {
             return Err(ServiceError::Unavailable(
@@ -414,7 +443,9 @@ impl Waydroid {
         if self.is_installed(package).await? {
             Ok(())
         } else {
-            Err(ServiceError::not_found(format!("{name} is not installed")))
+            Err(ServiceError::not_found(format!(
+                "{name} is not installed yet"
+            )))
         }
     }
 
@@ -447,28 +478,50 @@ impl Waydroid {
         }
     }
 
-    /// Starts an installed app in the single Android window.
+    /// The name of an app as the launcher shows it.
+    fn app_name(&self, package: &str) -> &str {
+        if let Some(app) = [NavApp::Waze, NavApp::GoogleMaps]
+            .into_iter()
+            .find(|a| a.package() == package)
+        {
+            return app.display_name();
+        }
+        let extra = self.cfg.extra_apps.iter().find(|(p, _)| p == package);
+        extra.map_or("The app", |(_, title)| title.as_str())
+    }
+
+    /// Starts an installed app in the single Android window. The container
+    /// runs long before Android in it has started, so a launch that fails is
+    /// tried again for `ready_timeout_s`.
     pub async fn launch(&self, package: &str) -> Result<(), ServiceError> {
         if !valid_package(package) {
             return Err(ServiceError::invalid("bad Android package name"));
         }
         self.ensure_ready().await?;
-        let out = process::run(
-            &self.command(),
-            &["app", "launch", package],
-            &self.env,
-            None,
-            LAUNCH,
-        )
-        .await?;
-        if out.success {
-            Ok(())
-        } else if out.stdout.contains("not installed") || out.stderr.contains("not installed") {
-            Err(ServiceError::not_found(format!(
-                "{package} is not installed in Waydroid"
-            )))
-        } else {
-            Err(ServiceError::backend(format!("could not start {package}")))
+        let name = self.app_name(package);
+        let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
+        loop {
+            let args = ["app", "launch", package];
+            match process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
+                Ok(out) if launch_reached_android(&out) => return Ok(()),
+                Ok(out) => {
+                    let missing = "not installed";
+                    if out.stdout.contains(missing) || out.stderr.contains(missing) {
+                        return Err(ServiceError::not_found(format!(
+                            "{name} is not installed yet"
+                        )));
+                    }
+                    let detail = helper_detail(&out.stderr);
+                    tracing::info!(package, %detail, "an Android app did not start");
+                }
+                Err(e) => tracing::info!(package, error = %e, "an Android app did not start"),
+            }
+            if Instant::now() >= deadline {
+                return Err(ServiceError::backend(format!(
+                    "{name} did not open. Tap to try again"
+                )));
+            }
+            tokio::time::sleep(LAUNCH_RETRY).await;
         }
     }
 
@@ -487,7 +540,8 @@ impl Waydroid {
             None,
             LAUNCH,
         )
-        .await?;
+        .await
+        .map_err(plain)?;
         if out.success {
             Ok(())
         } else {
@@ -501,7 +555,7 @@ impl Waydroid {
         self.ensure_ready().await?;
         self.ensure_installed(app.package(), app.display_name())
             .await?;
-        if self.status().await?.frozen {
+        if self.status().await.map_err(plain)?.frozen {
             // Transport A needs an awake container: `app launch` thaws it.
             self.launch(app.package()).await?;
         }
@@ -517,7 +571,8 @@ impl Waydroid {
                 None,
                 LAUNCH,
             )
-            .await?;
+            .await
+            .map_err(plain)?;
             if out.success {
                 Ok(())
             } else {
@@ -539,7 +594,8 @@ impl Waydroid {
                 None,
                 LAUNCH,
             )
-            .await?;
+            .await
+            .map_err(plain)?;
             if out.success {
                 Ok(())
             } else {
@@ -567,7 +623,8 @@ impl Waydroid {
             Some(text),
             LAUNCH,
         )
-        .await?;
+        .await
+        .map_err(plain)?;
         if out.success {
             Ok(())
         } else {
@@ -585,7 +642,8 @@ impl Waydroid {
             None,
             LAUNCH,
         )
-        .await?;
+        .await
+        .map_err(plain)?;
         if out.success {
             Ok(())
         } else {
@@ -841,6 +899,10 @@ mod tests {
              if [ \"$1\" = status ] && [ -e \"$d/two\" ]; then\n\
              echo 'Session: RUNNING'; echo 'Container: RUNNING'; fi\n",
         );
+        install_script(dir, name, script)
+    }
+
+    fn install_script(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
@@ -863,6 +925,89 @@ mod tests {
         let w = Waydroid::new(cfg, ChildEnv::inherit());
         w.ensure_ready().await.unwrap();
         assert!(w.is_ready().await);
+    }
+
+    /// A `waydroid` whose first query fails, and whose Android takes a second
+    /// launch.
+    fn waydroid_that_still_boots(dir: &std::path::Path) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let (name, script) = (
+            "waydroid.cmd",
+            "@echo off\r\n\
+             if \"%1\"==\"status\" if exist \"%~dp0asked\" echo Session: RUNNING\r\n\
+             if \"%1\"==\"status\" if exist \"%~dp0asked\" echo Container: RUNNING\r\n\
+             if \"%1\"==\"status\" echo x>\"%~dp0asked\"\r\n\
+             if not \"%1\"==\"app\" exit /b 0\r\n\
+             if \"%3\"==\"org.example.gone\" echo not installed\r\n\
+             if \"%3\"==\"org.example.gone\" exit /b 1\r\n\
+             if exist \"%~dp0tried\" echo x>\"%~dp0again\"\r\n\
+             if exist \"%~dp0tried\" exit /b 0\r\n\
+             echo x>\"%~dp0tried\"\r\n\
+             echo Failed to access IPlatform service\r\n",
+        );
+        #[cfg(not(windows))]
+        let (name, script) = (
+            "waydroid",
+            "#!/bin/sh\nd=$(dirname \"$0\")\n\
+             if [ \"$1\" = status ]; then\n\
+             [ -e \"$d/asked\" ] && echo 'Session: RUNNING' && echo 'Container: RUNNING'\n\
+             : >\"$d/asked\"; fi\n\
+             [ \"$1\" = app ] || exit 0\n\
+             if [ \"$3\" = org.example.gone ]; then echo 'not installed'; exit 1; fi\n\
+             if [ -e \"$d/tried\" ]; then : >\"$d/again\"; exit 0; fi\n\
+             : >\"$d/tried\"; echo 'Failed to access IPlatform service'\n",
+        );
+        install_script(dir, name, script)
+    }
+
+    #[tokio::test]
+    async fn an_app_is_launched_again_while_android_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WaydroidConfig {
+            enabled: true,
+            command: waydroid_that_still_boots(dir.path()),
+            ready_timeout_s: 30,
+            extra_apps: vec![("org.example.gone".into(), "Radio".into())],
+            ..WaydroidConfig::default()
+        };
+        let w = Waydroid::new(cfg, ChildEnv::inherit());
+        w.launch("com.waze").await.unwrap();
+        assert!(dir.path().join("again").exists());
+        // An app that is not there is not waited for.
+        let err = w.launch("org.example.gone").await.unwrap_err();
+        assert_eq!(err, ServiceError::not_found("Radio is not installed yet"));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_never_gets_ready_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let command = install_script(dir.path(), "waydroid.cmd", "@exit /b 0\r\n");
+        #[cfg(not(windows))]
+        let command = install_script(dir.path(), "waydroid", "#!/bin/sh\nexit 0\n");
+        let cfg = WaydroidConfig {
+            enabled: true,
+            command,
+            ready_timeout_s: 0,
+            ..WaydroidConfig::default()
+        };
+        let w = Waydroid::new(cfg, ChildEnv::inherit());
+        let err = w.launch("com.waze").await.unwrap_err();
+        assert_eq!(err.message(), "Android did not start. Try again");
+        assert!(w.lock().session.is_none());
+    }
+
+    #[test]
+    fn a_failed_command_is_told_in_plain_words() {
+        for error in [
+            ServiceError::timeout("waydroid did not finish"),
+            ServiceError::unavailable("waydroid is not installed"),
+            ServiceError::backend("waydroid: broken pipe"),
+        ] {
+            let told = plain(error.clone());
+            assert_eq!(told.kind(), error.kind());
+            assert!(!told.message().contains("waydroid"));
+        }
     }
 
     #[tokio::test]

@@ -166,7 +166,7 @@ EOF
         done
         [ $ok = 1 ] || die "Android did not start within two minutes: journalctl -u carlink-waydroid-setup, waydroid log"
         as_carlink waydroid session stop
-        say "Done. Open Waze or Maps from the FordPiLink screen, or go on with: certify"
+        say "Done. Next, for Google Play: sudo deploy/waydroid-setup.sh certify"
         ;;
     location)
         need_waydroid
@@ -192,7 +192,13 @@ EOF
         ;;
     certify)
         need_waydroid
-        say "Android must be running (open any Android app on the FordPiLink screen first)."
+        if ! grep -qs com.android.vending "$DEST/etc/carlink/carlink.toml"; then
+            say "Google Play has no tile yet. Add to /etc/carlink/carlink.toml (the heading only if it is not there yet):"
+            say "  [apps.waydroid]"
+            say '  extra_apps = [["com.android.vending", "Google Play"]]'
+            say "then: sudo systemctl restart carlinkd"
+        fi
+        say "Android must be running (open Google Play on the FordPiLink screen first)."
         if ! pretend; then
             id=$(waydroid shell -- sh -c "sqlite3 /data/data/*/*/gservices.db 'select value from main where name = \"android_id\";'" 2>/dev/null | tr -dc '0-9' || true)
             [ -n "$id" ] || die "no Android ID yet: wait a few minutes after the first start of Google Play, then try again"

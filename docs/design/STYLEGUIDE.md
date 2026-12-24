@@ -31,7 +31,7 @@ Day is a pale high-desert morning; night is the same place after dark, not an in
 | `surface_hi` | `#D5E5E8` | `#2D5565` | Pressed, selected row |
 | `text` / `text_dim` | `#10242C` / `#45606A` | `#F2F7F8` / `#A9C0C8` | Main / supporting text |
 | `accent` / `on_accent` | `#B33F0C` / `#FFFFFF` | `#FF8A4C` / `#24100A` | Primary action, selection |
-| `warning` / `danger` / `ok` | `#7A5200` / `#B3261E` / `#1B6E43` | `#FFD25E` / `#FF8585` / `#6FDDA0` | Status, always with an icon or word |
+| `warning` / `danger` / `ok` | `#7A5200` / `#A8124A` / `#1B6E43` | `#FFD25E` / `#FF6F91` / `#6FDDA0` | Status, always with an icon or word |
 
 Rules:
 
@@ -182,6 +182,19 @@ A panel across the bottom third; the screen behind stays visible and is not dimm
 
 Tapping outside, Home or the voice button cancels. A call takes over at once.
 
+## Music
+
+- Dark by day too. The cover, blurred and dimmed, drifts behind everything; its brightest spot is
+  limited so that white text stays readable on a white cover.
+- **Player**, as in CarPlay: the cover on the left; title, artist and album, progress, and the buttons
+  beside it. The artist and the album are links. Below: Browse, Artist radio, Search.
+- **Pages** (start page, artist, album, playlist): songs are rows, everything else stands on shelves of
+  covers. Pages follow the finger and roll on. A page's picture, name, Play and Shuffle stay on the left.
+- Spotify's green marks Play, what is on, and the song that plays. What is on also has a dot, so it is
+  not told by colour alone.
+- Back goes through the pages one by one, then to where the music was opened from.
+- No volume buttons: the car's own knob does that.
+
 ## 11. YouTube
 
 Tapping YouTube opens the real website in its own window, not a control screen of ours.
@@ -190,8 +203,8 @@ Tapping YouTube opens the real website in its own window, not a control screen o
   colours beside it.
 - The full site (`www.youtube.com`), touch enabled, scaled so controls are finger-sized: about 1200 CSS px
   wide on the 12-inch screen and 720 on the 8-inch one. Swiping scrolls with momentum. No mouse pointer.
-- The window fills everything beside the dock. A fullscreen video hides the dock; a tap brings the site's
-  controls back, and the car's Home button always works.
+- The window fills everything beside the dock. Over a fullscreen video the dock goes away after five
+  seconds; a tap on the left edge brings it back for five more.
 - While YouTube is in front the dock shows **Back**, **Microphone**, **Keyboard** and **Home**. They take
   the place of the pins, also at 800x480.
 - **Back** goes one page back and the list keeps its scroll position. In fullscreen it first leaves
@@ -229,7 +242,7 @@ Go, Done, Undo, Close, End call.
 - New core pieces: a persisted `HomeLayout { order, dock, hidden }`, an IPC command to save it, an
   event to replay it, and config keys for background on/off and reduced motion.
 - Default order: Destination, Waze, Google Maps, Spotify, YouTube, Phone, Assistant, Settings, then
-  Android apps. Default pins: Waze, Spotify, Phone.
+  Android apps. Default pins: Destination, Phone, Assistant.
 - Test: order round-trip, unknown and duplicate ids, drag across pages, hold against swipe, pin
   replace, 800x480 and 1920x720, right-hand drive, and no repaint requests while the background is stopped.
 

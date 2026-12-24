@@ -52,6 +52,8 @@ const DEMO_TICK: Duration = Duration::from_secs(1);
 pub const ASSISTANT_LINGER_MS: u64 = 4_000;
 /// Redraw interval when nothing changes but the clock, ms.
 const IDLE_REPAINT_MS: u64 = 1_000;
+/// How long the dock stays over a fullscreen video, ms.
+const DOCK_LINGER_MS: u64 = 5_000;
 /// Redraw interval while a toast, a countdown, the assistant or playback is on screen, ms.
 const ANIMATION_REPAINT_MS: u64 = 250;
 /// Redraw interval while a key is held for repeat, ms.
@@ -185,7 +187,9 @@ pub struct ShellApp {
     pub(crate) contact_filter_open: bool,
     pub(crate) music_query: String,
     pub(crate) video_query: String,
-    pub(crate) music_search: bool,
+    /// The music screen: where it is, and the pictures it shows.
+    pub(crate) music: crate::ui::music::MusicView,
+    pub(crate) covers: crate::covers::Covers,
     /// "Set up with your phone", while it is open.
     pub(crate) setup: Option<crate::ui::setup::SetupSheet>,
     /// Text for the type-into-app sheet, while it is open.
@@ -209,6 +213,8 @@ pub struct ShellApp {
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
+    /// Until when the dock stays over a fullscreen video, ms; `None` without one.
+    dock_until: Option<u64>,
     /// The window has not got the size it was asked to take.
     size_miss: Option<SizeMiss>,
     /// The fullscreen request of `--fullscreen`, sent once.
@@ -234,7 +240,7 @@ pub struct ShellApp {
     hello_at_ms: u64,
     seen_passkey: bool,
     /// `--tap-slop-px`, when given.
-    tap_slop_px: Option<f32>,
+    pub(crate) tap_slop_px: Option<f32>,
     /// `--tap-max-s`, when given.
     tap_max_s: Option<f32>,
     /// The click limits last handed to egui `(distance px, duration s)`.
@@ -273,7 +279,8 @@ impl ShellApp {
             contact_filter_open: false,
             music_query: String::new(),
             video_query: String::new(),
-            music_search: false,
+            music: crate::ui::music::MusicView::default(),
+            covers: crate::covers::Covers::default(),
             setup: None,
             type_sheet: None,
             sheet_field: None,
@@ -287,6 +294,7 @@ impl ShellApp {
             fade: (Palette::DARK, Palette::DARK, 0),
             external_mode: options.external_mode,
             window_external: false,
+            dock_until: None,
             size_miss: None,
             fullscreen: options.fullscreen,
             fullscreen_pending: options.fullscreen,
@@ -412,6 +420,10 @@ impl ShellApp {
 
     /// The colours for the current theme choice and car night mode.
     pub fn palette(&self) -> Palette {
+        // The music is dark by day too, for its covers.
+        if self.stack.current() == Screen::NowPlaying && self.centre_is_ours() {
+            return Palette::DARK;
+        }
         Palette::select(self.look().theme, self.state.night)
     }
 
@@ -541,6 +553,10 @@ impl ShellApp {
             ShellCommand::Music(MusicCommand::Search { request_id, .. }) => {
                 self.state.expected.music = Some(*request_id);
             }
+            ShellCommand::Music(MusicCommand::Browse { request_id, uri }) => {
+                let now_ms = self.now_ms();
+                self.state.expect_music_page(*request_id, uri, now_ms);
+            }
             ShellCommand::Video(VideoCommand::Search { request_id, .. }) => {
                 self.state.expected.videos = Some(*request_id);
             }
@@ -562,11 +578,18 @@ impl ShellApp {
     pub fn open(&mut self, screen: Screen) {
         if self.state.external_foreground() {
             self.leave_external();
+        } else if self.opening.take().is_some() {
+            // An app that is still starting must not cover this screen later.
+            self.send(ShellCommand::GoHome);
         }
         if screen == Screen::Search {
             self.begin_search();
         }
         self.entry_commands(screen);
+        if screen == Screen::NowPlaying && self.stack.current() != screen {
+            // The first picture decides between the player and the start page.
+            self.music.leave();
+        }
         self.list_offset = 0;
         self.stack.push(screen);
     }
@@ -593,6 +616,7 @@ impl ShellApp {
                 self.send(ShellCommand::Spotify(SpotifyCommand::GetStatus));
             }
             Screen::Home
+            // It asks for its page itself.
             | Screen::NowPlaying
             | Screen::Video
             | Screen::Display
@@ -641,7 +665,7 @@ impl ShellApp {
                     // Back from an app shows the shell screen it was opened from,
                     // such as Settings after a sign-in page.
                     self.leave_external();
-                } else {
+                } else if self.stack.current() != Screen::NowPlaying || !self.music.back() {
                     self.stack.back();
                 }
                 self.list_offset = 0;
@@ -853,6 +877,10 @@ impl ShellApp {
             self.next_id = candidate;
             self.send(command);
         }
+        for (url, data) in std::mem::take(&mut self.state.pictures) {
+            self.covers.answer(url, data, now_ms);
+        }
+        self.ask_covers(now_ms);
         self.state.prune_toasts(now_ms);
         // An arrival whose countdown ran out is dropped without an answer.
         if self.state.arrival.is_some() && self.state.arrival_remaining_s(now_ms).is_none() {
@@ -916,6 +944,7 @@ impl ShellApp {
                 self.seen_foreground = None;
                 let screen = self.stack.current();
                 self.entry_commands(screen);
+                self.refresh_music();
                 if self.setup.is_some() {
                     // Its code went with the old daemon.
                     self.open_setup(now_ms);
@@ -1056,6 +1085,12 @@ impl ShellApp {
             || ringing_call(&self.state.call).is_some()
             || self.type_sheet.is_some()
             || self.state.arrival.is_some()
+            // A warning beside a map must be seen; other news can wait.
+            || self
+                .state
+                .toasts
+                .iter()
+                .any(|t| t.level != ToastLevel::Info)
     }
 
     /// Hands the tap limits to egui: how far a finger may move and how long it may
@@ -1108,6 +1143,26 @@ impl ShellApp {
             }
             tracing::info!("window mode: full (shell screen or overlay)");
         }
+    }
+
+    /// Whether the dock makes way for a fullscreen video. It goes [`DOCK_LINGER_MS`]
+    /// after the video fills the screen, and a touch where it was brings it back for
+    /// as long: the window stays, see-through, to take that touch.
+    fn dock_hidden(&mut self, ctx: &egui::Context, now_ms: u64) -> bool {
+        let covered = self.window_needs_full()
+            || !self.youtube_page_visible()
+            || !self.state.video.fullscreen;
+        if covered {
+            self.dock_until = None;
+            return false;
+        }
+        let touched = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let until = match self.dock_until {
+            Some(until) if !touched => until,
+            _ => now_ms + DOCK_LINGER_MS,
+        };
+        self.dock_until = Some(until);
+        now_ms >= until
     }
 
     /// Asks for the window size again, for ever, while the window has another one:
@@ -1188,6 +1243,15 @@ impl ShellApp {
         }
         if self.home.drifting && self.stack.current() == Screen::Home && self.centre_is_ours() {
             wait = wait.min(background::FRAME_MS);
+        }
+        if self.stack.current() == Screen::NowPlaying
+            && self.centre_is_ours()
+            && let Some(soon) = self.music_repaint_ms()
+        {
+            wait = wait.min(soon);
+        }
+        if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
+            wait = wait.min(left.max(1));
         }
         if self.fade.0 != self.fade.1 && now_ms.saturating_sub(self.fade.2) < theme::FADE_MS {
             wait = wait.min(KEY_REPEAT_REPAINT_MS);
@@ -1295,6 +1359,7 @@ impl eframe::App for ShellApp {
         self.pump(now);
         let palette = self.faded_palette(now);
         theme::apply(&ctx, &palette);
+        self.covers.receive(&ctx, now);
 
         // Follow the car's resolution: resize the window when the display changes.
         if let Some((w, h)) = self.display_change() {
@@ -1357,12 +1422,14 @@ impl eframe::App for ShellApp {
         let mut root = ui.new_child(egui::UiBuilder::new().max_rect(layout.screen()));
         let mut actions: Vec<UiAction> = Vec::new();
 
-        egui::Panel::left("dock")
-            .exact_size(layout.dock_w)
-            .frame(egui::Frame::NONE.fill(dock_palette.dock))
-            .show(&mut root, |ui| {
-                self.draw_dock(ui, &layout, &dock_palette, &mut actions);
-            });
+        if !self.dock_hidden(&ctx, now) {
+            egui::Panel::left("dock")
+                .exact_size(layout.dock_w)
+                .frame(egui::Frame::NONE.fill(dock_palette.dock))
+                .show(&mut root, |ui| {
+                    self.draw_dock(ui, &layout, &dock_palette, &mut actions);
+                });
+        }
 
         let central_frame = if ours {
             egui::Frame::NONE.fill(palette.background).inner_margin(0)
@@ -1854,7 +1921,7 @@ mod tests {
                     display.safe_area = safe_area;
                     inject(&mut app, ShellEvent::Display { display });
                     if busy {
-                        app.music_search = true;
+                        app.open_music_search();
                         app.assistant_open = true;
                         app.call_keypad = true;
                         app.state.video.open = true;
@@ -2040,6 +2107,14 @@ mod tests {
         app.apply(UiAction::ResolveArrival { accept: false });
         assert!(!app.window_needs_full());
 
+        // News waits for the launcher, a warning does not.
+        app.state.push_toast(ToastLevel::Info, "Saved".into(), 0);
+        assert!(!app.window_needs_full());
+        app.state
+            .push_toast(ToastLevel::Warning, "Low range".into(), 0);
+        assert!(app.window_needs_full() && !app.centre_is_ours());
+        app.state.toasts.clear();
+
         // The type-into-app sheet.
         app.apply(UiAction::TypeSheet(true));
         assert!(app.window_needs_full() && !app.centre_is_ours());
@@ -2050,6 +2125,53 @@ mod tests {
             "no overlay sends the navigation app away"
         );
         assert!(app.state.external_foreground());
+    }
+
+    #[test]
+    fn another_screen_calls_off_an_app_that_is_still_starting() {
+        let mut app = demo();
+        app.opening = Some(Opening {
+            app: AppId::Waze,
+            from: None,
+            since: 0,
+            screen: Screen::Home,
+            failures: 0,
+        });
+        app.open(Screen::Phone);
+        assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));
+    }
+
+    #[test]
+    fn the_dock_makes_way_for_a_fullscreen_video() {
+        let ctx = egui::Context::default();
+        let mut app = demo();
+        app.pump(0);
+        launch(&mut app, AppId::YouTube);
+        assert!(!app.dock_hidden(&ctx, 60_000), "a page beside the dock");
+
+        app.state.video.fullscreen = true;
+        assert!(!app.dock_hidden(&ctx, 60_000), "it stays for a moment");
+        assert!(!app.dock_hidden(&ctx, 60_000 + DOCK_LINGER_MS - 1));
+        assert!(app.dock_hidden(&ctx, 60_000 + DOCK_LINGER_MS));
+
+        // A finger on the place where it was.
+        let touch = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: egui::pos2(20.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut full = ctx.run_ui(touch, |ui| {
+            assert!(!app.dock_hidden(&ui.ctx().clone(), 80_000));
+        });
+        full.textures_delta.clear();
+
+        // A call needs the window, and then nothing of ours is hidden.
+        app.type_sheet = Some(String::new());
+        assert!(!app.dock_hidden(&egui::Context::default(), 500_000));
     }
 
     #[test]

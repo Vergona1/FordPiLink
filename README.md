@@ -2,7 +2,7 @@
 
 A Raspberry Pi 5 device, written in Rust, that presents itself to a Ford SYNC 4 head unit as an iPhone using CarPlay, with its own apps and voice assistant.
 
-**Work in progress. It runs against a simulated car on a PC. Nothing has been tested on a Raspberry Pi or in a vehicle.** See [HANDOFF.md](HANDOFF.md).
+**Work in progress. It runs on a Raspberry Pi 5 with a simulated car. A CarPlay session in the truck is not confirmed yet.** See [HANDOFF.md](HANDOFF.md).
 
 | Path | Contents |
 |---|---|

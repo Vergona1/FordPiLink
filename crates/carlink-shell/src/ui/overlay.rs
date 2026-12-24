@@ -123,8 +123,7 @@ impl ShellApp {
         let text_w = (stop.left() - l.gap - left).max(0.0);
         let mut status = phase_text(assistant.phase).to_owned();
         if let Some(tool) = assistant.active_tool.as_deref() {
-            status.push_str(" · Using ");
-            status.push_str(tool);
+            status = tool_words(tool).to_owned();
         } else if let Some(detail) = assistant.detail.as_deref() {
             status.push_str(" · ");
             status.push_str(detail);
@@ -231,7 +230,7 @@ impl ShellApp {
         // What is happening now: the tool in use and the daemon's detail line.
         let mut status: Vec<String> = Vec::new();
         if let Some(tool) = assistant.active_tool.as_deref() {
-            status.push(format!("Using {tool}"));
+            status.push(tool_words(tool).to_owned());
         }
         if let Some(detail) = assistant.detail.as_deref() {
             status.push(detail.to_owned());
@@ -377,7 +376,8 @@ impl ShellApp {
         );
         let painter = ui.painter().clone();
         let _ = widgets::hit(ui, banner, "arrival-backdrop");
-        widgets::card(&painter, banner, p.ok);
+        widgets::card(&painter, banner, p.surface_hi);
+        let left = paint_mark(&painter, banner, l, IconKind::Flag, p.ok);
 
         let inner = banner.shrink(l.gap / 2.0);
         let go_w = l.touch_px * 1.6;
@@ -401,16 +401,11 @@ impl ShellApp {
         );
         widgets::text(
             &painter,
-            pos2(banner.left() + l.gap * 2.0, banner.center().y),
+            pos2(left, banner.center().y),
             Align2::LEFT_CENTER,
-            &widgets::fit_text(
-                &painter,
-                &text,
-                l.body_text,
-                go.left() - banner.left() - l.gap * 3.0,
-            ),
+            &widgets::fit_text(&painter, &text, l.body_text, go.left() - left - l.gap),
             l.body_text,
-            p.on_accent,
+            p.text,
         );
         if widgets::button(ui, go, "Go", None, Look::Primary, true, p, l.body_text) {
             a.push(UiAction::ResolveArrival { accept: true });
@@ -420,7 +415,7 @@ impl ShellApp {
             dismiss,
             "Dismiss",
             None,
-            Look::Ghost,
+            Look::Normal,
             true,
             p,
             l.body_text * 0.9,
@@ -637,11 +632,6 @@ impl ShellApp {
             .collect();
         let mut dismissed = None;
         for (slot, (index, toast)) in shown.iter().enumerate() {
-            let colour = match toast.level {
-                ToastLevel::Info => p.surface_hi,
-                ToastLevel::Warning => p.warning,
-                ToastLevel::Error => p.danger,
-            };
             let rect = toast_rect(l, screen, banner, slot);
             // A tap dismisses the toast and does not reach what is underneath. The id
             // counts from the oldest toast, so it stays with its toast when a newer
@@ -650,24 +640,25 @@ impl ShellApp {
             if widgets::hit(ui, target, ("toast", count - index, toast.at_ms)).clicked() {
                 dismissed = Some(*index);
             }
-            widgets::card(&painter, rect, colour);
-            let fg = if matches!(toast.level, ToastLevel::Info) {
-                p.text
-            } else {
-                p.on_accent
+            // A calm card with a mark, not a bright bar across a dark cabin.
+            widgets::card(&painter, rect, p.surface_hi);
+            let left = match toast.level {
+                ToastLevel::Info => rect.left() + l.gap * 2.0,
+                ToastLevel::Warning => paint_mark(&painter, rect, l, IconKind::Warning, p.warning),
+                ToastLevel::Error => paint_mark(&painter, rect, l, IconKind::Warning, p.danger),
             };
             widgets::text(
                 &painter,
-                pos2(rect.left() + l.gap * 2.0, rect.center().y),
+                pos2(left, rect.center().y),
                 Align2::LEFT_CENTER,
                 &widgets::fit_text(
                     &painter,
                     &toast.text,
                     l.body_text,
-                    rect.width() - l.gap * 4.0,
+                    rect.right() - l.gap * 2.0 - left,
                 ),
                 l.body_text,
-                fg,
+                p.text,
             );
         }
         if let Some(index) = dismissed {
@@ -696,6 +687,38 @@ fn call_card_buttons(l: &Layout, card: Rect) -> (Rect, Rect) {
     (answer, decline)
 }
 
+/// The mark at the left end of a banner or toast: an icon in the colour of its
+/// meaning, on a dark or light plate it can be told from. Returns where the text starts.
+fn paint_mark(
+    painter: &egui::Painter,
+    card: Rect,
+    l: &Layout,
+    icon: IconKind,
+    colour: egui::Color32,
+) -> f32 {
+    let side = (l.touch_px * 0.55).min(card.height() * 0.8);
+    let at = pos2(card.left() + l.gap * 1.5 + side / 2.0, card.center().y);
+    crate::icons::paint(
+        painter,
+        icon,
+        Rect::from_center_size(at, vec2(side, side)),
+        colour,
+    );
+    at.x + side / 2.0 + l.gap
+}
+
+/// What the assistant is doing, in words, for the name of a tool.
+fn tool_words(tool: &str) -> &'static str {
+    match tool {
+        "find_fuel" => "Finding fuel nearby",
+        "search_places" | "navigate" => "Finding the place",
+        t if t.starts_with("spotify") => "Working on the music",
+        t if t.starts_with("youtube") => "Working on the video",
+        t if t.starts_with("phone") => "Working on the call",
+        _ => "Working on it",
+    }
+}
+
 /// Most toasts drawn at once.
 pub const TOASTS_SHOWN: usize = 3;
 
@@ -717,16 +740,20 @@ pub(crate) fn assistant_active(phase: AssistantPhase) -> bool {
 }
 
 /// The second line of the "connecting" cover and whether it is a warning: the
-/// daemon's link detail when it sent one, else the reason our link to the daemon
-/// last went down, else a plain waiting note.
+/// daemon's link detail when it sent one, else a plain waiting note. Why the link to
+/// the daemon went down is in the log; only two versions that cannot talk to each
+/// other need the owner.
 pub fn connecting_note<'a>(
     link_detail: Option<&'a str>,
     last_disconnect: Option<&'a str>,
 ) -> (&'a str, bool) {
     match (link_detail, last_disconnect) {
         (Some(detail), _) => (detail, true),
-        (None, Some(reason)) => (reason, true),
-        (None, None) => ("Waiting for the daemon on loopback", false),
+        (None, Some(reason)) if reason.contains("protocol") => (
+            "The car software is only half updated. Restart the Pi.",
+            true,
+        ),
+        (None, _) => ("Starting up. This can take a minute.", false),
     }
 }
 
@@ -916,11 +943,14 @@ mod tests {
     fn the_cover_shows_why_the_link_is_down() {
         assert_eq!(
             connecting_note(None, None),
-            ("Waiting for the daemon on loopback", false)
+            ("Starting up. This can take a minute.", false)
         );
         assert_eq!(
             connecting_note(None, Some("carlinkd speaks protocol 9, shell speaks 1")),
-            ("carlinkd speaks protocol 9, shell speaks 1", true)
+            (
+                "The car software is only half updated. Restart the Pi.",
+                true
+            )
         );
         assert_eq!(
             connecting_note(Some("waiting for the car"), Some("closed by daemon")),

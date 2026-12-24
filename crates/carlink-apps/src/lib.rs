@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::tailnet::Tailnet;
+use carlink_core::ServiceError;
+use carlink_core::ServiceResult;
 use carlink_core::Shutdown;
 use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
@@ -47,8 +49,12 @@ pub mod seal;
 pub mod setup;
 pub mod signin;
 pub mod spotify;
+#[cfg(feature = "librespot")]
+mod spotify_catalog;
 pub mod spotify_device;
 pub mod spotify_local;
+pub mod spotify_pages;
+pub mod spotify_pictures;
 pub mod store;
 pub mod tailnet;
 #[cfg(test)]
@@ -775,44 +781,101 @@ async fn bind_and_serve(
     ))
 }
 
-/// The answer of `pause`, or `false` when it takes longer than `budget`. Each
-/// player has its own budget: a slow Spotify reply must not make the guard
-/// forget that it paused the video, which would then never go on.
-async fn within(budget: Duration, pause: impl Future<Output = bool>) -> bool {
-    tokio::time::timeout(budget, pause).await.unwrap_or(false)
+/// How long one try to pause a player may take.
+const PAUSE_BUDGET: Duration = Duration::from_secs(2);
+
+/// How long the players may take to go on after an interruption.
+const RESUME_BUDGET: Duration = Duration::from_secs(10);
+
+/// One try to silence a player. `true` when it is known to be silent. `ours`
+/// is set as soon as a playing player is asked to pause: the request may reach
+/// it although the answer does not come in time.
+async fn silence(
+    playing: impl Future<Output = ServiceResult<bool>>,
+    pause: impl Future<Output = ServiceResult<()>>,
+    ours: &mut bool,
+) -> bool {
+    let attempt = async {
+        match playing.await {
+            Ok(true) => {
+                *ours = true;
+                // A player that refuses gives the same answer again.
+                matches!(
+                    pause.await,
+                    Ok(()) | Err(ServiceError::Denied(_) | ServiceError::NotSupported(_))
+                )
+            }
+            Ok(false) => true,
+            // Trying again helps a busy player only.
+            Err(e) => !e.is_retryable(),
+        }
+    };
+    tokio::time::timeout(PAUSE_BUDGET, attempt)
+        .await
+        .unwrap_or(false)
 }
 
 /// Pauses playing media while the assistant or a phone call holds the audio,
 /// and resumes what it paused one second after both are over (spec 06 section
-/// 5). A new interruption cancels a pending resume. Calls are followed
-/// directly: [`CoreEvent::MediaInterrupted`] speaks for the car's audio stream
-/// and the assistant, which may both be done while a call goes on.
+/// 5). A player that does not answer, or is just starting something, is asked
+/// again until it is silent; after that the user may start it again. A new
+/// interruption cancels a pending resume. Calls are followed directly:
+/// [`CoreEvent::MediaInterrupted`] speaks for the car's audio stream and the
+/// assistant, which may both be done while a call goes on.
 async fn media_guard(
     events: EventBus,
     video: Arc<dyn VideoPlayer>,
     music: Arc<dyn MusicPlayer>,
     mut stop: Shutdown,
 ) {
-    const PAUSE_BUDGET: Duration = Duration::from_secs(2);
     const RESUME_DELAY: Duration = Duration::from_secs(1);
+    // Doubled up to the second value: a call can be long, and Spotify limits
+    // how often it may be asked.
+    const PAUSE_RETRY: (Duration, Duration) =
+        (Duration::from_millis(1_500), Duration::from_secs(6));
     let far = tokio::time::Instant::now() + Duration::from_secs(60 * 60 * 24 * 365);
+    let video_plays = || async { video.status().await.map(|s| s.playing) };
+    let music_plays = || async {
+        // In a task of its own, so that a timeout here does not cut off a token
+        // renewal: the new refresh token would be lost, and the sign-in with it.
+        let music = music.clone();
+        let asked = tokio::spawn(async move { music.now_playing().await });
+        let now = asked
+            .await
+            .map_err(|e| ServiceError::backend(e.to_string()))??;
+        Ok(now.is_some_and(|n| n.playing))
+    };
     let mut rx = events.subscribe();
     let mut paused_video = false;
     let mut paused_music = false;
+    let mut video_silent = true;
+    let mut music_silent = true;
+    let mut pause_at: Option<tokio::time::Instant> = None;
+    let mut pause_retry = PAUSE_RETRY.0;
     let mut resume_at: Option<tokio::time::Instant> = None;
     let mut interrupted = false;
     let mut in_call = false;
     loop {
         tokio::select! {
             _ = stop.wait() => break,
+            _ = tokio::time::sleep_until(pause_at.unwrap_or(far)), if pause_at.is_some() => {}
             _ = tokio::time::sleep_until(resume_at.unwrap_or(far)), if resume_at.is_some() => {
                 resume_at = None;
-                if std::mem::take(&mut paused_video) {
-                    let _ = video.resume().await;
-                }
-                if std::mem::take(&mut paused_music) {
-                    let _ = music.resume().await;
-                }
+                let go_video = std::mem::take(&mut paused_video);
+                let go_music = std::mem::take(&mut paused_music);
+                let resume_video = async {
+                    if go_video && !matches!(video_plays().await, Ok(true)) {
+                        let _ = video.resume().await;
+                    }
+                };
+                let resume_music = async {
+                    if go_music && !matches!(music_plays().await, Ok(true)) {
+                        let _ = music.resume().await;
+                    }
+                };
+                let both = async { tokio::join!(resume_video, resume_music) };
+                let _ = tokio::time::timeout(RESUME_BUDGET, both).await;
+                continue;
             }
             ev = rx.recv() => {
                 let pause = match ev {
@@ -830,31 +893,32 @@ async fn media_guard(
                     Ok(_) | Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 };
-                if pause {
-                    resume_at = None;
-                    let pause_video = async {
-                        match video.status().await {
-                            Ok(s) if s.playing => video.pause().await.is_ok(),
-                            _ => false,
+                if !pause {
+                    if !interrupted && !in_call {
+                        pause_at = None;
+                        if paused_video || paused_music {
+                            resume_at = Some(tokio::time::Instant::now() + RESUME_DELAY);
                         }
-                    };
-                    let pause_music = async {
-                        match music.now_playing().await {
-                            Ok(Some(np)) if np.playing => music.pause().await.is_ok(),
-                            _ => false,
-                        }
-                    };
-                    let (v, m) = tokio::join!(
-                        within(PAUSE_BUDGET, pause_video),
-                        within(PAUSE_BUDGET, pause_music)
-                    );
-                    paused_video |= v;
-                    paused_music |= m;
-                } else if !interrupted && !in_call && (paused_video || paused_music) {
-                    resume_at = Some(tokio::time::Instant::now() + RESUME_DELAY);
+                    }
+                    continue;
                 }
+                resume_at = None;
+                video_silent = false;
+                music_silent = false;
+                pause_retry = PAUSE_RETRY.0;
             }
         }
+        // Reached at the start of an interruption and at every retry in it.
+        let try_video = async {
+            video_silent || silence(video_plays(), video.pause(), &mut paused_video).await
+        };
+        let try_music = async {
+            music_silent || silence(music_plays(), music.pause(), &mut paused_music).await
+        };
+        let (video_done, music_done) = tokio::join!(try_video, try_music);
+        (video_silent, music_silent) = (video_done, music_done);
+        pause_at = (!video_done || !music_done).then(|| tokio::time::Instant::now() + pause_retry);
+        pause_retry = (pause_retry * 2).min(PAUSE_RETRY.1);
     }
 }
 
@@ -948,14 +1012,26 @@ mod tests {
     }
 
     /// The media guard with a video that plays and a Spotify that is silent.
-    async fn guarded(dir: &Path) -> (testkit::FakeBrowser, EventBus, ShutdownHandle) {
+    async fn guarded(
+        dir: &Path,
+        first_pause_fails: bool,
+    ) -> (testkit::FakeBrowser, EventBus, ShutdownHandle) {
         install_test_crypto();
-        let browser = testkit::FakeBrowser::start(Box::new(|method, params| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let playing = AtomicBool::new(true);
+        let crash = AtomicBool::new(first_pause_fails);
+        let browser = testkit::FakeBrowser::start(Box::new(move |method, params| {
             let script = params["expression"].as_str().unwrap_or_default();
+            if script.contains("v.pause()") {
+                if crash.swap(false, Ordering::SeqCst) {
+                    return serde_json::json!({"error": {"message": "Target crashed"}});
+                }
+                playing.store(false, Ordering::SeqCst);
+            }
             let value = if method != "Runtime.evaluate" {
                 return serde_json::json!({});
             } else if script.contains("position_s") {
-                serde_json::json!({"open": true, "playing": true})
+                serde_json::json!({"open": true, "playing": playing.load(Ordering::SeqCst)})
             } else {
                 // Neither a blank page nor one without the codec guard.
                 serde_json::json!(false)
@@ -992,9 +1068,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pause_that_failed_is_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, events, _handle) = guarded(dir.path(), true).await;
+        events.publish(CoreEvent::MediaInterrupted(true));
+        let pause = ran("v.pause()");
+        for _ in 0..80 {
+            if browser.calls().iter().filter(|(m, p)| pause(m, p)).count() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            browser.calls().iter().filter(|(m, p)| pause(m, p)).count(),
+            2
+        );
+        events.publish(CoreEvent::MediaInterrupted(false));
+        browser.wait_for(ran("v.play()")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_without_an_answer_in_time_still_counts_as_ours() {
+        let mut ours = false;
+        let never = std::future::pending::<ServiceResult<()>>();
+        assert!(!silence(async { Ok(true) }, never, &mut ours).await);
+        assert!(ours);
+        // One that refuses to pause is not asked again.
+        let refused = async { Err(ServiceError::denied("Premium needed")) };
+        assert!(silence(async { Ok(true) }, refused, &mut ours).await);
+        // A player that was silent already is not started afterwards.
+        let mut ours = false;
+        assert!(silence(async { Ok(false) }, async { Ok(()) }, &mut ours).await);
+        assert!(!ours);
+    }
+
+    #[tokio::test]
     async fn a_paused_video_goes_on_even_when_spotify_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
-        let (browser, events, _handle) = guarded(dir.path()).await;
+        let (browser, events, _handle) = guarded(dir.path(), false).await;
         events.publish(CoreEvent::MediaInterrupted(true));
         browser.wait_for(ran("v.pause()")).await;
         events.publish(CoreEvent::MediaInterrupted(false));
@@ -1005,7 +1116,7 @@ mod tests {
     async fn media_stays_paused_until_the_call_is_over() {
         use carlink_core::{CallState, CallStatus};
         let dir = tempfile::tempdir().unwrap();
-        let (browser, events, _handle) = guarded(dir.path()).await;
+        let (browser, events, _handle) = guarded(dir.path(), false).await;
         let call = |status| {
             CoreEvent::Call(CallState {
                 status,

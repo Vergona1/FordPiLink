@@ -12,6 +12,7 @@ pub mod app;
 pub mod args;
 pub mod arrange;
 pub mod background;
+pub mod covers;
 pub mod demo;
 pub mod dictation;
 pub mod format;

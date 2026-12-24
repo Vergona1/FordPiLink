@@ -4,7 +4,7 @@
 //! Back ends: `wlr-screencopy-unstable-v1` and `ext-image-copy-capture-v1` (Linux, the
 //! `wayland` module) and a generated test pattern for the bench.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use carlink_core::config::{CaptureBackend, MediaConfig};
 use carlink_core::media::{PixelFormat, VideoFrame};
@@ -40,6 +40,52 @@ pub trait FrameSource: Send {
         timeout: Duration,
         f: &mut dyn FnMut(VideoFrame<'_>, bool),
     ) -> Result<bool, MediaError>;
+}
+
+/// Failed captures in a row before a warning, repeated every this many.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const FAILURE_LOG_EVERY: u32 = 100;
+/// Captures that fail this often and for this long in a row end the capture, so that
+/// the supervisor opens a new one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const FAILURE_LIMIT: (u32, Duration) = (10, Duration::from_secs(3));
+
+/// Failed captures since the last good one. A capture that merely times out on a
+/// static screen is not a failure.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default)]
+struct FailureRun {
+    count: u32,
+    since: Option<Instant>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl FailureRun {
+    /// Counts a failure at `now`; an error when they have lasted too long.
+    fn failed(&mut self, what: &'static str, now: Instant) -> Result<(), MediaError> {
+        let since = *self.since.get_or_insert(now);
+        self.count = self.count.saturating_add(1);
+        if self.count == 1 {
+            tracing::debug!(what, "screen capture failed");
+        } else if self.count.is_multiple_of(FAILURE_LOG_EVERY) {
+            tracing::warn!(failures = self.count, what, "screen captures keep failing");
+        }
+        if self.count >= FAILURE_LIMIT.0 && now.duration_since(since) >= FAILURE_LIMIT.1 {
+            return Err(MediaError::Capture(format!(
+                "{what} {} times in a row",
+                self.count
+            )));
+        }
+        Ok(())
+    }
+
+    /// A good frame arrived.
+    fn worked(&mut self) {
+        if self.count >= FAILURE_LOG_EVERY {
+            tracing::info!("screen captures succeed again");
+        }
+        *self = Self::default();
+    }
 }
 
 /// Picks the output to capture: the one called `wanted`, else the first (also when no
@@ -216,6 +262,25 @@ mod tests {
         };
         let src = make_source(&media, output).unwrap();
         assert_eq!(src.name(), "test-pattern");
+    }
+
+    #[test]
+    fn only_lasting_failures_end_the_capture() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut run = FailureRun::default();
+        // Many failures in a short time, or a few far apart, are no reason.
+        for ms in 0..200 {
+            run.failed("copy failed", at(ms)).unwrap();
+        }
+        run.worked();
+        for n in 0..9 {
+            run.failed("copy failed", at(10_000 * n)).unwrap();
+        }
+        assert!(run.failed("copy failed", at(90_000)).is_err());
+        // A good frame starts the count again.
+        run.worked();
+        run.failed("copy failed", at(91_000)).unwrap();
     }
 
     #[test]

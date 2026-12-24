@@ -182,6 +182,11 @@ write_config_txt() {
     edit_file /boot/firmware/config.txt config_txt_apply "$lines"
 }
 
+# True when the services still run what was there before this install.
+old_version_runs() {
+    ! pretend && [ "$START" = 0 ] && [ "$REBOOT_NEEDED" = 0 ] && systemctl is-active --quiet carlinkd
+}
+
 # cloud-init ends with status 2 after a harmless warning, so its text counts.
 cloud_init_done() {
     local state

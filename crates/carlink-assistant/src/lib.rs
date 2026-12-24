@@ -31,8 +31,8 @@ pub mod vad;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use carlink_core::config::Config;
 use carlink_core::config::assistant::AssistantBackend;
+use carlink_core::config::{Config, CurrentConfig};
 use carlink_core::event::EventBus;
 use carlink_core::services::{
     AppLauncher, MusicPlayer, Navigator, SpeechAudio, Telephony, VideoPlayer,
@@ -64,6 +64,9 @@ pub enum AssistantError {
     /// Rate limit or quota (429).
     #[error("OpenAI rate limit or quota reached")]
     RateLimited,
+    /// The OpenAI account has no credit left (429 with `insufficient_quota`).
+    #[error("the OpenAI account has no credit left")]
+    NoCredit,
     /// The estimated spend of the day reached `assistant.daily_budget_usd`.
     #[error("the daily assistant budget is used up")]
     BudgetReached,
@@ -79,6 +82,9 @@ pub enum AssistantError {
     /// A URL outside `assistant.allowed_hosts` (or not TLS) was refused.
     #[error("refused: {0}")]
     Blocked(String),
+    /// The car opened its audio session but sent no microphone audio.
+    #[error("no microphone audio from the car")]
+    NoMicrophone,
     /// The car's audio session failed.
     #[error("car audio: {0}")]
     Speech(#[from] ServiceError),
@@ -92,11 +98,15 @@ impl AssistantError {
             Self::Unauthorized => "The assistant key is not valid.",
             Self::Forbidden => "OpenAI refused the request.",
             Self::RateLimited => "The assistant limit has been reached. Try again later.",
+            Self::NoCredit => {
+                "The OpenAI account has no credit left. Add credit on platform.openai.com."
+            }
             Self::BudgetReached => "The assistant budget for today is used up.",
             Self::Network(_) => "I lost the connection. Please try again.",
             Self::Timeout(_) => "The connection is slow. Please try again.",
             Self::Protocol(_) => "Something went wrong. Please try again.",
             Self::Blocked(_) => "That service is not allowed.",
+            Self::NoMicrophone => "The car's microphone sends no sound",
             Self::Speech(_) => "The car audio is not available right now.",
         }
     }
@@ -138,6 +148,8 @@ type KeyStamp = (SystemTime, u64, u64);
 #[derive(Debug)]
 pub struct Assistant {
     cfg: Arc<Config>,
+    /// The same with what the driver has changed since.
+    current: CurrentConfig,
     deps: AssistantDeps,
     policy: HostPolicy,
     /// Shared by every runtime, so a changed key file does not forget unsaved totals.
@@ -146,11 +158,14 @@ pub struct Assistant {
 
 impl Assistant {
     /// Never fails for a missing key: the assistant then answers every trigger with a toast.
-    pub fn new(cfg: Arc<Config>, deps: AssistantDeps) -> Self {
+    pub fn new(cfg: impl Into<CurrentConfig>, deps: AssistantDeps) -> Self {
+        let current = cfg.into();
+        let cfg = current.get();
         let policy = HostPolicy::from_config(&cfg.assistant);
         let meter = SpendMeter::from_config(&cfg.assistant);
         Self {
             cfg,
+            current,
             deps,
             policy,
             meter,
@@ -182,7 +197,7 @@ impl Assistant {
         }
         *runtime = None;
         let rt = session::Runtime::with_policy(
-            Arc::clone(&self.cfg),
+            self.current.clone(),
             self.deps.clone(),
             self.policy.clone(),
         )?;

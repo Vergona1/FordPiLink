@@ -69,14 +69,14 @@ impl ShellApp {
         let unix = crate::app::unix_ms();
 
         // Clock.
-        let clock = format::clock_text(unix, imperial);
+        let clock = format::dock_clock(unix, imperial);
         let mut y = l.dock_header_y(area);
         widgets::text(
             &painter,
             pos2(cx, y),
             Align2::CENTER_CENTER,
             &clock,
-            widgets::fit_size(&painter, &clock, l.title_text, area.width() - gap),
+            widgets::fit_size(&painter, &clock, l.title_text, area.width() - gap * 2.0),
             p.text,
         );
         y += l.touch_px * 0.6;
@@ -84,36 +84,42 @@ impl ShellApp {
         // Status row: link, internet, phone.
         let icon = l.touch_px * 0.36;
         let slots = [
-            (IconKind::Link, link_colour(self.state.link.phase, p)),
             (
-                IconKind::Wifi,
-                if self.state.settings.as_ref().is_some_and(|s| s.online) {
-                    p.text
-                } else {
-                    p.text_dim
-                },
+                IconKind::Link,
+                link_colour(self.state.link.phase, p),
+                matches!(self.state.link.phase, LinkPhase::Idle | LinkPhase::Backoff),
             ),
             (
-                IconKind::Phone,
+                IconKind::Wifi,
+                p.text,
+                !self.state.settings.as_ref().is_some_and(|s| s.online),
+            ),
+            (
+                IconKind::Bluetooth,
                 if self.state.in_call() {
                     p.accent
-                } else if self.state.call.phone_connected {
-                    p.text
                 } else {
-                    p.text_dim
+                    p.text
                 },
+                !self.state.call.phone_connected,
             ),
         ];
         let spacing = icon * 1.3;
         let start = cx - spacing * (slots.len() as f32 - 1.0) / 2.0;
-        for (i, (kind, colour)) in slots.iter().enumerate() {
+        for (i, (kind, colour, down)) in slots.iter().enumerate() {
             let c = pos2(start + spacing * i as f32, y);
             icons::paint(
                 &painter,
                 *kind,
                 Rect::from_center_size(c, vec2(icon, icon)),
-                *colour,
+                if *down { p.text_dim } else { *colour },
             );
+            // Crossed out when it is not there: the shape says it, not only a colour.
+            if *down {
+                let half = vec2(icon, icon) * 0.42;
+                let line = Stroke::new((icon * 0.1).max(2.0), p.warning);
+                painter.line_segment([c - half, c + half], line);
+            }
         }
         y += l.touch_px * 0.55;
 

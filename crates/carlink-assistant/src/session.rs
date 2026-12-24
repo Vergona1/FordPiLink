@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use carlink_core::apps::{
     AssistantPhase, AssistantUiState, CallState, DictationPhase, DictationState,
 };
-use carlink_core::config::Config;
 use carlink_core::config::assistant::AssistantBackend;
+use carlink_core::config::{Config, CurrentConfig};
 use carlink_core::event::{EventBus, ToastLevel};
 use carlink_core::media::PcmChunk;
 use carlink_core::services::{
@@ -74,6 +74,10 @@ const TONE_WAIT: Duration = Duration::from_secs(2);
 
 /// How long the pipeline serves alone after the service refused the live session.
 const LIVE_RETRY: Duration = Duration::from_secs(600);
+
+/// How long presses are refused after a rejected key. Short, because the owner may enable the key
+/// again without changing the file.
+const KEY_RETRY: Duration = Duration::from_secs(30);
 
 /// How a voice session ended. Media actions the model asked for only start after
 /// [`SessionEnd::Completed`].
@@ -249,17 +253,24 @@ enum Opening<B> {
 /// Why new sessions are refused.
 #[derive(Debug, Default)]
 struct Refusal {
-    /// The key was rejected: refuse until the runtime is rebuilt from a changed key file.
-    key_rejected: bool,
+    /// The key was rejected: refuse until then, or until the runtime is rebuilt from a changed key
+    /// file.
+    key_until: Option<Instant>,
     /// The service refused the live session: use the pipeline until then, or until the runtime is
     /// rebuilt.
     live_until: Option<Instant>,
+}
+
+fn is_ahead(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|until| now < until)
 }
 
 /// Holds what the assistant needs for the life of the process: the key-bearing client.
 #[derive(Clone)]
 pub struct Runtime {
     cfg: Arc<Config>,
+    /// The same with what the driver has changed since.
+    current: CurrentConfig,
     deps: AssistantDeps,
     openai: OpenAi,
     refusal: Arc<Mutex<Refusal>>,
@@ -274,9 +285,11 @@ impl std::fmt::Debug for Runtime {
 impl Runtime {
     /// Builds a runtime around a client the host created itself (tests, alternative
     /// key sources). The client's host policy is what gets enforced.
-    pub fn with_client(cfg: Arc<Config>, deps: AssistantDeps, openai: OpenAi) -> Self {
+    pub fn with_client(cfg: impl Into<CurrentConfig>, deps: AssistantDeps, openai: OpenAi) -> Self {
+        let current = cfg.into();
         Self {
-            cfg,
+            cfg: current.get(),
+            current,
             deps,
             openai,
             refusal: Arc::new(Mutex::new(Refusal::default())),
@@ -285,17 +298,20 @@ impl Runtime {
 
     /// Loads the key, checks the endpoint URLs against the production host policy and builds
     /// the client.
-    pub fn new(cfg: Arc<Config>, deps: AssistantDeps) -> Result<Self, AssistantError> {
-        let policy = HostPolicy::from_config(&cfg.assistant);
-        Self::with_policy(cfg, deps, policy)
+    pub fn new(cfg: impl Into<CurrentConfig>, deps: AssistantDeps) -> Result<Self, AssistantError> {
+        let current = cfg.into();
+        let policy = HostPolicy::from_config(&current.get().assistant);
+        Self::with_policy(current, deps, policy)
     }
 
     /// Like [`Runtime::new`] with an explicit host policy.
     pub fn with_policy(
-        cfg: Arc<Config>,
+        cfg: impl Into<CurrentConfig>,
         deps: AssistantDeps,
         policy: HostPolicy,
     ) -> Result<Self, AssistantError> {
+        let current = cfg.into();
+        let cfg = current.get();
         let key = cfg
             .load_openai_key()
             .map_err(|_| AssistantError::KeyMissing)?;
@@ -313,7 +329,7 @@ impl Runtime {
             policy.check(url)?;
         }
         let openai = OpenAi::new(assistant, key, policy)?;
-        Ok(Self::with_client(cfg, deps, openai))
+        Ok(Self::with_client(current, deps, openai))
     }
 
     /// Books the spend on `meter`, so that every runtime of one assistant shares the totals.
@@ -343,7 +359,7 @@ impl Runtime {
             return None;
         }
 
-        let tools = Arc::new(CarTools::new(self.cfg.clone(), self.tool_deps()));
+        let tools = Arc::new(CarTools::new(self.current.clone(), self.tool_deps()));
         self.deps.events.publish(CoreEvent::MediaInterrupted(true));
         let end = match self.converse(&mut ui, &tools, triggers, shutdown).await {
             Err(e) => {
@@ -413,7 +429,9 @@ impl Runtime {
                 ui.state.user_text.clear();
                 assistant = true;
             }
-            Ok(Heard::Stop(Stop::NoMic)) => ui.fail("The car's microphone sends no sound"),
+            Ok(Heard::Stop(Stop::NoMic)) => {
+                ui.fail(AssistantError::NoMicrophone.spoken());
+            }
             // What was heard until then is kept.
             Ok(Heard::Stop(Stop::TranscriptClosed)) => {
                 ui.fail(AssistantError::Network(String::new()).spoken());
@@ -449,7 +467,7 @@ impl Runtime {
         watch.closed = Some(stream.control.closed());
         let mut session = Session {
             ui,
-            tools: Arc::new(CarTools::new(self.cfg.clone(), self.tool_deps())),
+            tools: Arc::new(CarTools::new(self.current.clone(), self.tool_deps())),
             stream,
             triggers,
             shutdown,
@@ -511,14 +529,19 @@ impl Runtime {
                     VoiceTrigger::Activate | VoiceTrigger::Dictate => return Some(trigger),
                     _ => {}
                 },
-                () = &mut starting => return None,
+                failed = &mut starting => {
+                    if let Some(text) = failed {
+                        self.deps.events.toast(ToastLevel::Warning, text);
+                    }
+                    return None;
+                }
             }
         }
     }
 
     /// The reason new sessions are refused right now, if any.
     fn refusal(&self) -> Option<AssistantError> {
-        if lock(&self.refusal).key_rejected {
+        if is_ahead(lock(&self.refusal).key_until, Instant::now()) {
             return Some(AssistantError::Unauthorized);
         }
         if self.openai.meter().spend().is_exhausted() {
@@ -527,16 +550,16 @@ impl Runtime {
         None
     }
 
-    /// Remembers a rejected key. After any other failure the next press simply tries again.
+    /// Remembers a rejected key for a moment. After any other failure the next press simply tries
+    /// again.
     fn note_failure(&self, error: &AssistantError) {
         if matches!(error, AssistantError::Unauthorized) {
-            lock(&self.refusal).key_rejected = true;
+            lock(&self.refusal).key_until = Some(Instant::now() + KEY_RETRY);
         }
     }
 
     fn live_refused(&self) -> bool {
-        let until = lock(&self.refusal).live_until;
-        until.is_some_and(|until| Instant::now() < until)
+        is_ahead(lock(&self.refusal).live_until, Instant::now())
     }
 
     /// Opens the car audio and the backend, runs the conversation, and closes both again.
@@ -647,7 +670,10 @@ impl Runtime {
             let untouched = live.as_ref().is_none_or(Live::nothing_said_or_done);
             if !a.live.fallback_to_pipeline
                 || !untouched
-                || matches!(failure.error, AssistantError::Speech(_))
+                || matches!(
+                    failure.error,
+                    AssistantError::Speech(_) | AssistantError::NoMicrophone
+                )
             {
                 return Err(failure.error);
             }
@@ -944,5 +970,19 @@ impl Ui {
         }
         self.events
             .publish(CoreEvent::Assistant(Arc::new(self.state.clone())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_key_is_tried_again_after_a_moment() {
+        let now = Instant::now();
+        let until = Some(now + KEY_RETRY);
+        assert!(!is_ahead(None, now));
+        assert!(is_ahead(until, now));
+        assert!(!is_ahead(until, now + KEY_RETRY));
     }
 }

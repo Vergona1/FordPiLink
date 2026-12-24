@@ -7,10 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carlink_core::apps::SpotifyAccount;
 use carlink_core::config::Config;
+use carlink_core::nav::NavApp;
 use carlink_core::secret::Secret;
 use carlink_core::{ServiceError, ServiceResult, fsutil};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,10 @@ use tokio::sync::Mutex;
 use crate::accounts::SpotifyAccounts;
 use crate::pairing::PairingManager;
 use crate::spotify::SpotifyPlayer;
+
+/// Longest wait for the key test. More than for a place search: somebody waits
+/// for this answer, and a satellite link can be slow.
+const KEY_TEST_WAIT: Duration = Duration::from_secs(15);
 
 /// The keys the page can set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +122,8 @@ pub trait SetupHost: Send + Sync {
     async fn answer_phone(&self, code: &str, accept: bool) -> ServiceResult<()>;
     /// A key was stored or removed.
     fn keys_changed(&self);
+    /// The navigation app chosen in Settings.
+    fn default_nav_app(&self) -> NavApp;
 }
 
 /// What the page can ask for. The text is JSON inside a sealed message.
@@ -279,6 +287,11 @@ impl Setup {
         let _ = self.inner.host.set(host);
     }
 
+    /// The navigation app chosen in Settings; `None` while the car is starting.
+    pub(crate) fn default_nav_app(&self) -> Option<NavApp> {
+        self.inner.host.get().map(|host| host.default_nav_app())
+    }
+
     fn path(&self, name: KeyName) -> PathBuf {
         self.inner
             .cfg
@@ -426,10 +439,14 @@ impl Setup {
             .client
             .get(url)
             .bearer_auth(key.expose())
+            .timeout(KEY_TEST_WAIT)
             .send()
             .await;
         match sent.map(|r| r.status().as_u16()) {
-            Ok(200) => answer("ok", "OpenAI accepts the key."),
+            Ok(200) => answer(
+                "ok",
+                "OpenAI accepts the key. The account also needs credit.",
+            ),
             Ok(401) => answer("rejected", "OpenAI does not accept the key."),
             Ok(403) => answer(
                 "limited",
@@ -440,6 +457,7 @@ impl Setup {
                 "OpenAI says that the limit of the key is reached.",
             ),
             Ok(code) => answer("unknown", &format!("OpenAI answered with error {code}.")),
+            Err(e) if e.is_timeout() => answer("slow", "OpenAI did not answer in time. Try again."),
             Err(_) => answer("offline", "The car cannot reach OpenAI: no internet."),
         }
     }
@@ -451,7 +469,6 @@ pub(crate) mod tests {
     use crate::testkit;
     use carlink_core::event::EventBus;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Counts what the setup page asked of the daemon.
@@ -460,6 +477,7 @@ pub(crate) mod tests {
         pub(crate) pairings: AtomicUsize,
         pub(crate) answers: std::sync::Mutex<Vec<bool>>,
         pub(crate) key_changes: AtomicUsize,
+        pub(crate) nav_app: std::sync::Mutex<Option<NavApp>>,
     }
 
     #[async_trait]
@@ -487,6 +505,10 @@ pub(crate) mod tests {
 
         fn keys_changed(&self) {
             self.key_changes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn default_nav_app(&self) -> NavApp {
+            self.nav_app.lock().unwrap().unwrap_or(NavApp::Waze)
         }
     }
 

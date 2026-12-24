@@ -238,6 +238,73 @@ pub struct MusicItem {
     /// Cover image URL.
     #[serde(default)]
     pub image_url: Option<String>,
+    /// The first artist's page, of a track or an album.
+    #[serde(default)]
+    pub artist_uri: Option<String>,
+    /// The album's page, of a track.
+    #[serde(default)]
+    pub album_uri: Option<String>,
+}
+
+/// What happens at the end of a list or a song.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatMode {
+    /// The music ends, or goes on with something like it.
+    #[default]
+    Off,
+    /// The list starts again.
+    All,
+    /// The song starts again.
+    One,
+}
+
+/// A page of the music screen: the start page, the library, an artist, an album or
+/// a playlist. Pages are named by a URI: `spotify:artist:…`, `spotify:album:…`,
+/// `spotify:playlist:…`, or one of [`MusicPage::HOME`] and [`MusicPage::LIKED`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicPage {
+    /// The URI that was asked for.
+    pub uri: String,
+    /// Name of the artist, album or playlist.
+    pub title: String,
+    /// Artist and year of an album, owner of a playlist.
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    /// Cover or portrait.
+    #[serde(default)]
+    pub image_url: Option<String>,
+    /// What Play starts; `None` for a page that is no music itself.
+    #[serde(default)]
+    pub play_uri: Option<String>,
+    /// The page has a radio: [`crate::ipc::MusicCommand::Radio`] with `uri` starts it.
+    #[serde(default)]
+    pub radio: bool,
+    /// The artist of an album.
+    #[serde(default)]
+    pub artist_uri: Option<String>,
+    /// The rows and shelves, top to bottom; none is empty.
+    #[serde(default)]
+    pub sections: Vec<MusicSection>,
+}
+
+impl MusicPage {
+    /// The start page: made for you, playlists, what was played last.
+    pub const HOME: &'static str = "spotify:home";
+    /// The songs the owner likes.
+    pub const LIKED: &'static str = "spotify:collection";
+    /// The library: the owner's playlists, artists and albums, a section for each.
+    pub const LIBRARY: &'static str = "spotify:library";
+}
+
+/// A titled group of items on a [`MusicPage`]. Tracks are shown as a list, anything
+/// else as a shelf of covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicSection {
+    /// Heading; empty for the songs of an album.
+    pub title: String,
+    /// The items.
+    pub items: Vec<MusicItem>,
 }
 
 /// What to play.
@@ -247,6 +314,13 @@ pub enum MusicTarget {
     /// A known URI.
     Uri {
         /// Provider URI.
+        uri: String,
+    },
+    /// An item of a list, so that the rest of the list follows it.
+    InContext {
+        /// The album or playlist.
+        context: String,
+        /// The track in it.
         uri: String,
     },
     /// The best match for a search.
@@ -288,6 +362,24 @@ pub struct NowPlaying {
     /// Provider URI or URL.
     #[serde(default)]
     pub uri: Option<String>,
+    /// The first artist's page.
+    #[serde(default)]
+    pub artist_uri: Option<String>,
+    /// The album's page.
+    #[serde(default)]
+    pub album_uri: Option<String>,
+    /// Plays in random order; `None` when not known.
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    /// Repeats; `None` when not known.
+    #[serde(default)]
+    pub repeat: Option<RepeatMode>,
+    /// The list it plays from ("Liked Songs"), when known.
+    #[serde(default)]
+    pub context_title: Option<String>,
+    /// The page of that list.
+    #[serde(default)]
+    pub context_uri: Option<String>,
     /// Cover image URL.
     #[serde(default)]
     pub image_url: Option<String>,

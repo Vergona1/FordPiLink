@@ -29,7 +29,7 @@ pub enum Look {
     Danger,
     /// Positive action (call, go).
     Ok,
-    /// Flat, for keyboard helper keys.
+    /// Quiet, for keyboard helper keys and Close.
     Ghost,
 }
 
@@ -64,7 +64,8 @@ pub(crate) fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
         Look::Selected => (p.accent, p.on_accent),
         Look::Danger => (p.danger, p.on_accent),
         Look::Ok => (p.ok, p.on_accent),
-        Look::Ghost => (p.dock, p.text),
+        // Unlike a letter key, and never the colour of the screen behind it.
+        Look::Ghost => (p.surface_hi, p.text),
     }
 }
 
@@ -88,11 +89,16 @@ pub fn paint_button(
 ) {
     let (mut fill, mut fg) = colours(look, p);
     if pressed && enabled {
-        (fill, fg) = (p.surface_hi, p.text);
+        let down = if look == Look::Ghost {
+            p.surface
+        } else {
+            p.surface_hi
+        };
+        (fill, fg) = (down, p.text);
     }
     if !enabled {
-        fill = fill.gamma_multiply(0.5);
-        fg = fg.gamma_multiply(0.6);
+        // Greyed out whatever its colour was: a pale green still looks like "go".
+        (fill, fg) = (p.surface.gamma_multiply(0.6), p.text_dim);
     }
     painter.rect_filled(rect, corner(rect.height()), fill);
     let icon_size = (rect.height() * 0.5).min(text_size * 1.6);
@@ -107,19 +113,20 @@ pub fn paint_button(
             );
         }
         (Some(kind), false) => {
-            let left = rect.left() + rect.height() * 0.25;
+            // The icon stands beside its words, and both together in the middle.
+            let space = rect.height() * 0.2;
+            let room = rect.width() - rect.height() * 0.4 - icon_size - space;
+            let text_size = fit_size(painter, label, text_size, room);
+            let words = width_of(painter, label, text_size).min(room.max(0.0));
+            let left = rect.center().x - (icon_size + space + words) / 2.0;
             let icon_rect = Rect::from_center_size(
                 pos2(left + icon_size / 2.0, rect.center().y),
                 vec2(icon_size, icon_size),
             );
             icons::paint(painter, kind, icon_rect, fg);
-            let text_x = icon_rect.right() + rect.height() * 0.2;
-            let text_rect_center = pos2((text_x + rect.right()) / 2.0, rect.center().y);
-            let room = rect.right() - rect.height() * 0.1 - text_x;
-            let text_size = fit_size(painter, label, text_size, room);
             painter.text(
-                text_rect_center,
-                Align2::CENTER_CENTER,
+                pos2(icon_rect.right() + space, rect.center().y),
+                Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(text_size),
                 fg,
@@ -184,6 +191,72 @@ pub fn button_in(
     enabled && response.clicked()
 }
 
+/// What a settings row shows at its right end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowEnd<'a> {
+    /// A switch, on or off.
+    Switch(bool),
+    /// The value that holds now.
+    Value(&'a str),
+}
+
+/// A row of the settings: its name on the left, a switch or a value on the right.
+/// The whole row is the target. Returns `true` on the frame it is tapped.
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    end: RowEnd<'_>,
+    enabled: bool,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
+    let salt = ("setting", label, rect.min.x as i32, rect.min.y as i32);
+    let response = hit(ui, rect, salt);
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    let fill = if pressed { p.surface_hi } else { p.surface };
+    painter.rect_filled(rect, corner(rect.height()), fill);
+    let quiet = if pressed { p.text } else { p.text_dim };
+    let inset = rect.height() * 0.3;
+    let y = rect.center().y;
+    let left = match end {
+        RowEnd::Switch(on) => {
+            let track = Rect::from_center_size(
+                pos2(rect.right() - inset - rect.height() * 0.42, y),
+                vec2(rect.height() * 0.84, rect.height() * 0.46),
+            );
+            let radius = track.height() / 2.0;
+            let round = CornerRadius::same(radius as u8);
+            let knob = radius * 0.72;
+            // On is filled with its knob at the right, off an outline.
+            if on {
+                painter.rect_filled(track, round, p.accent);
+                let at = pos2(track.right() - radius, y);
+                painter.circle_filled(at, knob, p.on_accent);
+            } else {
+                let line = Stroke::new((rect.height() * 0.035).max(2.0), quiet);
+                painter.rect_stroke(track, round, line, egui::StrokeKind::Inside);
+                painter.circle_filled(pos2(track.left() + radius, y), knob * 0.8, quiet);
+            }
+            track.left()
+        }
+        RowEnd::Value(value) => {
+            let room = rect.width() * 0.5;
+            let size = fit_size(painter, value, text_size, room);
+            let shown = fit_text(painter, value, size, room);
+            let at = pos2(rect.right() - inset, y);
+            text(painter, at, Align2::RIGHT_CENTER, &shown, size, quiet);
+            at.x - width_of(painter, &shown, size)
+        }
+    };
+    let at = pos2(rect.left() + inset, y);
+    let size = fit_size(painter, label, text_size, left - inset * 0.5 - at.x);
+    text(painter, at, Align2::LEFT_CENTER, label, size, p.text);
+    enabled && response.clicked()
+}
+
 /// Draws text at a position. A size worked out from too little room is raised to one
 /// pixel: egui panics on a size that is not positive.
 pub fn text(painter: &Painter, pos: Pos2, align: Align2, value: &str, size: f32, color: Color32) {
@@ -205,8 +278,12 @@ pub fn fit_size(painter: &Painter, value: &str, size: f32, max_w: f32) -> f32 {
 
 /// `value` on one line, cut with an ellipsis where it would be wider than `max_w`.
 pub fn fit_text(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
+    fit_in(painter, value, &FontId::proportional(size.max(1.0)), max_w)
+}
+
+fn fit_in(painter: &Painter, value: &str, font: &FontId, max_w: f32) -> String {
     let line = one_line(value.chars());
-    if width_of(painter, &line, size) <= max_w {
+    if width_in(painter, &line, font) <= max_w {
         return line;
     }
     let count = line.chars().count();
@@ -214,7 +291,49 @@ pub fn fit_text(painter: &Painter, value: &str, size: f32, max_w: f32) -> String
         let kept: String = line.chars().take(keep).collect();
         format!("{}…", kept.trim_end_matches([' ', '\u{200D}']))
     };
-    cut(most(count, |n| width_of(painter, &cut(n), size) <= max_w))
+    cut(most(count, |n| width_in(painter, &cut(n), font) <= max_w))
+}
+
+/// The bold font, or the usual one where there is none.
+pub fn bold_font(painter: &Painter, size: f32) -> FontId {
+    let family = egui::FontFamily::Name(crate::theme::BOLD.into());
+    let there = painter.fonts(|f| f.definitions().families.contains_key(&family));
+    if there {
+        FontId::new(size.max(1.0), family)
+    } else {
+        FontId::proportional(size.max(1.0))
+    }
+}
+
+/// Width of a bold line.
+pub fn width_bold(painter: &Painter, value: &str, size: f32) -> f32 {
+    width_in(painter, value, &bold_font(painter, size))
+}
+
+/// Draws a bold line, cut to fit `max_w`.
+pub fn bold(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    value: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) {
+    let font = bold_font(painter, size);
+    let line = fit_in(painter, value, &font, max_w);
+    painter.text(pos, align, line, font, color);
+}
+
+/// Draws bold text on at most two lines, in the middle of the height of `rect`.
+pub fn bold_lines(painter: &Painter, rect: Rect, value: &str, size: f32, color: Color32) {
+    let font = bold_font(painter, size);
+    let value = one_line(value.chars());
+    let mut job = egui::text::LayoutJob::simple(value, font, color, rect.width());
+    job.wrap.max_rows = 2;
+    let galley = painter.layout_job(job);
+    let at = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    painter.galley(at, galley, color);
 }
 
 /// The end of `value` that is no wider than `max_w`.
@@ -249,10 +368,13 @@ fn most(count: usize, fits: impl Fn(usize) -> bool) -> usize {
     low
 }
 
-fn width_of(painter: &Painter, value: &str, size: f32) -> f32 {
-    let font = FontId::proportional(size.max(1.0));
+pub(crate) fn width_of(painter: &Painter, value: &str, size: f32) -> f32 {
+    width_in(painter, value, &FontId::proportional(size.max(1.0)))
+}
+
+fn width_in(painter: &Painter, value: &str, font: &FontId) -> f32 {
     painter
-        .layout_no_wrap(value.to_owned(), font, Color32::PLACEHOLDER)
+        .layout_no_wrap(value.to_owned(), font.clone(), Color32::PLACEHOLDER)
         .size()
         .x
 }
@@ -553,22 +675,16 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
 
 /// Draws wrapped text inside `rect`, top-down, at most as many lines as fit.
 pub fn paragraph(painter: &Painter, rect: Rect, s: &str, size: f32, color: Color32) {
-    let chars_per_line = (rect.width() / (size * 0.55)).max(8.0) as usize;
+    let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let font = FontId::proportional(size.max(1.0));
     let line_h = size * 1.35;
-    let max_lines = (rect.height() / line_h).floor().max(1.0) as usize;
-    for (i, line) in wrap_text(s, chars_per_line)
-        .into_iter()
-        .take(max_lines)
-        .enumerate()
-    {
-        painter.text(
-            pos2(rect.left(), rect.top() + line_h * i as f32),
-            Align2::LEFT_TOP,
-            line,
-            FontId::proportional(size),
-            color,
-        );
+    let mut job = egui::text::LayoutJob::simple(words, font, color, rect.width().max(1.0));
+    job.wrap.max_rows = (rect.height() / line_h).floor().max(1.0) as usize;
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
     }
+    let galley = painter.layout_job(job);
+    painter.galley(rect.min, galley, color);
 }
 
 #[cfg(test)]

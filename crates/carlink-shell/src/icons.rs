@@ -36,9 +36,9 @@ pub enum IconKind {
     Play,
     /// Pause bars.
     Pause,
-    /// Skip forward.
+    /// Triangle against a bar: next track.
     Next,
-    /// Skip back.
+    /// Bar against a triangle: previous track.
     Previous,
     /// Seek back (double chevron, used for seconds, not tracks).
     Rewind,
@@ -88,6 +88,22 @@ pub enum IconKind {
     Maps,
     /// Four rounded squares (any other Android app on the launcher).
     App,
+    /// Circular arrow (load again).
+    Refresh,
+    /// Two arrows that cross: random order.
+    Shuffle,
+    /// Arrows that go round: repeat.
+    Repeat,
+    /// Books on a shelf: the library.
+    Library,
+    /// A mast with waves: a radio made from an artist or a song.
+    Radio,
+    /// Head and shoulders.
+    Artist,
+    /// A phone, upright (set up with the phone).
+    Smartphone,
+    /// Triangle with an exclamation mark.
+    Warning,
 }
 
 impl IconKind {
@@ -132,6 +148,14 @@ impl IconKind {
         Self::Waze,
         Self::Maps,
         Self::App,
+        Self::Refresh,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::Library,
+        Self::Radio,
+        Self::Artist,
+        Self::Smartphone,
+        Self::Warning,
     ];
 
     /// A short name for logs and accessibility labels.
@@ -176,6 +200,14 @@ impl IconKind {
             Self::Waze => "navigation",
             Self::Maps => "map",
             Self::App => "app",
+            Self::Shuffle => "shuffle",
+            Self::Repeat => "repeat",
+            Self::Library => "library",
+            Self::Radio => "radio",
+            Self::Artist => "artist",
+            Self::Refresh => "refresh",
+            Self::Smartphone => "smartphone",
+            Self::Warning => "warning",
         }
     }
 }
@@ -390,12 +422,12 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             line(c + vec2(-r * 0.4, r * 0.95), c + vec2(r * 0.4, r * 0.95));
         }
         IconKind::Settings => {
-            painter.circle_stroke(c, r * 0.58, Stroke::new(w * 1.5, color));
-            let tooth = Stroke::new(w * 1.7, color);
+            painter.circle_stroke(c, r * 0.56, Stroke::new(w * 1.4, color));
+            let tooth = Stroke::new(w * 1.5, color);
             for i in 0..8 {
                 let a = TAU * i as f32 / 8.0;
                 let dir = vec2(a.cos(), a.sin());
-                painter.line_segment([c + dir * r * 0.66, c + dir * r], tooth);
+                painter.line_segment([c + dir * r * 0.66, c + dir * r * 1.08], tooth);
             }
         }
         IconKind::Play => fill(vec![
@@ -417,27 +449,27 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
         }
         IconKind::Next => {
             fill(vec![
-                c + vec2(-r, -r * 0.8),
-                c + vec2(r * 0.3, 0.0),
-                c + vec2(-r, r * 0.8),
+                c + vec2(-r * 0.85, -r * 0.85),
+                c + vec2(r * 0.55, 0.0),
+                c + vec2(-r * 0.85, r * 0.85),
             ]);
-            fill(vec![
-                c + vec2(0.0, -r * 0.8),
-                c + vec2(r * 1.2, 0.0),
-                c + vec2(0.0, r * 0.8),
-            ]);
+            painter.rect_filled(
+                Rect::from_center_size(c + vec2(r * 0.75, 0.0), vec2(r * 0.3, r * 1.7)),
+                round,
+                color,
+            );
         }
         IconKind::Previous => {
             fill(vec![
-                c + vec2(r, -r * 0.8),
-                c + vec2(-r * 0.3, 0.0),
-                c + vec2(r, r * 0.8),
+                c + vec2(r * 0.85, -r * 0.85),
+                c + vec2(-r * 0.55, 0.0),
+                c + vec2(r * 0.85, r * 0.85),
             ]);
-            fill(vec![
-                c + vec2(0.0, -r * 0.8),
-                c + vec2(-r * 1.2, 0.0),
-                c + vec2(0.0, r * 0.8),
-            ]);
+            painter.rect_filled(
+                Rect::from_center_size(c + vec2(-r * 0.75, 0.0), vec2(r * 0.3, r * 1.7)),
+                round,
+                color,
+            );
         }
         IconKind::Forward => {
             fill(vec![
@@ -473,20 +505,23 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             for row in 0..2 {
                 for col in 0..3 {
                     let x = (col as f32 - 1.0) * r * 0.7;
-                    let y = (row as f32 - 0.5) * r * 0.6;
-                    painter.circle_filled(c + vec2(x, y), w * 0.6, color);
+                    let y = (row as f32 - 1.0) * r * 0.45;
+                    painter.circle_filled(c + vec2(x, y), w * 0.45, color);
                 }
             }
-            line(c + vec2(-r * 0.6, r * 0.5), c + vec2(r * 0.6, r * 0.5));
+            line(c + vec2(-r * 0.55, r * 0.45), c + vec2(r * 0.55, r * 0.45));
         }
         IconKind::Heart => {
-            let top = c + vec2(0.0, -r * 0.2);
-            painter.circle_stroke(top + vec2(-r * 0.45, 0.0), r * 0.5, stroke);
-            painter.circle_stroke(top + vec2(r * 0.45, 0.0), r * 0.5, stroke);
-            polyline(vec![
-                c + vec2(-r * 0.92, -r * 0.1),
+            // Two lobes, and the body from where its sides touch them to the tip.
+            for side in [-1.0, 1.0] {
+                painter.circle_filled(c + vec2(side * r * 0.45, -r * 0.25), r * 0.5, color);
+            }
+            fill(vec![
+                c + vec2(-r * 0.6, -r * 0.35),
+                c + vec2(r * 0.6, -r * 0.35),
+                c + vec2(r * 0.812, r * 0.095),
                 c + vec2(0.0, r * 0.95),
-                c + vec2(r * 0.92, -r * 0.1),
+                c + vec2(-r * 0.812, r * 0.095),
             ]);
         }
         IconKind::Volume => {
@@ -532,6 +567,12 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
+            painter.rect_filled(
+                Rect::from_center_size(c + vec2(-r * 0.2, -r * 0.35), vec2(r * 0.6, r * 0.45)),
+                0.0,
+                color,
+            );
+            line(c + vec2(-r * 1.0, r), c + vec2(r * 0.6, r));
             line(c + vec2(0.4 * r, -r * 0.7), c + vec2(0.8 * r, -r * 0.4));
             line(c + vec2(0.8 * r, -r * 0.4), c + vec2(0.8 * r, r * 0.6));
         }
@@ -596,8 +637,10 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             }
         }
         IconKind::Thermometer => {
-            polyline(vec![c + vec2(-r * 0.25, -r), c + vec2(-r * 0.25, r * 0.4)]);
-            polyline(vec![c + vec2(r * 0.25, -r), c + vec2(r * 0.25, r * 0.4)]);
+            let mut glass = vec![c + vec2(-r * 0.27, r * 0.45)];
+            glass.extend(arc(c + vec2(0.0, -r * 0.7), r * 0.27, PI, TAU, 8));
+            glass.push(c + vec2(r * 0.27, r * 0.45));
+            polyline(glass);
             painter.circle_filled(c + vec2(0.0, r * 0.7), r * 0.4, color);
         }
         IconKind::Gauge => {
@@ -647,6 +690,102 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             ]);
             painter.circle_filled(c + vec2(0.0, -r * 0.15), r * 0.3, color);
         }
+        IconKind::Shuffle => {
+            for up in [-1.0_f32, 1.0] {
+                let y = r * 0.62;
+                polyline(vec![
+                    c + vec2(-r, y * up),
+                    c + vec2(-r * 0.45, y * up),
+                    c + vec2(r * 0.3, -y * up),
+                    c + vec2(r * 0.65, -y * up),
+                ]);
+                fill(vec![
+                    c + vec2(r * 0.55, -y * up - r * 0.36),
+                    c + vec2(r * 1.1, -y * up),
+                    c + vec2(r * 0.55, -y * up + r * 0.36),
+                ]);
+            }
+        }
+        IconKind::Repeat => {
+            // A round box, open where the arrow comes back in.
+            let (x, y) = (r * 1.02, r * 0.74);
+            polyline(vec![
+                c + vec2(r * 0.05, y),
+                c + vec2(x * 0.72, y),
+                c + vec2(x, y * 0.66),
+                c + vec2(x, -y * 0.66),
+                c + vec2(x * 0.72, -y),
+                c + vec2(-x * 0.72, -y),
+                c + vec2(-x, -y * 0.66),
+                c + vec2(-x, y * 0.66),
+                c + vec2(-x * 0.72, y),
+                c + vec2(-r * 0.62, y),
+            ]);
+            fill(vec![
+                c + vec2(r * 0.12, y - r * 0.42),
+                c + vec2(r * 0.12, y + r * 0.42),
+                c + vec2(-r * 0.42, y),
+            ]);
+        }
+        IconKind::Library => {
+            line(
+                c + vec2(-r * 0.85, -r * 0.95),
+                c + vec2(-r * 0.85, r * 0.95),
+            );
+            line(
+                c + vec2(-r * 0.25, -r * 0.95),
+                c + vec2(-r * 0.25, r * 0.95),
+            );
+            polyline(vec![
+                c + vec2(r * 0.32, r * 0.95),
+                c + vec2(r * 0.32, -r * 0.95),
+                c + vec2(r * 0.95, -r * 0.58),
+                c + vec2(r * 0.95, r * 0.95),
+                c + vec2(r * 0.32, r * 0.95),
+            ]);
+        }
+        IconKind::Radio => {
+            painter.circle_filled(c, r * 0.24, color);
+            for radius in [r * 0.62, r * 1.05] {
+                polyline(arc(c, radius, -PI * 0.28, PI * 0.28, 10));
+                polyline(arc(c, radius, PI * 0.72, PI * 1.28, 10));
+            }
+        }
+        IconKind::Artist => {
+            painter.circle_filled(c + vec2(0.0, -r * 0.45), r * 0.46, color);
+            let mut body = arc(c + vec2(0.0, r * 0.95), r * 0.85, -PI, 0.0, 16);
+            body.push(c + vec2(r * 0.85, r * 0.95));
+            fill(body);
+        }
+        IconKind::Refresh => {
+            let from = -0.35 * PI;
+            polyline(arc(c, r * 0.8, from, from + 1.6 * PI, 24));
+            let end = c + vec2(from.cos(), from.sin()) * r * 0.8;
+            fill(vec![
+                end + vec2(-r * 0.55, -r * 0.42),
+                end + vec2(r * 0.25, -r * 0.4),
+                end + vec2(r * 0.12, r * 0.42),
+            ]);
+        }
+        IconKind::Warning => {
+            let (top, side) = (c + vec2(0.0, -r), c + vec2(r * 1.1, r * 0.9));
+            let other = pos2(2.0 * c.x - side.x, side.y);
+            painter.add(Shape::closed_line(
+                vec![top, side, other],
+                PathStroke::new(w, color),
+            ));
+            line(c + vec2(0.0, -r * 0.3), c + vec2(0.0, r * 0.25));
+            painter.circle_filled(c + vec2(0.0, r * 0.57), w * 0.55, color);
+        }
+        IconKind::Smartphone => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(r * 1.25, r * 2.1)),
+                round * 3.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.circle_filled(c + vec2(0.0, r * 0.68), w * 0.5, color);
+        }
         IconKind::App => {
             let side = r * 0.8;
             let radius = egui::CornerRadius::same((side * 0.25).clamp(1.0, 40.0) as u8);
@@ -673,6 +812,6 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 39);
+        assert_eq!(total, 47);
     }
 }

@@ -111,6 +111,21 @@ cloud_init() { # <text> <status>
 check "cloud-init with a warning is done" done "$(cloud_init done 2)"
 check "cloud-init that runs is not done" waiting "$(cloud_init running 0)"
 
+# --- an update says that the old version still runs ---
+old_runs() { # <START> <REBOOT_NEEDED> <status of systemctl>
+    (
+        . lib/common.sh
+        # shellcheck disable=SC2034 # read by old_version_runs
+        DEST="" DRY_RUN=0 START=$1 REBOOT_NEEDED=$2
+        eval "systemctl() { return $3; }"
+        if old_version_runs; then echo yes; else echo no; fi
+    )
+}
+check "update without a restart" yes "$(old_runs 0 0 0)"
+check "update with --start" no "$(old_runs 1 0 0)"
+check "update that needs a reboot" no "$(old_runs 0 1 0)"
+check "first install or probe mode" no "$(old_runs 0 0 3)"
+
 # --- probe guard ---
 echo 2 >"$work/left"
 runs=0
@@ -181,6 +196,7 @@ bash waydroid-setup.sh kernel >/dev/null
 check "4 KiB kernel" 1 "$(grep -c '^kernel=kernel8.img$' "$root/boot/firmware/config.txt")"
 check "PSI on" 1 "$(grep -cw 'psi=1' "$root/boot/firmware/cmdline.txt")"
 check "location app is installed as carlink" 1 "$(bash waydroid-setup.sh location x.apk | grep -c 'runuser -u carlink .*waydroid app install .*fordpilink-location.apk')"
+check "certify names the Google Play tile" 1 "$(bash waydroid-setup.sh certify | grep -c 'extra_apps = .*com.android.vending')"
 check "clock cap kept" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"
 
 bash uninstall.sh >"$work/log3" 2>&1 || { cat "$work/log3"; fails=$((fails + 1)); }

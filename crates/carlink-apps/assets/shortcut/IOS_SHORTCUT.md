@@ -17,7 +17,8 @@ keyboard ("Select Variable").
 ## What you need first
 
 1. The car's address. Two forms are used, in this order:
-   - `http://car.local:8787` (the name the car announces on its Wi-Fi)
+   - `http://fordpilink.local:8787` (the name of the Pi; if you changed it, use
+     your own name here and in every step below)
    - `http://<reserved-ip>:8787`: the fixed address the car's Wi-Fi router
      hands to the Pi. Reserve it once in the router's DHCP settings and write
      the number down, for example `http://192.168.1.50:8787`. Everywhere this
@@ -35,7 +36,7 @@ keyboard ("Select Variable").
 
 The first time a shortcut contacts the car, iOS asks whether Shortcuts may
 find devices on the local network, and whether the shortcut may connect to
-`car.local`. Answer **Allow** / **Always Allow** to both.
+`fordpilink.local`. Answer **Allow** / **Always Allow** to both.
 
 ## Shortcut 1: Send to Car
 
@@ -73,7 +74,7 @@ empty.
       **Set Variable** `Code` to *Provided Input*.
    2. **Get Device Details**: detail **Device Name**.
    3. **Get Contents of URL**
-      - URL: `http://car.local:8787/api/v1/pair`
+      - URL: `http://fordpilink.local:8787/api/v1/pair`
       - Method: **POST**
       - Request Body: **JSON** with two **Text** fields:
         `code` = *Code*, `device` = *Device Name*
@@ -95,16 +96,16 @@ empty.
 The `code` field must be six digits as text. If the code on the car starts
 with a zero and the Number input drops it, change step 7.1 to type **Text**.
 
-If `car.local` cannot be reached during pairing, the alert in step 7.5 shows
+If `fordpilink.local` cannot be reached during pairing, the alert in step 7.5 shows
 an empty reason: change the URL in step 7.3 to
 `http://<reserved-ip>:8787/api/v1/pair` and run the shortcut again.
 
-### C. Send, first to `car.local`
+### C. Send, first to `fordpilink.local`
 
 9. **Text**: `Bearer ` followed by the variable *Token* (one space after
    `Bearer`). **Set Variable** `Auth` to *Text*.
 10. **Get Contents of URL**
-    - URL: `http://car.local:8787/api/v1/destination`
+    - URL: `http://fordpilink.local:8787/api/v1/destination`
     - Method: **POST**
     - Headers: `Authorization` = *Auth*
     - Request Body: **JSON** with these **Text** fields:
@@ -210,7 +211,7 @@ Create a second shortcut named **Flush Car Queue** (not in the Share Sheet).
 
 ### B. Wait for the car (it boots with the truck): `/healthz` for up to 60 s
 
-7. **Text**: `http://car.local:8787`. **Set Variable** `Base` to *Text*.
+7. **Text**: `http://fordpilink.local:8787`. **Set Variable** `Base` to *Text*.
 8. **Repeat** `12` times
    1. **If** *Up* **does not have any value**
       1. **Get Contents of URL**: URL *Base*`/healthz`, Method **GET**.
@@ -296,7 +297,7 @@ turn it **off** and confirm "Don't Ask".
 
 **UNCONFIRMED, to check with the truck:**
 
-- U9: whether Shortcuts on the current iOS may call plain `http://car.local`
+- U9: whether Shortcuts on the current iOS may call plain `http://fordpilink.local`
   at all, and whether the Starlink router passes the `.local` name between
   Wi-Fi clients. The reserved-IP attempt in both shortcuts is the fallback.
 - U12: whether the Wi-Fi and Bluetooth automations really run with no
@@ -306,7 +307,7 @@ turn it **off** and confirm "Don't Ask".
 
 ## Without Shortcuts
 
-Open `http://car.local:8787/` in Safari (or the reserved-IP address). The
+Open `http://fordpilink.local:8787/` in Safari (or the reserved-IP address). The
 page pairs itself with the code from the car screen and keeps its own token;
 that token is separate from the one in `car-token.txt` and cannot be copied
 into the shortcut.

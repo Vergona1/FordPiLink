@@ -192,10 +192,10 @@ buffered since the earcon, when before the first reply audio:
   no access, quota);
 * the session ends with an error.
 
-A rejected model or configuration (not a network failure) keeps the pipeline until the daemon
-restarts or the key file changes, so the owner does not wait for a known failure on every press. An
-error after the first reply audio ends the session with a spoken or shown message: replaying the turn
-could run a tool twice. For the same reason nothing falls back once a tool with an effect has run.
+A rejected model or configuration (not a network failure) keeps the pipeline for 10 minutes, or
+until the key file changes or the daemon restarts, so the owner does not wait for a known failure on
+every press. An error after the first reply audio ends the session with a spoken or shown message:
+replaying the turn could run a tool twice. For the same reason nothing falls back once a tool with an effect has run.
 With the switch off a failed start is reported and nothing else is tried.
 
 **Holding the reply** (`assistant.live.hold_reply_until_quiet`, default on). The owner wants 2 s of
@@ -229,7 +229,7 @@ on Idle: close the stream; media resumes. Incoming ring: alert sink + call scree
 on screen:  shell search box + own keyboard ─ ShellCommand::Suggest ─► Navigator::suggest (geocoder,
             biased to the car position) ─► ShellEvent::Suggestions ─ tap ─► ShellCommand::Navigate
 from phone: iOS Share Sheet shortcut or the Pi-served web page
-            ─► POST http://car.local:8787/api/v1/destination  (bearer token from pairing)
+            ─► POST http://fordpilink.local:8787/api/v1/destination  (bearer token from pairing)
             ─► apps::http ─► parse text / share URL (expand allow-listed short links)
 both:       ─► apps::DestinationRouter ─► Navigator::navigate ─► arrival policy
             ─► `am start -a android.intent.action.VIEW -d <uri> -p <package>` via `waydroid shell`
@@ -534,7 +534,9 @@ impl CarPlayService {
 pub struct LinkUp {
     pub net: NetLink,
     pub hint: watch::Receiver<Option<CarPlayStartHint>>,   // filled when iAP2 delivers 0x4301
+    pub ready: watch::Receiver<Option<u64>>,               // when iAP2 became ready; the car leads until then
     pub ended: watch::Receiver<bool>,                      // true when the USB host phase is over
+    pub stuck: oneshot::Sender<LinkStuck>,                 // told once when CarPlay does not start on this link
 }
 
 impl CarPlayHandle {
@@ -972,6 +974,20 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[assistant]`, `.pricing`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "live"` (or `pipeline`), `daily_budget_usd`, `usage_path` and the prices behind the estimate, `.live`: URL, model, voice, `speech_eagerness`, `start_timeout_ms`, `fallback_to_pipeline`, `hold_reply_until_quiet`; `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD (`end_silence_ms = 2000`); Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; Realtime back end (not implemented); tool timeouts, call confirmation, disabled tools |
 | `[mcp]` | assistant | optional loopback HTTP transport for the tool server |
 
+Keys without a default value are not in the generated reference:
+
+| Section | Keys |
+|---|---|
+| `[usb]` | `udc`, `role_switch_path` (the file to write to, needed with `role_switch = "path"`) |
+| `[usb.identity]` | `serial` |
+| `[iap2]` | `usb_transport_identifier`, `bluetooth_address`, `device_uuid` |
+| `[carplay.video]` | `force_width`, `force_height` (pixels) |
+| `[media]` | `xdg_runtime_dir` |
+| `[shell]` | `scale` (for example `1.2`) |
+| `[nav]` | `home`, `work` (addresses as text) |
+| `[http]` | `bind_addr` |
+| `[assistant]` | `organization`, `project` (sent to OpenAI as headers) |
+
 Secrets: `assistant.api_key_file`, `apps.spotify.refresh_token_file`, `nav.geocoder.*_key_file`.
 A relative name is looked up under `$CREDENTIALS_DIRECTORY` (systemd `LoadCredential=` /
 `LoadCredentialEncrypted=`), then `general.secrets_dir`. Files must be mode 0600 or stricter.
@@ -1006,8 +1022,8 @@ not `https`/`wss` or whose host is not in `assistant.allowed_hosts`; sample rate
   binary calls `rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider())`
   once at start (tests that open TLS connections do the same). This combination was verified to
   pass `cargo check --target aarch64-unknown-linux-gnu` here. `rustls-rustcrypto` is an alpha
-  crate: before the truck is relied on, switch the Pi build to a C-backed provider behind a
-  `carlinkd` feature (built natively on the Pi).
+  crate, so the installer builds natively on the Pi with the C-backed provider of the feature
+  `carlinkd/tls-native`.
 * **Windows path length.** The workspace sits under a very long path and MSVC `link.exe` fails
   (LNK1104) on build-script executables in `<workspace>/target`. `.cargo/config.toml` (git-ignored,
   development machine only) redirects `target-dir` to a short directory. Do not copy it to the Pi.
@@ -1025,7 +1041,7 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 | # | Where | Test | Pass criterion | If it fails |
 |---|---|---|---|---|
 | 0 | bench | `carlinkd --simulate` (section 5.10): the whole daemon against `iap2::testing::FakeCar` + `airplay::testing::FakeCar`; shell on the bench | picture, touch, audio, voice turn, call bridge in the fakes | fix before the truck |
-| 1 | bench | custom overlay: role switch device -> host -> device by sysfs with VBUS supplied externally (spec 05 §1.6) | the `usb_role` knob exists, a USB stick enumerates in host mode, Pi stays up | `usb.role_switch = "path"` with the dwc2 knob; otherwise the project needs a different USB controller |
+| 1 | bench | custom overlay: role switch device -> host -> device by sysfs with VBUS supplied externally (spec 05 §1.6) | the `usb_role` knob exists, a USB stick enumerates in host mode, Pi stays up | `usb.role_switch = "path"` together with `usb.role_switch_path` (the file of the dwc2 knob); otherwise the project needs a different USB controller |
 | 2 | truck | car port current: meter + Pi idle and under load (spec 05 §2) | >= 1.5 A without droop below 4.8 V | `supply = "separate5v"` hardware |
 | 3 | truck | `carlink-probe --no-switch`: enumeration and ep0 log | car reads 4 configs, sends `C0 53`, `40 40`, `40 51 wValue=1` | A/B identity knobs one at a time: `uac1_direction`, `bcd_device`, `serial_format`, `rotate_serial_on_failure` |
 | 4 | truck | `carlink-probe --switch`: VBUS across the flip | no reset, `EXT5V_V` stays above 4.7 V for 2 s | hold-up stage (`car_vbus_holdup`) or separate 5 V; the boot-loop guard prevents endless resets meanwhile |
@@ -1039,7 +1055,7 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 | 12 | truck | location and vehicle status over iAP2 | NMEA at 1 Hz, gear in `$PASCD`, range and temperature plausible | `iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`; gpsd dongle; OBD for fuel |
 | 13 | truck | HFP call through the car speakers and microphone | both directions clear, no echo complaint from the far end | `phone.backend = "ofono"`; `bridge_audio = false` (audio stays on the phone) |
 | 14 | truck | engine crank, auto start-stop, ignition off and on | session recovers within 30 s each time, no file corruption | read-only root, hold-up hardware |
-| 15 | truck | Starlink: assistant latency, Waze routing, YouTube 720p, send-from-iPhone over `car.local` | budgets of section 7; phone reaches the Pi | DHCP reservation + fixed IP in the shortcut |
+| 15 | truck | Starlink: assistant latency, Waze routing, YouTube 720p, send-from-iPhone over `fordpilink.local` | budgets of section 7; phone reaches the Pi | DHCP reservation + fixed IP in the shortcut |
 | 16 | truck | ELM327 on USB-A (optional) | fuel level, speed, RPM, coolant decoded; no warning lights; bus sleeps after ignition off | `protocol`, `baud`, `pause_when_engine_off`, `engine_off_interval_ms` |
 
 ---
@@ -1050,7 +1066,9 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   car may cut VBUS for about 220 ms at the role flip. Tests 2 and 4 decide whether the single
   cable is enough or a hold-up stage / separate 5 V feed is required. The software tolerates all
   three (`usb.power.supply`).
-* **The Pi 5 role switch is unproven** (spec 05 §1.6): it needs the custom overlay in `deploy/`.
+* **The Pi 5 role switch is not confirmed in the truck.** It needs the custom overlay in `deploy/`
+  and the forced host mode in `crates/carlink-usb/src/dwc2.rs` (`cap_sys_rawio`), because the
+  kernel's role knob does nothing while the car powers the port (spec 01).
 * **Assistant route**: GPT-Live has not been tried with the owner's account; if the project has no
   access to `gpt-live-1.2`, every press is served by the pipeline (section 3.4). The spend shown is an
   estimate from list prices, and the transcription price in it is an assumption; set a hard limit on the OpenAI project too.

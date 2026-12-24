@@ -39,6 +39,8 @@
     let asking = null;
     let mine = "";
     let allowed = false;
+    // The message on the page is that the car did not answer.
+    let unanswered = false;
     const keyRows = {};
 
     function done(text) {
@@ -49,6 +51,7 @@
     // Runs one change with its button off, then shows the new state.
     async function act(el, work) {
       page.clearError();
+      unanswered = false;
       show($("setup-done"), false);
       el.disabled = true;
       try {
@@ -202,9 +205,12 @@
       try {
         state = await page.get("/api/v1/setup");
       } catch (e) {
-        if (e.status !== 401) page.fail(e.message || "The car does not answer.");
+        page.fail(e.message);
+        unanswered = true;
         return;
       }
+      if (unanswered) page.clearError();
+      unanswered = false;
       mine = state.device_id;
       allowed = state.can_change && page.canSeal();
       show($("setup-look-only"), !allowed);
@@ -289,6 +295,7 @@
     return {
       open() {
         open = true;
+        unanswered = false;
         follow();
       },
       close() {

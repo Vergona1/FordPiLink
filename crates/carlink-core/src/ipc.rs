@@ -82,6 +82,33 @@ pub enum MusicCommand {
         /// New state.
         liked: bool,
     },
+    /// Random order on or off.
+    SetShuffle {
+        /// New state.
+        on: bool,
+    },
+    /// Repeat the list, the song or nothing.
+    SetRepeat {
+        /// New state.
+        mode: crate::apps::RepeatMode,
+    },
+    /// Open a page; answered by [`ShellEvent::MusicPage`].
+    Browse {
+        /// Echoed in the answer.
+        request_id: u64,
+        /// See [`crate::apps::MusicPage`].
+        uri: String,
+    },
+    /// Start the radio of an artist, album, track or playlist.
+    Radio {
+        /// Its URI.
+        uri: String,
+    },
+    /// Fetch a cover; answered by [`ShellEvent::Picture`].
+    Picture {
+        /// An `image_url` of a record, item or page.
+        url: String,
+    },
 }
 
 /// Video commands from the shell's YouTube controls.
@@ -388,7 +415,7 @@ pub struct PairingState {
     pub http_code: Option<String>,
     /// Seconds until the code expires.
     pub http_code_expires_s: Option<u32>,
-    /// URL to show next to the code (`http://car.local:8787/`).
+    /// URL to show next to the code (`http://fordpilink.local:8787/`).
     pub http_url: Option<String>,
     /// Link for the QR code while pairing is open: the setup page by IP
     /// address, with the one-time secret in the fragment, so a phone camera
@@ -530,6 +557,20 @@ pub enum ShellEvent {
         request_id: u64,
         /// Rows.
         items: Vec<MusicItem>,
+    },
+    /// Answer to [`MusicCommand::Browse`].
+    MusicPage {
+        /// Echo.
+        request_id: u64,
+        /// The page, or why there is none.
+        result: Result<Box<crate::apps::MusicPage>, ServiceError>,
+    },
+    /// Answer to [`MusicCommand::Picture`].
+    Picture {
+        /// Echo.
+        url: String,
+        /// The image file (JPEG or PNG) in base64; `None` when it could not be had.
+        data: Option<String>,
     },
     /// Video player status.
     Video(VideoStatus),

@@ -47,7 +47,7 @@ store_key() {
         cat >"$tmp"
         sync "$tmp"
         mv -f "$tmp" "$1"' sh "$file"
-    echo "Stored. To use it now: sudo systemctl restart carlinkd"
+    echo "Stored. It is used from the next request on, no restart needed."
 }
 
 status() {
@@ -63,10 +63,15 @@ status() {
     if command -v vcgencmd >/dev/null; then
         echo "supply:         $(vcgencmd pmic_read_adc EXT5V_V || true) $(vcgencmd get_throttled || true)"
     fi
-    for k in openai_api_key google_places_key mapbox_token spotify_refresh_token; do
+    for k in openai_api_key google_places_key mapbox_token; do
         if [ -s "/etc/carlink/secrets/$k" ]; then s=yes; else s=no; fi
         printf '%-24s stored: %s\n' "$k" "$s"
     done
+    # Left by picking the car in the Spotify app; enough for listening.
+    if [ -s /var/lib/carlink/spotify/credentials.json ]; then s=yes; else s=no; fi
+    printf '%-24s stored: %s\n' "Spotify player" "$s"
+    if [ -s /etc/carlink/secrets/spotify_refresh_token ]; then s=yes; else s=no; fi
+    printf '%-24s stored: %s (optional)\n' "Spotify search sign-in" "$s"
 }
 
 # Seconds since the kernel started; the firmware before it takes about 7 s more.

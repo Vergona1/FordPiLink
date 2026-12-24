@@ -338,10 +338,7 @@ impl PairingManager {
             }
             let key = seal::device_key(secret);
             if let Some(old) = old_token {
-                let old = sha256_hex(old.as_bytes());
-                inner
-                    .devices
-                    .retain(|d| !bool::from(d.token_sha256.as_bytes().ct_eq(old.as_bytes())));
+                inner.forget_token(old);
             }
             added = inner.add_device(device_name, Some(key));
         }
@@ -349,6 +346,24 @@ impl PairingManager {
         tracing::info!("phone paired with the setup link");
         self.publish();
         Ok(added)
+    }
+
+    /// Pairs a device that is known to be the owner's. Returns its token, its
+    /// id and the secret for its key, which may only be sent over an encrypted
+    /// connection. An open code stays open.
+    pub fn admit(&self, device_name: &str, old_token: Option<&str>) -> (String, String, String) {
+        let secret = random_token();
+        let (token, device_id) = {
+            let mut inner = self.lock();
+            if let Some(old) = old_token {
+                inner.forget_token(old);
+            }
+            inner.push_device(device_name, Some(seal::device_key(&secret)))
+        };
+        self.save_in_background();
+        tracing::info!("a device of the owner paired over Tailscale");
+        self.publish();
+        (token, device_id, secret)
     }
 
     /// `true` when the device can send sealed messages.
@@ -487,6 +502,17 @@ impl Inner {
     fn add_device(&mut self, name: &str, setup_key: Option<DeviceKey>) -> (String, String) {
         self.code = None;
         self.attempts = 0;
+        self.push_device(name, setup_key)
+    }
+
+    /// Removes the device that has this token.
+    fn forget_token(&mut self, token: &str) {
+        let old = sha256_hex(token.as_bytes());
+        self.devices
+            .retain(|d| !bool::from(d.token_sha256.as_bytes().ct_eq(old.as_bytes())));
+    }
+
+    fn push_device(&mut self, name: &str, setup_key: Option<DeviceKey>) -> (String, String) {
         let token = random_token();
         let device_id = uuid::Uuid::new_v4().to_string();
         let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
@@ -527,6 +553,20 @@ mod tests {
             pairing_lockout_s: 300,
             ..HttpConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn an_admitted_device_gets_a_key_and_leaves_the_code_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = PairingManager::load(cfg(dir.path(), 5));
+        let (code, _) = mgr.start_pairing().await.unwrap();
+        let (first, _, _) = mgr.admit("pc", None);
+        let (token, id, secret) = mgr.admit("pc", Some(&first));
+        assert_eq!(mgr.authenticate(&token), Some(id.clone()));
+        assert_eq!(mgr.authenticate(&first), None, "pairing again replaces");
+        assert!(mgr.has_key(&id) && !secret.is_empty());
+        assert!(mgr.redeem(&code, "phone").is_ok());
+        assert_eq!(mgr.devices().await.len(), 2);
     }
 
     #[tokio::test]

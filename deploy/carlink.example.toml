@@ -321,6 +321,8 @@ max_body_bytes = 65536
 [http]
 enabled = true
 interface = "wlan0"
+tailscale_interface = "tailscale0"
+tailscale_users = []
 port = 8787
 hostname = "car"
 pairing_code_ttl_s = 300

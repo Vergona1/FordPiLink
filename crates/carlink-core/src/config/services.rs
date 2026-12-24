@@ -542,6 +542,12 @@ pub struct HttpConfig {
     pub interface: String,
     /// Explicit bind address overriding `interface` (bench: `127.0.0.1`).
     pub bind_addr: Option<String>,
+    /// Second interface, for the owner away from the car: Tailscale. Empty turns
+    /// it off; an interface that is not there does no harm.
+    pub tailscale_interface: String,
+    /// Tailscale sign-in names whose devices may pair without the QR code.
+    /// Empty: the owner of the Pi, which a Pi with a tag does not have.
+    pub tailscale_users: Vec<String>,
     /// TCP port.
     pub port: u16,
     /// mDNS host name advertised for the Pi.
@@ -570,6 +576,8 @@ impl Default for HttpConfig {
             enabled: true,
             interface: "wlan0".into(),
             bind_addr: None,
+            tailscale_interface: "tailscale0".into(),
+            tailscale_users: Vec::new(),
             port: 8787,
             hostname: "car".into(),
             pairing_code_ttl_s: 300,

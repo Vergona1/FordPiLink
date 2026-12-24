@@ -66,15 +66,14 @@ use librespot_protocol::authentication::AuthenticationType;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
-use tokio::task::JoinHandle;
 
 use crate::accounts::{LoginEnd, LoginStarted, SignIn};
 use crate::discovery;
 use crate::encode::random_token;
 use crate::process::ChildEnv;
 use crate::spotify::{
-    self, CallbackEnd, FAILED_PAGE, LOGIN_TTL, SIGNED_IN_PAGE, code_challenge, code_verifier,
-    form_body, parse_token_reply, respond, wait_for_callback,
+    self, CallbackEnd, FAILED_PAGE, LOGIN_TTL, Login, SIGNED_IN_PAGE, code_challenge,
+    code_verifier, form_body, parse_token_reply, respond, wait_for_callback,
 };
 use crate::spotify_device as plan;
 use crate::spotify_local::{LocalCommand, LocalPlayer, Playback, volume_steps};
@@ -210,6 +209,14 @@ impl SignIn for Arc<ConnectDevice> {
     async fn signed_in(&self) -> bool {
         ConnectDevice::signed_in(self).await
     }
+
+    async fn give_address(&self, address: &str) -> ServiceResult<()> {
+        let state = {
+            let login = self.login.lock().await;
+            login.as_ref().and_then(Login::waiting_state)
+        };
+        spotify::give_callback(&plan::device_redirect_uri(), state, address).await
+    }
 }
 
 /// How one session ended.
@@ -250,7 +257,7 @@ pub(crate) struct ConnectDevice {
     /// Wakes the device thread when `fresh` was filled.
     signed_in: Notify,
     /// The task waiting for the browser, while a sign-in runs.
-    login: AsyncMutex<Option<JoinHandle<()>>>,
+    login: AsyncMutex<Option<Login>>,
 }
 
 impl std::fmt::Debug for ConnectDevice {
@@ -342,8 +349,8 @@ impl ConnectDevice {
     pub(crate) async fn begin_login(self: &Arc<Self>) -> ServiceResult<LoginStarted> {
         let mut login = self.login.lock().await;
         if let Some(previous) = login.take() {
-            previous.abort();
-            let _ = previous.await;
+            previous.task.abort();
+            let _ = previous.task.await;
         }
         let listener = TcpListener::bind(("127.0.0.1", plan::DEVICE_LOGIN_PORT))
             .await
@@ -361,7 +368,8 @@ impl ConnectDevice {
         );
         let device = Arc::clone(self);
         let (ended, done) = oneshot::channel();
-        *login = Some(tokio::spawn(async move {
+        let expected = state.clone();
+        let task = tokio::spawn(async move {
             let end = match wait_for_callback(listener, plan::DEVICE_LOGIN_PATH, &state, LOGIN_TTL)
                 .await
             {
@@ -389,7 +397,11 @@ impl ConnectDevice {
                 }
             };
             let _ = ended.send(end);
-        }));
+        });
+        *login = Some(Login {
+            task,
+            state: expected,
+        });
         tracing::info!("Spotify device sign-in started; waiting for the browser to return");
         Ok(LoginStarted { url, done })
     }
@@ -397,8 +409,8 @@ impl ConnectDevice {
     /// Stops a sign-in that still waits and frees its port.
     async fn cancel_login(&self) {
         if let Some(waiting) = self.login.lock().await.take() {
-            waiting.abort();
-            let _ = waiting.await;
+            waiting.task.abort();
+            let _ = waiting.task.await;
         }
     }
 

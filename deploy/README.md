@@ -93,7 +93,9 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
 * **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
   Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
 * **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
-  `http://fordpilink.local:8787`. It is answered on Wi-Fi only.
+  `http://fordpilink.local:8787`. It is answered on Wi-Fi and, when the Pi is in your
+  Tailscale network, at the same port of its Tailscale address. There your own devices pair with a
+  button. A Pi with a Tailscale tag needs your Tailscale sign-in name in `http.tailscale_users`.
 * **Setup page:** in Settings on the car screen, scan the QR code with the phone (same Wi-Fi). Keys
   can be added or replaced there, and it shows the state of the car.
 * **Spotify:** with the phone on the same Wi-Fi, play something in the Spotify app and pick the car in

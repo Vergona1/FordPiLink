@@ -73,6 +73,12 @@ The API binds to the IPv4 address of `http.interface` (Wi-Fi), or to
 `http.bind_addr` when set. It never binds `0.0.0.0`. Accepted `Host` headers
 are `<hostname>.local`, `<hostname>`, and the bind IP.
 
+It also binds to the address of `http.tailscale_interface` (`tailscale0`), when
+there is one, for peers in 100.64.0.0/10. There only the address and the full
+Tailscale name of the Pi are accepted: a short name is redirected to the full one,
+because others on the Wi-Fi of a laptop can answer for a short name. An empty value
+turns this listener off.
+
 ## Setup page
 
 Settings on the car screen shows a QR code (`PairingState.setup_link`:
@@ -88,8 +94,8 @@ browsers. A new key works at once, without a restart.
 | `POST /api/v1/setup/key` | `{name: "openai" \| "google" \| "mapbox", value}`; `null` removes it |
 | `POST /api/v1/setup/key-test` | One free request to OpenAI with the stored key: `ok`, `rejected`, `limited`, `offline`, `missing` or `unknown` |
 | `POST /api/v1/setup/client-id` | `{value}`: the Spotify client ID; kept in `<data_dir>/spotify/web_client_id`, which wins over the config file |
-| `POST /api/v1/setup/spotify-start` | Answers `{url}`, the Spotify page to open on the phone |
-| `POST /api/v1/setup/spotify-finish` | `{address}`: the address where the phone stopped |
+| `POST /api/v1/setup/spotify-start` | `{account: "connect_device" \| "web_api"}`; answers `{url}`, the Spotify page to open on the phone or computer |
+| `POST /api/v1/setup/spotify-finish` | `{account, address}`: the address where the browser stopped |
 | `POST /api/v1/setup/forget` | `{device_id}` |
 | `POST /api/v1/setup/pair-phone` | Bluetooth pairing, as in Settings |
 
@@ -98,6 +104,13 @@ are sealed: `{counter, nonce, box}`, and the text above is inside the box.
 
 The browser keeps its pairing for the address in the QR code. When the Pi gets
 another address, scan the code again.
+
+The page also works over Tailscale, at `http://<hostname>:<port>/`. There one of
+the owner's own devices pairs with a button instead of the QR code: `GET
+/api/v1/pair` answers `{owner}`, and `POST /api/v1/pair` with `{owner: true,
+device}` answers `{token, device_id, secret}`. `tailscale whois` decides whose
+device it is: the user must be in `http.tailscale_users`, or, when that is empty,
+be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 
 ## Security model
 
@@ -248,7 +261,8 @@ player. Likes, playlists and search need the Web API as well.
 `Apps::spotify` (`SpotifyAccounts`) offers both sign-ins:
 
 - `sign_in(account)` opens the page in its own browser window on the Pi and returns.
-- `sign_in_on_phone()` is the Web API sign-in on the setup page. Spotify sends the
+- `sign_in_on_phone(account)` is the sign-in on the setup page, for both accounts.
+  Nobody needs the Spotify app for it. Spotify sends the
   phone to 127.0.0.1, which is the phone itself, so that page does not open. The
   owner pastes its address into the setup page and `finish_on_phone` does the
   rest. It must be done within 10 minutes.

@@ -21,7 +21,11 @@
     <p id="error" role="alert" hidden></p>
 
     <section id="pair" hidden>
-      <h2>Pair this phone</h2>
+      <h2>Pair this device</h2>
+      <div id="owner" class="card" hidden>
+        <p>You are on Tailscale with your own account, so you need no code.</p>
+        <button id="owner-pair" type="button">Pair this device</button>
+      </div>
       <p>Scan the QR code in Settings on the car screen with the camera of this phone. Or enter the six-digit code: that is enough to send destinations, but not to change keys.</p>
       <form id="pair-form">
         <label for="code">Pairing code</label>
@@ -57,13 +61,28 @@
     </section>
 
     <section id="setup" hidden>
-      <p id="setup-look-only" class="card" hidden>This phone can only look. To change something, open Settings on the car screen and scan the QR code there.</p>
+      <p id="setup-look-only" class="card" hidden>This phone can only look. To change something, open Settings on the car screen and scan the QR code there. <button id="owner-upgrade" type="button" hidden>Use my Tailscale account</button></p>
       <p id="setup-done" role="status" hidden></p>
 
       <section class="card" aria-labelledby="music-title">
         <h2 id="music-title">Spotify</h2>
+        <p id="spotify-detail" hidden></p>
         <p id="player-state"></p>
         <p id="player-help"></p>
+        <p id="player-other">No phone at hand, or not on the Wi-Fi of the car? Sign in on Spotify's own page. The car keeps the sign-in, not your password, and then plays without your phone.</p>
+        <button id="player-start" type="button">Sign in with my Spotify login</button>
+        <div id="player-finish" hidden>
+          <ol>
+            <li id="player-open"><a id="player-link" target="_blank" rel="noopener noreferrer">Open the Spotify page</a>, log in and agree.</li>
+            <li>The browser then shows a page that does not open. That is expected: copy its whole address. It starts with http://127.0.0.1.</li>
+            <li>Come back here and paste the address. You have 10 minutes.</li>
+          </ol>
+          <form id="player-form">
+            <label for="player-address">Address of that page</label>
+            <input id="player-address" name="player-address" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button type="submit">Finish sign-in</button>
+          </form>
+        </div>
         <details id="library">
           <summary>Search and likes from the car (optional)</summary>
           <p id="library-state"></p>
@@ -77,13 +96,13 @@
           <button id="library-start" type="button">Sign in on this phone</button>
           <div id="library-finish" hidden>
             <ol>
-              <li><a id="library-link" target="_blank" rel="noopener noreferrer">Open the Spotify page</a> and agree.</li>
+              <li id="library-open"><a id="library-link" target="_blank" rel="noopener noreferrer">Open the Spotify page</a> and agree.</li>
               <li>The phone then shows a page that does not open. That is expected: copy its whole address.</li>
               <li>Come back here and paste the address.</li>
             </ol>
-            <form id="address-form">
-              <label for="address">Address of that page</label>
-              <input id="address" name="address" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <form id="library-form">
+              <label for="library-address">Address of that page</label>
+              <input id="library-address" name="library-address" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false">
               <button type="submit">Finish sign-in</button>
             </form>
           </div>

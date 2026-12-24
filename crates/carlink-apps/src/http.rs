@@ -24,7 +24,7 @@ use axum::Router;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use carlink_core::config::Config;
 use carlink_core::nav::{
@@ -40,6 +40,7 @@ use crate::pairing::{PairError, PairingManager, SealError};
 use crate::router::{DestinationRouter, Submission};
 use crate::seal::Envelope;
 use crate::setup::{Action, Setup};
+use crate::tailnet::{Tailnet, is_tailnet_address};
 use crate::waydroid::AndroidHost;
 
 const INDEX_HTML: &str = include_str!("../assets/web/index.html");
@@ -121,6 +122,8 @@ pub enum PeerNet {
     Any,
     /// IPv4 network and netmask of the bound interface.
     Subnet(Ipv4Addr, Ipv4Addr),
+    /// Devices in the owner's Tailscale network.
+    Tailnet,
     /// No peer is accepted: a non-loopback IPv6 bind has no subnet check
     /// implemented, so it is refused rather than left open.
     Deny,
@@ -135,6 +138,7 @@ impl PeerNet {
                 IpAddr::V4(p) => in_subnet(net, mask, p),
                 IpAddr::V6(_) => false,
             },
+            Self::Tailnet => matches!(peer, IpAddr::V4(p) if is_tailnet_address(p)),
             Self::Deny => false,
         }
     }
@@ -150,6 +154,8 @@ struct Inner {
     limiter: Mutex<Limiter>,
     hosts: Vec<String>,
     peers: PeerNet,
+    /// Set on the Tailscale address only.
+    tailnet: Option<Tailnet>,
     started: Instant,
 }
 
@@ -170,7 +176,8 @@ impl std::fmt::Debug for ApiState {
 
 impl ApiState {
     /// Builds the state. `hosts` are the `Host` header values accepted and
-    /// `peers` the client addresses accepted.
+    /// `peers` the client addresses accepted. `tailnet` lets the owner's own
+    /// devices pair; give it only for a listener on the Tailscale address.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Arc<Config>,
@@ -181,6 +188,7 @@ impl ApiState {
         setup: Setup,
         hosts: Vec<String>,
         peers: PeerNet,
+        tailnet: Option<Tailnet>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -193,6 +201,7 @@ impl ApiState {
                 limiter: Mutex::new(Limiter::default()),
                 hosts,
                 peers,
+                tailnet,
                 started: Instant::now(),
             }),
         }
@@ -212,7 +221,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/icon.svg", get(icon))
         .route("/icon-180.png", get(icon_180))
         .route("/healthz", get(healthz))
-        .route("/api/v1/pair", post(pair))
+        .route("/api/v1/pair", get(pair_ways).post(pair))
         .route("/api/v1/destination", post(destination))
         .route("/api/v1/suggest", get(suggest))
         .route("/api/v1/destinations", get(destinations))
@@ -239,15 +248,26 @@ pub async fn serve(
 
 /// `true` when the `Host` header names this car (alias, bare name or bind address).
 pub fn host_allowed(headers: &HeaderMap, hosts: &[String]) -> bool {
-    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let name = raw
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(raw)
-        .to_ascii_lowercase();
-    hosts.iter().any(|h| h.eq_ignore_ascii_case(&name))
+    host_name(headers).is_some_and(|name| hosts.iter().any(|h| h.eq_ignore_ascii_case(&name)))
+}
+
+/// Where the page is, for a browser that used the short name of the Pi on the
+/// Tailscale address. Somebody on the same Wi-Fi as that browser can answer for
+/// a short name, so nothing but this redirect is given out under it.
+fn full_address(state: &ApiState, request: &Request) -> Option<String> {
+    let full = state.inner.tailnet.as_ref()?.name()?;
+    let short = full.split('.').next()?;
+    let asked = host_name(request.headers())?;
+    let ours = asked == short || asked.eq_ignore_ascii_case(&state.inner.cfg.http.hostname);
+    (ours && request.method() == Method::GET && request.uri().path() == "/")
+        .then(|| format!("http://{full}:{}/", state.inner.cfg.http.port))
+}
+
+/// The `Host` header without the port.
+fn host_name(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?;
+    let name = raw.rsplit_once(':').map_or(raw, |(h, _)| h);
+    Some(name.to_ascii_lowercase())
 }
 
 /// `true` when the request comes from this car's own page, or from something
@@ -314,6 +334,9 @@ async fn guard(
 
 async fn checked(state: ApiState, peer: SocketAddr, request: Request, next: Next) -> Response {
     if !host_allowed(request.headers(), &state.inner.hosts) {
+        if let Some(there) = full_address(&state, &request) {
+            return Redirect::temporary(&there).into_response();
+        }
         return json_error(StatusCode::MISDIRECTED_REQUEST, "unknown host");
     }
     if !state.inner.peers.allows(peer.ip()) {
@@ -425,7 +448,43 @@ async fn healthz() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
-/// Either the six digits, or the proof made from the secret in the QR code.
+/// Whether this browser may pair without a code.
+async fn pair_ways(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Json<Value> {
+    Json(json!({"owner": is_owners(&state, peer).await}))
+}
+
+async fn is_owners(state: &ApiState, peer: SocketAddr) -> bool {
+    match &state.inner.tailnet {
+        // The Pi itself only comes here for somebody else, through a proxy.
+        Some(_) if state.inner.hosts.contains(&peer.ip().to_string()) => false,
+        Some(tailnet) => tailnet.is_owners(peer).await,
+        None => false,
+    }
+}
+
+/// Pairs a device of the owner. The secret goes out in the clear: only the
+/// Tailscale listener gets here, and Tailscale encrypts.
+async fn pair_owner(
+    state: &ApiState,
+    peer: SocketAddr,
+    name: &str,
+    headers: &HeaderMap,
+) -> Response {
+    if !is_owners(state, peer).await {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Tailscale does not know this device as yours. Use the QR code on the car screen.",
+        );
+    }
+    let (token, device_id, secret) = state.inner.pairing.admit(name, bearer(headers));
+    Json(json!({"token": token, "device_id": device_id, "secret": secret})).into_response()
+}
+
+/// The six digits, the proof made from the secret in the QR code, or `owner`
+/// for a device of the owner on Tailscale.
 #[derive(Deserialize)]
 struct PairBody {
     #[serde(default)]
@@ -433,11 +492,14 @@ struct PairBody {
     #[serde(default)]
     proof: Option<String>,
     #[serde(default)]
+    owner: bool,
+    #[serde(default)]
     device: Option<String>,
 }
 
 async fn pair(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<PairBody>,
 ) -> Response {
@@ -448,6 +510,9 @@ async fn pair(
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
+    if body.owner {
+        return pair_owner(&state, peer, &name, &headers).await;
+    }
     let pairing = &state.inner.pairing;
     let paired = match (&body.proof, &body.code) {
         (Some(proof), _) => pairing.redeem_link(proof, &name, bearer(&headers)),
@@ -902,6 +967,9 @@ mod tests {
         assert!(!PeerNet::Subnet(net, mask).allows("10.0.0.5".parse().unwrap()));
         assert!(!PeerNet::Subnet(net, mask).allows("fe80::1".parse().unwrap()));
         assert!(PeerNet::Any.allows("10.0.0.5".parse().unwrap()));
+        assert!(PeerNet::Tailnet.allows("100.77.1.2".parse().unwrap()));
+        assert!(!PeerNet::Tailnet.allows("192.168.1.2".parse().unwrap()));
+        assert!(!PeerNet::Tailnet.allows("fd7a::1".parse().unwrap()));
     }
 
     #[test]
@@ -974,6 +1042,10 @@ mod serve_tests {
     }
 
     async fn start(rate_per_ip: u32) -> Car {
+        start_on(rate_per_ip, None).await
+    }
+
+    async fn start_on(rate_per_ip: u32, tailnet: Option<Tailnet>) -> Car {
         crate::install_test_crypto();
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = testkit::config_in(dir.path());
@@ -1009,6 +1081,7 @@ mod serve_tests {
             setup,
             vec!["127.0.0.1".to_string()],
             PeerNet::Any,
+            tailnet,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1024,6 +1097,54 @@ mod serve_tests {
             cfg,
             _handle: handle,
             _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_without_a_code_is_for_the_owners_tailscale_devices_only() {
+        let c = reqwest::Client::new();
+        let users = ["a@example.org".to_string()];
+        // Neither the Wi-Fi listener nor a stranger at the other one.
+        for tailnet in [None, Some(Tailnet::new(&users))] {
+            let car = start_on(100, tailnet).await;
+            let before = car.pairing.devices().await.len();
+            let url = format!("{}/api/v1/pair", car.base);
+            let ways: Value = c.get(&url).send().await.unwrap().json().await.unwrap();
+            assert_eq!(ways["owner"], false);
+            let body = json!({"owner": true, "device": "x"});
+            let refused = c.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(refused.status(), 403);
+            assert_eq!(car.pairing.devices().await.len(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_name_on_tailscale_only_leads_to_the_full_one() {
+        let c = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for far in [true, false] {
+            let tailnet = far.then(|| Tailnet::named("pi.tail1234.ts.net"));
+            let car = start_on(100, tailnet).await;
+            let ask = |path: &str, host: &str| {
+                c.get(format!("{}{path}", car.base))
+                    .header(reqwest::header::HOST, host)
+                    .send()
+            };
+            for host in ["pi:8787", &car.cfg.http.hostname] {
+                let page = ask("/", host).await.unwrap();
+                if far {
+                    assert_eq!(page.status(), 307);
+                    let to = &page.headers()[reqwest::header::LOCATION];
+                    let port = car.cfg.http.port;
+                    assert_eq!(to, &format!("http://pi.tail1234.ts.net:{port}/"));
+                } else {
+                    assert_eq!(page.status(), 421);
+                }
+                assert_eq!(ask("/api/v1/pair", host).await.unwrap().status(), 421);
+            }
+            assert_eq!(ask("/", "evil.example").await.unwrap().status(), 421);
         }
     }
 

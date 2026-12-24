@@ -128,15 +128,22 @@
         "To play in the car, or to sign in with another account: put this phone on the Wi-Fi of the car, open the Spotify app, play a song, tap the device symbol and pick \"" +
         s.device_name + "\". Nothing has to be typed. It needs Spotify Premium.";
       show($("player-help"), player !== "unavailable");
-      let web = "Library: " + (SIGN_IN[s.web_api] || s.web_api) + ".";
-      if (s.detail) web += " " + s.detail + ".";
+      const web = "Library: " + (SIGN_IN[s.web_api] || s.web_api) + ".";
+      $("spotify-detail").textContent = s.detail ? s.detail + "." : "";
+      show($("spotify-detail"), Boolean(s.detail));
       $("library-state").textContent = web;
       $("redirect-uri").textContent = s.redirect_uri;
       if (document.activeElement !== $("client-id") && !$("client-id").dataset.edited) {
         $("client-id").value = s.client_id || "";
       }
       $("library-start").disabled = !allowed || !s.client_id;
-      if (s.web_api !== "in_progress") show($("library-finish"), false);
+      // Also after a phone threw this page away while Spotify was in front.
+      [["player", player], ["library", s.web_api]].forEach(([id, state]) => {
+        show($(id + "-finish"), allowed && state === "in_progress");
+        show($(id + "-open"), $(id + "-link").hasAttribute("href"));
+      });
+      show($("player-other"), player !== "unavailable");
+      show($("player-start"), player !== "unavailable");
     }
 
     function showCar(car) {
@@ -189,7 +196,7 @@
       mine = state.device_id;
       allowed = state.can_change && page.canSeal();
       show($("setup-look-only"), !allowed);
-      document.querySelectorAll("#setup input, #setup button").forEach((el) => { el.disabled = !allowed; });
+      document.querySelectorAll("#setup input, #setup button:not(#owner-upgrade)").forEach((el) => { el.disabled = !allowed; });
       state.keys.forEach((key) => {
         const row = keyRows[key.name];
         if (!row) return;
@@ -214,26 +221,33 @@
       });
     });
 
-    $("library-start").addEventListener("click", () => act($("library-start"), async () => {
-      const reply = await page.change("spotify-start", {});
-      // Only an https page may come out of this.
-      if (new URL(reply.url).protocol !== "https:") throw new Error("The car sent an odd address.");
-      $("library-link").href = reply.url;
-      $("address").value = "";
-      show($("library-finish"), true);
-    }));
-
-    $("address-form").addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      act(ev.submitter || $("address"), async () => {
-        const address = $("address").value.trim();
-        if (!address) throw new Error("Paste the address first.");
-        await page.change("spotify-finish", { address });
-        $("address").value = "";
-        show($("library-finish"), false);
-        done("Spotify library signed in.");
+    // One Spotify sign-in: the page opens here, and its address comes back.
+    function signIn(id, account, finished) {
+      const start = $(id + "-start");
+      const address = $(id + "-address");
+      start.addEventListener("click", () => act(start, async () => {
+        const reply = await page.change("spotify-start", { account });
+        // Only an https page may come out of this.
+        if (new URL(reply.url).protocol !== "https:") throw new Error("The car sent an odd address.");
+        $(id + "-link").href = reply.url;
+        address.value = "";
+        show($(id + "-finish"), true);
+      }));
+      $(id + "-form").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        act(ev.submitter || address, async () => {
+          const text = address.value.trim();
+          if (!text) throw new Error("Paste the address first.");
+          await page.change("spotify-finish", { account, address: text });
+          address.value = "";
+          show($(id + "-finish"), false);
+          done(finished);
+        });
       });
-    });
+    }
+
+    signIn("player", "connect_device", "Spotify accepted the sign-in. The car keeps it.");
+    signIn("library", "web_api", "Spotify library signed in.");
 
     $("pair-phone").addEventListener("click", () => act($("pair-phone"), async () => {
       await page.change("pair-phone", {});

@@ -414,10 +414,17 @@ struct Token {
 
 /// A sign-in that waits for the browser.
 #[derive(Debug)]
-struct Login {
-    task: JoinHandle<()>,
+pub(crate) struct Login {
+    pub(crate) task: JoinHandle<()>,
     /// The `state` the browser has to bring back. Never logged.
-    state: String,
+    pub(crate) state: String,
+}
+
+impl Login {
+    /// The `state` of a sign-in that still waits for the browser.
+    pub(crate) fn waiting_state(&self) -> Option<String> {
+        (!self.task.is_finished()).then(|| self.state.clone())
+    }
 }
 
 /// The Spotify player. Cheap to share through `Arc`.
@@ -555,6 +562,59 @@ pub(crate) async fn respond(mut stream: TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown().await;
 }
 
+/// Takes the address a browser on another machine stopped at to the listener
+/// of a sign-in. It must be the `redirect` address with the `state` of the
+/// sign-in that waits; anything else is refused and the sign-in keeps waiting.
+pub(crate) async fn give_callback(
+    redirect: &str,
+    state: Option<String>,
+    address: &str,
+) -> ServiceResult<()> {
+    let wrong = || ServiceError::invalid("That is not the address from the Spotify page");
+    let got = url::Url::parse(address.trim()).map_err(|_| wrong())?;
+    let want = url::Url::parse(redirect).map_err(|_| wrong())?;
+    let same = got.scheme() == want.scheme()
+        && got.host_str() == want.host_str()
+        && got.port() == want.port()
+        && got.username().is_empty();
+    let target = format!("{}?{}", got.path(), got.query().unwrap_or_default());
+    if !same || target.len() > CALLBACK_MAX_BYTES / 2 {
+        return Err(wrong());
+    }
+    let state =
+        state.ok_or_else(|| ServiceError::unavailable("No sign-in is waiting: start it again"))?;
+    match read_callback(&target, want.path(), &state) {
+        Callback::Missing => return Err(wrong()),
+        Callback::StateMismatch => {
+            return Err(ServiceError::invalid(
+                "That address is from an earlier try: open the Spotify page again",
+            ));
+        }
+        // A refusal goes on too: it ends the sign-in.
+        Callback::Code(_) | Callback::Denied => {}
+    }
+    let port = want.port().ok_or_else(wrong)?;
+    let answer = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut line = String::new();
+        BufReader::new(stream.take(CALLBACK_MAX_BYTES as u64))
+            .read_line(&mut line)
+            .await?;
+        Ok::<_, std::io::Error>(line)
+    };
+    match tokio::time::timeout(GIVE_ADDRESS_TIMEOUT, answer).await {
+        Ok(Ok(line)) if line.starts_with("HTTP/1.1 200") => Ok(()),
+        Ok(Ok(line)) if line.starts_with("HTTP/1.1 400") => {
+            Err(ServiceError::denied("The sign-in was refused"))
+        }
+        _ => Err(ServiceError::backend(
+            "Spotify did not complete the sign-in: start it again",
+        )),
+    }
+}
+
 impl SpotifyPlayer {
     /// Creates the player; nothing is contacted until a command runs.
     pub fn new(root: Arc<Config>, client: reqwest::Client, events: EventBus) -> Self {
@@ -687,60 +747,13 @@ impl SpotifyPlayer {
     }
 
     /// Ends the waiting sign-in with the address a browser on another machine
-    /// stopped at. It must be the redirect address with the `state` of this
-    /// sign-in; anything else is refused and the sign-in keeps waiting.
+    /// stopped at; see [`give_callback`].
     pub async fn give_address(&self, address: &str) -> ServiceResult<()> {
-        let wrong = || ServiceError::invalid("That is not the address from the Spotify page");
-        let got = url::Url::parse(address.trim()).map_err(|_| wrong())?;
-        let want = url::Url::parse(&self.cfg.redirect_uri).map_err(|_| wrong())?;
-        let same = got.scheme() == want.scheme()
-            && got.host_str() == want.host_str()
-            && got.port() == want.port()
-            && got.username().is_empty();
-        let target = format!("{}?{}", got.path(), got.query().unwrap_or_default());
-        if !same || target.len() > CALLBACK_MAX_BYTES / 2 {
-            return Err(wrong());
-        }
-        {
+        let state = {
             let login = self.login.lock().await;
-            let state = login
-                .as_ref()
-                .filter(|l| !l.task.is_finished())
-                .map(|l| l.state.as_str())
-                .ok_or_else(|| {
-                    ServiceError::unavailable("No sign-in is waiting: start it again")
-                })?;
-            match read_callback(&target, want.path(), state) {
-                Callback::Missing => return Err(wrong()),
-                Callback::StateMismatch => {
-                    return Err(ServiceError::invalid(
-                        "That address is from an earlier try: open the Spotify page again",
-                    ));
-                }
-                // A refusal goes on too: it ends the sign-in.
-                Callback::Code(_) | Callback::Denied => {}
-            }
-        }
-        let port = want.port().ok_or_else(wrong)?;
-        let answer = async {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-            stream.write_all(request.as_bytes()).await?;
-            let mut line = String::new();
-            BufReader::new(stream.take(CALLBACK_MAX_BYTES as u64))
-                .read_line(&mut line)
-                .await?;
-            Ok::<_, std::io::Error>(line)
+            login.as_ref().and_then(Login::waiting_state)
         };
-        match tokio::time::timeout(GIVE_ADDRESS_TIMEOUT, answer).await {
-            Ok(Ok(line)) if line.starts_with("HTTP/1.1 200") => Ok(()),
-            Ok(Ok(line)) if line.starts_with("HTTP/1.1 400") => {
-                Err(ServiceError::denied("The sign-in was refused"))
-            }
-            _ => Err(ServiceError::backend(
-                "Spotify did not complete the sign-in: start it again",
-            )),
-        }
+        give_callback(&self.cfg.redirect_uri, state, address).await
     }
 
     /// Reads the stored refresh token off the async runtime.

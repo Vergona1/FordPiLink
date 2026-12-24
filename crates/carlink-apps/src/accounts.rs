@@ -5,7 +5,7 @@
 //! There is one window, so there is one sign-in at a time: starting another
 //! one, of either account, replaces it.
 //!
-//! The setup page starts the Web API sign-in on the phone instead: no window
+//! The setup page starts them on the phone or computer it is open on: no window
 //! opens, and the owner gives the address back that the phone ends on.
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -148,17 +148,19 @@ impl SpotifyAccounts {
         self.start_at(account, Place::Screen).await.map(drop)
     }
 
-    /// Starts the Web API sign-in for the browser of the phone and returns the
-    /// page to open there. [`Self::finish_on_phone`] ends it.
-    pub async fn sign_in_on_phone(&self) -> ServiceResult<String> {
-        self.start_at(SpotifyAccount::WebApi, Place::Phone).await
+    /// Starts a sign-in for the browser of the phone and returns the page to
+    /// open there. [`Self::finish_on_phone`] ends it.
+    pub async fn sign_in_on_phone(&self, account: SpotifyAccount) -> ServiceResult<String> {
+        self.start_at(account, Place::Phone).await
     }
 
     /// Ends the sign-in with the address the phone's browser stopped at.
-    pub async fn finish_on_phone(&self, address: &str) -> ServiceResult<()> {
-        self.usable(SpotifyAccount::WebApi)?
-            .give_address(address)
-            .await
+    pub async fn finish_on_phone(
+        &self,
+        account: SpotifyAccount,
+        address: &str,
+    ) -> ServiceResult<()> {
+        self.usable(account)?.give_address(address).await
     }
 
     /// The service of an account that can be used now.
@@ -600,15 +602,45 @@ mod tests {
             .sign_in(SpotifyAccount::ConnectDevice)
             .await
             .unwrap();
-        assert_eq!(rig.accounts.sign_in_on_phone().await.unwrap(), URL);
+        assert_eq!(
+            rig.accounts
+                .sign_in_on_phone(SpotifyAccount::WebApi)
+                .await
+                .unwrap(),
+            URL
+        );
         assert!(!*rig.launcher.window.borrow());
         assert_eq!(rig.launcher.opened.lock().unwrap().len(), 1);
         assert_eq!(rig.accounts.status().web_api, SignInState::InProgress);
         // A wrong address does not end it.
-        assert!(rig.accounts.finish_on_phone("bad").await.is_err());
+        assert!(
+            rig.accounts
+                .finish_on_phone(SpotifyAccount::WebApi, "bad")
+                .await
+                .is_err()
+        );
         assert!(rig.web.is_waiting());
-        rig.accounts.finish_on_phone("good").await.unwrap();
+        rig.accounts
+            .finish_on_phone(SpotifyAccount::WebApi, "good")
+            .await
+            .unwrap();
         rig.until(|s| s.web_api == SignInState::SignedIn).await;
+    }
+
+    #[tokio::test]
+    async fn the_player_can_be_signed_in_on_the_phone_too() {
+        let mut rig = rig(false).await;
+        let device = SpotifyAccount::ConnectDevice;
+        assert_eq!(rig.accounts.sign_in_on_phone(device).await.unwrap(), URL);
+        assert_eq!(
+            rig.accounts.status().connect_device,
+            SignInState::InProgress
+        );
+        assert!(rig.launcher.opened.lock().unwrap().is_empty());
+        rig.accounts.finish_on_phone(device, "good").await.unwrap();
+        rig.until(|s| s.connect_device == SignInState::SignedIn)
+            .await;
+        assert!(!rig.web.is_waiting());
     }
 
     #[tokio::test]
@@ -619,12 +651,20 @@ mod tests {
         let status = rig.accounts.status();
         assert_eq!(status.web_api, SignInState::Unavailable);
         assert_eq!(status.detail.as_deref(), Some("no client ID"));
-        assert!(rig.accounts.sign_in_on_phone().await.is_err());
+        assert!(
+            rig.accounts
+                .sign_in_on_phone(SpotifyAccount::WebApi)
+                .await
+                .is_err()
+        );
         *rig.web.lacking.lock().unwrap() = None;
         rig.accounts.web_client_changed().await;
         assert_eq!(rig.accounts.status().web_api, SignInState::SignedOut);
         assert_eq!(rig.accounts.status().detail, None);
-        rig.accounts.sign_in_on_phone().await.unwrap();
+        rig.accounts
+            .sign_in_on_phone(SpotifyAccount::WebApi)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -108,7 +108,28 @@
     else setup.close();
   }
 
-  function showPairing() { view("pair", "Your car"); }
+  function showPairing() {
+    view("pair", "Your car");
+    // Over Tailscale the car may know this device as the owner's.
+    offerOwner("owner");
+  }
+
+  function offerOwner(id) {
+    api("GET", "/api/v1/pair").then(
+      (ways) => show($(id), ways.owner === true),
+      () => show($(id), false),
+    );
+  }
+
+  // Keeps the key made from the secret, which is not needed again.
+  function keep(reply, secret) {
+    remember({
+      [TOKEN_KEY]: reply.token,
+      [DEVICE_KEY]: reply.device_id,
+      [SEAL_KEY]: carlinkSeal.deviceKey(secret),
+      [COUNTER_KEY]: "0",
+    });
+  }
 
   function showSend() {
     view("send", "Send a destination to the car");
@@ -116,7 +137,10 @@
     loadRecents();
   }
 
-  function showSetup() { view("setup", "Set up the car"); }
+  function showSetup() {
+    view("setup", "Set up the car");
+    if (!localStorage.getItem(SEAL_KEY)) offerOwner("owner-upgrade");
+  }
 
   $("tab-send").addEventListener("click", () => { clearError(); showSend(); });
   $("tab-setup").addEventListener("click", () => { clearError(); showSetup(); });
@@ -141,12 +165,7 @@
         proof: carlinkSeal.proof(secret),
         device: ownName(),
       });
-      remember({
-        [TOKEN_KEY]: reply.token,
-        [DEVICE_KEY]: reply.device_id,
-        [SEAL_KEY]: carlinkSeal.deviceKey(secret),
-        [COUNTER_KEY]: "0",
-      });
+      keep(reply, secret);
     } catch (e) {
       if (token()) showSetup();
       else showPairing();
@@ -156,6 +175,19 @@
     showSetup();
     return true;
   }
+
+  async function pairOwner() {
+    clearError();
+    try {
+      const reply = await api("POST", "/api/v1/pair", { owner: true, device: ownName() });
+      keep(reply, reply.secret);
+      showSetup();
+    } catch (e) {
+      fail(e.message);
+    }
+  }
+  $("owner-pair").addEventListener("click", pairOwner);
+  $("owner-upgrade").addEventListener("click", pairOwner);
 
   $("pair-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();

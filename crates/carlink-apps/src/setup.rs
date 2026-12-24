@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use carlink_core::apps::SpotifyAccount;
 use carlink_core::config::Config;
 use carlink_core::secret::Secret;
 use carlink_core::{ServiceError, ServiceResult, fsutil};
@@ -112,7 +113,7 @@ pub enum Action {
     KeyTest,
     /// Store or remove the Spotify client ID.
     ClientId,
-    /// Start the Spotify Web API sign-in on the phone.
+    /// Start a Spotify sign-in on the phone.
     SpotifyStart,
     /// End it with the address the phone stopped at.
     SpotifyFinish,
@@ -153,7 +154,13 @@ struct ClientIdText {
 }
 
 #[derive(Deserialize)]
+struct AccountText {
+    account: SpotifyAccount,
+}
+
+#[derive(Deserialize)]
 struct AddressText {
+    account: SpotifyAccount,
     address: String,
 }
 
@@ -308,12 +315,16 @@ impl Setup {
                 Ok(done)
             }
             Action::SpotifyStart => {
-                let url = self.inner.accounts.sign_in_on_phone().await?;
+                let text: AccountText = read(text)?;
+                let url = self.inner.accounts.sign_in_on_phone(text.account).await?;
                 Ok(json!({"url": url}))
             }
             Action::SpotifyFinish => {
                 let text: AddressText = read(text)?;
-                self.inner.accounts.finish_on_phone(&text.address).await?;
+                self.inner
+                    .accounts
+                    .finish_on_phone(text.account, &text.address)
+                    .await?;
                 Ok(done)
             }
             Action::Forget => {
@@ -634,6 +645,8 @@ pub(crate) mod tests {
         let (setup, _cfg, host) = rig(dir.path()).await;
         assert_eq!(setup.state("d").await["spotify"]["web_api"], "unavailable");
         assert!(setup.run(Action::SpotifyStart, b"{}").await.is_err());
+        let web = br#"{"account":"web_api"}"#;
+        assert!(setup.run(Action::SpotifyStart, web).await.is_err());
         let id = "0123456789abcdef0123456789abcdef";
         let text = json!({"value": id}).to_string();
         setup.run(Action::ClientId, text.as_bytes()).await.unwrap();

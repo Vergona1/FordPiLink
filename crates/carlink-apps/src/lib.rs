@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::tailnet::Tailnet;
 use carlink_core::Shutdown;
 use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
@@ -49,6 +50,7 @@ pub mod spotify;
 pub mod spotify_device;
 pub mod spotify_local;
 pub mod store;
+pub mod tailnet;
 #[cfg(test)]
 mod testkit;
 pub mod uri;
@@ -209,9 +211,31 @@ fn serve_api() -> ServeFn {
     Arc::new(|listener, state, stop| Box::pin(http::serve(listener, state, stop)))
 }
 
+/// The two networks the phone API listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Road {
+    /// The Wi-Fi of the car. The QR code names this address.
+    Wifi,
+    /// Tailscale, for the owner away from the car.
+    Tailnet,
+}
+
+impl Road {
+    fn address(self, cfg: &Config) -> Option<IpAddr> {
+        match self {
+            Self::Wifi => bind_address(cfg),
+            Self::Tailnet => interface_ipv4(&cfg.http.tailscale_interface)
+                .map(|(ip, _)| ip)
+                .filter(|ip| tailnet::is_tailnet_address(*ip))
+                .map(IpAddr::V4),
+        }
+    }
+}
+
 /// Everything the phone API server needs, cloned into each bind.
 #[derive(Clone)]
 struct HttpContext {
+    road: Road,
     cfg: Arc<Config>,
     pairing: PairingManager,
     router: DestinationRouter,
@@ -436,6 +460,7 @@ pub async fn start(
     );
     if cfg.http.enabled {
         let ctx = HttpContext {
+            road: Road::Wifi,
             cfg: cfg.clone(),
             pairing: pairing.clone(),
             router: router.clone(),
@@ -444,6 +469,17 @@ pub async fn start(
             setup: setup.clone(),
             serve: serve_api(),
         };
+        if !cfg.http.tailscale_interface.is_empty() {
+            let far = HttpContext {
+                road: Road::Tailnet,
+                ..ctx.clone()
+            };
+            let (bound_tx, stop) = (watch::channel(None).0, shutdown.clone());
+            let name = "phone API over Tailscale";
+            tokio::spawn(keep_running(name, shutdown.clone(), move || {
+                http_supervisor(far.clone(), stop.clone(), bound_tx.clone())
+            }));
+        }
         let (bound_tx, _bound_rx) = watch::channel(None);
         let stop = shutdown.clone();
         tokio::spawn(keep_running("phone API", shutdown.clone(), move || {
@@ -637,7 +673,9 @@ async fn http_supervisor(
 ) {
     let mut current: Option<BoundApi> = None;
     let announce = |address| {
-        ctx.pairing.set_address(address);
+        if ctx.road == Road::Wifi {
+            ctx.pairing.set_address(address);
+        }
         bound.send_replace(address);
     };
     loop {
@@ -648,11 +686,11 @@ async fn http_supervisor(
             current = None;
             announce(None);
         }
-        let want = bind_address(&ctx.cfg);
+        let want = ctx.road.address(&ctx.cfg);
         match (current.as_ref().map(|c| c.ip), want) {
             (Some(now), Some(next)) if now == next => {}
             (Some(_), None) => {
-                tracing::warn!("the Wi-Fi address is gone; the phone API is off");
+                tracing::warn!(road = ?ctx.road, "the address is gone; the phone API is off there");
                 current = None;
                 announce(None);
             }
@@ -693,6 +731,19 @@ async fn bind_and_serve(
     ip: IpAddr,
 ) -> Result<(SocketAddr, BoundApi), std::io::Error> {
     let addr = SocketAddr::new(ip, ctx.cfg.http.port);
+    let (hosts, peers, tailnet) = match ctx.road {
+        Road::Wifi => (allowed_hosts(&ctx.cfg, ip), peer_net(ip), None),
+        Road::Tailnet => {
+            let mut tailnet = Tailnet::new(&ctx.cfg.http.tailscale_users);
+            if !tailnet.learn_name().await {
+                return Err(std::io::Error::other("tailscale did not answer"));
+            }
+            // Only what nobody on another Wi-Fi can answer for.
+            let mut hosts = vec![ip.to_string()];
+            hosts.extend(tailnet.name().map(str::to_owned));
+            (hosts, http::PeerNet::Tailnet, Some(tailnet))
+        }
+    };
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let state = http::ApiState::new(
@@ -702,8 +753,9 @@ async fn bind_and_serve(
         ctx.nav.clone(),
         ctx.host.clone(),
         ctx.setup.clone(),
-        allowed_hosts(&ctx.cfg, ip),
-        peer_net(ip),
+        hosts,
+        peers,
+        tailnet,
     );
     let (handle, stop) = ShutdownHandle::new();
     let serving = (ctx.serve)(listener, state, stop);
@@ -712,7 +764,7 @@ async fn bind_and_serve(
             tracing::error!(error = %e, "phone API stopped");
         }
     });
-    tracing::info!(%bound, "phone API listening");
+    tracing::info!(%bound, road = ?ctx.road, "phone API listening");
     Ok((
         bound,
         BoundApi {
@@ -1035,6 +1087,7 @@ mod tests {
         });
         let pairing = PairingManager::load(cfg.http.clone());
         let ctx = HttpContext {
+            road: Road::Wifi,
             cfg: cfg.clone(),
             setup: setup::tests::setup(cfg.clone(), pairing.clone(), None).await,
             pairing: pairing.clone(),
@@ -1091,6 +1144,7 @@ mod tests {
         let client = geocode::build_client(Duration::from_secs(1)).unwrap();
         let pairing = PairingManager::load(cfg.http.clone());
         let ctx = HttpContext {
+            road: Road::Wifi,
             cfg: cfg.clone(),
             setup: setup::tests::setup(cfg.clone(), pairing.clone(), None).await,
             pairing: pairing.clone(),

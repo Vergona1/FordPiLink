@@ -136,7 +136,11 @@ impl AppLauncher for Launcher {
                 if !valid_package(pkg) {
                     return Err(ServiceError::invalid("bad Android package name"));
                 }
-                self.launch_android(pkg).await?;
+                let front = self.launch_android(pkg).await?;
+                if front != *pkg {
+                    self.set_foreground(AppId::Android(front));
+                    return Ok(());
+                }
             }
             AppId::Waze | AppId::GoogleMaps => {
                 let pkg = Self::package_of(&app).unwrap_or_default();
@@ -297,9 +301,9 @@ async fn note_events(
 /// for a few times; a newer one ends that search.
 async fn keep_raised(raiser: &dyn WindowRaiser, mut wanted: watch::Receiver<Window>) {
     while wanted.changed().await.is_ok() {
-        let mut window = *wanted.borrow_and_update();
+        let mut window = wanted.borrow_and_update().clone();
         let mut left = RAISE_TRIES;
-        while !raiser.raise(window).await {
+        while !raiser.raise(window.clone()).await {
             left -= 1;
             if left == 0 {
                 break;
@@ -310,7 +314,7 @@ async fn keep_raised(raiser: &dyn WindowRaiser, mut wanted: watch::Receiver<Wind
                     if changed.is_err() {
                         return;
                     }
-                    window = *wanted.borrow_and_update();
+                    window = wanted.borrow_and_update().clone();
                     left = RAISE_TRIES;
                 }
                 _ = tokio::time::sleep(RAISE_PAUSE) => {}
@@ -477,7 +481,10 @@ mod tests {
         events.publish(CoreEvent::Foreground(AppId::Waze));
         tokio::time::sleep(RAISE_PAUSE * 10).await;
         assert_eq!(l.foreground().await.unwrap(), AppId::Waze);
-        assert_eq!(*windows.raised.lock().unwrap(), vec![Window::Android; 3]);
+        assert_eq!(
+            *windows.raised.lock().unwrap(),
+            vec![Window::of(&AppId::Waze); 3]
+        );
         let apps = l.list().await.unwrap();
         assert!(apps.iter().any(|a| a.id == AppId::Waze && a.running));
         // Closing it goes home, and the shell comes to the front.

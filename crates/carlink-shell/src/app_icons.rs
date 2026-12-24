@@ -144,7 +144,7 @@ mod tests {
         disc.save(dir.join("com.waze.png")).unwrap();
         std::fs::write(dir.join("broken.png"), b"no picture").unwrap();
         let (image, edge) = load(&dir, "com.waze").unwrap();
-        assert_eq!(image.size(), [90, 90]);
+        assert_eq!(image.resolution(), [90, 90]);
         assert_eq!(edge, Color32::from_rgb(51, 204, 255));
         assert!(load(&dir, "broken").is_none());
         assert!(load(&dir, "com.missing").is_none());

@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use carlink_core::NavApp;
 use carlink_core::apps::AppId;
 use carlink_core::config::MediaConfig;
 
@@ -26,14 +27,15 @@ use crate::process;
 use crate::process::ChildEnv;
 
 /// The external windows this crate shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Window {
     /// The kiosk browser with YouTube.
     YouTube,
     /// The browser window of a sign-in page.
     SignIn,
-    /// The single Waydroid window.
-    Android,
+    /// The Waydroid window of the app with this package: each has its own, and
+    /// raising another one brings that app to the front inside Android too.
+    Android(String),
     /// Our own UI (`carlink-shell`), which cannot raise itself.
     Shell,
 }
@@ -41,11 +43,13 @@ pub enum Window {
 impl Window {
     /// The window that shows `app`: every screen that is not an external app
     /// is drawn by the shell.
-    pub const fn of(app: &AppId) -> Self {
+    pub fn of(app: &AppId) -> Self {
         match app {
             AppId::YouTube => Self::YouTube,
             AppId::Browser => Self::SignIn,
-            AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => Self::Android,
+            AppId::Waze => Self::Android(NavApp::Waze.package().to_owned()),
+            AppId::GoogleMaps => Self::Android(NavApp::GoogleMaps.package().to_owned()),
+            AppId::Android(package) => Self::Android(package.clone()),
             _ => Self::Shell,
         }
     }
@@ -55,7 +59,7 @@ impl Window {
     /// Chromium names an `--app=` window after the host of its page
     /// (`chrome-www.youtube.com__-Default`); the sign-in window starts on a
     /// `data:` page, so it is the Chromium window without YouTube in it.
-    pub fn matches(self, app_id: &str, title: &str) -> bool {
+    pub fn matches(&self, app_id: &str, title: &str) -> bool {
         let id = app_id.to_ascii_lowercase();
         let title = title.to_ascii_lowercase();
         let browser = id.contains("chrom");
@@ -63,7 +67,12 @@ impl Window {
         match self {
             Self::YouTube => youtube,
             Self::SignIn => browser && !youtube,
-            Self::Android => id.contains("waydroid"),
+            // Without a package it is the one window of the whole of Android.
+            Self::Android(package) => match id.strip_prefix("waydroid") {
+                Some("") => true,
+                Some(rest) => rest.strip_prefix('.') == Some(&package.to_ascii_lowercase()),
+                None => false,
+            },
             Self::Shell => id == "carlink-shell",
         }
     }
@@ -391,10 +400,10 @@ mod tests {
     fn external_apps_have_their_window_and_the_shell_has_the_rest() {
         assert_eq!(Window::of(&AppId::YouTube), Window::YouTube);
         assert_eq!(Window::of(&AppId::Browser), Window::SignIn);
-        assert_eq!(Window::of(&AppId::Waze), Window::Android);
+        assert_eq!(Window::of(&AppId::Waze), Window::Android("com.waze".into()));
         assert_eq!(
             Window::of(&AppId::Android("com.example".into())),
-            Window::Android
+            Window::Android("com.example".into())
         );
         assert_eq!(Window::of(&AppId::Home), Window::Shell);
         assert_eq!(Window::of(&AppId::Spotify), Window::Shell);
@@ -433,18 +442,23 @@ mod tests {
             ),
             ("chromium", "Bronco review - YouTube", Window::YouTube),
             ("chromium", "Log in - Spotify", Window::SignIn),
-            ("Waydroid", "Waydroid", Window::Android),
+            ("Waydroid", "Waydroid", Window::of(&AppId::Waze)),
+            ("waydroid.com.waze", "Waze", Window::of(&AppId::Waze)),
             ("carlink-shell", "FordPiLink", Window::Shell),
         ];
         for (id, title, expected) in windows {
             for window in [
                 Window::YouTube,
                 Window::SignIn,
-                Window::Android,
+                Window::of(&AppId::Waze),
                 Window::Shell,
             ] {
                 assert_eq!(window.matches(id, title), window == expected, "{id}");
             }
         }
+        // Google Play stays behind when Waze is wanted.
+        let waze = Window::of(&AppId::Waze);
+        assert!(!waze.matches("waydroid.com.android.vending", "Google Play Store"));
+        assert!(!waze.matches("waydroid.com.waze.other", "Waze"));
     }
 }

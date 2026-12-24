@@ -169,6 +169,9 @@ EOF
         as_carlink waydroid prop set persist.waydroid.suspend false
         run waydroid shell -- settings put system screen_off_timeout 2147483647
         run waydroid shell -- settings put global stay_on_while_plugged_in 7
+        # The thin line and the swipes of a phone instead of three buttons.
+        run waydroid shell -- cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
+        run waydroid shell -- cmd uimode night yes
         as_carlink waydroid session stop
         say "Done. Next, for Google Play: sudo deploy/waydroid-setup.sh certify"
         ;;

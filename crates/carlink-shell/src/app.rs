@@ -125,6 +125,8 @@ pub enum UiAction {
     Back,
     /// Return to the launcher (and leave any external app in front).
     Home,
+    /// Put the dock away (`true`), or show it again.
+    FullScreen(bool),
     /// Open (`true`) or close the assistant overlay.
     Assistant(bool),
     /// Answer the arrival banner: Go (`true`) or Dismiss (`false`).
@@ -213,8 +215,13 @@ pub struct ShellApp {
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
+    /// Only the handle is left of it.
+    window_handle: bool,
     /// Until when the dock stays over a fullscreen video, ms; `None` without one.
     dock_until: Option<u64>,
+    /// The owner put the dock away, and what the daemon knows of it.
+    dock_away: bool,
+    dock_away_sent: bool,
     /// The window has not got the size it was asked to take.
     size_miss: Option<SizeMiss>,
     /// The fullscreen request of `--fullscreen`, sent once.
@@ -294,7 +301,10 @@ impl ShellApp {
             fade: (Palette::DARK, Palette::DARK, 0),
             external_mode: options.external_mode,
             window_external: false,
+            window_handle: false,
             dock_until: None,
+            dock_away: false,
+            dock_away_sent: false,
             size_miss: None,
             fullscreen: options.fullscreen,
             fullscreen_pending: options.fullscreen,
@@ -356,16 +366,37 @@ impl ShellApp {
             Some(display) => (display.width_mm, Some(display.safe_area)),
             None => (0, None),
         };
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             window_w,
             window_h,
             mm,
             shell.min_touch_target_mm,
             shell.scale,
         );
+        if self.full_screen() {
+            layout.dock_w = layout.handle_size().x;
+        }
         match safe {
             Some(area) => layout.with_safe_area(area),
             None => layout,
+        }
+    }
+
+    /// Whether the dock is away. The launcher always has it.
+    pub(crate) fn full_screen(&self) -> bool {
+        let launcher = self.stack.current() == Screen::Home && !self.state.external_foreground();
+        self.dock_away && !launcher
+    }
+
+    /// The size of the window while an external app is in front: the dock, or
+    /// only the handle that brings it back.
+    fn small_size(&self) -> egui::Vec2 {
+        let (w, h) = self.full_size();
+        let layout = self.layout(w, h);
+        if self.full_screen() {
+            layout.handle_size()
+        } else {
+            egui::vec2(layout.dock_w, h as f32)
         }
     }
 
@@ -670,7 +701,9 @@ impl ShellApp {
                 }
                 self.list_offset = 0;
             }
+            UiAction::FullScreen(on) => self.dock_away = on,
             UiAction::Home => {
+                self.dock_away = false;
                 self.finish_arranging();
                 if self.opening.take().is_some() {
                     // It may still come up: ask for the launcher once more.
@@ -936,6 +969,8 @@ impl ShellApp {
         let hellos = self.state.hello_count;
         if hellos != self.seen_hello_count {
             self.seen_hello_count = hellos;
+            // A new daemon starts with the dock.
+            self.dock_away_sent = false;
             if self.state.hello {
                 self.hello_at_ms = now_ms;
                 self.last_screen_sent = None;
@@ -1120,19 +1155,18 @@ impl ShellApp {
     /// touches; the full window comes back when the shell draws there again.
     /// Transparent mode keeps the full window and does nothing here.
     fn sync_window_mode(&mut self, ctx: &egui::Context, external: bool) {
-        if self.external_mode != ExternalMode::Strip || external == self.window_external {
+        let handle = external && self.full_screen();
+        if self.external_mode != ExternalMode::Strip
+            || (external, handle) == (self.window_external, self.window_handle)
+        {
             return;
         }
-        self.window_external = external;
+        (self.window_external, self.window_handle) = (external, handle);
         if external {
-            let (w, height) = self.full_size();
-            let dock = self.layout(w, height).dock_w;
+            let size = self.small_size();
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                dock,
-                height as f32,
-            )));
-            tracing::info!(dock_px = dock, "window mode: strip (external app in front)");
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            tracing::info!(?size, "window mode: strip (external app in front)");
         } else {
             let (w, h) = self.full_size();
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -1172,7 +1206,7 @@ impl ShellApp {
         let (w, h) = self.full_size();
         let mut wanted = egui::vec2(w as f32, h as f32);
         if self.window_external {
-            wanted.x = self.layout(w, h).dock_w;
+            wanted = self.small_size();
         }
         let actual = ctx.input(|i| i.raw.screen_rect.map(|r| r.size()))?;
         // The dock's width is not always a whole number of pixels.
@@ -1364,14 +1398,12 @@ impl eframe::App for ShellApp {
         // Follow the car's resolution: resize the window when the display changes.
         if let Some((w, h)) = self.display_change() {
             // Shrunk to the dock, the window keeps the dock's width on the new display.
-            let width = if self.window_external {
-                self.layout(w, h).dock_w
+            let size = if self.window_external {
+                self.small_size()
             } else {
-                w as f32
+                egui::vec2(w as f32, h as f32)
             };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                width, h as f32,
-            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         if self.fullscreen_pending {
             self.fullscreen_pending = false;
@@ -1422,7 +1454,12 @@ impl eframe::App for ShellApp {
         let mut root = ui.new_child(egui::UiBuilder::new().max_rect(layout.screen()));
         let mut actions: Vec<UiAction> = Vec::new();
 
-        if !self.dock_hidden(&ctx, now) {
+        let full = self.full_screen();
+        if full != self.dock_away_sent {
+            self.dock_away_sent = full;
+            self.send(ShellCommand::FullScreen { on: full });
+        }
+        if !full && !self.dock_hidden(&ctx, now) {
             egui::Panel::left("dock")
                 .exact_size(layout.dock_w)
                 .frame(egui::Frame::NONE.fill(dock_palette.dock))
@@ -1450,6 +1487,9 @@ impl eframe::App for ShellApp {
             });
 
         self.draw_overlays(&mut root, &layout, &palette, &mut actions, now);
+        if full {
+            self.draw_handle(&root, &layout, &mut actions);
+        }
 
         for action in actions {
             self.apply(action);
@@ -2139,6 +2179,29 @@ mod tests {
         });
         app.open(Screen::Phone);
         assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));
+    }
+
+    #[test]
+    fn the_dock_can_be_put_away_and_brought_back() {
+        let mut app = demo();
+        app.pump(0);
+        let dock = app.layout(1920, 720).dock_w;
+        app.apply(UiAction::FullScreen(true));
+        assert!(!app.full_screen(), "the launcher keeps its dock");
+        launch(&mut app, AppId::Waze);
+        app.apply(UiAction::FullScreen(true));
+        assert!(app.full_screen() && !app.window_needs_full());
+        let handle = app.small_size();
+        assert!(handle.x < dock && handle.x >= 48.0 && handle.y < 200.0);
+        app.apply(UiAction::FullScreen(false));
+        assert!(!app.full_screen() && app.small_size().y > 400.0);
+
+        app.apply(UiAction::FullScreen(true));
+        app.apply(UiAction::Home);
+        app.open(Screen::Phone);
+        assert!(!app.full_screen(), "Home brings the dock back for good");
+        app.apply(UiAction::FullScreen(true));
+        assert!(app.full_screen(), "our own screens can have it all");
     }
 
     #[test]

@@ -99,6 +99,7 @@ fn start(args: Args) -> anyhow::Result<()> {
         println!("{}: OK", path.display());
         return Ok(());
     }
+    cfg.use_last_screen();
 
     if args.pair_phone {
         return tokio::runtime::Builder::new_current_thread()

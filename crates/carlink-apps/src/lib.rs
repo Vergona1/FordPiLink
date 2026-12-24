@@ -289,6 +289,7 @@ pub async fn start(
     // environment.
     let session_env = ChildEnv::session(&cfg.media);
     let waydroid = Waydroid::new(cfg.apps.waydroid.clone(), session_env.clone());
+    waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height));
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
@@ -347,14 +348,16 @@ pub async fn start(
     ));
 
     {
-        let (launcher, media) = (launcher.clone(), cfg.media.clone());
+        let launcher = launcher.clone();
+        let windows = Arc::new(windows::Compositor::new(&cfg.media));
+        launcher.attach_windows(windows.clone());
         let (events, stop) = (deps.events.clone(), shutdown.clone());
         // Subscribed here, so that the first run misses nothing.
         let mut first = Some(events.subscribe());
         tokio::spawn(keep_running("foreground", shutdown.clone(), move || {
             launcher::follow_foreground(
                 launcher.clone(),
-                Arc::new(windows::Compositor::new(&media)),
+                windows.clone(),
                 first.take().unwrap_or_else(|| events.subscribe()),
                 stop.clone(),
             )
@@ -651,6 +654,30 @@ fn spawn_container_tasks(
             }
         },
     ));
+    {
+        // Android has the size of the car's screen, which only a new session gets.
+        let (android, mut stop) = (waydroid.clone(), shutdown.clone());
+        let mut events = deps.events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.wait() => return,
+                    event = events.recv() => match event {
+                        Ok(carlink_core::CoreEvent::Display(d)) => {
+                            if android.set_screen((d.width_px, d.height_px))
+                                && android.start_at_boot()
+                                && let Err(e) = android.ensure_ready().await
+                            {
+                                tracing::warn!(error = %e, "Android has no new size yet");
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
         let boot_stop = shutdown.clone();

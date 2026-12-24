@@ -71,6 +71,8 @@ pub trait WindowRaiser: Send + Sync + std::fmt::Debug {
     /// Brings `window` to the front. `false` when it was not found or the
     /// compositor cannot do it; never an error, the window may still be on top.
     async fn raise(&self, window: Window) -> bool;
+    /// Gives the external windows the whole screen, or room for the dock.
+    async fn full_screen(&self, _on: bool) {}
 }
 
 /// How long the compositor may take to answer.
@@ -91,6 +93,8 @@ pub struct Compositor {
     runtime_dir: Option<PathBuf>,
     /// A request is still with the compositor.
     busy: Arc<AtomicBool>,
+    /// The external windows fill the screen.
+    full: Arc<AtomicBool>,
 }
 
 impl Compositor {
@@ -100,6 +104,7 @@ impl Compositor {
             display: media.wayland_display.clone(),
             runtime_dir: media.xdg_runtime_dir.clone(),
             busy: Arc::default(),
+            full: Arc::default(),
         }
     }
 
@@ -118,6 +123,30 @@ impl Compositor {
 impl WindowRaiser for Compositor {
     #[cfg(target_os = "linux")]
     async fn raise(&self, window: Window) -> bool {
+        self.request(Some(window)).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn raise(&self, _window: Window) -> bool {
+        false
+    }
+
+    async fn full_screen(&self, on: bool) {
+        self.full.store(on, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "linux")]
+        for _ in 0..RAISE_TRIES {
+            if self.request(None).await {
+                return;
+            }
+            tokio::time::sleep(RAISE_PAUSE).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Compositor {
+    /// Gives the windows their size and raises one of them.
+    async fn request(&self, window: Option<Window>) -> bool {
         let Some(socket) = self.socket() else {
             tracing::warn!("no XDG_RUNTIME_DIR: windows cannot be raised");
             return false;
@@ -131,10 +160,11 @@ impl WindowRaiser for Compositor {
         }
         let busy = Busy(self.busy.clone());
         let (answer, work) = tokio::sync::oneshot::channel();
+        let full = self.full.load(Ordering::Acquire);
         let started = std::thread::Builder::new()
             .name("raise-window".into())
             .spawn(move || {
-                let raised = toplevel::activate(&socket, window);
+                let raised = toplevel::activate(&socket, window, full);
                 drop(busy);
                 let _ = answer.send(raised);
             });
@@ -153,11 +183,6 @@ impl WindowRaiser for Compositor {
                 false
             }
         }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn raise(&self, _window: Window) -> bool {
-        false
     }
 }
 
@@ -196,6 +221,7 @@ mod toplevel {
         handle: ZwlrForeignToplevelHandleV1,
         app_id: String,
         title: String,
+        full: bool,
     }
 
     #[derive(Default)]
@@ -203,8 +229,13 @@ mod toplevel {
         toplevels: Vec<Toplevel>,
     }
 
-    /// Activates the first window that matches; `Ok(false)` when none does.
-    pub(super) fn activate(socket: &Path, window: Window) -> Result<bool, String> {
+    /// Gives the external windows the whole screen or room for the dock, and
+    /// activates the first one that matches `window`; `Ok(false)` when none does.
+    pub(super) fn activate(
+        socket: &Path,
+        window: Option<Window>,
+        full: bool,
+    ) -> Result<bool, String> {
         let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
         let conn = Connection::from_socket(stream).map_err(|e| e.to_string())?;
         let (globals, mut queue) =
@@ -221,6 +252,19 @@ mod toplevel {
         for _ in 0..2 {
             queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         }
+        for t in &state.toplevels {
+            if t.full != full && !Window::Shell.matches(&t.app_id, &t.title) {
+                if full {
+                    t.handle.set_fullscreen(None);
+                } else {
+                    t.handle.unset_fullscreen();
+                }
+            }
+        }
+        let Some(window) = window else {
+            queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+            return Ok(true);
+        };
         let Some(found) = state
             .toplevels
             .iter()
@@ -275,6 +319,7 @@ mod toplevel {
                     handle: toplevel,
                     app_id: String::new(),
                     title: String::new(),
+                    full: false,
                 });
             }
         }
@@ -308,6 +353,10 @@ mod toplevel {
             match event {
                 Event::AppId { app_id } => entry.app_id = app_id,
                 Event::Title { title } => entry.title = title,
+                // A list of numbers of four bytes each; 3 is full screen.
+                Event::State { state } => {
+                    entry.full = state.chunks_exact(4).any(|n| n == 3u32.to_ne_bytes());
+                }
                 _ => {}
             }
         }

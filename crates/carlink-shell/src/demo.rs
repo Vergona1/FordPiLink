@@ -281,6 +281,7 @@ impl FakeDaemon {
         match cmd {
             ShellCommand::Hello { .. }
             | ShellCommand::ScreenChanged { .. }
+            | ShellCommand::FullScreen { .. }
             | ShellCommand::TypeText { .. } => {}
             ShellCommand::Dictate { op } => self.dictate(op),
             ShellCommand::Launch { app } => self.launch(app),

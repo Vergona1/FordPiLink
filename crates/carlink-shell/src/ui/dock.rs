@@ -31,6 +31,8 @@ pub enum DockItem {
     Keyboard,
     /// Speak into the app in front.
     Mic,
+    /// Put the dock away.
+    FullScreen,
     /// An app to open.
     App(AppId),
     /// A pinned app while arranging.
@@ -311,6 +313,38 @@ impl ShellApp {
         }
     }
 
+    /// The handle at the edge that brings the dock back.
+    pub(crate) fn draw_handle(&self, ui: &Ui, l: &Layout, a: &mut Vec<UiAction>) {
+        let rect = Rect::from_min_size(l.origin, l.handle_size());
+        let response = widgets::hit(ui, rect, "dock-handle");
+        let pressed = response.is_pointer_button_down_on();
+        let tab = Rect::from_min_max(
+            pos2(rect.left(), rect.top() + l.gap),
+            rect.max - vec2(l.gap, l.gap),
+        );
+        let radius = (tab.width() * 0.45) as u8;
+        let shape = egui::CornerRadius {
+            ne: radius,
+            se: radius,
+            ..egui::CornerRadius::ZERO
+        };
+        let shade = if pressed { 235 } else { 170 };
+        ui.painter()
+            .rect_filled(tab, shape, egui::Color32::from_black_alpha(shade));
+        // An arrow head that points into the screen.
+        let half = tab.width() * 0.16;
+        let c = tab.center();
+        let line = Stroke::new((half * 0.5).max(3.0), egui::Color32::WHITE);
+        let tip = pos2(c.x + half * 0.6, c.y);
+        for side in [-1.0, 1.0] {
+            let end = pos2(c.x - half * 0.6, c.y + side * half * 1.4);
+            ui.painter().line_segment([end, tip], line);
+        }
+        if response.clicked() {
+            a.push(UiAction::FullScreen(false));
+        }
+    }
+
     fn draw_dock_item(
         &self,
         ui: &Ui,
@@ -342,6 +376,11 @@ impl ShellApp {
             DockItem::Mic => {
                 if button(IconKind::Mic, selected(self.mic_on(Target::Sheet))) {
                     a.push(UiAction::Dictate);
+                }
+            }
+            DockItem::FullScreen => {
+                if button(IconKind::Fullscreen, Look::Normal) {
+                    a.push(UiAction::FullScreen(true));
                 }
             }
             DockItem::Empty => {
@@ -425,6 +464,9 @@ impl ShellApp {
             }
             if typing && youtube {
                 items.push(DockItem::Mic);
+            }
+            if self.stack.current() != Screen::Home || self.state.external_foreground() {
+                items.push(DockItem::FullScreen);
             }
             for (wanted, app) in [(self.state.in_call(), AppId::Phone), (nav, AppId::Search)] {
                 if wanted && !pins.contains(&app) {

@@ -128,6 +128,12 @@ impl Layout {
         Rect::from_min_size(self.origin, vec2(self.width, self.height))
     }
 
+    /// The handle that brings the dock back while it is away.
+    pub fn handle_size(&self) -> Vec2 {
+        let width = (self.touch_px * 0.6).max(MIN_TOUCH_PX);
+        vec2(width.round(), (self.touch_px * 1.3).round())
+    }
+
     /// The left dock, full height of the usable area.
     pub fn dock_rect(&self) -> Rect {
         Rect::from_min_size(self.origin, vec2(self.dock_w, self.height))

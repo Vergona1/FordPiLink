@@ -218,6 +218,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError>;
     /// Types text into the focused field.
     async fn type_text(&self, text: &str) -> Result<(), ServiceError>;
+    /// Gives Android the whole screen, or leaves room for the dock.
+    async fn set_full_screen(&self, _on: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
     /// Presses a key in the focused field.
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
     /// Feeds one position to Android as the mock GPS fix. Returns the first
@@ -236,6 +240,12 @@ struct State {
     session: Option<Child>,
     ui: Option<Child>,
     ready_seen: Option<Instant>,
+    /// The size of the screen, px; `None` until it is known.
+    screen: Option<(u32, u32)>,
+    /// The session has that size, or was started again for it once.
+    fitted: bool,
+    /// Android has the whole screen.
+    full: bool,
 }
 
 /// Controller of the Android container. Cheap to share.
@@ -330,6 +340,88 @@ impl Waydroid {
         }
         // One start at a time. Callers that queue here do not block is_ready().
         let _turn = self.starting.lock().await;
+        self.bring_up().await?;
+        let screen = {
+            let st = self.lock();
+            if st.fitted { None } else { st.screen }
+        };
+        if let Some(size) = screen {
+            if self.has_other_size(size).await {
+                tracing::info!(?size, "Android starts again with the size of the screen");
+                self.end_session().await;
+                self.bring_up().await?;
+            }
+            self.lock().fitted = true;
+            self.fit_area().await;
+        }
+        Ok(())
+    }
+
+    /// The size of the car's screen. `true` when it is a new one.
+    pub fn set_screen(&self, size: (u32, u32)) -> bool {
+        let mut st = self.lock();
+        let new = st.screen != Some(size);
+        if new {
+            (st.screen, st.fitted) = (Some(size), false);
+        }
+        new
+    }
+
+    /// Stores the size for the next session. `true` when it was another one.
+    async fn has_other_size(&self, size: (u32, u32)) -> bool {
+        let mut other = false;
+        for (name, value) in [("width", size.0), ("height", size.1)] {
+            let (name, value) = (format!("persist.waydroid.{name}"), value.to_string());
+            let get = ["prop", "get", &name];
+            let now = process::run(&self.command(), &get, &self.env, None, QUICK).await;
+            match now {
+                Ok(out) if out.success && out.stdout.trim() != value => {}
+                _ => continue,
+            }
+            let set = ["prop", "set", &name, &value];
+            let stored = process::run(&self.command(), &set, &self.env, None, QUICK).await;
+            other |= stored.is_ok_and(|out| out.success);
+        }
+        other
+    }
+
+    /// Leaves room for the dock: the window lies half of it to the right (see
+    /// `deploy/labwc/rc.xml`), and Android centres a narrower picture in it.
+    async fn fit_area(&self) {
+        let (screen, full) = {
+            let st = self.lock();
+            (st.screen, st.full)
+        };
+        let Some((width, height)) = screen else {
+            return;
+        };
+        let dock = if full { 0 } else { self.cfg.dock_px };
+        let (width, height) = (width.saturating_sub(dock).to_string(), height.to_string());
+        let args = ["-n", HELPER_PATH, "area", &width, &height];
+        match process::run("sudo", &args, &self.helper_env, None, LAUNCH).await {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                let detail = helper_detail(&out.stderr);
+                tracing::warn!(%detail, "Android kept its size");
+            }
+            Err(e) => tracing::warn!(error = %e, "Android kept its size"),
+        }
+    }
+
+    /// Gives Android the whole screen, or leaves room for the dock. A session
+    /// that is not there yet gets it when it starts.
+    pub async fn set_full_screen(&self, on: bool) -> Result<(), ServiceError> {
+        self.lock().full = on;
+        if self.recently_ready() {
+            self.fit_area().await;
+        } else {
+            self.lock().fitted = false;
+        }
+        Ok(())
+    }
+
+    /// Starts the session if needed and waits until apps can run.
+    async fn bring_up(&self) -> Result<(), ServiceError> {
         // A failed query says nothing: the start below settles it.
         if self.status().await.is_ok_and(SessionStatus::ready) {
             self.mark_ready();
@@ -363,6 +455,10 @@ impl Waydroid {
     /// Ends a session that never became ready, so the next start is a new one.
     async fn stop_stuck_session(&self) {
         tracing::warn!("Waydroid did not become ready; stopping its session");
+        self.end_session().await;
+    }
+
+    async fn end_session(&self) {
         let args = ["session", "stop"];
         if let Err(e) = process::run(&self.command(), &args, &self.env, None, QUICK).await {
             tracing::warn!(error = %e, "the Waydroid session could not be stopped");
@@ -386,6 +482,7 @@ impl Waydroid {
             st.session = Some(session.map_err(plain)?);
             // A new session may have different apps; forget the cached list.
             st.apps = None;
+            st.fitted = false;
         }
         Ok(())
     }
@@ -744,6 +841,10 @@ impl AndroidHost for Waydroid {
 
     async fn type_text(&self, text: &str) -> Result<(), ServiceError> {
         Waydroid::type_text(self, text).await
+    }
+
+    async fn set_full_screen(&self, on: bool) -> Result<(), ServiceError> {
+        Waydroid::set_full_screen(self, on).await
     }
 
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {

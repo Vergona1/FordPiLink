@@ -9,6 +9,7 @@
 //! - `stop <package>`: `am force-stop`
 //! - `type`: reads one line from stdin and types it with `input text`
 //! - `key <enter|backspace>`: `input keyevent`
+//! - `area <width> <height>`: the size of Android's picture in its window
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
@@ -126,10 +127,11 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["stop", package] => stop(package).map(|()| None),
         ["type"] => type_from_stdin().map(|()| None),
         ["key", name] => key(name).map(|()| None),
+        ["area", width, height] => area(width, height).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host).map(|()| None),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | location <lat> <lon> <acc> | companion <ipv4>"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | area <width> <height> | location <lat> <lon> <acc> | companion <ipv4>"
         ),
     }
 }
@@ -235,6 +237,23 @@ fn typing_script(text: &str) -> String {
         rest = later;
     }
     script + "exit\n"
+}
+
+fn area(width: &str, height: &str) -> Result<()> {
+    shell(&area_script(width, height)?, one_call())?;
+    Ok(())
+}
+
+fn area_script(width: &str, height: &str) -> Result<String> {
+    let edge = |text: &str| -> Result<u32> {
+        let size = text.parse().context("not a size")?;
+        if !(200..=4096).contains(&size) {
+            bail!("not the size of a screen");
+        }
+        Ok(size)
+    };
+    let (width, height) = (edge(width)?, edge(height)?);
+    Ok(format!("wm size {width}x{height}\nexit\n"))
 }
 
 fn key(name: &str) -> Result<()> {
@@ -575,6 +594,11 @@ mod tests {
     fn typed_text_rules() {
         // Rejections happen before any container is touched, so these are safe in tests.
         assert!(valid_typed_text("hello world"));
+        assert_eq!(
+            area_script("1804", "720").unwrap(),
+            "wm size 1804x720\nexit\n"
+        );
+        assert!(area_script("1;reboot", "720").is_err() && area_script("5", "720").is_err());
         assert_eq!(typing_script("a b"), "input text 'a%sb'\nexit\n");
         assert_eq!(
             typing_script("';reboot $(x)`"),

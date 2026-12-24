@@ -36,8 +36,10 @@
     <windowRule identifier="chrom*" serverDecoration="no">
       <action name="Maximize" />
     </windowRule>
+    <!-- As wide as the screen, half a dock to the right: Android's picture is a
+         dock narrower and centred in it (apps.waydroid.dock_px). -->
     <windowRule identifier="waydroid*" serverDecoration="no">
-      <action name="Maximize" />
+      <action name="MoveTo" x="@HALF_DOCK@" y="0" />
     </windowRule>
   </windowRules>
 </labwc_config>

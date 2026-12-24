@@ -235,6 +235,9 @@ pub struct WaydroidConfig {
     pub start_at_boot: bool,
     /// Give the container this long to become ready, s.
     pub ready_timeout_s: u32,
+    /// Width of the dock beside Android, px (the dock-width option of
+    /// `install.sh`).
+    pub dock_px: u32,
     /// Fire intents with `am start` through `waydroid shell` (true) or with
     /// `waydroid app intent` (false, no package targeting).
     pub use_am_start: bool,
@@ -255,6 +258,7 @@ impl Default for WaydroidConfig {
             command: PathBuf::from("waydroid"),
             start_at_boot: false,
             ready_timeout_s: 60,
+            dock_px: 116,
             use_am_start: true,
             extra_apps: Vec::new(),
             mock_location: true,

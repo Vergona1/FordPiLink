@@ -6,8 +6,9 @@ use std::time::Duration;
 use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::{
-    AppId, AppLauncher, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator, ServiceResult,
-    ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony, VehicleBus, VideoPlayer,
+    AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
+    ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony, VehicleBus,
+    VideoPlayer,
 };
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -111,6 +112,7 @@ async fn resync(src: &Sources) {
 pub async fn display(
     mut rx: Receiver<CoreEvent>,
     display: watch::Sender<Option<DisplayInfo>>,
+    cfg: Arc<Config>,
     mut shutdown: Shutdown,
 ) {
     loop {
@@ -119,6 +121,9 @@ pub async fn display(
             event = rx.recv() => match event {
                 Ok(CoreEvent::Display(d)) => {
                     display.send_replace(Some(d));
+                    if let Err(e) = cfg.remember_screen(d.width_px, d.height_px) {
+                        tracing::info!(error = %e, "the size of the screen was not kept");
+                    }
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,

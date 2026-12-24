@@ -86,5 +86,8 @@ fn main() -> Result<()> {
 /// A missing file is not an error: the built-in defaults are used.
 fn load_config(options: &Options) -> Result<Config> {
     let path = options.config.clone().unwrap_or_else(Config::default_path);
-    Config::load_or_default(&path).with_context(|| format!("reading {}", path.display()))
+    let mut config =
+        Config::load_or_default(&path).with_context(|| format!("reading {}", path.display()))?;
+    config.use_last_screen();
+    Ok(config)
 }

@@ -234,6 +234,7 @@ enabled = true
 command = "waydroid"
 start_at_boot = false
 ready_timeout_s = 60
+dock_px = 116
 use_am_start = true
 extra_apps = []
 mock_location = true

@@ -226,6 +226,10 @@ pub trait AppLauncher: Send + Sync {
     }
     /// Closes an app (no effect on shell screens).
     async fn close(&self, app: AppId) -> ServiceResult<()>;
+    /// Gives the apps the whole screen, or leaves room for the dock again.
+    async fn set_full_screen(&self, _on: bool) -> ServiceResult<()> {
+        Ok(())
+    }
     /// Returns to the launcher.
     async fn go_home(&self) -> ServiceResult<()>;
     /// The app that owns the screen.

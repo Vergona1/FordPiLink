@@ -228,7 +228,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let (display_tx, display) = watch_channel::channel(Some(standby));
     tasks.needed(
         "display",
-        watch::display(display_events, display_tx, shutdown.clone()),
+        watch::display(display_events, display_tx, cfg.clone(), shutdown.clone()),
     );
     tasks.service(
         "video",

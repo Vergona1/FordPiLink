@@ -269,7 +269,7 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
-        C::Launch { .. } | C::GoHome => Lane::Front,
+        C::Launch { .. } | C::GoHome | C::FullScreen { .. } => Lane::Front,
         C::Navigate { .. }
         | C::CancelNavigation
         | C::ResolveArrival { .. }
@@ -337,6 +337,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Hello { .. } => "hello",
         C::Launch { .. } => "launch",
         C::GoHome => "go_home",
+        C::FullScreen { .. } => "full_screen",
         C::ScreenChanged { .. } => "screen_changed",
         C::Suggest { .. } => "suggest",
         C::Navigate { .. } => "navigate",
@@ -613,6 +614,7 @@ async fn perform(
             return to.launcher.launch(app).await;
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
+        ShellCommand::FullScreen { on } => return to.launcher.set_full_screen(on).await,
         ShellCommand::Suggest {
             request_id,
             text,

@@ -246,6 +246,34 @@ impl Config {
         Ok(config)
     }
 
+    fn last_screen_path(&self) -> PathBuf {
+        self.general.data_dir.join("last_screen")
+    }
+
+    /// Without a car the screen has the size of the last one, so that nothing
+    /// has to change its size when that car is connected again.
+    pub fn use_last_screen(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.last_screen_path()) else {
+            return;
+        };
+        let edge = |t: &str| t.parse().ok().filter(|n| (320..=4096).contains(n));
+        let size = text.trim().split_once('x');
+        if let Some((Some(w), Some(h))) = size.map(|(w, h)| (edge(w), edge(h))) {
+            self.shell.dev_width = w;
+            self.shell.dev_height = h;
+        }
+    }
+
+    /// Keeps the size of the car's screen for the next start.
+    pub fn remember_screen(&self, width: u32, height: u32) -> std::io::Result<()> {
+        let text = format!("{width}x{height}");
+        let path = self.last_screen_path();
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        std::fs::write(path, text)
+    }
+
     /// Parses and validates TOML text.
     pub fn from_toml_str(text: &str) -> Result<Self, CoreError> {
         let config: Self =
@@ -739,6 +767,21 @@ mod tests {
     use super::*;
     use crate::nav::NavApp;
     use crate::vehicle::{DataSource, VehicleReading, VehicleSample};
+
+    #[test]
+    fn the_last_screen_is_the_standby_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Config::default();
+        c.general.data_dir = dir.path().into();
+        c.use_last_screen();
+        assert_eq!((c.shell.dev_width, c.shell.dev_height), (1280, 720));
+        c.remember_screen(1920, 721).unwrap();
+        c.use_last_screen();
+        assert_eq!((c.shell.dev_width, c.shell.dev_height), (1920, 721));
+        std::fs::write(dir.path().join("last_screen"), "9x99999").unwrap();
+        c.use_last_screen();
+        assert_eq!((c.shell.dev_width, c.shell.dev_height), (1920, 721));
+    }
 
     #[test]
     fn empty_file_is_the_default() {

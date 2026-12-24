@@ -307,6 +307,11 @@ pub enum ShellCommand {
     },
     /// Return to the launcher.
     GoHome,
+    /// Give the apps the whole screen, or room for the dock again.
+    FullScreen {
+        /// The whole screen.
+        on: bool,
+    },
     /// The shell switched between its own screens (the daemon keeps track of
     /// the foreground app for audio routing and the motion gates).
     ScreenChanged {
@@ -763,6 +768,7 @@ mod tests {
         );
         let commands = vec![
             ShellCommand::GoHome,
+            ShellCommand::FullScreen { on: true },
             ShellCommand::ScreenChanged { app: AppId::Search },
             ShellCommand::Suggest {
                 request_id: 1,

@@ -13,9 +13,11 @@ pub enum Owner {
     Video,
 }
 
-/// The player in front; with neither in front, the one that plays.
+/// The player in front; with neither in front, the one that plays. The phone
+/// counts as music and comes first: it stopped the others.
 pub fn owner(state: &Snapshot) -> Owner {
     match state.front() {
+        _ if state.phone.is_some() => Owner::Music,
         AppId::YouTube if state.video.open => Owner::Video,
         AppId::Spotify => Owner::Music,
         _ if state.video.open && (state.video.playing || state.now.is_none()) => Owner::Video,
@@ -88,9 +90,28 @@ impl Media {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use carlink_core::VideoStatus;
+
+    fn track() -> carlink_core::NowPlaying {
+        let json = serde_json::json!({"source": "spotify", "title": "Here", "playing": true});
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn the_phone_hides_the_song_of_the_player_here_and_gives_it_back() {
+        let hub = Hub::new(20);
+        let title = || hub.read(|s| s.now.as_ref().map(|n| n.title.clone()));
+        let mut phone = track();
+        phone.title = "Phone".into();
+        hub.phone(Some(phone));
+        hub.on_core(carlink_core::CoreEvent::NowPlaying(Some(track().into())));
+        assert_eq!(title().as_deref(), Some("Phone"));
+        hub.phone(None);
+        assert_eq!(title().as_deref(), Some("Here"));
+    }
 
     fn state(front: AppId, open: bool, playing: bool) -> Snapshot {
         Snapshot {
@@ -110,5 +131,14 @@ mod tests {
         assert_eq!(owner(&state(AppId::Spotify, true, true)), Owner::Music);
         assert_eq!(owner(&state(AppId::Waze, true, true)), Owner::Video);
         assert_eq!(owner(&state(AppId::Waze, false, false)), Owner::Music);
+        let hub = Hub::new(20);
+        hub.show(carlink_core::ShellEvent::Foreground {
+            app: AppId::YouTube,
+        });
+        hub.phone(Some(carlink_core::NowPlaying {
+            source: carlink_core::MediaSource::Phone,
+            ..track()
+        }));
+        assert_eq!(hub.read(owner), Owner::Music);
     }
 }

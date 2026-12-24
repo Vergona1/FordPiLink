@@ -274,6 +274,14 @@ fn paint_cover(
     }
 }
 
+/// Stands for the cover of a song that the phone plays.
+fn paint_phone(painter: &Painter, rect: Rect, p: &Palette) {
+    let corner = (rect.width() * 0.05).clamp(4.0, 18.0) as u8;
+    painter.rect_filled(rect, CornerRadius::same(corner), p.surface_hi);
+    let mark = Rect::from_center_size(rect.center(), rect.size() * 0.42);
+    icons::paint(painter, IconKind::Smartphone, mark, p.text);
+}
+
 /// A tick on green when the song is liked, else a plus in a ring.
 fn paint_liked(painter: &Painter, centre: Pos2, side: f32, liked: bool, p: &Palette) {
     let mark = Rect::from_center_size(centre, vec2(side, side) * 0.62);
@@ -314,7 +322,7 @@ fn uri_target(uri: &str) -> MusicTarget {
 impl ShellApp {
     /// Starts with what plays, or else with the start page.
     fn start_music(&mut self) {
-        if self.spotify_track().is_some() {
+        if self.song().is_some() {
             self.music.push(Spot::Player);
         } else {
             self.open_music_page(MusicPage::HOME);
@@ -369,17 +377,17 @@ impl ShellApp {
         }
     }
 
-    /// The Spotify track that is loaded, if any.
-    pub(crate) fn spotify_track(&self) -> Option<&NowPlaying> {
+    /// The song that is loaded in Spotify or on the phone, if any.
+    pub(crate) fn song(&self) -> Option<&NowPlaying> {
         self.state
             .now_playing
             .as_ref()
-            .filter(|t| t.source == MediaSource::Spotify)
+            .filter(|t| t.source != MediaSource::YouTube)
     }
 
     /// Notes that something was asked to play, and shows the player.
     fn show_starting(&mut self, title: &str, now_ms: u64) {
-        let before = self.spotify_track().and_then(|t| t.uri.clone());
+        let before = self.song().and_then(|t| t.uri.clone());
         self.music.starting = Some((title.to_owned(), now_ms, before));
         self.music.push(Spot::Player);
     }
@@ -401,13 +409,13 @@ impl ShellApp {
         if self.music_drifts() {
             self.music.drift_s += dt;
         }
-        let playing = self.spotify_track().and_then(|t| t.uri.clone());
+        let playing = self.song().and_then(|t| t.uri.clone());
         if self.music.starting.as_ref().is_some_and(|(_, since, was)| {
             *was != playing || now_ms.saturating_sub(*since) > STARTING_MS
         }) {
             self.music.starting = None;
         }
-        let idle = self.spotify_track().is_none() && self.music.starting.is_none();
+        let idle = self.song().is_none() && self.music.starting.is_none();
         if idle && *self.music.spot() == Spot::Player {
             let since = *self.music.empty_since.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) > EMPTY_MS {
@@ -430,7 +438,7 @@ impl ShellApp {
 
     /// The colour of the visible page: that of its cover, or of the song.
     fn wanted_tint(&mut self, now_ms: u64) -> Color32 {
-        let playing = self.spotify_track().and_then(|t| t.image_url.clone());
+        let playing = self.song().and_then(|t| t.image_url.clone());
         let url = match self.music.spot() {
             Spot::Page { uri, .. } if uri == MusicPage::LIKED => return LIKED_TINT,
             Spot::Page { uri, .. } => {
@@ -495,7 +503,7 @@ impl ShellApp {
         }
         painter.add(mesh);
         if player
-            && let Some(url) = self.spotify_track().and_then(|t| t.image_url.clone())
+            && let Some(url) = self.song().and_then(|t| t.image_url.clone())
             && let Some(cover) = self.covers.get(&url, now_ms)
         {
             let shift = vec2((t * 0.11).sin(), (t * 0.083).cos());
@@ -518,7 +526,11 @@ impl ShellApp {
     ) {
         let content = l.content_rect();
         let painter = ui.painter().clone();
-        let track = self.spotify_track().cloned();
+        let track = self.song().cloned();
+        // The phone offers fewer buttons, and no pictures.
+        let phone = track
+            .as_ref()
+            .is_some_and(|t| t.source == MediaSource::Phone);
         let side = (content.height() * 0.94).min(content.width() * 0.37);
         let art = Rect::from_min_size(
             pos2(content.left(), content.center().y - side / 2.0),
@@ -532,7 +544,11 @@ impl ShellApp {
             let corner = CornerRadius::same((l.gap * i as f32 * 0.6 + 6.0) as u8);
             painter.rect_filled(grown, corner, Color32::from_black_alpha(18));
         }
-        paint_cover(&painter, cover.as_ref(), MusicKind::Track, "", art, p);
+        if phone {
+            paint_phone(&painter, art, p);
+        } else {
+            paint_cover(&painter, cover.as_ref(), MusicKind::Track, "", art, p);
+        }
 
         let big = l.touch_px * 1.35;
         let small = l.touch_px;
@@ -556,7 +572,12 @@ impl ShellApp {
 
         // The list it plays from, or else its album.
         if headed {
-            if let Some(track) = &track {
+            if phone {
+                let at = pos2(right.left(), y + small / 2.0);
+                let size = l.body_text * 0.95;
+                let text = "From your phone";
+                widgets::text(&painter, at, Align2::LEFT_CENTER, text, size, p.text_dim);
+            } else if let Some(track) = &track {
                 let list = track.context_title.clone().zip(track.context_uri.clone());
                 let from = list.or_else(|| track.album.clone().zip(track.album_uri.clone()));
                 if let Some((name, uri)) = from {
@@ -607,7 +628,7 @@ impl ShellApp {
             pos2(right.right() - small, y + (title_h + small - small) / 2.0),
             vec2(small, small),
         );
-        if loaded {
+        if loaded && !phone {
             paint_liked(&painter, like.center(), small * 0.46, liked, p);
             if widgets::hit(ui, like, "like").clicked() {
                 a.push(send(MusicCommand::SetLiked { liked: !liked }));
@@ -630,11 +651,14 @@ impl ShellApp {
             let share = (position as f32 / duration as f32).clamp(0.0, 1.0);
             let done = Rect::from_min_size(bar.min, vec2(bar.width() * share, bar_h));
             painter.rect_filled(done, corner, p.text);
-            painter.circle_filled(done.right_center(), bar_h * 1.4, p.text);
+            if !phone {
+                painter.circle_filled(done.right_center(), bar_h * 1.4, p.text);
+            }
         }
         let near = Rect::from_center_size(bar.center(), vec2(bar.width(), l.touch_px));
         let seek = widgets::hit(ui, near, "seek-bar");
         if seek.clicked()
+            && !phone
             && duration > 0
             && let Some(at) = seek.interact_pointer_pos()
         {
@@ -705,7 +729,8 @@ impl ShellApp {
                 MusicCommand::SetRepeat { mode: again },
             ),
         ] {
-            if glyph(ui, place(i), icon, share, colour, loaded, p) {
+            let offered = !phone || matches!(command, MusicCommand::Previous | MusicCommand::Next);
+            if offered && glyph(ui, place(i), icon, share, colour, loaded, p) {
                 a.push(send(command));
             }
         }
@@ -915,7 +940,7 @@ impl ShellApp {
         let corner = CornerRadius::same((l.touch_px * 0.13) as u8);
         let button = Rect::from_min_max(pos2(rect.right() - l.touch_px, rect.top()), rect.max);
         let mark = Rect::from_center_size(button.center(), vec2(1.0, 1.0) * l.touch_px * 0.38);
-        let Some(track) = self.spotify_track().cloned() else {
+        let Some(track) = self.song().cloned() else {
             // Takes over what the account played last, on whatever device.
             let response = widgets::hit(ui, rect, "continue");
             let down = response.is_pointer_button_down_on();
@@ -949,7 +974,11 @@ impl ShellApp {
         let side = l.touch_px * 0.72;
         let inset = (l.touch_px - side) / 2.0;
         let art = Rect::from_min_size(rect.min + vec2(inset, inset), vec2(side, side));
-        paint_cover(&painter, cover.as_ref(), MusicKind::Track, "", art, p);
+        if track.source == MediaSource::Phone {
+            paint_phone(&painter, art, p);
+        } else {
+            paint_cover(&painter, cover.as_ref(), MusicKind::Track, "", art, p);
+        }
         let x = art.right() + l.gap;
         let size = l.body_text * 0.8;
         let room = button.left() - x;
@@ -1122,7 +1151,7 @@ impl ShellApp {
         if artist_uri.is_some() {
             small.push((IconKind::Artist, true));
         }
-        let shuffled = self.spotify_track().and_then(|t| t.shuffle) == Some(true);
+        let shuffled = self.song().and_then(|t| t.shuffle) == Some(true);
         for (i, (icon, enabled)) in small.into_iter().enumerate() {
             let at = pos2(
                 panel.left() + l.touch_px * i as f32,
@@ -1649,7 +1678,7 @@ impl ShellApp {
 }
 
 fn song_of(app: &ShellApp) -> Option<String> {
-    app.spotify_track().and_then(|t| t.uri.clone())
+    app.song().and_then(|t| t.uri.clone())
 }
 
 /// Search results as a page: the songs first, then a shelf for each other kind.

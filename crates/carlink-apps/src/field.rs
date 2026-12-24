@@ -141,6 +141,21 @@ pub(crate) async fn leave(page: &mut CdpSocket, budget: Duration) -> Result<(), 
     Ok(())
 }
 
+/// Makes a page draw everything larger or smaller.
+pub(crate) fn zoom_script(percent: u16) -> String {
+    let zoom = f32::from(percent) / 100.0;
+    format!("(() => {{ document.documentElement.style.zoom = '{zoom}'; return true; }})()")
+}
+
+/// Runs [`zoom_script`] on a page.
+pub(crate) async fn zoom(
+    page: &mut CdpSocket,
+    percent: u16,
+    budget: Duration,
+) -> Result<(), CdpError> {
+    page.evaluate(&zoom_script(percent), budget).await.map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

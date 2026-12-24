@@ -6,6 +6,9 @@
 //!
 //! - `fire <waze|gmaps> <uri>`: `am start` of a navigation intent, then a check
 //!   that the app is the resumed activity (one retry after 2 s)
+//! - `open <package>`: brings an installed app to the front of the one Android
+//!   window; prints `opened` or `absent`
+//! - `store <package>`: the page of an app in Google Play
 //! - `stop <package>`: `am force-stop`
 //! - `type`: reads one line from stdin and types it with `input text`
 //! - `key <enter|backspace>`: `input keyevent`
@@ -14,6 +17,7 @@
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
 //!   app's service with the address it reads the position from
+//! - `has-companion`: prints `yes` or `no`, whether that app is installed
 //!
 //! The number and length of the arguments are bounded, and `waydroid` runs
 //! with a fixed environment: nothing of the caller's reaches it.
@@ -124,14 +128,18 @@ fn run(args: &[String]) -> Result<Option<String>> {
         .as_slice()
     {
         ["fire", tag, uri] => fire(tag, uri).map(|()| None),
+        ["open", package] => open(package).map(Some),
+        ["store", package] => store(package).map(|()| None),
         ["stop", package] => stop(package).map(|()| None),
         ["type"] => type_from_stdin().map(|()| None),
         ["key", name] => key(name).map(|()| None),
         ["area", width, height] => area(width, height).map(|()| None),
+        ["zoom", percent] => zoom(percent).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host).map(|()| None),
+        ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | stop <package> | type | key <enter|backspace> | area <width> <height> | location <lat> <lon> <acc> | companion <ipv4>"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> | zoom <percent> | location <lat> <lon> <acc> | companion <ipv4> | has-companion"
         ),
     }
 }
@@ -196,6 +204,66 @@ fn one_call() -> Instant {
     Instant::now() + SHELL_DEADLINE
 }
 
+/// All of Android in one window. `waydroid app launch` would give each app a
+/// window of its own: creating it can hang Waydroid's composer until the screen
+/// is touched, and the window of the app before takes the focus back.
+const ONE_WINDOW: &str = "setprop waydroid.active_apps Waydroid\n\
+                          settings put global policy_control immersive.status=*\n";
+
+fn open(package: &str) -> Result<String> {
+    let out = shell(&open_script(package)?, one_call())?;
+    let answer = open_answer(&out.stdout, &out.stderr);
+    answer.map(str::to_owned).with_context(|| {
+        format!(
+            "Android did not open the app: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        )
+    })
+}
+
+fn open_script(package: &str) -> Result<String> {
+    if !valid_package(package) {
+        bail!("not an Android package name");
+    }
+    let start = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
+    Ok(format!(
+        "{ONE_WINDOW}\
+         c=$(cmd package resolve-activity --brief {start} {package} | tail -n 1)\n\
+         case \"$c\" in\n\
+         {package}/*) am start {start} -f 0x10200000 -n \"$c\";;\n\
+         *) echo \"none: $c\";;\n\
+         esac\nexit\n"
+    ))
+}
+
+/// `None` while Android still starts, or when it refused.
+fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
+    if stdout.contains("none: No activity found") {
+        Some("absent\n")
+    } else if stdout.contains("Starting:") && !location_refused(stdout, stderr) {
+        Some("opened\n")
+    } else {
+        None
+    }
+}
+
+fn store(package: &str) -> Result<()> {
+    let out = shell(&store_script(package)?, one_call())?;
+    if !out.stdout.contains("Starting:") || location_refused(&out.stdout, &out.stderr) {
+        bail!("the store did not open");
+    }
+    Ok(())
+}
+
+fn store_script(package: &str) -> Result<String> {
+    if !valid_package(package) {
+        bail!("not an Android package name");
+    }
+    Ok(format!(
+        "{ONE_WINDOW}am start -a android.intent.action.VIEW -d 'market://details?id={package}' -p com.android.vending\nexit\n"
+    ))
+}
+
 fn stop(package: &str) -> Result<()> {
     if !valid_package(package) {
         bail!("not an Android package name");
@@ -254,6 +322,26 @@ fn area_script(width: &str, height: &str) -> Result<String> {
     };
     let (width, height) = (edge(width)?, edge(height)?);
     Ok(format!("wm size {width}x{height}\nexit\n"))
+}
+
+/// Everything Android draws, larger or smaller than its usual density.
+fn zoom(percent: &str) -> Result<()> {
+    shell(&zoom_script(percent)?, one_call())?;
+    Ok(())
+}
+
+fn zoom_script(percent: &str) -> Result<String> {
+    let percent: u32 = percent.parse().context("not a number")?;
+    if !(50..=200).contains(&percent) {
+        bail!("not a useful zoom");
+    }
+    if percent == 100 {
+        return Ok("wm density reset\nexit\n".to_owned());
+    }
+    // `wm density` alone prints "Physical density: 200", and the override below it.
+    Ok(format!(
+        "set -- $(wm density)\nwm density $(( $3 * {percent} / 100 ))\nexit\n"
+    ))
 }
 
 fn key(name: &str) -> Result<()> {
@@ -449,6 +537,29 @@ fn companion(host: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether our location app is installed. It has no icon, so `waydroid app
+/// list` never names it.
+fn has_companion() -> Result<String> {
+    let script = format!("pm path {COMPANION_PACKAGE}\necho asked=$?\nexit\n");
+    let out = shell(&script, one_call())?;
+    let answer = companion_answer(&out.stdout, &out.stderr);
+    answer.map(str::to_owned).with_context(|| {
+        format!(
+            "Android did not say which apps it has: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        )
+    })
+}
+
+/// `None` while Android still starts: then `pm` finds no package service.
+fn companion_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
+    if stdout.contains("package:") {
+        return Some("yes\n");
+    }
+    // An app that is not there: status 1, and not a word.
+    (stdout.trim() == "asked=1" && stderr.trim().is_empty()).then_some("no\n")
+}
+
 /// What a script printed.
 #[derive(Debug, Default)]
 struct ShellOutput {
@@ -565,6 +676,42 @@ fn read_capped<R: Read>(pipe: Option<R>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_opens_in_the_one_window() {
+        let script = open_script("com.waze").unwrap();
+        assert!(script.starts_with("setprop waydroid.active_apps Waydroid\nsettings put "));
+        assert!(script.contains("LAUNCHER com.waze | tail"));
+        assert!(script.contains("\ncom.waze/*) am start "));
+        assert!(script.ends_with("\nesac\nexit\n"));
+        let store = store_script("com.waze").unwrap();
+        assert!(store.contains("'market://details?id=com.waze' -p"));
+        for bad in ["waze", "com.waze;id", "com.$(id)", ""] {
+            assert!(open_script(bad).is_err() && store_script(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn the_answer_to_an_app_that_opens() {
+        let started = "Starting: Intent { cmp=com.waze/.FreeMapAppActivity }\n";
+        assert_eq!(open_answer(started, ""), Some("opened\n"));
+        let open = "Warning: Activity not started, its current task has been brought to the front";
+        assert_eq!(open_answer(started, open), Some("opened\n"));
+        let absent = "none: No activity found\n";
+        assert_eq!(open_answer(absent, ""), Some("absent\n"));
+        assert_eq!(open_answer(started, "Error type 3"), None);
+        let starting = "cmd: Can't find service: package";
+        assert_eq!(open_answer("none: \n", starting), None);
+    }
+
+    #[test]
+    fn the_zoom_is_a_plain_percentage() {
+        assert_eq!(zoom_script("100").unwrap(), "wm density reset\nexit\n");
+        assert!(zoom_script("75").unwrap().contains("$3 * 75 / 100"));
+        for bad in ["", "10", "400", "75; reboot", "-1"] {
+            assert!(zoom_script(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn only_known_tags_map_to_apps() {
@@ -687,6 +834,17 @@ mod tests {
              am start-foreground-service -n org.fordpilink.location/.FeedService \
              --es host 192.168.240.1 --ei port 2947\nexit\n"
         );
+    }
+
+    #[test]
+    fn a_missing_location_app_is_told_from_an_android_that_starts() {
+        let there = "package:/data/app/x/base.apk\nasked=0\n";
+        assert_eq!(companion_answer(there, ""), Some("yes\n"));
+        assert_eq!(companion_answer("asked=1\n", ""), Some("no\n"));
+        let starting = "cmd: Can't find service: package";
+        assert_eq!(companion_answer("asked=20\n", starting), None);
+        assert_eq!(companion_answer("asked=1\n", starting), None);
+        assert_eq!(companion_answer("", ""), None);
     }
 
     #[test]

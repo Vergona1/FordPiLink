@@ -264,11 +264,6 @@ impl Playback {
     }
 }
 
-/// `u16::MAX` is full volume for the player.
-pub fn volume_steps(percent: u8) -> u16 {
-    (u32::from(percent.min(100)) * u32::from(u16::MAX) / 100) as u16
-}
-
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
@@ -437,10 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn volumes_and_searches_are_translated() {
-        assert_eq!(volume_steps(0), 0);
-        assert_eq!(volume_steps(100), u16::MAX);
-        assert_eq!(volume_steps(200), u16::MAX);
+    fn searches_are_translated() {
         assert_eq!(
             search_uri("  never gonna/give "),
             "spotify:search:never+gonna%2Fgive"

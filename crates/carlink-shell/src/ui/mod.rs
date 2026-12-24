@@ -62,6 +62,7 @@ impl ShellApp {
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
             Screen::Display => self.draw_display(ui, layout, palette, actions),
+            Screen::Bluetooth => self.draw_bluetooth(ui, layout, palette, actions),
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
         }
     }

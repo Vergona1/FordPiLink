@@ -3,7 +3,7 @@
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
 //! The screen is `home`, `arrange`, `opening`, `setup` (the phone setup sheet),
-//! `setup-expired` or a name `--screen` knows; the
+//! `setup-expired`, `call-` with a word of [`call`] or a name `--screen` knows; the
 //! colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently.
 
@@ -13,7 +13,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use carlink_core::config::{Config, ThemeMode};
 use carlink_core::ipc::PairingCommand;
-use carlink_core::{AppId, ShellCommand};
+use carlink_core::ipc::ShellEvent;
+use carlink_core::{AppId, CallState, CallStatus, ShellCommand, WaitingCall};
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
 use eframe::App as _;
@@ -41,7 +42,11 @@ fn main() -> anyhow::Result<()> {
     let setup = screen.starts_with("setup");
     if setup {
         argv.extend(["--screen", "settings"]);
-    } else if !matches!(screen.as_str(), "home" | "arrange" | "opening") {
+    } else if !matches!(
+        screen.as_str(),
+        "home" | "home-phone" | "arrange" | "opening"
+    ) && call(screen).is_none()
+    {
         let name = if screen.starts_with("music") {
             "now-playing"
         } else {
@@ -90,7 +95,9 @@ fn main() -> anyhow::Result<()> {
         }
         if i == 2 {
             match screen.as_str() {
-                "music-home" => app.open_music_page(carlink_core::MusicPage::HOME),
+                "music-home" | "music-home-phone" => {
+                    app.open_music_page(carlink_core::MusicPage::HOME)
+                }
                 "music-library" => app.open_music_page(carlink_core::MusicPage::LIBRARY),
                 "music-liked" => app.open_music_page(carlink_core::MusicPage::LIKED),
                 "music-artist" => app.open_music_page("spotify:artist:demo"),
@@ -98,6 +105,36 @@ fn main() -> anyhow::Result<()> {
                 "music-playlist" => app.open_music_page("spotify:playlist:demo"),
                 "music-search" => app.open_music_search(),
                 _ => {}
+            }
+        }
+        if i == 3 && screen.ends_with("-phone") {
+            let now = serde_json::json!({
+                "source": "phone", "title": "A Video From The Phone", "artist": "Demo Channel",
+                "duration_ms": 215_000, "position_ms": 61_000, "playing": true,
+            });
+            app.show_event(ShellEvent::NowPlaying {
+                now: serde_json::from_value(now).ok(),
+            });
+        }
+        if let Some((state, beside)) = call(screen) {
+            if i == 2 && beside {
+                app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+            }
+            if i == 3 {
+                app.show_event(ShellEvent::Call(state));
+            }
+            if i == 5 && screen == "call-home" {
+                app.apply(UiAction::Home);
+            }
+            let keypad = pos2(w as f32 * 0.31, h as f32 * 0.797);
+            if screen == "call-keypad" && matches!(i, 6 | 7) {
+                events.push(Event::PointerMoved(keypad));
+                events.push(Event::PointerButton {
+                    pos: keypad,
+                    button: PointerButton::Primary,
+                    pressed: i == 6,
+                    modifiers: egui::Modifiers::NONE,
+                });
             }
         }
         if setup && i == 2 {
@@ -160,6 +197,43 @@ fn main() -> anyhow::Result<()> {
     file.extend(picture.iter().flatten().map(|v| v.clamp(0.0, 255.0) as u8));
     std::fs::write(out, file)?;
     Ok(())
+}
+
+/// The call of a `call-` screen, and whether a map is in front beside it.
+fn call(screen: &str) -> Option<(CallState, bool)> {
+    let party = |name: &str| {
+        Some(WaitingCall {
+            name: Some(name.into()),
+            ..WaitingCall::default()
+        })
+    };
+    let word = screen.strip_prefix("call-")?;
+    let status = match word {
+        "dialing" => CallStatus::Dialing,
+        "ringing" => CallStatus::Alerting,
+        "incoming" | "incoming-map" => CallStatus::Incoming,
+        "held" => CallStatus::Held,
+        "active" | "keypad" | "home" | "two" | "waiting" | "map" | "waiting-map" => {
+            CallStatus::Active
+        }
+        _ => return None,
+    };
+    let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
+    let connected = matches!(status, CallStatus::Active | CallStatus::Held);
+    let call = CallState {
+        phone_connected: true,
+        status,
+        name: Some("Alex Demo".into()),
+        audio_in_car: (status == CallStatus::Active).then_some(word != "keypad"),
+        active_since_unix_ms: connected.then_some(since),
+        held: (word == "two").then(|| party("Sam Sample")).flatten(),
+        waiting: word
+            .starts_with("waiting")
+            .then(|| party("Sam Sample"))
+            .flatten(),
+        ..CallState::default()
+    };
+    Some((call, word.ends_with("map")))
 }
 
 fn triangle(

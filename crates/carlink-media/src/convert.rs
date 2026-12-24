@@ -62,6 +62,37 @@ impl I420Buffer {
         .map_err(|e| MediaError::InvalidFrame(e.to_string()))
     }
 
+    /// Copies `part` into this picture with its corner at `x`, `y` (even), the rest black.
+    pub fn place(
+        &mut self,
+        part: &Self,
+        (x, y): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Result<(), MediaError> {
+        check_even(x + part.width, y + part.height)?;
+        if x + part.width > width || y + part.height > height {
+            return Err(MediaError::InvalidFrame(format!(
+                "a {}x{} part at {x},{y} does not fit a {width}x{height} picture",
+                part.width, part.height
+            )));
+        }
+        self.resize(width, height)?;
+        self.fill_black();
+        let (mut from, mut to) = (0, 0);
+        for half in [1, 2, 2] {
+            let size = |v: u32| (v / half) as usize;
+            for row in 0..size(part.height) {
+                let source = from + row * size(part.width);
+                let target = to + (size(y) + row) * size(width) + size(x);
+                self.data[target..target + size(part.width)]
+                    .copy_from_slice(&part.data[source..source + size(part.width)]);
+            }
+            from += size(part.width) * size(part.height);
+            to += size(width) * size(height);
+        }
+        Ok(())
+    }
+
     /// The raw bytes (Y, U, V planes).
     pub fn bytes(&self) -> &[u8] {
         &self.data
@@ -368,6 +399,21 @@ mod tests {
 
     fn y_at(buf: &I420Buffer, x: usize, y: usize) -> u8 {
         buf.bytes()[y * buf.width() as usize + x]
+    }
+
+    #[test]
+    fn a_part_lands_at_its_corner_and_the_rest_is_black() {
+        let mut part = I420Buffer::new();
+        part.resize(2, 2).unwrap();
+        part.data.copy_from_slice(&[200, 201, 202, 203, 90, 91]);
+        let mut whole = I420Buffer::new();
+        whole.place(&part, (2, 0), (4, 4)).unwrap();
+        let luma = [
+            16, 16, 200, 201, 16, 16, 202, 203, 16, 16, 16, 16, 16, 16, 16, 16,
+        ];
+        assert_eq!(whole.data[..16], luma);
+        assert_eq!(whole.data[16..], [128, 90, 128, 128, 128, 91, 128, 128]);
+        assert!(whole.place(&part, (4, 0), (4, 4)).is_err());
     }
 
     #[test]

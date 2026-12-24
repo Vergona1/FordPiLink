@@ -209,26 +209,112 @@ impl ShellApp {
             );
         }
 
-        let pairing = Rect::from_min_size(
-            pos2(content.right() - l.touch_px * 3.6, content.top()),
-            vec2(l.touch_px * 3.6, l.touch_px),
+        let title_w = widgets::width_of(&painter, "Settings", l.title_text) + l.gap * 2.0;
+        let room = (content.width() - title_w - l.gap * 2.0) / 3.0;
+        let size = vec2(room.min(l.touch_px * 3.6), l.touch_px);
+        for (i, (label, icon, screen)) in [
+            ("Pairing", Some(IconKind::Link), Screen::Pairing),
+            ("Bluetooth", Some(IconKind::Bluetooth), Screen::Bluetooth),
+            ("Display", None, Screen::Display),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let left = content.right() - size.x - (size.x + l.gap) * i as f32;
+            let rect = Rect::from_min_size(pos2(left, content.top()), size);
+            let look = Look::Normal;
+            if widgets::button(ui, rect, label, icon, look, true, p, l.body_text) {
+                a.push(UiAction::Open(screen));
+            }
+        }
+    }
+
+    /// Bluetooth itself, and what it does with the phone.
+    pub(crate) fn draw_bluetooth(
+        &mut self,
+        ui: &mut Ui,
+        l: &Layout,
+        p: &Palette,
+        a: &mut Vec<UiAction>,
+    ) {
+        let content = l.content_rect();
+        let painter = ui.painter().clone();
+        let text = |at: egui::Pos2, text: &str, size: f32, colour| {
+            let text = widgets::fit_text(&painter, text, size, content.right() - at.x);
+            widgets::text(&painter, at, Align2::LEFT_CENTER, &text, size, colour);
+        };
+        let title_at = pos2(content.left(), content.top() + l.touch_px / 2.0);
+        text(title_at, "Bluetooth", l.title_text, p.text);
+        let s = self.state.settings.clone().unwrap_or_default();
+        let on = s.bluetooth;
+        let rows = [
+            (
+                "Bluetooth",
+                "Off also ends hands-free calls in the car",
+                "phone.bluetooth",
+                on,
+                true,
+            ),
+            (
+                "Connect my phone automatically",
+                "As soon as the car is on, the last phone first",
+                "phone.auto_connect",
+                s.phone_auto_connect,
+                on,
+            ),
+            (
+                "Play phone audio in the car",
+                "Music and videos on the phone; calls are not affected",
+                "phone.play_audio",
+                s.phone_audio,
+                on,
+            ),
+        ];
+        let small = (l.body_text * 0.85).max(MIN_TEXT);
+        // Row, and the words below it.
+        let pitch = l.touch_px + small * 1.5 + l.gap;
+        let mut y = content.top() + l.touch_px + l.gap;
+        for (label, hint, key, value, enabled) in rows {
+            let rect =
+                Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), l.touch_px));
+            // What is off with Bluetooth shows as off.
+            let end = RowEnd::Switch(value && enabled);
+            if widgets::setting_row(ui, rect, label, end, enabled, p, l.body_text) {
+                a.push(UiAction::Send(ShellCommand::SetSetting {
+                    key: key.to_owned(),
+                    value: json!(!value),
+                }));
+            }
+            let at = pos2(
+                content.left() + l.touch_px * 0.3,
+                rect.bottom() + small * 0.85,
+            );
+            text(at, hint, small, p.text_dim);
+            y += pitch;
+        }
+        let call = &self.state.call;
+        let state = match &call.phone_name {
+            _ if !on => "Bluetooth is off".to_owned(),
+            Some(name) if call.phone_connected => format!("Connected to {name}"),
+            None if call.phone_connected => "A phone is connected".to_owned(),
+            _ => "No phone is connected".to_owned(),
+        };
+        let pair_w = l.touch_px * 3.6;
+        let pair = Rect::from_min_size(
+            pos2(content.right() - pair_w, content.top()),
+            vec2(pair_w, l.touch_px),
         );
-        if widgets::button(
-            ui,
-            pairing,
-            "Pairing",
-            Some(IconKind::Link),
-            Look::Normal,
-            true,
-            p,
-            l.body_text,
-        ) {
+        let (icon, look) = (Some(IconKind::Link), Look::Normal);
+        if widgets::button(ui, pair, "Pair a phone", icon, look, on, p, l.body_text) {
             a.push(UiAction::Open(Screen::Pairing));
         }
-        let display = pairing.translate(vec2(-pairing.width() - l.gap, 0.0));
-        let look = Look::Normal;
-        if widgets::button(ui, display, "Display", None, look, true, p, l.body_text) {
-            a.push(UiAction::Open(Screen::Display));
+        if y + l.gap + l.body_text <= content.bottom() {
+            text(
+                pos2(content.left(), y + l.gap + l.body_text * 0.5),
+                &state,
+                l.body_text,
+                p.text,
+            );
         }
     }
 
@@ -699,6 +785,37 @@ mod tests {
         );
         spend.daily_budget_usd = 0.25;
         assert!(assistant_line(true, Some(spend)).contains("budget used up"));
+    }
+
+    #[test]
+    fn the_bluetooth_switches_send_their_settings() {
+        let mut app = demo();
+        app.open(Screen::Bluetooth);
+        app.pump(0);
+        let l = app.layout(800, 480);
+        let palette = app.palette();
+        let content = l.content_rect();
+        let small = (l.body_text * 0.85).max(MIN_TEXT);
+        let pitch = l.touch_px + small * 1.5 + l.gap;
+        let row = |n: usize| {
+            let top = content.top() + l.touch_px + l.gap + pitch * n as f32;
+            pos2(content.center().x, top + l.touch_px / 2.0)
+        };
+        for (n, key) in ["phone.bluetooth", "phone.auto_connect", "phone.play_audio"]
+            .into_iter()
+            .enumerate()
+        {
+            let actions = tap(&l, row(n), |ui, a| app.draw_bluetooth(ui, &l, &palette, a));
+            let expected = ShellCommand::SetSetting {
+                key: key.into(),
+                value: json!(false),
+            };
+            assert_eq!(actions, [UiAction::Send(expected)]);
+        }
+        // Without Bluetooth the other two have nothing to switch.
+        app.state.settings.as_mut().unwrap().bluetooth = false;
+        let actions = tap(&l, row(2), |ui, a| app.draw_bluetooth(ui, &l, &palette, a));
+        assert!(actions.is_empty());
     }
 
     #[test]

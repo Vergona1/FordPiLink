@@ -84,6 +84,12 @@ pub const HTTP_RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How often the container is asked whether it is ready.
 const CONTAINER_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// Heartbeats between two looks at the installed apps.
+const APPS_EVERY: u32 = 3;
+
+/// With `start_at_boot`, how long Android waits for the car to show its screen.
+const BOOT_START_AFTER: Duration = Duration::from_secs(40);
+
 /// First and longest pause before the boot start of the container is repeated.
 const BOOT_RETRY: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
 
@@ -622,6 +628,7 @@ fn spawn_container_tasks(
     deps: &AppsDeps,
     shutdown: Shutdown,
 ) {
+    waydroid.keep_tiles_in(cfg.general.data_dir.join("android_apps.json"));
     let beat = waydroid.clone();
     let waiting = nav.clone();
     let heart_stop = shutdown.clone();
@@ -634,6 +641,7 @@ fn spawn_container_tasks(
             async move {
                 let mut tick = tokio::time::interval(CONTAINER_HEARTBEAT);
                 let mut was_ready = false;
+                let mut beats = 0_u32;
                 loop {
                     tokio::select! {
                         _ = heart_stop.wait() => break,
@@ -648,6 +656,10 @@ fn spawn_container_tasks(
                                 }
                             }
                             was_ready = ready;
+                            beats = beats.wrapping_add(1);
+                            if ready && beats.is_multiple_of(APPS_EVERY) {
+                                beat.look_for_apps().await;
+                            }
                         }
                     }
                 }
@@ -680,8 +692,15 @@ fn spawn_container_tasks(
     }
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
-        let boot_stop = shutdown.clone();
-        tokio::spawn(async move { until_started(|| boot.ensure_ready(), boot_stop).await });
+        let mut boot_stop = shutdown.clone();
+        tokio::spawn(async move {
+            // The car comes first: with its screen the start above follows anyway.
+            tokio::select! {
+                () = boot_stop.wait() => return,
+                () = tokio::time::sleep(BOOT_START_AFTER) => {}
+            }
+            until_started(|| boot.ensure_ready(), boot_stop).await;
+        });
     }
     if waydroid.mock_location() {
         location::spawn(

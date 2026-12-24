@@ -731,6 +731,16 @@ impl YouTubePlayer {
     }
 }
 
+impl YouTubePlayer {
+    /// Makes the page larger or smaller.
+    pub async fn set_zoom(&self, percent: u16) -> ServiceResult<()> {
+        let mut inner = self.inner.lock().await;
+        self.script(&mut inner, &crate::field::zoom_script(percent))
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl VideoPlayer for YouTubePlayer {
     async fn search(&self, query: &str, limit: usize) -> ServiceResult<Vec<VideoItem>> {

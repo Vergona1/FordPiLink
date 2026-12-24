@@ -57,6 +57,7 @@ pub fn telephony_refusal(error_name: &str) -> Option<ServiceError> {
             "the phone is still busy with the last request",
         )),
         "InvalidState" => Some(ServiceError::denied("not possible in this call state")),
+        "Failed" | "CME" => Some(ServiceError::denied("the phone refused")),
         _ => None,
     }
 }
@@ -106,6 +107,9 @@ pub struct HfpSnapshot {
     pub calls: BTreeMap<String, RemoteCall>,
     /// Signal and battery of the phone.
     pub levels: PhoneLevels,
+    /// The call audio link to the phone is up. `None` when the service does not
+    /// report it.
+    pub audio: Option<bool>,
 }
 
 /// A change reported by a backend.
@@ -122,6 +126,8 @@ pub enum HfpEvent {
     PhoneDisconnected,
     /// The phone's signal or battery level changed.
     Levels(PhoneLevels),
+    /// The call audio link went up or down.
+    AudioLink(bool),
     /// A call appeared.
     CallAdded {
         /// Service object id.
@@ -186,6 +192,13 @@ pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
         out.push(HfpEvent::Levels(new.levels));
     }
 
+    if new.phone.is_some()
+        && old.audio != new.audio
+        && let Some(up) = new.audio
+    {
+        out.push(HfpEvent::AudioLink(up));
+    }
+
     let phone_gone = old.phone.is_some() && new.phone.is_none();
     if !phone_gone {
         for id in old.calls.iter().filter(|(_, c)| live(c)).map(|(id, _)| id) {
@@ -248,6 +261,7 @@ mod tests {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         new.calls.insert(
             "/c/0".into(),
@@ -268,6 +282,7 @@ mod tests {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -282,11 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_link_is_reported_when_it_changes() {
+        let read = |audio| HfpSnapshot {
+            phone: Some(phone()),
+            audio,
+            ..HfpSnapshot::default()
+        };
+        let (down, up) = (read(Some(false)), read(Some(true)));
+        assert_eq!(diff(&down, &up), vec![HfpEvent::AudioLink(true)]);
+        assert_eq!(diff(&up, &down), vec![HfpEvent::AudioLink(false)]);
+        assert_eq!(diff(&up, &up), vec![]);
+        assert_eq!(diff(&read(None), &read(None)), vec![]);
+    }
+
+    #[test]
     fn changed_fields_only() {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Dialing, Some("1")));
@@ -310,6 +340,7 @@ mod tests {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -328,6 +359,7 @@ mod tests {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Incoming, Some("9")));
@@ -352,7 +384,8 @@ mod tests {
         assert_eq!(kind(&format!("{ours}.NotSupported")), Some("not_supported"));
         assert_eq!(kind(&format!("{ours}.InProgress")), Some("denied"));
         assert_eq!(kind(&format!("{ours}.InvalidState")), Some("denied"));
-        assert_eq!(kind(&format!("{ours}.CME")), None);
+        assert_eq!(kind(&format!("{ours}.CME")), Some("denied"));
+        assert_eq!(kind(&format!("{ours}.Newer")), None);
         assert_eq!(kind("org.freedesktop.DBus.Error.Failed"), None);
     }
 
@@ -391,6 +424,7 @@ mod tests {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
+            audio: None,
         };
         assert!(diff(&s, &s.clone()).is_empty());
     }

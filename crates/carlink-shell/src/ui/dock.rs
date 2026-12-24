@@ -7,7 +7,8 @@
 
 use egui::{Align2, Rect, Stroke, Ui, pos2, vec2};
 
-use carlink_core::{AppId, CallStatus, HomeLayout, LinkPhase, MotionState};
+use carlink_core::ipc::CallCommand;
+use carlink_core::{AppId, CallStatus, HomeLayout, LinkPhase, MotionState, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
 use crate::dictation::Target;
@@ -18,6 +19,7 @@ use crate::screen::Screen;
 use crate::theme::Palette;
 use crate::tiles;
 use crate::ui::home::{paint_app, paint_badge};
+use crate::ui::phone;
 use crate::ui::widgets::{self, Look};
 
 /// One place of the dock.
@@ -33,6 +35,8 @@ pub enum DockItem {
     Mic,
     /// Put the dock away.
     FullScreen,
+    /// Makes the app in front draw larger or smaller.
+    Zoom,
     /// An app to open.
     App(AppId),
     /// A pinned app while arranging.
@@ -52,6 +56,21 @@ pub fn link_colour(phase: LinkPhase, p: &Palette) -> egui::Color32 {
         LinkPhase::Idle | LinkPhase::Backoff => p.danger,
         _ => p.text_dim,
     }
+}
+
+/// What names a caller in the narrow dock: the first name, or the end of a number.
+fn short_party(party: &str) -> String {
+    if party.chars().any(char::is_alphabetic) {
+        return party.split_whitespace().next().unwrap_or(party).to_owned();
+    }
+    let digits: Vec<char> = party.chars().filter(char::is_ascii_digit).collect();
+    let last = digits.len().saturating_sub(4);
+    format!("…{}", digits[last..].iter().collect::<String>())
+}
+
+/// The call in the dock: a target of words, the button, and the gaps below them.
+fn dock_call_height(l: &Layout) -> f32 {
+    (l.touch_px + l.gap) * 2.0
 }
 
 impl ShellApp {
@@ -129,7 +148,12 @@ impl ShellApp {
         // drawn where they do not run into the top button.
         let size = l.dock_button();
         let live = if self.state.nav.navigating { 1.5 } else { 0.0 };
-        let room = area.bottom() - (y - l.touch_px * 0.25) - l.touch_px * live;
+        let call_h = if self.call_in_dock() {
+            dock_call_height(l)
+        } else {
+            0.0
+        };
+        let room = area.bottom() - (y - l.touch_px * 0.25) - l.touch_px * live - call_h;
         let slots = (room / (size.y + gap)).floor().max(1.0) as usize;
         let items = self.dock_items(slots);
         let place = |i: usize| {
@@ -139,7 +163,15 @@ impl ShellApp {
                 pos2(area.left() + gap + size.x, bottom),
             )
         };
-        let button_top = place(items.len().saturating_sub(1)).top();
+        let mut button_top = place(items.len().saturating_sub(1)).top();
+        if call_h > 0.0 {
+            let block = Rect::from_min_max(
+                pos2(area.left() + gap, button_top - call_h),
+                pos2(area.right() - gap, button_top - gap),
+            );
+            self.draw_dock_call(ui, l, p, a, block);
+            button_top = block.top();
+        }
         let line = l.touch_px * 0.45;
         let fits = |y: f32| y + line / 2.0 <= button_top;
 
@@ -286,30 +318,68 @@ impl ShellApp {
             }
             self.draw_dock_item(ui, l, p, a, item, rect);
         }
+    }
 
-        // Call indicator and motion hint above the buttons.
-        if self.state.call.status != CallStatus::Idle && self.state.call.status != CallStatus::Held
-        {
-            let number = self
-                .state
-                .call
-                .name
-                .clone()
-                .or_else(|| self.state.call.number.clone());
-            if let Some(text) = number {
-                let short = widgets::fit_text(&painter, &text, l.body_text * 0.8, size.x);
-                let y = button_top - l.body_text;
-                if y > area.top() {
-                    widgets::text(
-                        &painter,
-                        pos2(cx, y),
-                        Align2::CENTER_CENTER,
-                        &short,
-                        l.body_text * 0.8,
-                        p.accent,
-                    );
-                }
-            }
+    /// Whether the dock shows the call: on every screen but the phone's own, and
+    /// not for one that only rings, which has its card.
+    pub(crate) fn call_in_dock(&self) -> bool {
+        let phone_screen = self.stack.current() == Screen::Phone && self.centre_is_ours();
+        self.state.in_call() && self.state.call.status != CallStatus::Incoming && !phone_screen
+    }
+
+    /// Who the call is with, how it stands, and a button to end it. A tap on the
+    /// words opens the phone screen, which has the rest.
+    fn draw_dock_call(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>, block: Rect) {
+        let painter = ui.painter();
+        let words = Rect::from_min_max(
+            block.min,
+            pos2(block.right(), block.bottom() - l.touch_px - l.gap),
+        );
+        let call = &self.state.call;
+        let size = l.body_text * 0.85;
+        let name = phone::party_name(call.name.as_deref(), call.number.as_deref());
+        let name = if widgets::fit_text(painter, name, size, words.width()) == name {
+            name.to_owned()
+        } else {
+            short_party(name)
+        };
+        let status = match phone::running_time(call) {
+            Some(time) if call.status == CallStatus::Active => time,
+            _ => phone::status_word(call.status).to_owned(),
+        };
+        let colour = if call.status == CallStatus::Active {
+            p.ok
+        } else {
+            p.text
+        };
+        for (text, at, colour) in [(&name, 0.28, p.text), (&status, 0.74, colour)] {
+            widgets::text(
+                painter,
+                pos2(words.center().x, words.top() + words.height() * at),
+                Align2::CENTER_CENTER,
+                &widgets::fit_text(painter, text, size, words.width()),
+                size,
+                colour,
+            );
+        }
+        if widgets::hit(ui, words, "dock-call").clicked() {
+            a.push(UiAction::OpenApp {
+                app: AppId::Phone,
+                from: None,
+            });
+        }
+        let end = Rect::from_min_max(pos2(block.left(), words.bottom() + l.gap), block.max);
+        if widgets::button(
+            ui,
+            end,
+            "",
+            Some(IconKind::HangUp),
+            Look::Danger,
+            true,
+            p,
+            l.body_text,
+        ) {
+            a.push(UiAction::Send(ShellCommand::Call(CallCommand::HangUp)));
         }
     }
 
@@ -376,6 +446,11 @@ impl ShellApp {
             DockItem::Mic => {
                 if button(IconKind::Mic, selected(self.mic_on(Target::Sheet))) {
                     a.push(UiAction::Dictate);
+                }
+            }
+            DockItem::Zoom => {
+                if button(IconKind::Zoom, Look::Normal) {
+                    a.push(UiAction::Zoom);
                 }
             }
             DockItem::FullScreen => {
@@ -467,6 +542,9 @@ impl ShellApp {
             }
             if self.stack.current() != Screen::Home || self.state.external_foreground() {
                 items.push(DockItem::FullScreen);
+            }
+            if self.state.external_foreground() {
+                items.push(DockItem::Zoom);
             }
             for (wanted, app) in [(self.state.in_call(), AppId::Phone), (nav, AppId::Search)] {
                 if wanted && !pins.contains(&app) {

@@ -185,6 +185,8 @@ check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/c
 for d in system/bluetooth system/avahi-daemon user/pipewire user/pipewire-pulse user/wireplumber; do
     check_ok "$d has the restart drop-in" test -f "$root/etc/systemd/$d.service.d/50-carlink.conf"
 done
+check "only carlink takes the phone" 1 "$(grep -c 'hardware.bluetooth = disabled' "$root/etc/wireplumber/wireplumber.conf.d/50-carlink.conf")"
+check "carlink takes calls and music" 1 "$(grep -c 'hfp_hf a2dp_sink' "$root/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf")"
 check "nothing reboots" "" "$(grep -E 'would run: .*(reboot|poweroff|overlayfs|overlayroot)' "$work/log1" "$work/log2" || true)"
 
 printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"

@@ -6,8 +6,11 @@
 //! as long as it takes. Each attempt asks one phone, starting with the one that
 //! was connected last. Paging shares the antenna with Wi-Fi, so there is never
 //! more than one attempt and always a pause after it.
+//!
+//! A phone that its owner disconnected is left alone until the car starts
+//! again, unless it comes back by itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,6 +81,8 @@ pub struct Reconnect {
     connected_tries: u32,
     /// Refusals in a row, and when the phone may be asked again.
     refused: BTreeMap<String, (u32, Instant)>,
+    /// Phones that were disconnected on purpose.
+    held: BTreeSet<String>,
 }
 
 impl Reconnect {
@@ -92,6 +97,7 @@ impl Reconnect {
             tried: Vec::new(),
             connected_tries: 0,
             refused: BTreeMap::new(),
+            held: BTreeSet::new(),
         }
     }
 
@@ -103,6 +109,18 @@ impl Reconnect {
         self.connected_tries = 0;
     }
 
+    /// The car was started, or the owner asked for it: every phone is called
+    /// again, at once.
+    pub fn start_over(&mut self) {
+        self.held.clear();
+        self.restart();
+    }
+
+    /// The owner disconnected this phone; it is not called back.
+    pub fn hold(&mut self, address: &str) {
+        self.held.insert(address.to_owned());
+    }
+
     /// Hands-free is up. `true` when this is another phone than the last time,
     /// which is worth remembering.
     pub fn link_up(&mut self, address: Option<&str>) -> bool {
@@ -111,6 +129,7 @@ impl Reconnect {
             return false;
         };
         self.refused.remove(address);
+        self.held.remove(address);
         if self.last.as_deref() == Some(address) {
             return false;
         }
@@ -121,6 +140,7 @@ impl Reconnect {
     /// The owner removed this phone. `true` when it was the last one connected.
     pub fn forget(&mut self, address: &str) -> bool {
         self.refused.remove(address);
+        self.held.remove(address);
         self.last.take_if(|last| last == address).is_some()
     }
 
@@ -139,6 +159,7 @@ impl Reconnect {
             .retain(|address, _| phones.iter().any(|p| p.address == *address));
         let mut turn: Vec<&KnownPhone> = phones
             .iter()
+            .filter(|p| !self.held.contains(&p.address))
             .filter(|p| {
                 self.refused
                     .get(&p.address)
@@ -333,6 +354,28 @@ mod tests {
         assert_eq!(r.pick(t + REFUSED_PAUSE, &known).as_deref(), Some(A));
         r.link_up(Some(A));
         assert!(!r.ended(A, Outcome::Refused, t), "counted from the start");
+    }
+
+    #[test]
+    fn a_phone_disconnected_on_purpose_waits_for_the_next_start_of_the_car() {
+        let mut r = Reconnect::new(10, Some(A.into()));
+        let now = Instant::now();
+        r.hold(A);
+        assert_eq!(r.pick(now, &phones(&[A])), None);
+        assert_eq!(r.pick(now, &phones(&[A, B])).as_deref(), Some(B));
+        r.restart();
+        assert_eq!(
+            r.pick(now, &phones(&[A])),
+            None,
+            "an outage changes nothing"
+        );
+        r.start_over();
+        assert!(r.due(now));
+        assert_eq!(r.pick(now, &phones(&[A, B])).as_deref(), Some(A));
+        // It came back by itself: the next outage is an ordinary one.
+        r.hold(A);
+        r.link_up(Some(A));
+        assert_eq!(r.pick(now, &phones(&[A])).as_deref(), Some(A));
     }
 
     #[test]

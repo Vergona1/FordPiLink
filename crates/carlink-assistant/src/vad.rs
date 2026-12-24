@@ -12,6 +12,10 @@
 //! widely from frame to frame. So a level that stays inside a narrow band
 //! ([`STEADY_RATIO`]) for `end_silence_ms` (at least [`MIN_STEADY_MS`]) is noise: the turn
 //! ends, and the noise floor is seeded with that level.
+//!
+//! Bumps and rumble lift single frames of a moving car above the end threshold all the time.
+//! They do not keep a turn open: the silence only starts again after [`VOICED_AGAIN_MS`] of
+//! mostly loud frames.
 
 use carlink_core::config::assistant::VadConfig;
 
@@ -40,6 +44,9 @@ pub const STEADY_RATIO: f32 = 1.5;
 /// `end_silence_ms` is, ms.
 pub const MIN_STEADY_MS: u32 = 1_600;
 
+/// Loud frames, less the quiet ones between them, that count as the voice going on, ms.
+pub const VOICED_AGAIN_MS: f32 = 80.0;
+
 /// Energy-based voice activity detector for mono `i16` frames.
 #[derive(Debug, Clone)]
 pub struct EnergyVad {
@@ -50,6 +57,10 @@ pub struct EnergyVad {
     run_ms: f32,
     silence_ms: f32,
     speech_ms: f32,
+    /// How much louder than the end threshold it has been lately, ms.
+    loud_ms: f32,
+    /// Loud frames that may be bumps, and are not counted as voice yet, ms.
+    unsure_ms: f32,
     /// Lowest and highest frame level of the current steady run, and its length.
     band_min: f32,
     band_max: f32,
@@ -72,6 +83,8 @@ impl EnergyVad {
             run_ms: 0.0,
             silence_ms: 0.0,
             speech_ms: 0.0,
+            loud_ms: 0.0,
+            unsure_ms: 0.0,
             band_min: 0.0,
             band_max: 0.0,
             band_ms: 0.0,
@@ -81,8 +94,8 @@ impl EnergyVad {
         }
     }
 
-    /// Total voice heard so far, ms: frames above the end threshold while in speech. Steady noise
-    /// is taken out again once it is recognised, so the figure is only final when a
+    /// Total voice heard so far, ms: frames above the end threshold while in speech, without
+    /// single bumps. Steady noise is taken out again once it is recognised, so the figure is only final when a
     /// [`VadEvent::SpeechEnd`] has been returned.
     pub fn voiced_ms(&self) -> f32 {
         self.voiced_ms
@@ -140,7 +153,21 @@ impl EnergyVad {
 
         if self.in_speech {
             self.speech_ms += dur_ms;
-            if level < end {
+            let loud = level >= end;
+            self.loud_ms = if loud {
+                (self.loud_ms + dur_ms).min(VOICED_AGAIN_MS)
+            } else {
+                (self.loud_ms - dur_ms).max(0.0)
+            };
+            if loud {
+                self.unsure_ms += dur_ms;
+            }
+            if self.loud_ms >= VOICED_AGAIN_MS {
+                self.voiced_ms += std::mem::take(&mut self.unsure_ms);
+            } else if self.loud_ms <= 0.0 {
+                self.unsure_ms = 0.0;
+            }
+            if !loud || self.loud_ms < VOICED_AGAIN_MS {
                 self.silence_ms += dur_ms;
                 if self.silence_ms >= self.cfg.end_silence_ms as f32 {
                     let speech_ms = self.speech_ms as u32;
@@ -152,7 +179,6 @@ impl EnergyVad {
                 }
             } else {
                 self.silence_ms = 0.0;
-                self.voiced_ms += dur_ms;
             }
             if self.steady(level, dur_ms) {
                 // The level has not moved for a long time: this is the cabin, not a voice.
@@ -183,6 +209,8 @@ impl EnergyVad {
                 self.voiced_before_ms = self.voiced_ms;
                 self.voiced_ms += self.run_ms;
                 self.silence_ms = 0.0;
+                self.loud_ms = VOICED_AGAIN_MS;
+                self.unsure_ms = 0.0;
                 self.run_ms = 0.0;
                 self.band_ms = 0.0;
                 self.varied_ms = 0.0;
@@ -241,6 +269,31 @@ mod tests {
             end_silence_ms: 800,
             preroll_ms: 300,
         }
+    }
+
+    #[test]
+    fn bumps_on_the_road_do_not_keep_a_turn_open() {
+        let cfg = VadConfig {
+            end_silence_ms: 2_000,
+            ..VadConfig::default()
+        };
+        let mut vad = EnergyVad::new(cfg, 24_000);
+        for _ in 0..100 {
+            vad.push(&frame(450, 10, 24_000));
+        }
+        let started = (0..60).filter_map(|_| vad.push(&frame(4_000, 10, 24_000)));
+        assert_eq!(started.collect::<Vec<_>>(), [VadEvent::SpeechStart]);
+        // Every tenth of a second a bump of two frames.
+        let ended = (0..260).position(|i| {
+            let level = if i % 10 < 2 { 2_500 } else { 450 };
+            matches!(
+                vad.push(&frame(level, 10, 24_000)),
+                Some(VadEvent::SpeechEnd { .. })
+            )
+        });
+        assert!(ended.is_some_and(|i| i < 215), "{ended:?}");
+        // They are no voice either: that would make a reply that is held back outdated.
+        assert!(vad.voiced_ms() < 650.0, "{}", vad.voiced_ms());
     }
 
     #[test]

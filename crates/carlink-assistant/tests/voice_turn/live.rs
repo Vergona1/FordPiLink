@@ -141,6 +141,12 @@ impl Service {
             .collect()
     }
 
+    /// The voice model hands a task over; the Responses model has not answered yet.
+    fn hand_over(&self, delegation: &str) {
+        self.send(json!({"type": "session.delegation.created",
+            "delegation": {"id": delegation, "target": "responses"}}));
+    }
+
     async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !done(self) {
@@ -982,4 +988,336 @@ async fn the_realtime_setting_says_so_and_uses_the_pipeline() {
     assert!(drain(&mut events).iter().any(
         |e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("realtime") && text.contains("pipeline"))
     ));
+}
+
+/// Long enough for a turn end after 600 ms to be noticed.
+const TAKEN: Duration = Duration::from_millis(850);
+
+fn count(log: &[&str], what: &str) -> usize {
+    log.iter().filter(|e| **e == what).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_in_parts_around_a_tool_call_is_one_reply() {
+    let mut car = car(Start::Accept, &[(200, false), (500, true)], |_| {}).await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("How far is it?");
+        tokio::time::sleep(TAKEN).await;
+        service.say("One moment.", 300);
+        service.delegate("d1", &[("look", "navigation_status", "{}")]);
+        service.until_output("look").await;
+        // The model thinks, and its answer takes a moment to be spoken: both longer than the
+        // gap that ends a reply.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        service.answer_with("d1", &[]);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        service.say("Ten miles.", 500);
+    })
+    .await;
+    let heard = car.heard_ms();
+    assert!((780..=800).contains(&heard), "heard {heard} ms");
+    let log = car.log();
+    assert_eq!(count(&log, "speaking"), 1, "{log:?}");
+    assert_eq!(count(&log, "listening"), 1, "{log:?}");
+    assert_eq!(car.service.all("session.input_audio.mute").len(), 1);
+    assert_eq!(car.service.all("session.input_audio.unmute").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_wait_between_two_parts_gives_the_microphone_back() {
+    let mic = [(200, false), (500, true), (7_500, false), (500, true)];
+    let mut car = car(Start::Accept, &mic, |_| {}).await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("Pause the music.");
+        tokio::time::sleep(TAKEN).await;
+        service.say("One moment.", 300);
+        service.hand_over("d1");
+        // The work goes on, and the user has had enough of it.
+        service.until_voice(900).await;
+        service.hears("Never mind.");
+        service.answer_with("d1", &[("act", "spotify_pause", "{}")]);
+        let output = service.until_output("act").await;
+        assert_eq!(output["user_said"], "Never mind.", "{output}");
+        service.answer_with("d1", &[]);
+        service.say("All right.", 300);
+    })
+    .await;
+    assert_eq!(car.pauses(), 0);
+    assert!(car.heard_ms() >= 580);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn noise_neither_blocks_nor_drops_an_answer_nor_keeps_the_session_open() {
+    let mock = Mock {
+        mic: Some(vec![(200, false), (500, true)]),
+        // After the turn has been taken.
+        noise_from_ms: Some(1_500),
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |cfg| {
+        cfg.assistant.max_followups = 5;
+        cfg.assistant.idle_close_s = 2;
+    })
+    .await;
+    let started = Instant::now();
+    let events = car
+        .drive(|service, _| async move {
+            service.until_voice(440).await;
+            service.hears("Pause the music.");
+            service.hand_over("d1");
+            // The detector is in the middle of "speech" by then.
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            let at = Instant::now();
+            service.answer_with("d1", &[("act", "spotify_pause", "{}")]);
+            assert_eq!(service.until_output("act").await["ok"], true);
+            service.answer_with("d1", &[]);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            service.say("Paused.", 600);
+            service.until_count("session.input_audio.unmute", 1).await;
+            assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+        })
+        .await;
+    assert_eq!(car.pauses(), 1);
+    let heard = car.heard_ms();
+    assert!((580..=600).contains(&heard), "heard {heard} ms");
+    assert!(car.service.all("session.instructions.append").is_empty());
+    assert!(!ui(&events, |s| s.phase == AssistantPhase::Error));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(12), "open for {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_request_is_answered_in_a_car_that_is_never_quiet() {
+    let mock = Mock {
+        mic: Some(vec![(200, false), (500, true), (5_500, false), (500, true)]),
+        noise_from_ms: Some(700),
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |cfg| {
+        cfg.assistant.max_followups = 1;
+        cfg.assistant.idle_close_s = 8;
+    })
+    .await;
+    let log = Arc::clone(&car.h.log);
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("Hello.");
+        service.say("Hi.", 300);
+        service.until_count("session.input_audio.unmute", 1).await;
+        service.until_voice(900).await;
+        service.hears("How are you?");
+        let at = Instant::now();
+        service.say("Fine.", 400);
+        service
+            .until("the second reply", |_| {
+                count(&log.lock().unwrap(), "speaking") == 2
+            })
+            .await;
+        assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+    })
+    .await;
+    let heard = car.heard_ms();
+    assert!((680..=700).contains(&heard), "heard {heard} ms");
+    assert_eq!(count(&car.log(), "speaking"), 2);
+    assert!(car.service.all("session.instructions.append").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_stops_working_is_noticed_in_a_noisy_car() {
+    let mock = Mock {
+        mic: Some(vec![(200, false), (500, true)]),
+        noise_from_ms: Some(1_500),
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |cfg| {
+        cfg.assistant.think_timeout_ms = 3_000;
+        cfg.assistant.live.fallback_to_pipeline = false;
+    })
+    .await;
+    let started = Instant::now();
+    let events = car
+        .drive(|service, _| async move {
+            service.until_voice(440).await;
+            service.hears("Pause the music.");
+            service.hand_over("d1");
+        })
+        .await;
+    assert!(ui(&events, |s| s.phase == AssistantPhase::Error));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "noticed after {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_words_while_the_assistant_thinks_can_change_what_it_does() {
+    const VOLUME: (&str, &str, &str) = ("new", "spotify_set_volume", r#"{"percent":40}"#);
+    // What he says, whether the pause is still wanted, and whether he wants something new.
+    for (words, still, new) in [
+        ("And the volume to forty.", true, true),
+        ("No, the volume to forty.", false, true),
+        ("Never mind.", false, false),
+    ] {
+        let mic = [(200, false), (500, true), (1_000, false), (500, true)];
+        let mut car = car(Start::Accept, &mic, |_| {}).await;
+        car.drive(|service, _| async move {
+            service.until_voice(440).await;
+            service.hears("Pause the music.");
+            service.hand_over("d1");
+            // He speaks up after his turn was taken. The model hears it, and the call it makes
+            // without knowing his words yet is not carried out.
+            service.until_voice(900).await;
+            service.hears(words);
+            service.answer_with("d1", &[("act", "spotify_pause", "{}")]);
+            let output = service.until_output("act").await;
+            assert_eq!(output["kind"], "user_spoke_again", "{output}");
+            assert_eq!(output["user_said"], words);
+            service.until_count("response.create", 1).await;
+            // Now it knows, and decides.
+            if still {
+                service.answer_with("d1", &[("again", "spotify_pause", "{}")]);
+                assert_eq!(service.until_output("again").await["ok"], true);
+            }
+            service.answer_with("d1", &[]);
+            if new {
+                service.delegate("d2", &[VOLUME]);
+                assert_eq!(service.until_output("new").await["ok"], true);
+                service.answer_with("d2", &[]);
+            }
+            service.say("Okay.", 300);
+        })
+        .await;
+        assert_eq!(car.pauses(), u32::from(still), "{words}");
+        let volumes = car.h.music.volumes.load(Ordering::SeqCst);
+        assert_eq!(volumes, u32::from(new), "{words}");
+        assert!(car.heard_ms() >= 280, "{words}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_too_quiet_for_the_detector_change_what_it_does_too() {
+    let mut car = car(Start::Accept, &[(200, false), (500, true)], |_| {}).await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("Pause the music.");
+        service.hand_over("d1");
+        tokio::time::sleep(Duration::from_millis(2_600)).await;
+        service.hears("No, leave it.");
+        service.answer_with("d1", &[("act", "spotify_pause", "{}")]);
+        let output = service.until_output("act").await;
+        assert_eq!(output["user_said"], "No, leave it.", "{output}");
+        service.answer_with("d1", &[]);
+        service.say("Okay.", 300);
+    })
+    .await;
+    assert_eq!(car.pauses(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_added_while_the_first_is_answered_gets_its_answer_too() {
+    let mic = [(200, false), (500, true), (1_000, false), (500, true)];
+    let mut car = car(Start::Accept, &mic, |cfg| {
+        cfg.assistant.max_followups = 1;
+    })
+    .await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("How far is it?");
+        // The answer comes in the middle of the next request.
+        service.until_voice(750).await;
+        service.hears("And how warm is it?");
+        service.say("Ten miles.", 300);
+        service.until_count("session.input_audio.unmute", 1).await;
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        service.say("Seventy degrees.", 400);
+    })
+    .await;
+    let heard = car.heard_ms();
+    assert!((680..=700).contains(&heard), "heard {heard} ms");
+    assert!(car.service.all("session.instructions.append").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_listens_again_in_the_same_session_even_after_the_last_follow_up() {
+    for speaking in [true, false] {
+        let mic = [(200, false), (500, true), (2_500, false), (500, true)];
+        let mut car = car(Start::Accept, &mic, |cfg| {
+            cfg.assistant.max_followups = 0;
+            cfg.assistant.idle_close_s = 5;
+        })
+        .await;
+        let log = Arc::clone(&car.h.log);
+        car.drive(|service, triggers| async move {
+            service.until_voice(440).await;
+            service.hears("Tell me a story.");
+            tokio::time::sleep(TAKEN).await;
+            if speaking {
+                service.say("Once upon a time", 2_000);
+            } else {
+                service.hand_over("d1");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(log.lock().unwrap().contains(&"speaking"), speaking);
+            let at = Instant::now();
+            triggers.send(VoiceTrigger::Activate).await.unwrap();
+            service
+                .until("silence", |_| log.lock().unwrap().contains(&"flush"))
+                .await;
+            assert!(at.elapsed() < Duration::from_millis(200));
+            service.until_voice(900).await;
+            assert!(!log.lock().unwrap().contains(&"close"));
+            service.hears("Never mind.");
+            service.say("Okay.", 300);
+        })
+        .await;
+        let log = car.log();
+        assert_eq!(count(&log, "speaking"), 1 + usize::from(speaking));
+        assert!(car.heard_ms() >= 280);
+        assert_eq!(car.service.connections.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_packet_makes_no_gap_and_a_short_reply_is_not_kept() {
+    let mock = Mock {
+        mic: Some(vec![(200, false), (500, true)]),
+        slow_speaker: true,
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |_| {}).await;
+    let (_, nothing) = mpsc::unbounded_channel();
+    let mut speaker = std::mem::replace(&mut car.h.speaker, nothing);
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("Hello.");
+        tokio::time::sleep(TAKEN).await;
+        let talker = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                // At the speed of speech, but the second and the sixth packet are late.
+                for pause in [250, 50, 100, 100, 250, 50, 100, 0] {
+                    service.say("la", 100);
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                }
+            }
+        });
+        let mut played = 0;
+        let mut empty_at: Option<Instant> = None;
+        while played < 16 * 790 {
+            let chunk = speaker.recv().await.expect("reply audio");
+            let now = Instant::now();
+            let from = empty_at.unwrap_or(now);
+            assert!(now <= from, "a gap of {:?} after {played}", now - from);
+            played += chunk.samples.len();
+            empty_at = Some(from + Duration::from_micros(chunk.samples.len() as u64 * 1_000 / 16));
+        }
+        talker.await.unwrap();
+        // Shorter than the cushion.
+        service.until_count("session.input_audio.unmute", 1).await;
+        service.say("Bye.", 100);
+        let said = Instant::now();
+        speaker.recv().await.expect("the short reply");
+        assert!(said.elapsed() < Duration::from_millis(600));
+    })
+    .await;
 }

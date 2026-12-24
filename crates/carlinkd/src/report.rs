@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carlink_core::time::unix_ms;
-use carlink_core::{CallState, CallStatus};
+use carlink_core::{CallState, CallStatus, WaitingCall};
 use carlink_iap2::{CallStateUpdate, Iap2Command, NowPlayingUpdate};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -77,46 +77,43 @@ fn is_news(last: &NowPlayingUpdate, new: &NowPlayingUpdate, ago: Duration) -> bo
     }
 }
 
-/// Which way the current call goes: only its first phase tells.
-#[derive(Default)]
-struct Direction {
-    incoming: bool,
-}
-
-impl Direction {
-    fn update(&mut self, call: &CallState) -> CallStateUpdate {
-        match call.status {
-            CallStatus::Incoming => self.incoming = true,
-            CallStatus::Dialing | CallStatus::Alerting | CallStatus::Idle => self.incoming = false,
-            CallStatus::Active | CallStatus::Held => {}
-        }
-        CallStateUpdate {
-            status: call.status,
-            incoming: self.incoming,
+/// Every call as the car is told about it: the current one, the one on hold behind
+/// it and the one that waits.
+fn calls(state: &CallState) -> Vec<CallStateUpdate> {
+    let other = |call: &Option<WaitingCall>, status| {
+        call.as_ref().map(|call| CallStateUpdate {
+            status,
+            incoming: call.incoming,
             number: call.number.clone(),
             name: call.name.clone(),
-        }
-    }
+        })
+    };
+    let current = state.status.is_in_call().then(|| CallStateUpdate {
+        status: state.status,
+        incoming: state.incoming,
+        number: state.number.clone(),
+        name: state.name.clone(),
+    });
+    current
+        .into_iter()
+        .chain(other(&state.held, CallStatus::Held))
+        .chain(other(&state.waiting, CallStatus::Incoming))
+        .collect()
 }
 
 /// Reports changes until the link ends.
 pub async fn run(hub: Arc<Hub>, commands: mpsc::Sender<Iap2Command>) {
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut direction = Direction::default();
-    let mut call = CallStateUpdate::default();
+    let mut told = Vec::new();
     let mut playing: Option<(NowPlayingUpdate, Instant)> = None;
     loop {
         tick.tick().await;
         let (state, track) = hub.read(|s| (s.call.clone(), now_playing(s, unix_ms())));
-        let new_call = direction.update(&state);
-        if new_call != call {
-            call = new_call.clone();
-            if commands
-                .send(Iap2Command::CallState(new_call))
-                .await
-                .is_err()
-            {
+        let now = calls(&state);
+        if now != told {
+            told = now.clone();
+            if commands.send(Iap2Command::Calls(now)).await.is_err() {
                 return;
             }
         }
@@ -160,20 +157,34 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_call_stays_incoming() {
-        let mut direction = Direction::default();
-        let mut phase = |status| {
-            direction
-                .update(&CallState {
-                    status,
-                    ..CallState::default()
-                })
-                .incoming
+    fn the_car_is_told_about_every_call() {
+        assert_eq!(calls(&CallState::default()), []);
+        let party = |number: &str, incoming| {
+            Some(WaitingCall {
+                number: Some(number.into()),
+                name: None,
+                incoming,
+            })
         };
-        assert!(phase(CallStatus::Incoming));
-        assert!(phase(CallStatus::Active));
-        assert!(!phase(CallStatus::Idle));
-        assert!(!phase(CallStatus::Dialing));
-        assert!(!phase(CallStatus::Active));
+        let state = CallState {
+            status: CallStatus::Active,
+            incoming: true,
+            number: Some("1".into()),
+            held: party("2", false),
+            waiting: party("3", true),
+            ..CallState::default()
+        };
+        let told: Vec<_> = calls(&state)
+            .into_iter()
+            .map(|c| (c.number.unwrap(), c.status, c.incoming))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("1".into(), CallStatus::Active, true),
+                ("2".into(), CallStatus::Held, false),
+                ("3".into(), CallStatus::Incoming, true),
+            ]
+        );
     }
 }

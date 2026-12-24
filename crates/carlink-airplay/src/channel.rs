@@ -470,6 +470,8 @@ pub(crate) enum CarEvent {
     ForceKeyFrame,
     /// `setNightMode`.
     NightMode(bool),
+    /// `updateViewArea` with this index.
+    ViewArea(usize),
 }
 
 /// Decides the reply to each car command. Sans-IO.
@@ -583,6 +585,15 @@ impl CarCommands {
                 .and_then(|p| p.dict_bool("nightMode"))
                 .or_else(|| body.dict_bool("nightMode"))
                 .map(CarEvent::NightMode),
+            "updateViewArea" => {
+                let index = params
+                    .and_then(|p| p.dict_i64("viewAreaIndex"))
+                    .or_else(|| body.dict_i64("viewAreaIndex"));
+                tracing::info!(?index, "updateViewArea");
+                index
+                    .and_then(|i| usize::try_from(i).ok())
+                    .map(CarEvent::ViewArea)
+            }
             "setLimitedUI" => {
                 let limited = params.and_then(|p| p.dict_bool("limitedUI"));
                 tracing::info!(?limited, "car set limited UI");

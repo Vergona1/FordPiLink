@@ -95,6 +95,8 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
 * **Calls:** first remove the iPhone's Bluetooth pairing with the truck (or switch it off), or two
   car kits fight over every call. Then pair from the FordPiLink screen, Settings. Turn on
   "Sync Contacts" for FordPiLink on the iPhone.
+* **Phone audio:** what the iPhone plays comes out of the car, and it connects by itself when the car
+  starts. Settings, Bluetooth has a switch for each, and one for Bluetooth itself.
 * **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
   Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
 * **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
@@ -184,7 +186,7 @@ u-blox receivers with their own USB port are fine.
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
 | Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
-| Bluetooth, sound | Hands-free role only; calls are not connected automatically by WirePlumber |
+| Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 
 **No automatic updates:** install them yourself at home now and then
@@ -232,6 +234,8 @@ sudo fordpilink logs        # live log
 * **No sound in calls:** set `bluez5.enable-msbc = false` in
   `/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf` and reboot. The next
   `install.sh` run puts the file back, so change `deploy/audio/` too.
+* **No music from the phone:** after an update of these files reboot once, so that every sound server
+  reads them. On the iPhone, choose FordPiLink in the list of loudspeakers.
 * **No picture from the screen session:** `journalctl -u carlink-compositor`.
 
 ## What happens when something fails

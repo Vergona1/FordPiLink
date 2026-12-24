@@ -296,6 +296,7 @@ step_bluetooth() {
 step_audio() {
     local home=/var/lib/carlink/.config u
     put 0644 carlink:carlink "$DEPLOY/audio/50-carlink-wireplumber.conf" $home/wireplumber/wireplumber.conf.d/50-carlink.conf
+    put 0644 root:root "$DEPLOY/audio/50-carlink-wireplumber-others.conf" /etc/wireplumber/wireplumber.conf.d/50-carlink.conf
     put 0644 carlink:carlink "$DEPLOY/audio/50-carlink-pipewire.conf" $home/pipewire/pipewire.conf.d/50-carlink.conf
     for u in pipewire pipewire-pulse wireplumber; do
         put 0644 root:root "$DEPLOY/systemd/keep-running/user.conf" "/etc/systemd/user/$u.service.d/50-carlink.conf"

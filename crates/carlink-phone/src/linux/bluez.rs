@@ -11,16 +11,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use carlink_core::config::PhoneConfig;
+use carlink_core::config::{CurrentConfig, PhoneConfig};
 use carlink_core::ipc::PairingState;
 use carlink_core::task::keep_running;
 use carlink_core::time::mono_ms;
-use carlink_core::{EventBus, ServiceError, ServiceResult, Shutdown, ToastLevel};
+use carlink_core::{CoreEvent, EventBus, ServiceError, ServiceResult, Shutdown, ToastLevel};
+use futures_util::StreamExt;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
+use zbus::message::Type;
 use zbus::wire::{ObjectPath, OwnedObjectPath, OwnedVariant, Str};
-use zbus::{Connection, Proxy, interface};
+use zbus::{Connection, MatchRule, MessageStream, Proxy, interface};
 
 use super::pipewire::prop_str;
 use super::{HFP_AG_UUID, HfpLink, bounded, bus_error, name_owner};
@@ -30,15 +34,15 @@ use crate::pairing::PairingMachine;
 use crate::reconnect::{self, KnownPhone, Outcome, Reconnect, outcome_of};
 use crate::service::COMMAND_TIMEOUT;
 
-const BLUEZ: &str = "org.bluez";
-const ROOT: &str = "/";
+pub(super) const BLUEZ: &str = "org.bluez";
+pub(super) const ROOT: &str = "/";
 const BLUEZ_ROOT: &str = "/org/bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
-const DEVICE_IFACE: &str = "org.bluez.Device1";
+pub(super) const DEVICE_IFACE: &str = "org.bluez.Device1";
 const BATTERY_IFACE: &str = "org.bluez.Battery1";
 const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+pub(super) const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 /// Where our agent lives on the bus.
 const AGENT_PATH: &str = "/org/carlink/agent";
 
@@ -57,6 +61,22 @@ const WHAT: &str = "BlueZ";
 const PAGE_LIMIT: Duration = Duration::from_secs(6);
 /// Longest one hands-free connect request may take once the phone is there.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The phone ended the connection, not the distance to it. BlueZ 5.82
+/// gives no reason; there a second end right after our call back counts.
+const ENDED_BY_PHONE: &str = "org.bluez.Reason.Remote";
+/// A link that ends sooner than this failed; nobody disconnected it.
+const SETTLED: Duration = Duration::from_secs(10);
+/// The end of hands-free and that of the connection are reported this close
+/// together.
+const SAME_END: Duration = Duration::from_secs(5);
+/// A link that came back this soon was called back by us, with the phone near.
+const CALLED_BACK: Duration = Duration::from_secs(30);
+/// Ended again within this time, somebody does not want it.
+const UNWANTED: Duration = Duration::from_secs(60);
+/// A car that was away for less than this only lost the link for a moment.
+const CAR_AWAY: Duration = Duration::from_secs(60);
+/// The answer to pairing while Bluetooth is switched off.
+const SWITCHED_OFF: &str = "Bluetooth is switched off in Settings";
 
 /// Requests from BlueZ to the actor.
 enum AgentRequest {
@@ -160,11 +180,77 @@ impl Agent {
     }
 }
 
+/// Tells a start of the car from a short loss of its link.
+#[derive(Debug, Default)]
+struct CarWatch {
+    up: bool,
+    down_since: Option<Instant>,
+}
+
+impl CarWatch {
+    /// `true` when the car was started.
+    fn started(&mut self, up: bool, now: Instant) -> bool {
+        if std::mem::replace(&mut self.up, up) == up {
+            return false;
+        }
+        if !up {
+            self.down_since = Some(now);
+            return false;
+        }
+        self.down_since.take().is_none_or(|at| now >= at + CAR_AWAY)
+    }
+}
+
+/// The last hands-free link: whose it was, and when it began and ended.
+#[derive(Debug)]
+struct LastLink {
+    address: String,
+    since: Instant,
+    ended: Option<Instant>,
+    /// When the working link of the same phone before this one ended.
+    before: Option<Instant>,
+}
+
+impl LastLink {
+    /// The link of `address` that follows `last`.
+    fn new(address: &str, now: Instant, last: Option<&Self>) -> Self {
+        let before = last
+            .filter(|last| last.address == address)
+            .filter(|last| last.ends_with(address, last.ended.unwrap_or(now)))
+            .and_then(|last| last.ended);
+        Self {
+            address: address.to_owned(),
+            since: now,
+            ended: None,
+            before,
+        }
+    }
+
+    /// `true` when the phone was disconnected, called back, and disconnected again.
+    fn unwanted(&self) -> bool {
+        let (Some(before), Some(ended)) = (self.before, self.ended) else {
+            return false;
+        };
+        self.since.saturating_duration_since(before) <= CALLED_BACK
+            && ended.saturating_duration_since(self.since) <= UNWANTED
+    }
+
+    /// `true` when `address` going away now ends a link that worked.
+    fn ends_with(&self, address: &str, now: Instant) -> bool {
+        let end = self.ended.unwrap_or(now);
+        self.address == address
+            && end.saturating_duration_since(self.since) >= SETTLED
+            && now.saturating_duration_since(end) <= SAME_END
+    }
+}
+
 /// Starts the pairing actor. It reconnects to BlueZ by itself. `link` comes
 /// from the call backend; while hands-free is down the actor asks BlueZ to
 /// connect a phone. After a panic it starts from nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     cfg: PhoneConfig,
+    settings: CurrentConfig,
     commands: mpsc::Receiver<PairingCommand>,
     state: watch::Sender<PairingState>,
     link: watch::Receiver<HfpLink>,
@@ -176,17 +262,19 @@ pub(crate) fn spawn(
     let stop = shutdown.clone();
     tokio::spawn(keep_running("Bluetooth", shutdown, move || {
         let (cfg, commands) = (cfg.clone(), Arc::clone(&commands));
+        let settings = settings.clone();
         let (state, link) = (state.clone(), link.clone());
         let (events, stop) = (events.clone(), stop.clone());
         async move {
             let mut commands = commands.lock().await;
-            run(cfg, &mut commands, state, link, events, stop).await;
+            run(cfg, settings, &mut commands, state, link, events, stop).await;
         }
     }));
 }
 
 async fn run(
     cfg: PhoneConfig,
+    settings: CurrentConfig,
     commands: &mut mpsc::Receiver<PairingCommand>,
     state: watch::Sender<PairingState>,
     link: watch::Receiver<HfpLink>,
@@ -194,6 +282,8 @@ async fn run(
     mut shutdown: Shutdown,
 ) {
     let mut outage = Outage::default();
+    let mut car_events = events.subscribe();
+    let mut car = CarWatch::default();
     let last_phone = reconnect::last_phone_path(&cfg.contacts_cache_path);
     let path = last_phone.clone();
     let last = tokio::task::spawn_blocking(move || reconnect::load_last(&path))
@@ -206,14 +296,22 @@ async fn run(
             return;
         }
         let ready = tokio::select! {
-            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg)) => r,
+            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg, settings.get().phone.bluetooth)) => r,
             _ = shutdown.wait() => return,
         };
         match ready {
-            Ok((conn, owner, agent_rx)) => {
+            Ok((conn, owner, agent_rx, goodbyes)) => {
                 outage.clear();
+                let now = settings.get();
                 let mut actor = Actor {
                     cfg: cfg.clone(),
+                    settings: settings.clone(),
+                    bluetooth: now.phone.bluetooth,
+                    auto_connect: now.phone.auto_connect,
+                    car_events: &mut car_events,
+                    car: &mut car,
+                    goodbyes,
+                    last_link: None,
                     conn,
                     owner,
                     machine: PairingMachine::new(),
@@ -288,7 +386,13 @@ fn refuse(cmd: PairingCommand) {
 /// returns the unique bus name of the daemon that holds the registration.
 async fn setup(
     cfg: &PhoneConfig,
-) -> ServiceResult<(Connection, String, mpsc::Receiver<AgentRequest>)> {
+    powered: bool,
+) -> ServiceResult<(
+    Connection,
+    String,
+    mpsc::Receiver<AgentRequest>,
+    MessageStream,
+)> {
     let conn = Connection::system().await.map_err(bus_error)?;
     let (tx, agent_rx) = mpsc::channel(4);
     conn.object_server()
@@ -316,7 +420,17 @@ async fn setup(
         .map_err(bus_error)?;
 
     let adapter = format!("{BLUEZ_ROOT}/{}", cfg.adapter);
-    power_on(&conn, &adapter).await?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path_namespace(adapter.as_str())
+        .interface(DEVICE_IFACE)
+        .member("Disconnected")
+        .build()
+        .map_err(bus_error)?;
+    let goodbyes = MessageStream::for_match_rule(rule, &conn, None)
+        .await
+        .map_err(bus_error)?;
+    set_power(&conn, &adapter, powered).await?;
     set_prop(
         &conn,
         &adapter,
@@ -341,11 +455,11 @@ async fn setup(
         OwnedVariant::from(false),
     )
     .await?;
-    Ok((conn, owner, agent_rx))
+    Ok((conn, owner, agent_rx, goodbyes))
 }
 
-async fn power_on(conn: &Connection, adapter: &str) -> ServiceResult<()> {
-    let on = OwnedVariant::from(true);
+async fn set_power(conn: &Connection, adapter: &str, on: bool) -> ServiceResult<()> {
+    let on = OwnedVariant::from(on);
     set_prop(conn, adapter, ADAPTER_IFACE, "Powered", on).await
 }
 
@@ -357,6 +471,15 @@ enum Exit {
 
 struct Actor<'a> {
     cfg: PhoneConfig,
+    /// The switches of the Settings screen, and what of them is in effect.
+    settings: CurrentConfig,
+    bluetooth: bool,
+    auto_connect: bool,
+    car_events: &'a mut broadcast::Receiver<CoreEvent>,
+    car: &'a mut CarWatch,
+    /// Phones that disconnect, with the reason.
+    goodbyes: MessageStream,
+    last_link: Option<LastLink>,
     conn: Connection,
     /// Unique bus name of the bluetoothd our agent is registered with.
     owner: String,
@@ -403,6 +526,23 @@ impl Actor<'_> {
                     Some(req) => self.agent_request(req).await,
                     None => return Exit::Lost,
                 },
+                event = self.car_events.recv() => match event {
+                    Ok(CoreEvent::Link(link)) => {
+                        let up = link.phase.is_session_up();
+                        if self.car.started(up, Instant::now()) {
+                            tracing::info!("the car is there; calling the phones");
+                            self.reconnect.start_over();
+                        }
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    // Only while everything stops.
+                    Err(RecvError::Closed) => return Exit::Shutdown,
+                },
+                goodbye = self.goodbyes.next() => match goodbye {
+                    Some(Ok(message)) => self.goodbye(&message),
+                    Some(Err(_)) => {}
+                    None => return Exit::Lost,
+                },
                 _ = tick.tick() => {
                     if self.on_tick().await.is_err() {
                         return Exit::Lost;
@@ -422,8 +562,51 @@ impl Actor<'_> {
         self.state.send_replace(self.machine.snapshot(now));
     }
 
+    /// A phone its owner disconnected is not called back.
+    fn goodbye(&mut self, message: &zbus::Message) {
+        let Ok((reason, _)) = message.body().deserialize::<(String, String)>() else {
+            return;
+        };
+        let header = message.header();
+        let Some(address) = header
+            .path()
+            .and_then(|path| address_of_path(path.as_str()))
+        else {
+            return;
+        };
+        tracing::info!(reason = %reason, "a phone disconnected");
+        let worked = self
+            .last_link
+            .as_ref()
+            .is_some_and(|link| link.ends_with(&address, Instant::now()));
+        if reason == ENDED_BY_PHONE && worked {
+            tracing::info!("it was disconnected on the phone; not called until the car starts");
+            self.reconnect.hold(&address);
+        }
+    }
+
+    /// Takes over the switches of the Settings screen.
+    async fn follow_settings(&mut self, now: Instant) {
+        let cfg = self.settings.get();
+        if self.bluetooth != cfg.phone.bluetooth {
+            self.bluetooth = cfg.phone.bluetooth;
+            self.next_devices = now;
+            if !self.bluetooth {
+                self.close_window().await;
+                self.attempts.abort_all();
+            }
+        }
+        if self.auto_connect != cfg.phone.auto_connect {
+            self.auto_connect = cfg.phone.auto_connect;
+            self.reconnect.start_over();
+        }
+    }
+
     async fn command(&mut self, cmd: PairingCommand) {
         match cmd {
+            PairingCommand::Start { reply } if !self.settings.get().phone.bluetooth => {
+                let _ = reply.send(Err(ServiceError::unavailable(SWITCHED_OFF)));
+            }
             PairingCommand::Start { reply } => {
                 let seconds = self.cfg.pairing_timeout_s;
                 let result = self.set_window(true, seconds).await;
@@ -623,6 +806,7 @@ impl Actor<'_> {
             self.publish();
         }
         let now = Instant::now();
+        self.follow_settings(now).await;
         if now >= self.next_devices {
             self.next_devices = now + DEVICES_EVERY;
             self.check_owner().await?;
@@ -647,12 +831,14 @@ impl Actor<'_> {
         // Reconnects are driven by the hands-free link, not by BlueZ's
         // "Connected" flag: a phone connected only for PBAP never gets HFP.
         let link = self.link.borrow_and_update().clone();
+        self.note_link(&link, now);
         if link.up {
             // The next outage starts the schedule again, right away.
             if self.reconnect.link_up(link.address.as_deref()) {
                 self.remember(link.address).await;
             }
-        } else if self.cfg.auto_connect
+        } else if self.auto_connect
+            && self.bluetooth
             && self.attempts.is_empty()
             && !self.machine.is_open(now_ms)
             && self.reconnect.due(now)
@@ -660,6 +846,29 @@ impl Actor<'_> {
             self.call_a_phone(now).await?;
         }
         Ok(())
+    }
+
+    fn note_link(&mut self, link: &HfpLink, now: Instant) {
+        let address = link.address.as_deref().filter(|_| link.up);
+        match (&mut self.last_link, address) {
+            (Some(last), Some(address)) if last.address == address && last.ended.is_none() => {}
+            (_, Some(address)) => {
+                self.last_link = Some(LastLink::new(address, now, self.last_link.as_ref()));
+            }
+            (Some(last), None) => {
+                if last.ended.is_none() {
+                    last.ended = Some(now);
+                    if last.unwanted() {
+                        tracing::info!(
+                            "a phone was disconnected twice; not called until the car starts"
+                        );
+                        let address = last.address.clone();
+                        self.reconnect.hold(&address);
+                    }
+                }
+            }
+            (None, None) => {}
+        }
     }
 
     /// Starts one hands-free connect attempt in its own task. It ends with the
@@ -696,17 +905,17 @@ impl Actor<'_> {
         let _ = tokio::task::spawn_blocking(save).await;
     }
 
-    /// Powers the adapter on again when something switched it off. Errors when
-    /// it is gone; the set-up then waits for it.
+    /// Keeps the adapter as the setting says, also when something else switched
+    /// it. Errors when it is gone; the set-up then waits for it.
     async fn keep_powered(&mut self) -> ServiceResult<()> {
         let powered = get_prop(&self.conn, &self.adapter, ADAPTER_IFACE, "Powered")
             .await
             .and_then(|v| bool::try_from(v).ok())
             .ok_or_else(|| ServiceError::unavailable("the Bluetooth adapter is gone"))?;
-        if !powered {
-            power_on(&self.conn, &self.adapter).await?;
-            tracing::info!("Bluetooth was off; switched on");
-            self.reconnect.restart();
+        if powered != self.bluetooth {
+            set_power(&self.conn, &self.adapter, self.bluetooth).await?;
+            tracing::info!(on = self.bluetooth, "Bluetooth switched");
+            self.reconnect.start_over();
         }
         Ok(())
     }
@@ -941,7 +1150,7 @@ async fn get_prop(conn: &Connection, path: &str, iface: &str, name: &str) -> Opt
 }
 
 /// Writes one property through `org.freedesktop.DBus.Properties.Set`.
-async fn set_prop(
+pub(super) async fn set_prop(
     conn: &Connection,
     path: &str,
     iface: &str,
@@ -964,6 +1173,51 @@ async fn set_prop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_loss_of_the_car_is_not_a_start() {
+        let mut car = CarWatch::default();
+        let start = Instant::now();
+        let s = |s: u64| start + Duration::from_secs(s);
+        assert!(!car.started(false, s(0)));
+        assert!(car.started(true, s(1)), "the first one");
+        assert!(!car.started(true, s(2)));
+        assert!(!car.started(false, s(100)));
+        assert!(!car.started(true, s(120)));
+        assert!(!car.started(false, s(200)));
+        assert!(car.started(true, s(300)));
+    }
+
+    #[test]
+    fn only_a_link_that_worked_can_be_disconnected_on_purpose() {
+        let start = Instant::now();
+        let s = |s: u64| start + Duration::from_secs(s);
+        let mut link = LastLink::new("AA:BB:CC:DD:EE:01", s(0), None);
+        assert!(
+            !link.ends_with("AA:BB:CC:DD:EE:01", s(3)),
+            "it just came up"
+        );
+        assert!(link.ends_with("AA:BB:CC:DD:EE:01", s(60)));
+        assert!(!link.ends_with("AA:BB:CC:DD:EE:02", s(60)));
+        link.ended = Some(s(60));
+        assert!(link.ends_with("AA:BB:CC:DD:EE:01", s(62)));
+        assert!(!link.ends_with("AA:BB:CC:DD:EE:01", s(90)), "another end");
+
+        // Called back and ended again: nobody wants it.
+        let mut again = LastLink::new("AA:BB:CC:DD:EE:01", s(65), Some(&link));
+        again.ended = Some(s(75));
+        assert!(again.unwanted());
+        again.ended = Some(s(600));
+        assert!(!again.unwanted(), "it was in use");
+        // It came back later, or the first one never worked.
+        let mut later = LastLink::new("AA:BB:CC:DD:EE:01", s(300), Some(&link));
+        later.ended = Some(s(310));
+        assert!(!later.unwanted());
+        link.ended = Some(s(4));
+        let mut first = LastLink::new("AA:BB:CC:DD:EE:01", s(8), Some(&link));
+        first.ended = Some(s(12));
+        assert!(!first.unwanted());
+    }
 
     #[test]
     fn device_paths_round_trip_the_address() {

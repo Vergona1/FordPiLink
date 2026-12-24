@@ -269,7 +269,7 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
-        C::Launch { .. } | C::GoHome | C::FullScreen { .. } => Lane::Front,
+        C::Launch { .. } | C::GoHome | C::FullScreen { .. } | C::Zoom { .. } => Lane::Front,
         C::Navigate { .. }
         | C::CancelNavigation
         | C::ResolveArrival { .. }
@@ -338,6 +338,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Launch { .. } => "launch",
         C::GoHome => "go_home",
         C::FullScreen { .. } => "full_screen",
+        C::Zoom { .. } => "zoom",
         C::ScreenChanged { .. } => "screen_changed",
         C::Suggest { .. } => "suggest",
         C::Navigate { .. } => "navigate",
@@ -387,6 +388,7 @@ fn name(command: &ShellCommand) -> &'static str {
             CallCommand::HangUpAll => "call.hang_up_all",
             CallCommand::Dtmf { .. } => "call.dtmf",
             CallCommand::SetMuted { .. } => "call.set_muted",
+            CallCommand::SetAudio { .. } => "call.set_audio",
             CallCommand::FindContacts { .. } => "call.find_contacts",
         },
         C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
@@ -615,6 +617,7 @@ async fn perform(
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
         ShellCommand::FullScreen { on } => return to.launcher.set_full_screen(on).await,
+        ShellCommand::Zoom { percent } => return to.launcher.set_zoom(percent).await,
         ShellCommand::Suggest {
             request_id,
             text,
@@ -847,6 +850,7 @@ async fn call(
         CallCommand::HangUpAll => phone.hang_up_all().await,
         CallCommand::Dtmf { digits } => phone.send_dtmf(&digits).await,
         CallCommand::SetMuted { muted } => phone.set_muted(muted).await,
+        CallCommand::SetAudio { in_car } => phone.set_audio_in_car(in_car).await,
         CallCommand::FindContacts { request_id, query } => {
             let items = phone.find_contacts(&query, RECENTS).await?;
             let _ = reply.send(ShellEvent::Contacts { request_id, items }).await;
@@ -875,7 +879,7 @@ async fn pairing(to: &Services, command: PairingCommand) -> ServiceResult<()> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -920,7 +924,9 @@ mod tests {
     }
 
     /// Everything as in the daemon, with the sign-in page in front.
-    async fn services(dir: &std::path::Path) -> (Arc<Services>, carlink_core::ShutdownHandle) {
+    pub(crate) async fn services(
+        dir: &std::path::Path,
+    ) -> (Arc<Services>, carlink_core::ShutdownHandle) {
         crate::tls::install();
         let mut cfg = carlink_core::Config::default();
         cfg.general.log_dir = dir.join("log");
@@ -962,6 +968,7 @@ mod tests {
                 events: events.clone(),
                 speech: Arc::new(carplay),
                 audio: Arc::new(crate::audio::NoAudio),
+                settings: cfg.clone().into(),
             },
             shutdown,
         )

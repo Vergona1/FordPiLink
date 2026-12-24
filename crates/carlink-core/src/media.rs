@@ -177,8 +177,12 @@ pub struct DisplayInfo {
     pub width_mm: u32,
     /// Physical height in millimetres (0 when unknown).
     pub height_mm: u32,
-    /// Usable area inside the stream (`viewAreas`), full frame when unknown.
+    /// The part that nothing covers, full frame when unknown.
     pub safe_area: Rect,
+    /// Set when the car shows our screen in a part of a larger stream (`viewAreas`): the
+    /// corner of that part, and the size of the stream. All sizes above are of the part.
+    #[serde(default)]
+    pub stream: Option<Rect>,
 }
 
 impl DisplayInfo {
@@ -196,7 +200,19 @@ impl DisplayInfo {
                 width: width_px,
                 height: height_px,
             },
+            stream: None,
         }
+    }
+
+    /// Width and height of the video stream.
+    pub fn stream_size(&self) -> (u32, u32) {
+        self.stream
+            .map_or((self.width_px, self.height_px), |s| (s.width, s.height))
+    }
+
+    /// Where our screen starts in the stream.
+    pub fn stream_corner(&self) -> (u32, u32) {
+        self.stream.map_or((0, 0), |s| (s.x, s.y))
     }
 
     /// Pixels per millimetre, when the physical width is known.

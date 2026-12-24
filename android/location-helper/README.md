@@ -7,8 +7,9 @@ Android's `gps` and `fused` test providers, with speed and bearing. This is opti
 L1 of `docs/spec/06-apps-phone.md` section 1.3.7 and the one part of the project
 that is not Rust. It is original code without third-party dependencies.
 
-**State: `build.sh` has not yet run with Debian's tools, and the app has never run
-on Android.** See "What was checked".
+**State: runs on the Pi (Waydroid, Android 13).** With a simulated drive at 2 Hz the
+`gps` and `fused` providers both showed every position, stamped within 1 ms of
+its sending. See "What was checked".
 
 ## Behaviour
 
@@ -122,7 +123,8 @@ local fake server). It needs only a JDK 17 or newer, and works in Git Bash too.
 
 - `ACCESS_FINE_LOCATION` is declared as the spec asks. Publishing needs only the app
   op, so the permission can stay ungranted.
-- `targetSdkVersion` is 25 on purpose; the manifest says why.
+- `targetSdkVersion` is 33, the Android of the container; newer calls than the
+  API 23 platform has are in `Modern.java`.
 - gpsd's `altHAE` is preferred over `altMSL`, because Android defines altitude above
   the ellipsoid.
 

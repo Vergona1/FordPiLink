@@ -33,6 +33,8 @@ const MODEM_IFACE: &str = "org.ofono.Modem";
 const CALL_MANAGER: &str = "org.ofono.VoiceCallManager";
 const VOICE_CALL: &str = "org.ofono.VoiceCall";
 const HANDSFREE: &str = "org.ofono.Handsfree";
+const AUDIO_MANAGER: &str = "org.ofono.HandsfreeAudioManager";
+const AUDIO_CARD: &str = "org.ofono.HandsfreeAudioCard";
 const NETWORK: &str = "org.ofono.NetworkRegistration";
 /// Longest the signal and battery levels may hold up a snapshot, each.
 const LEVEL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -270,6 +272,7 @@ impl Session for OfonoSession {
             }),
             calls,
             levels: self.levels(&modem_path).await,
+            audio: None,
         })
     }
 
@@ -312,6 +315,25 @@ impl Session for OfonoSession {
     async fn swap_calls(&self) -> ServiceResult<()> {
         let modem = self.first_modem().await?;
         self.method(modem, CALL_MANAGER, "SwapCalls", None).await
+    }
+
+    async fn bring_audio(&self) -> ServiceResult<()> {
+        let modem = self.first_modem().await?;
+        let manager = Proxy::new(&self.conn, SERVICE, "/", AUDIO_MANAGER)
+            .await
+            .map_err(bus_error)?;
+        let cards: ObjectList = manager.call("GetCards", &()).await.map_err(bus_error)?;
+        let address = address_from_modem_path(&modem);
+        let (card, _) = cards
+            .into_iter()
+            .find(|(_, props)| prop_str(props, "RemoteAddress") == address)
+            .ok_or_else(|| ServiceError::unavailable("the phone offers no call audio"))?;
+        self.method(card.as_str().to_owned(), AUDIO_CARD, "Connect", None)
+            .await
+    }
+
+    fn holds_one_call(&self) -> bool {
+        true
     }
 
     async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {

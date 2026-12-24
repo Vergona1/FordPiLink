@@ -186,6 +186,14 @@ pub trait Telephony: Send + Sync {
     }
     /// Sends DTMF digits during a call.
     async fn send_dtmf(&self, digits: &str) -> ServiceResult<()>;
+    /// Moves the sound of the call to the car, or to the phone. `NotSupported` when
+    /// the backend cannot.
+    async fn set_audio_in_car(&self, in_car: bool) -> ServiceResult<()> {
+        let _ = in_car;
+        Err(ServiceError::not_supported(
+            "this phone link cannot move the call audio",
+        ))
+    }
     /// Mutes or unmutes our microphone in the call.
     async fn set_muted(&self, muted: bool) -> ServiceResult<()>;
     /// Current phone and call state.
@@ -228,6 +236,10 @@ pub trait AppLauncher: Send + Sync {
     async fn close(&self, app: AppId) -> ServiceResult<()>;
     /// Gives the apps the whole screen, or leaves room for the dock again.
     async fn set_full_screen(&self, _on: bool) -> ServiceResult<()> {
+        Ok(())
+    }
+    /// Makes what the app in front draws larger or smaller; 100 is the usual size.
+    async fn set_zoom(&self, _percent: u16) -> ServiceResult<()> {
         Ok(())
     }
     /// Returns to the launcher.

@@ -284,10 +284,8 @@ pub struct Iap2Session {
     np_media_fields: BTreeSet<u16>,
     np_playback_fields: BTreeSet<u16>,
     call_fields: Option<BTreeSet<u16>>,
-    call: Option<CallStateUpdate>,
-    /// UUID of the current call, generated when it starts and kept until the
-    /// next call starts (the Disconnected update still carries it).
-    call_uuid: String,
+    /// The calls there are, each with its UUID.
+    calls: Vec<(CallStateUpdate, String)>,
     comms_fields: Option<BTreeSet<u16>>,
     /// What the daemon asked for CarPlay availability, kept until Ready.
     availability_wanted: Option<bool>,
@@ -369,8 +367,7 @@ impl Iap2Session {
             np_media_fields: BTreeSet::new(),
             np_playback_fields: BTreeSet::new(),
             call_fields: None,
-            call: None,
-            call_uuid: String::new(),
+            calls: Vec::new(),
             comms_fields: None,
             availability_wanted: None,
             availability_sent: false,
@@ -487,7 +484,7 @@ impl Iap2Session {
                 self.np_pending = true;
                 self.try_send_now_playing();
             }
-            Iap2Command::CallState(update) => self.update_call(update),
+            Iap2Command::Calls(calls) => self.update_calls(calls),
             Iap2Command::CarPlayAvailability { wired } => {
                 self.availability_wanted = Some(wired);
                 if self.ready {
@@ -1277,39 +1274,59 @@ impl Iap2Session {
         }
     }
 
-    fn update_call(&mut self, update: CallStateUpdate) {
-        let next = if update.status == carlink_core::CallStatus::Idle {
-            None
-        } else {
-            Some(update)
+    /// Tells the car what changed since the last list. A call keeps its UUID from
+    /// its first to its last update, and one that ended is told once more as
+    /// Disconnected with its number and name, so the car can match it (spec 02 §6.4).
+    fn update_calls(&mut self, calls: Vec<CallStateUpdate>) {
+        let mut before = std::mem::take(&mut self.calls);
+        let calls_before = before.len();
+        // A call that kept its number goes first: two calls may trade places.
+        let mut known: Vec<Option<(CallStateUpdate, String)>> = calls
+            .iter()
+            .map(|call| {
+                let at = before
+                    .iter()
+                    .position(|(old, _)| old.number.is_some() && old.number == call.number)?;
+                Some(before.remove(at))
+            })
+            .collect();
+        // The number of a call may arrive after its first update.
+        for (call, known) in calls.iter().zip(&mut known) {
+            if known.is_none() {
+                *known = before
+                    .iter()
+                    .position(|(old, _)| old.number.is_none() || call.number.is_none())
+                    .map(|at| before.remove(at));
+            }
+        }
+        let mut messages = Vec::new();
+        let fields = self.call_fields.clone();
+        let mut tell = |call: &CallStateUpdate, uuid: &str| {
+            if let Some(fields) = &fields {
+                messages.push(features::call_state_message(Some((call, uuid)), fields));
+            }
         };
-        if self.call == next {
-            return;
+        for (mut ended, uuid) in before {
+            ended.status = carlink_core::CallStatus::Idle;
+            tell(&ended, &uuid);
         }
-        let calls_before = self.call_count();
-        let previous = self.call.take();
-        if next.is_some() && previous.is_none() {
-            // A new call: its UUID stays the same until the call has ended.
-            self.call_uuid = random_uuid(&mut self.rng);
-        }
-        self.call = next;
-        if let Some(fields) = self.call_fields.clone() {
-            // The Disconnected update keeps the ended call's number, name and
-            // UUID, so the car can match it to the call (spec 02 §6.4).
-            let message = match (self.call.as_ref(), previous) {
-                (Some(current), _) => {
-                    features::call_state_message(Some((current, self.call_uuid.as_str())), &fields)
-                }
-                (None, Some(mut ended)) => {
-                    ended.status = carlink_core::CallStatus::Idle;
-                    features::call_state_message(Some((&ended, self.call_uuid.as_str())), &fields)
-                }
-                (None, None) => features::call_state_message(None, &fields),
+        for (call, known) in calls.into_iter().zip(known) {
+            let (old, uuid) = match known {
+                Some((old, uuid)) => (Some(old), uuid),
+                None => (None, random_uuid(&mut self.rng)),
             };
+            if old.as_ref() != Some(&call) {
+                tell(&call, &uuid);
+            }
+            self.calls.push((call, uuid));
+        }
+        for message in messages {
             self.queue(message);
         }
         let calls = self.call_count();
-        if calls != calls_before && self.comms_fields.as_ref().is_some_and(|f| f.contains(&10)) {
+        if self.calls.len() != calls_before
+            && self.comms_fields.as_ref().is_some_and(|f| f.contains(&10))
+        {
             let only_count = BTreeSet::from([10]);
             self.queue(features::communications_message(&only_count, calls));
         }
@@ -1317,17 +1334,23 @@ impl Iap2Session {
 
     /// Current calls, for CommunicationsUpdate field 10.
     fn call_count(&self) -> u8 {
-        u8::from(self.call.is_some())
+        u8::try_from(self.calls.len()).unwrap_or(u8::MAX)
     }
 
     fn on_start_call_state(&mut self, msg: &Message) {
         let fields: BTreeSet<u16> = msg.params.iter().map(|p| p.id).collect();
-        let m = features::call_state_message(
-            self.call.as_ref().map(|c| (c, self.call_uuid.as_str())),
-            &fields,
-        );
+        let mut messages: Vec<Message> = self
+            .calls
+            .iter()
+            .map(|(call, uuid)| features::call_state_message(Some((call, uuid)), &fields))
+            .collect();
+        if messages.is_empty() {
+            messages.push(features::call_state_message(None, &fields));
+        }
         self.call_fields = Some(fields);
-        self.queue(m);
+        for message in messages {
+            self.queue(message);
+        }
     }
 
     fn on_start_communications(&mut self, msg: &Message) {
@@ -1983,20 +2006,15 @@ mod tests {
         let mut car = FakeCar::new(FakeCarOptions::default());
         let _ = bring_up(&mut session, &mut car, now);
         session
-            .send(Iap2Command::CallState(CallStateUpdate {
+            .send(Iap2Command::Calls(vec![CallStateUpdate {
                 status: CallStatus::Active,
                 incoming: false,
                 number: Some("+15551234".into()),
                 name: None,
-            }))
+            }]))
             .unwrap();
         let _ = pump(&mut session, &mut car, now, Vec::new());
-        session
-            .send(Iap2Command::CallState(CallStateUpdate {
-                status: CallStatus::Idle,
-                ..Default::default()
-            }))
-            .unwrap();
+        session.send(Iap2Command::Calls(Vec::new())).unwrap();
         let _ = pump(&mut session, &mut car, now, Vec::new());
         let last = car
             .received
@@ -2019,12 +2037,12 @@ mod tests {
 
         // The next call gets a new UUID.
         session
-            .send(Iap2Command::CallState(CallStateUpdate {
+            .send(Iap2Command::Calls(vec![CallStateUpdate {
                 status: CallStatus::Active,
                 incoming: true,
                 number: Some("+15550000".into()),
                 name: None,
-            }))
+            }]))
             .unwrap();
         let _ = pump(&mut session, &mut car, now, Vec::new());
         let next = car
@@ -2036,6 +2054,48 @@ mod tests {
             .expect("call UUID");
         assert!(is_uuid(&next));
         assert_ne!(next, uuid);
+    }
+
+    #[test]
+    fn two_calls_keep_their_own_uuid_when_they_are_swapped() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&cfg(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions::default());
+        let _ = bring_up(&mut session, &mut car, now);
+        let call = |number: &str, status| CallStateUpdate {
+            status,
+            incoming: true,
+            number: (!number.is_empty()).then(|| number.into()),
+            name: None,
+        };
+        let mut tell = |calls: Vec<CallStateUpdate>| {
+            car.received.clear();
+            session.send(Iap2Command::Calls(calls)).unwrap();
+            let _ = pump(&mut session, &mut car, now, Vec::new());
+            car.received
+                .iter()
+                .filter(|m| m.id == id::CALL_STATE_UPDATE)
+                .map(|m| (m.text_value(4).unwrap(), m.u8_value(2).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        use CallStatus::{Active, Held, Incoming};
+        // The number follows the first ring.
+        let first = tell(vec![call("", Incoming)])[0].0.clone();
+        assert_eq!(tell(vec![call("1", Active)]), [(first.clone(), 4)]);
+        let ringing = tell(vec![call("1", Active), call("2", Incoming)]);
+        let [(second, 2)] = ringing.as_slice() else {
+            panic!("only the new call is told: {ringing:?}");
+        };
+        assert_ne!(*second, first);
+        assert_eq!(
+            tell(vec![call("2", Active), call("1", Held)]),
+            [(second.clone(), 4), (first.clone(), 5)]
+        );
+        assert_eq!(
+            tell(vec![call("1", Active)]),
+            [(second.clone(), 0), (first.clone(), 4)]
+        );
+        assert_eq!(tell(Vec::new()), [(first, 0)]);
     }
 
     fn is_uuid(text: &str) -> bool {
@@ -2336,14 +2396,17 @@ mod tests {
             .flag(0)
             .flag(10);
         let _ = car_says(&mut session, &mut car, now, &subscribe);
-        for status in [CallStatus::Incoming, CallStatus::Active, CallStatus::Idle] {
-            session
-                .send(Iap2Command::CallState(CallStateUpdate {
-                    status,
-                    incoming: true,
-                    ..Default::default()
-                }))
-                .unwrap();
+        let call = |status| CallStateUpdate {
+            status,
+            incoming: true,
+            ..Default::default()
+        };
+        for calls in [
+            vec![call(CallStatus::Incoming)],
+            vec![call(CallStatus::Active)],
+            Vec::new(),
+        ] {
+            session.send(Iap2Command::Calls(calls)).unwrap();
             let _ = pump(&mut session, &mut car, now, Vec::new());
         }
         let updates: Vec<(usize, Option<u8>)> = car

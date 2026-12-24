@@ -14,6 +14,7 @@ mod logging;
 mod media;
 mod network;
 mod pair;
+mod phone_sound;
 mod report;
 mod settings;
 mod setup;

@@ -1,10 +1,11 @@
 //! PipeWire native telephony: `org.pipewire.Telephony` on the session bus
 //! (spec 06 section 4.5). Objects: `/org/pipewire/Telephony/agN` implements
 //! `AudioGateway1` (one per connected phone); `.../agN/callM` implements `Call1`.
+//! Each level lists only what is directly below it: `GetManagedObjects` on the
+//! root names the phones, and the calls are asked for on the phone's own object.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,11 +27,18 @@ use crate::service::reject_then_end;
 const SERVICE: &str = "org.pipewire.Telephony";
 const ROOT: &str = "/org/pipewire/Telephony";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const GATEWAY: &str = "org.pipewire.Telephony.AudioGateway1";
+const TRANSPORT: &str = "org.pipewire.Telephony.AudioGatewayTransport1";
 const CALL: &str = "org.pipewire.Telephony.Call1";
 
 /// PipeWire's error for a request the calls do not allow right now.
 const INVALID_STATE: &str = "org.pipewire.Telephony.Error.InvalidState";
+/// The bus's errors for an object that is gone.
+const GONE: [&str; 2] = [
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownObject",
+];
 /// Longest BlueZ may take to name the phone. Well below the limit of a whole
 /// snapshot, so a wedged bluetoothd does not take call control down with it.
 const PHONE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,8 +55,8 @@ pub(crate) struct PipewireSession {
     /// `/org/bluez/<adapter>/`, where the phone's device objects live.
     adapter_prefix: String,
     signals: Mutex<MessageStream>,
-    /// The first-contact dump has been logged for this session.
-    dumped: AtomicBool,
+    /// The kinds of object already logged.
+    seen_kinds: std::sync::Mutex<SeenOnce>,
     /// Unknown `State` strings already reported, so each is logged once.
     unknown_states: std::sync::Mutex<SeenOnce>,
     /// The phone as BlueZ last described it, used while BlueZ does not answer.
@@ -64,14 +72,7 @@ pub(crate) async fn connect(adapter: &str) -> ServiceResult<Arc<dyn Session>> {
             "org.pipewire.Telephony is not running",
         ));
     }
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .path_namespace(ROOT)
-        .build()
-        .map_err(bus_error)?;
-    let signals = MessageStream::for_match_rule(rule, &conn, None)
-        .await
-        .map_err(bus_error)?;
+    let signals = telephony_signals(&conn).await?;
     let system = match Connection::system().await {
         Ok(system) => Some(system),
         Err(e) => {
@@ -84,15 +85,21 @@ pub(crate) async fn connect(adapter: &str) -> ServiceResult<Arc<dyn Session>> {
         }
     };
     tracing::info!("using PipeWire telephony");
-    Ok(Arc::new(PipewireSession {
-        conn,
-        system,
-        adapter_prefix: format!("/org/bluez/{adapter}/"),
-        signals: Mutex::new(signals),
-        dumped: AtomicBool::new(false),
-        unknown_states: std::sync::Mutex::new(SeenOnce::default()),
-        last_phone: std::sync::Mutex::new(None),
-    }))
+    Ok(Arc::new(PipewireSession::new(
+        conn, system, adapter, signals,
+    )))
+}
+
+/// The signals of the phones and of their calls.
+async fn telephony_signals(conn: &Connection) -> ServiceResult<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path_namespace(ROOT)
+        .build()
+        .map_err(bus_error)?;
+    MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .map_err(bus_error)
 }
 
 /// The string property `key`, when present and a string.
@@ -102,11 +109,18 @@ pub(crate) fn prop_str(props: &HashMap<String, OwnedVariant>, key: &str) -> Opti
         .and_then(|v| String::try_from(v.clone()).ok())
 }
 
+/// Runs `report` the first time `text` comes up.
+fn note_once(seen: &std::sync::Mutex<SeenOnce>, text: &str, report: impl FnOnce()) {
+    if seen.lock().is_ok_and(|mut seen| seen.first_time(text)) {
+        report();
+    }
+}
+
 /// Reports a call state this code does not know, once per distinct value.
 pub(crate) fn note_unknown_state(seen: &std::sync::Mutex<SeenOnce>, text: &str) {
-    if seen.lock().is_ok_and(|mut seen| seen.first_time(text)) {
+    note_once(seen, text, || {
         tracing::warn!(state = text, "unknown telephony call state; call ignored");
-    }
+    });
 }
 
 /// The gateway object in use: the one with the smallest object path, so the
@@ -120,6 +134,14 @@ fn gateway_path(managed: &Managed) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether the audio link of `gateway` is up; it is "pending" until the sound is
+/// played.
+fn audio_link(managed: &Managed, gateway: &str) -> Option<bool> {
+    let (_, ifaces) = managed.iter().find(|(path, _)| path.as_str() == gateway)?;
+    let state = prop_str(ifaces.get(TRANSPORT)?, "State")?;
+    Some(matches!(state.as_str(), "pending" | "active"))
+}
+
 /// `true` when `gateway` has a call on hold.
 fn has_held_call(managed: &Managed, gateway: &str) -> bool {
     let prefix = format!("{gateway}/");
@@ -131,33 +153,87 @@ fn has_held_call(managed: &Managed, gateway: &str) -> bool {
         .any(|text| RemoteState::parse(&text) == Some(RemoteState::Held))
 }
 
+/// The D-Bus name of an error the other side answered with. zbus keeps the
+/// standard ones apart from those of a service.
+fn error_name(e: &zbus::Error) -> Option<String> {
+    use zbus::DBusError;
+    match e {
+        zbus::Error::MethodError(name, _, _) => Some(name.as_str().to_owned()),
+        zbus::Error::FDO(e) => Some(e.name().as_str().to_owned()),
+        _ => None,
+    }
+}
+
 /// Maps a failed telephony request; a refusal keeps its meaning.
 fn call_error(e: zbus::Error) -> ServiceError {
-    match &e {
-        zbus::Error::MethodError(name, _, _) => telephony_refusal(name.as_str()),
-        _ => None,
+    match error_name(&e).as_deref() {
+        Some(name) if GONE.contains(&name) => {
+            Some(ServiceError::not_found("the call has already ended"))
+        }
+        Some(name) => telephony_refusal(name),
+        None => None,
     }
     .unwrap_or_else(|| bus_error(e))
 }
 
 impl PipewireSession {
-    async fn managed(&self) -> ServiceResult<Managed> {
-        let om = Proxy::new(&self.conn, SERVICE, ROOT, OBJECT_MANAGER)
+    fn new(
+        conn: Connection,
+        system: Option<Connection>,
+        adapter: &str,
+        signals: MessageStream,
+    ) -> Self {
+        Self {
+            conn,
+            system,
+            adapter_prefix: format!("/org/bluez/{adapter}/"),
+            signals: Mutex::new(signals),
+            seen_kinds: std::sync::Mutex::new(SeenOnce::default()),
+            unknown_states: std::sync::Mutex::new(SeenOnce::default()),
+            last_phone: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// What the object manager at `path` lists.
+    async fn listed(&self, path: &str) -> zbus::Result<Managed> {
+        Proxy::new(&self.conn, SERVICE, path, OBJECT_MANAGER)
+            .await?
+            .call("GetManagedObjects", &())
             .await
-            .map_err(bus_error)?;
-        om.call("GetManagedObjects", &()).await.map_err(bus_error)
+    }
+
+    /// The phone in use, and every object of it that is listed: the root knows
+    /// only the phones, each phone lists its own calls.
+    async fn objects(&self) -> ServiceResult<Option<(String, Managed)>> {
+        let mut objects = self.listed(ROOT).await.map_err(bus_error)?;
+        let Some(gateway) = gateway_path(&objects) else {
+            return Ok(None);
+        };
+        match self.listed(&gateway).await {
+            Ok(calls) => objects.extend(calls),
+            // It may have left since; the next read tells.
+            Err(e) => {
+                let Some(name) = error_name(&e) else {
+                    return Err(bus_error(e));
+                };
+                note_once(&self.seen_kinds, &name, || {
+                    tracing::warn!(error = name, "the phone's calls could not be listed");
+                });
+            }
+        }
+        Ok(Some((gateway, objects)))
     }
 
     /// The gateway object of the phone in use.
     async fn first_gateway(&self) -> ServiceResult<String> {
-        let managed = self.managed().await?;
-        gateway_path(&managed).ok_or_else(|| ServiceError::unavailable("no phone connected"))
+        let phones = self.listed(ROOT).await.map_err(bus_error)?;
+        gateway_path(&phones).ok_or_else(|| ServiceError::unavailable("no phone connected"))
     }
 
-    /// Logs once per session what the service exposes: object paths, interface
-    /// names and property keys. Values are not logged (they hold numbers and
-    /// names).
-    fn dump_first_contact(managed: &Managed) {
+    /// Logs once per kind of object what the service exposes: object path,
+    /// interface names and property keys. Values are not logged (they hold
+    /// numbers and names).
+    fn log_new_kinds(&self, managed: &Managed) {
         let mut paths: Vec<_> = managed.iter().collect();
         paths.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         for (path, ifaces) in paths {
@@ -170,7 +246,9 @@ impl PipewireSession {
                 })
                 .collect();
             detail.sort_unstable();
-            tracing::info!(object = path.as_str(), ?detail, "telephony object");
+            note_once(&self.seen_kinds, &detail.join(" "), || {
+                tracing::info!(object = path.as_str(), ?detail, "telephony object");
+            });
         }
     }
 
@@ -222,14 +300,11 @@ impl PipewireSession {
 #[async_trait]
 impl Session for PipewireSession {
     async fn snapshot(&self) -> ServiceResult<HfpSnapshot> {
-        let managed = self.managed().await?;
-        if !self.dumped.swap(true, Ordering::SeqCst) {
-            Self::dump_first_contact(&managed);
-        }
-        let Some(gateway) = gateway_path(&managed) else {
+        let Some((gateway, managed)) = self.objects().await? else {
             self.forget_phone();
             return Ok(HfpSnapshot::default());
         };
+        self.log_new_kinds(&managed);
         // Only the calls of the gateway in use.
         let prefix = format!("{gateway}/");
         let mut calls = BTreeMap::new();
@@ -259,6 +334,7 @@ impl Session for PipewireSession {
         }
         let phone = self.phone().await;
         Ok(HfpSnapshot {
+            audio: audio_link(&managed, &gateway),
             // This service reports no signal strength.
             levels: PhoneLevels {
                 signal: None,
@@ -280,6 +356,30 @@ impl Session for PipewireSession {
         wait_for_signals(&mut signals, max_wait, "telephony").await
     }
 
+    async fn bring_audio(&self) -> ServiceResult<()> {
+        self.refuse_audio(false).await?;
+        let gateway = self.first_gateway().await?;
+        self.invoke(gateway, TRANSPORT, "Activate", None).await
+    }
+
+    async fn refuse_audio(&self, refuse: bool) -> ServiceResult<()> {
+        let gateway = self.first_gateway().await?;
+        Proxy::new(&self.conn, SERVICE, gateway, PROPERTIES)
+            .await
+            .map_err(bus_error)?
+            .call_method(
+                "Set",
+                &(TRANSPORT, "RejectSCO", zbus::Variant::from(refuse)),
+            )
+            .await
+            .map(|_| ())
+            .map_err(call_error)
+    }
+
+    fn moves_audio(&self) -> bool {
+        true
+    }
+
     async fn dial(&self, number: &str) -> ServiceResult<()> {
         let gateway = self.first_gateway().await?;
         self.invoke(gateway, GATEWAY, "Dial", Some(number)).await
@@ -290,7 +390,11 @@ impl Session for PipewireSession {
     }
 
     async fn hang_up(&self, call_id: &str) -> ServiceResult<()> {
-        self.invoke(call_id.to_owned(), CALL, "Hangup", None).await
+        match self.invoke(call_id.to_owned(), CALL, "Hangup", None).await {
+            // It ended by itself while the button was pressed.
+            Err(ServiceError::NotFound(_)) => Ok(()),
+            result => result,
+        }
     }
 
     async fn answer_waiting(&self, _call_id: &str) -> ServiceResult<()> {
@@ -316,8 +420,9 @@ impl Session for PipewireSession {
     }
 
     async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {
-        let managed = self.managed().await?;
-        let gateway = gateway_path(&managed)
+        let (gateway, managed) = self
+            .objects()
+            .await?
             .ok_or_else(|| ServiceError::unavailable("no phone connected"))?;
         // HangupAll sends AT+CHLD=0 once for held and waiting calls together,
         // and with both present the phone only rejects the waiting one. Without
@@ -340,6 +445,181 @@ impl Session for PipewireSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use zbus::connection::{AuthMechanism, Builder};
+
+    /// Path, interface and string properties of an object.
+    type Listed = (
+        &'static str,
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+    );
+
+    /// An object manager that lists what it is given.
+    struct Lister(Vec<Listed>);
+
+    #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+    impl Lister {
+        fn get_managed_objects(&self) -> Managed {
+            self.0
+                .iter()
+                .map(|(path, iface, props)| {
+                    let props = props
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), OwnedVariant::from(zbus::Str::from(*v))))
+                        .collect();
+                    (
+                        OwnedObjectPath::try_from((*path).to_owned()).unwrap(),
+                        HashMap::from([((*iface).to_owned(), props)]),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// A session that talks to a stand-in for PipeWire 1.4.2, with these calls on
+    /// the phone `ag1`. The second connection is the service's end.
+    async fn session_with(calls: Vec<Listed>) -> (PipewireSession, Connection) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        for stream in [&ours, &theirs] {
+            stream.set_nonblocking(true).unwrap();
+        }
+        let gateway = ("/org/pipewire/Telephony/ag1", GATEWAY, Vec::new());
+        let service = Builder::tcp_stream(theirs)
+            .server(zbus::Guid::generate())
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .serve_at(ROOT, Lister(vec![gateway]))
+            .serve_at("/org/pipewire/Telephony/ag1", Lister(calls))
+            .build();
+        let client = Builder::tcp_stream(ours)
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .build();
+        let (service, client) = tokio::try_join!(service, client).unwrap();
+        let signals = telephony_signals(&client).await.unwrap();
+        (PipewireSession::new(client, None, "hci0", signals), service)
+    }
+
+    #[tokio::test]
+    async fn calls_are_read_from_the_phone_not_from_the_root() {
+        let (session, _service) = session_with(vec![
+            (
+                "/org/pipewire/Telephony/ag1/call1",
+                CALL,
+                vec![("LineIdentification", "5550102030"), ("State", "held")],
+            ),
+            (
+                "/org/pipewire/Telephony/ag1/call2",
+                CALL,
+                vec![("LineIdentification", ""), ("State", "alerting")],
+            ),
+        ])
+        .await;
+        let snapshot = session.snapshot().await.unwrap();
+        assert!(snapshot.phone.is_some());
+        let calls: Vec<_> = snapshot
+            .calls
+            .values()
+            .map(|c| (c.state, c.number.as_deref()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (RemoteState::Held, Some("5550102030")),
+                (RemoteState::Alerting, None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_call_on_the_phone_object_wakes_the_reader() {
+        let (session, service) = session_with(Vec::new()).await;
+        assert!(session.snapshot().await.unwrap().calls.is_empty());
+        service
+            .emit_signal(
+                None::<&str>,
+                "/org/pipewire/Telephony/ag1",
+                OBJECT_MANAGER,
+                "InterfacesRemoved",
+                &("x",),
+            )
+            .await
+            .unwrap();
+        let day = Duration::from_secs(86_400);
+        tokio::time::timeout(Duration::from_secs(5), session.changed(day))
+            .await
+            .expect("the signal was seen")
+            .unwrap();
+    }
+
+    /// The audio link object of a phone; keeps what it was asked, in order.
+    #[derive(Clone, Default)]
+    struct Link(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.pipewire.Telephony.AudioGatewayTransport1")]
+    impl Link {
+        fn activate(&self) {
+            self.0.lock().unwrap().push("activate".to_owned());
+        }
+
+        #[zbus(property, name = "RejectSCO")]
+        fn reject_sco(&self) -> bool {
+            false
+        }
+
+        #[zbus(property, name = "RejectSCO")]
+        fn set_reject_sco(&self, reject: bool) {
+            self.0.lock().unwrap().push(format!("reject {reject}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audio_link_is_asked_for_and_refused() {
+        let (session, service) = session_with(Vec::new()).await;
+        let link = Link::default();
+        service
+            .object_server()
+            .at("/org/pipewire/Telephony/ag1", link.clone())
+            .await
+            .unwrap();
+        session.refuse_audio(true).await.unwrap();
+        session.bring_audio().await.unwrap();
+        let asked = link.0.lock().unwrap().clone();
+        assert_eq!(asked, ["reject true", "reject false", "activate"]);
+    }
+
+    #[test]
+    fn the_audio_link_is_up_from_pending_on() {
+        let gateway = "/org/pipewire/Telephony/ag1";
+        for (state, up) in [
+            ("idle", false),
+            ("pending", true),
+            ("active", true),
+            ("error", false),
+        ] {
+            let state = OwnedVariant::from(zbus::Str::from(state));
+            let mut ifaces = object(&[GATEWAY, TRANSPORT]);
+            ifaces
+                .entry(TRANSPORT.to_owned())
+                .or_default()
+                .insert("State".to_owned(), state);
+            let path = OwnedObjectPath::try_from(gateway.to_owned()).unwrap();
+            let managed: Managed = HashMap::from([(path, ifaces)]);
+            assert_eq!(audio_link(&managed, gateway), Some(up));
+        }
+        assert_eq!(audio_link(&Managed::new(), gateway), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_gone_counts_as_ended() {
+        let (session, _service) = session_with(Vec::new()).await;
+        let gone = "/org/pipewire/Telephony/ag1/call1";
+        session.hang_up(gone).await.unwrap();
+        assert_eq!(session.answer(gone).await.unwrap_err().kind(), "not_found");
+    }
 
     fn object(ifaces: &[&str]) -> HashMap<String, HashMap<String, OwnedVariant>> {
         ifaces

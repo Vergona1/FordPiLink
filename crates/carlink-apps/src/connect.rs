@@ -22,7 +22,8 @@
 //!   do that at every start.
 //! - Takes commands from the car screen directly ([`LocalPlayer`]).
 //! - Appears as a Connect device named `apps.spotify.device_name`, type
-//!   automobile, at the configured bitrate.
+//!   automobile, at the configured bitrate and always at full volume: the knob
+//!   of the car sets how loud it is.
 //! - Plays 44.1 kHz s16 stereo into a `pw-cat --playback --target
 //!   <media.media_sink>` child, so no C audio back end is linked.
 //! - Reconnects with a growing delay when the session ends.
@@ -55,7 +56,6 @@ use librespot_connect::{
     Spirc,
 };
 use librespot_core::authentication::Credentials;
-use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
 use librespot_core::error::ErrorKind;
 use librespot_core::{Session, SessionConfig};
@@ -67,7 +67,7 @@ use librespot_playback::config::{Bitrate, PlayerConfig};
 use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::softmixer::SoftMixer;
-use librespot_playback::mixer::{Mixer, MixerConfig};
+use librespot_playback::mixer::{Mixer, MixerConfig, NoOpVolume};
 use librespot_playback::player::{Player, PlayerEvent};
 use librespot_protocol::authentication::AuthenticationType;
 use serde_json::Value;
@@ -84,7 +84,7 @@ use crate::spotify::{
 };
 use crate::spotify_catalog::SessionCatalog;
 use crate::spotify_device as plan;
-use crate::spotify_local::{LocalCommand, LocalPlayer, Playback, PlayedList, volume_steps};
+use crate::spotify_local::{LocalCommand, LocalPlayer, Playback, PlayedList};
 use crate::spotify_pages::{Catalog, PLAYING_COVER, TrackRecord, best_picture};
 use crate::spotify_pictures::picture_address;
 
@@ -600,19 +600,6 @@ impl ConnectDevice {
         }
     }
 
-    fn open_cache(&self) -> Option<Cache> {
-        let dir = self.dir();
-        // Only the volume: librespot would store credentials with the mode of
-        // any file, and before the account is known to work.
-        match Cache::new(None, Some(dir), None, None) {
-            Ok(cache) => Some(cache),
-            Err(e) => {
-                tracing::warn!(error = %e, "Spotify device state directory is not usable");
-                None
-            }
-        }
-    }
-
     /// Marks that a new sign-in is being tried, or that this is over. Returns
     /// whether the mark was there.
     async fn mark_trying(&self, on: bool) -> bool {
@@ -639,7 +626,6 @@ impl ConnectDevice {
         let mut failures: u32 = 0;
         let mut told_owner = false;
         loop {
-            let cache = self.open_cache();
             let fresh = lock(&self.fresh).take();
             let (mut credentials, refresh) = match fresh {
                 Some(fresh) => (Some(fresh.credentials), Some(fresh.refresh)),
@@ -681,9 +667,7 @@ impl ConnectDevice {
                     refresh: refresh.clone(),
                 });
             }
-            let end = self
-                .session(credentials, refresh, cache, &mut shutdown)
-                .await;
+            let end = self.session(credentials, refresh, &mut shutdown).await;
             *lock(&self.spirc) = None;
             *lock(&self.catalog) = None;
             self.stopped();
@@ -749,7 +733,6 @@ impl ConnectDevice {
         &self,
         credentials: Credentials,
         fresh: Option<Option<String>>,
-        cache: Option<Cache>,
         shutdown: &mut Shutdown,
     ) -> SessionEnd {
         let spotify_cfg = &self.cfg.apps.spotify;
@@ -757,7 +740,7 @@ impl ConnectDevice {
             device_id: plan::device_id(&spotify_cfg.device_name),
             ..SessionConfig::default()
         };
-        let session = Session::new(session_config, cache);
+        let session = Session::new(session_config, None);
 
         let mixer: Arc<dyn Mixer> = match SoftMixer::open(MixerConfig::default()) {
             Ok(mixer) => Arc::new(mixer),
@@ -772,7 +755,7 @@ impl ConnectDevice {
                 160 => Bitrate::Bitrate160,
                 _ => Bitrate::Bitrate96,
             },
-            normalisation: true,
+            normalisation: false,
             ..PlayerConfig::default()
         };
         let program = self.cfg.media.pw_cat_path.clone();
@@ -781,7 +764,8 @@ impl ConnectDevice {
         let player = Player::new(
             player_config,
             session.clone(),
-            mixer.get_soft_volume(),
+            // Always full: the volume knob of the car is the one that counts.
+            Box::new(NoOpVolume),
             move || Box::new(PwCatSink::new(program, &target, env)) as Box<dyn Sink>,
         );
         let mut player_events = player.get_player_event_channel();
@@ -789,6 +773,8 @@ impl ConnectDevice {
         let connect_config = ConnectConfig {
             name: spotify_cfg.device_name.clone(),
             device_type: DeviceType::Automobile,
+            initial_volume: u16::MAX,
+            disable_volume: true,
             ..ConnectConfig::default()
         };
         let (spirc, spirc_task) =
@@ -1010,7 +996,11 @@ impl LocalPlayer for ConnectDevice {
             LocalCommand::Next => spirc.next(),
             LocalCommand::Previous => spirc.prev(),
             LocalCommand::Seek(ms) => spirc.set_position_ms(ms),
-            LocalCommand::Volume(percent) => spirc.set_volume(volume_steps(percent)),
+            LocalCommand::Volume(_) => {
+                return Err(ServiceError::unavailable(
+                    "Spotify always plays at full volume: use the volume knob of the car",
+                ));
+            }
             LocalCommand::TakeOver => spirc.transfer(None),
             LocalCommand::Shuffle(on) => spirc.shuffle(on),
             LocalCommand::Repeat(mode) => spirc

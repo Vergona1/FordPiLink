@@ -11,6 +11,7 @@
 //! `starting` lock, so [`AndroidHost::is_ready`] never waits behind a start.
 
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,9 @@ pub fn helper_detail(stderr: &str) -> String {
 /// A session that ended while it was awaited is started again this long after
 /// its last start: without a session bus or compositor it ends at once.
 const SESSION_RETRY: Duration = Duration::from_secs(3);
+
+/// How often Android is asked again for its size while it starts, a second apart.
+const SIZE_TRIES: u32 = 8;
 
 /// Pause between two tries to launch an app while Android is still starting.
 const LAUNCH_RETRY: Duration = Duration::from_secs(2);
@@ -104,13 +108,6 @@ pub fn parse_status(text: &str) -> SessionStatus {
 /// Google Play.
 pub const STORE_PACKAGE: &str = "com.android.vending";
 
-/// Whether `waydroid app launch` reached Android. While Android still starts,
-/// the command may end without an error status and only say so.
-fn launch_reached_android(out: &CmdOutput) -> bool {
-    let no_service = "Failed to access IPlatform";
-    out.success && !out.stdout.contains(no_service) && !out.stderr.contains(no_service)
-}
-
 /// What the driver reads when a command could not be run or did not end; the
 /// technical words go to the log.
 fn plain(error: ServiceError) -> ServiceError {
@@ -122,6 +119,9 @@ fn plain(error: ServiceError) -> ServiceError {
     }
 }
 
+/// Longest title of a tile, characters.
+const MAX_TITLE: usize = 40;
+
 /// Package names from `waydroid app list` (lines `packageName: x`).
 pub fn parse_app_list(text: &str) -> Vec<String> {
     text.lines()
@@ -129,6 +129,58 @@ pub fn parse_app_list(text: &str) -> Vec<String> {
         .map(|p| p.trim().to_string())
         .filter(|p| valid_package(p))
         .collect()
+}
+
+/// Apps with a tile of their own: what the owner installed, as `(package, title)`,
+/// Google Play first.
+pub fn parse_app_tiles(text: &str) -> Vec<(String, String)> {
+    let mut title = "";
+    let mut tiles = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("Name:") {
+            title = name.trim();
+        } else if let Some(package) = line.strip_prefix("packageName:") {
+            let package = package.trim();
+            if valid_package(package) && has_tile(package) {
+                let title: String = title.chars().take(MAX_TITLE).collect();
+                tiles.push((package.to_owned(), title));
+            }
+            title = "";
+        }
+    }
+    for (package, title) in &mut tiles {
+        if package == STORE_PACKAGE {
+            *title = "Google Play".to_owned();
+        }
+    }
+    tiles.sort_by_key(|(package, title)| (package != STORE_PACKAGE, title.to_lowercase()));
+    tiles.dedup_by(|a, b| a.0 == b.0);
+    tiles
+}
+
+/// `false` for what comes with the Android image and for apps that are here anyway.
+fn has_tile(package: &str) -> bool {
+    const SYSTEM: [&str; 4] = [
+        "com.android.",
+        "org.lineageos.",
+        "org.fordpilink.",
+        "android.",
+    ];
+    const HIDDEN: [&str; 11] = [
+        "com.waze",
+        "com.google.android.apps.maps",
+        "com.google.android.googlequicksearchbox",
+        "com.google.android.gms",
+        "com.google.android.dialer",
+        "com.google.android.contacts",
+        "com.google.android.contactkeys",
+        "com.google.android.apps.messaging",
+        "com.google.android.apps.restore",
+        "com.google.android.safetycore",
+        "com.google.android.verifier",
+    ];
+    package == STORE_PACKAGE
+        || !(SYSTEM.iter().any(|s| package.starts_with(s)) || HIDDEN.contains(&package))
 }
 
 /// Android package names: at least two dot-separated segments of ASCII
@@ -208,6 +260,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn is_ready(&self) -> bool;
     /// Starts an installed app in the single Android window.
     async fn launch(&self, package: &str) -> Result<(), ServiceError>;
+    /// The apps the owner installed, as `(package, title)`.
+    fn tiles(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// Opens the page of an app in Google Play, to install it.
     async fn open_store(&self, _package: &str) -> Result<(), ServiceError> {
         Err(ServiceError::not_supported("there is no store here"))
@@ -220,6 +276,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn type_text(&self, text: &str) -> Result<(), ServiceError>;
     /// Gives Android the whole screen, or leaves room for the dock.
     async fn set_full_screen(&self, _on: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    /// Makes what Android draws larger or smaller; 100 is the usual size.
+    async fn set_zoom(&self, _percent: u16) -> Result<(), ServiceError> {
         Ok(())
     }
     /// Presses a key in the focused field.
@@ -246,6 +306,10 @@ struct State {
     fitted: bool,
     /// Android has the whole screen.
     full: bool,
+    /// The apps with a tile, also while Android is off.
+    tiles: Vec<(String, String)>,
+    /// Where they are kept.
+    tiles_file: Option<PathBuf>,
 }
 
 /// Controller of the Android container. Cheap to share.
@@ -256,6 +320,9 @@ pub struct Waydroid {
     env: ChildEnv,
     /// No additions: used for the `sudo -n carlink-intent` calls.
     helper_env: ChildEnv,
+    /// Stands in for the root helper.
+    #[cfg(test)]
+    fake_helper: Option<PathBuf>,
     state: StdMutex<State>,
     starting: AsyncMutex<()>,
 }
@@ -269,6 +336,8 @@ impl Waydroid {
             cfg,
             env,
             helper_env: ChildEnv::inherit(),
+            #[cfg(test)]
+            fake_helper: None,
             state: StdMutex::new(State::default()),
             starting: AsyncMutex::new(()),
         })
@@ -291,6 +360,17 @@ impl Waydroid {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Runs the root helper.
+    async fn help(&self, args: &[&str]) -> Result<CmdOutput, ServiceError> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_helper {
+            let fake = fake.to_string_lossy();
+            return process::run(&fake, args, &self.helper_env, None, LAUNCH).await;
+        }
+        let args = [&["-n", HELPER_PATH], args].concat();
+        process::run("sudo", &args, &self.helper_env, None, LAUNCH).await
     }
 
     fn command(&self) -> String {
@@ -346,13 +426,33 @@ impl Waydroid {
             if st.fitted { None } else { st.screen }
         };
         if let Some(size) = screen {
-            if self.has_other_size(size).await {
-                tracing::info!(?size, "Android starts again with the size of the screen");
-                self.end_session().await;
-                self.bring_up().await?;
+            // Android answers slowly while it starts.
+            let mut other = self.has_other_size(size).await;
+            for _ in 0..SIZE_TRIES {
+                if other.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                other = self.has_other_size(size).await;
             }
-            self.lock().fitted = true;
-            self.fit_area().await;
+            match other {
+                Some(true) => {
+                    tracing::info!(?size, "Android starts again with the size of the screen");
+                    self.end_session().await;
+                    self.bring_up().await?;
+                }
+                Some(false) => {}
+                None => tracing::warn!("Android did not tell its size"),
+            }
+            let mut fits = self.fit_area().await;
+            for _ in 0..SIZE_TRIES {
+                if fits {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                fits = self.fit_area().await;
+            }
+            self.lock().fitted = fits && other.is_some();
         }
         Ok(())
     }
@@ -367,45 +467,54 @@ impl Waydroid {
         new
     }
 
-    /// Stores the size for the next session. `true` when it was another one.
-    async fn has_other_size(&self, size: (u32, u32)) -> bool {
+    /// Stores the size for the next session. `true` when it was another one, `None` when
+    /// Android does not answer.
+    async fn has_other_size(&self, size: (u32, u32)) -> Option<bool> {
         let mut other = false;
         for (name, value) in [("width", size.0), ("height", size.1)] {
             let (name, value) = (format!("persist.waydroid.{name}"), value.to_string());
             let get = ["prop", "get", &name];
-            let now = process::run(&self.command(), &get, &self.env, None, QUICK).await;
-            match now {
-                Ok(out) if out.success && out.stdout.trim() != value => {}
-                _ => continue,
+            let stored = async || {
+                let now = process::run(&self.command(), &get, &self.env, None, QUICK).await;
+                let now = now.ok().filter(|out| out.success)?;
+                Some(now.stdout.trim() == value)
+            };
+            if stored().await? {
+                continue;
             }
+            // While Android starts, `prop set` reports success and stores nothing.
             let set = ["prop", "set", &name, &value];
-            let stored = process::run(&self.command(), &set, &self.env, None, QUICK).await;
-            other |= stored.is_ok_and(|out| out.success);
+            let _ = process::run(&self.command(), &set, &self.env, None, QUICK).await;
+            if stored().await != Some(true) {
+                return None;
+            }
+            other = true;
         }
-        other
+        Some(other)
     }
 
     /// Leaves room for the dock: the window lies half of it to the right (see
     /// `deploy/labwc/rc.xml`), and Android centres a narrower picture in it.
-    async fn fit_area(&self) {
+    async fn fit_area(&self) -> bool {
         let (screen, full) = {
             let st = self.lock();
             (st.screen, st.full)
         };
         let Some((width, height)) = screen else {
-            return;
+            return true;
         };
         let dock = if full { 0 } else { self.cfg.dock_px };
         let (width, height) = (width.saturating_sub(dock).to_string(), height.to_string());
         let args = ["-n", HELPER_PATH, "area", &width, &height];
         match process::run("sudo", &args, &self.helper_env, None, LAUNCH).await {
-            Ok(out) if out.success => {}
+            Ok(out) if out.success => return true,
             Ok(out) => {
                 let detail = helper_detail(&out.stderr);
                 tracing::warn!(%detail, "Android kept its size");
             }
             Err(e) => tracing::warn!(error = %e, "Android kept its size"),
         }
+        false
     }
 
     /// Gives Android the whole screen, or leaves room for the dock. A session
@@ -423,9 +532,11 @@ impl Waydroid {
     /// Starts the session if needed and waits until apps can run.
     async fn bring_up(&self) -> Result<(), ServiceError> {
         // A failed query says nothing: the start below settles it.
-        if self.status().await.is_ok_and(SessionStatus::ready) {
+        if let Ok(s) = self.status().await
+            && s.ready()
+        {
             self.mark_ready();
-            return self.show_ui();
+            return self.show_ui(s.frozen);
         }
         self.mark_not_ready();
         self.start_session()?;
@@ -439,7 +550,7 @@ impl Waydroid {
             {
                 self.mark_ready();
                 tracing::info!("Waydroid container is ready");
-                return self.show_ui();
+                return self.show_ui(s.frozen);
             }
             if Instant::now() >= deadline {
                 self.stop_stuck_session().await;
@@ -483,20 +594,18 @@ impl Waydroid {
             // A new session may have different apps; forget the cached list.
             st.apps = None;
             st.fitted = false;
+            st.ui = None;
         }
         Ok(())
     }
 
-    /// Opens the single fullscreen window of the Android UI once per session.
-    fn show_ui(&self) -> Result<(), ServiceError> {
+    /// Opens the single fullscreen window of the Android UI once per session:
+    /// every time its status bar flashes over the app. A frozen container is
+    /// thawed by it.
+    fn show_ui(&self, frozen: bool) -> Result<(), ServiceError> {
         let command = self.command();
         let mut st = self.lock();
-        let alive = st
-            .ui
-            .as_mut()
-            .map(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false))
-            .unwrap_or(false);
-        if !alive {
+        if st.ui.is_none() || frozen {
             let ui = process::spawn_detached(&command, &["show-full-ui"], &self.env);
             st.ui = Some(ui.map_err(plain)?);
         }
@@ -527,6 +636,52 @@ impl Waydroid {
         }
         self.lock().apps = Some(apps.clone());
         Ok(apps)
+    }
+
+    /// Keeps the list of tiles in this file, and starts with what is there.
+    pub fn keep_tiles_in(&self, file: PathBuf) {
+        let stored = std::fs::read(&file)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Vec<(String, String)>>(&text).ok())
+            .unwrap_or_default();
+        let mut st = self.lock();
+        st.tiles = stored;
+        st.tiles.retain(|(package, _)| valid_package(package));
+        st.tiles_file = Some(file);
+    }
+
+    /// The apps the owner installed, as `(package, title)`.
+    pub fn tiles(&self) -> Vec<(String, String)> {
+        self.lock().tiles.clone()
+    }
+
+    /// Looks for apps that were installed or removed.
+    pub async fn look_for_apps(&self) {
+        let args = ["app", "list"];
+        let cmd = self.command();
+        let list = process::run_capped(&cmd, &args, &self.env, None, QUICK, APP_LIST_CAPTURE);
+        let Ok(out) = list.await else { return };
+        // While Android starts, its list is short: the store comes late.
+        let packages = parse_app_list(&out.stdout);
+        if !out.success || !packages.iter().any(|p| p == STORE_PACKAGE) {
+            return;
+        }
+        let tiles = parse_app_tiles(&out.stdout);
+        let file = {
+            let mut st = self.lock();
+            st.apps = Some(packages);
+            if st.tiles == tiles {
+                return;
+            }
+            st.tiles.clone_from(&tiles);
+            st.tiles_file.clone()
+        };
+        tracing::info!(apps = tiles.len(), "the installed Android apps changed");
+        if let (Some(file), Ok(text)) = (file, serde_json::to_vec(&tiles))
+            && let Err(e) = carlink_core::fsutil::write_atomic(&file, &text)
+        {
+            tracing::warn!(error = %e, "the list of Android apps was not stored");
+        }
     }
 
     /// `true` when `package` is installed.
@@ -581,15 +736,20 @@ impl Waydroid {
     }
 
     /// The name of an app as the launcher shows it.
-    fn app_name(&self, package: &str) -> &str {
+    fn app_name(&self, package: &str) -> String {
         if let Some(app) = [NavApp::Waze, NavApp::GoogleMaps]
             .into_iter()
             .find(|a| a.package() == package)
         {
-            return app.display_name();
+            return app.display_name().to_owned();
         }
         let extra = self.cfg.extra_apps.iter().find(|(p, _)| p == package);
-        extra.map_or("The app", |(_, title)| title.as_str())
+        if let Some((_, title)) = extra {
+            return title.clone();
+        }
+        let mut tiles = self.tiles().into_iter();
+        let tile = tiles.find(|(p, _)| p == package);
+        tile.map_or_else(|| "The app".to_owned(), |(_, title)| title)
     }
 
     /// Starts an installed app in the single Android window. The container
@@ -603,13 +763,9 @@ impl Waydroid {
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
-            let args = ["app", "launch", package];
-            match process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
-                Ok(out) if launch_reached_android(&out) => {
-                    // Android says nothing about an app that is not there.
-                    if !matches!(self.is_installed(package).await, Ok(false)) {
-                        return Ok(());
-                    }
+            match self.help(&["open", package]).await {
+                Ok(out) if out.success && out.stdout.trim() == "opened" => return Ok(()),
+                Ok(out) if out.success => {
                     // While Android starts, its list is short: the store comes late.
                     let whole = self.is_installed(STORE_PACKAGE).await;
                     if whole.unwrap_or(false) || Instant::now() >= deadline {
@@ -619,12 +775,6 @@ impl Waydroid {
                     }
                 }
                 Ok(out) => {
-                    let missing = "not installed";
-                    if out.stdout.contains(missing) || out.stderr.contains(missing) {
-                        return Err(ServiceError::not_found(format!(
-                            "{name} is not installed yet"
-                        )));
-                    }
                     let detail = helper_detail(&out.stderr);
                     tracing::info!(package, %detail, "an Android app did not start");
                 }
@@ -645,11 +795,14 @@ impl Waydroid {
             return Err(ServiceError::invalid("bad Android package name"));
         }
         self.launch(STORE_PACKAGE).await?;
-        let page = format!("market://details?id={package}");
-        let args = ["app", "intent", "android.intent.action.VIEW", &page];
         // Without its page the store itself is still open.
-        if let Err(e) = process::run(&self.command(), &args, &self.env, None, LAUNCH).await {
-            tracing::info!(package, error = %e, "the store page did not open");
+        match self.help(&["store", package]).await {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                let detail = helper_detail(&out.stderr);
+                tracing::info!(package, %detail, "the store page did not open");
+            }
+            Err(e) => tracing::info!(package, error = %e, "the store page did not open"),
         }
         Ok(())
     }
@@ -835,6 +988,10 @@ impl AndroidHost for Waydroid {
         Waydroid::open_store(self, package).await
     }
 
+    fn tiles(&self) -> Vec<(String, String)> {
+        Waydroid::tiles(self)
+    }
+
     async fn force_stop(&self, package: &str) -> Result<(), ServiceError> {
         Waydroid::force_stop(self, package).await
     }
@@ -851,6 +1008,19 @@ impl AndroidHost for Waydroid {
         Waydroid::set_full_screen(self, on).await
     }
 
+    async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
+        let percent = percent.to_string();
+        let args = ["-n", HELPER_PATH, "zoom", &percent];
+        let out = process::run("sudo", &args, &self.helper_env, None, LAUNCH)
+            .await
+            .map_err(plain)?;
+        if !out.success {
+            tracing::warn!(detail = %helper_detail(&out.stderr), "Android kept its zoom");
+            return Err(ServiceError::backend("Android did not change the size"));
+        }
+        Ok(())
+    }
+
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
         Waydroid::press(self, key).await
     }
@@ -860,7 +1030,16 @@ impl AndroidHost for Waydroid {
     }
 
     async fn companion_installed(&self) -> Result<bool, ServiceError> {
-        self.is_installed(&self.cfg.companion_package).await
+        if self.cfg.companion_package != COMPANION_PACKAGE {
+            return self.is_installed(&self.cfg.companion_package).await;
+        }
+        // Without an icon it is not in the list of apps.
+        let out = self.help(&["has-companion"]).await?;
+        match out.stdout.trim() {
+            "yes" if out.success => Ok(true),
+            "no" if out.success => Ok(false),
+            _ => Err(ServiceError::unavailable(helper_detail(&out.stderr))),
+        }
     }
 
     async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
@@ -871,6 +1050,25 @@ impl AndroidHost for Waydroid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_apps_get_a_tile_and_those_of_the_system_do_not() {
+        let list = "Name: Clock\npackageName: com.android.deskclock\ncategories:\n\tx\n\
+                    Name: Zoo\npackageName: org.example.zoo\n\
+                    Name: Waze\npackageName: com.waze\n\
+                    Name: Google Play Store\npackageName: com.android.vending\n\
+                    Name: Audio books\npackageName: org.example.books\n\
+                    Name: Bad\npackageName: ../etc\n";
+        let tile = |package: &str, title: &str| (package.to_owned(), title.to_owned());
+        assert_eq!(
+            parse_app_tiles(list),
+            [
+                tile("com.android.vending", "Google Play"),
+                tile("org.example.books", "Audio books"),
+                tile("org.example.zoo", "Zoo"),
+            ]
+        );
+    }
 
     #[test]
     fn status_lines() {
@@ -1065,8 +1263,7 @@ mod tests {
         assert!(w.is_ready().await);
     }
 
-    /// A `waydroid` whose first query fails, and whose Android takes a second
-    /// launch.
+    /// A `waydroid` whose first query fails, and which lists the store.
     fn waydroid_that_still_boots(dir: &std::path::Path) -> std::path::PathBuf {
         #[cfg(windows)]
         let (name, script) = (
@@ -1075,13 +1272,7 @@ mod tests {
              if \"%1\"==\"status\" if exist \"%~dp0asked\" echo Session: RUNNING\r\n\
              if \"%1\"==\"status\" if exist \"%~dp0asked\" echo Container: RUNNING\r\n\
              if \"%1\"==\"status\" echo x>\"%~dp0asked\"\r\n\
-             if not \"%1\"==\"app\" exit /b 0\r\n\
-             if \"%3\"==\"org.example.gone\" echo not installed\r\n\
-             if \"%3\"==\"org.example.gone\" exit /b 1\r\n\
-             if exist \"%~dp0tried\" echo x>\"%~dp0again\"\r\n\
-             if exist \"%~dp0tried\" exit /b 0\r\n\
-             echo x>\"%~dp0tried\"\r\n\
-             echo Failed to access IPlatform service\r\n",
+             if \"%2\"==\"list\" echo packageName: com.android.vending\r\n",
         );
         #[cfg(not(windows))]
         let (name, script) = (
@@ -1090,10 +1281,31 @@ mod tests {
              if [ \"$1\" = status ]; then\n\
              [ -e \"$d/asked\" ] && echo 'Session: RUNNING' && echo 'Container: RUNNING'\n\
              : >\"$d/asked\"; fi\n\
-             [ \"$1\" = app ] || exit 0\n\
-             if [ \"$3\" = org.example.gone ]; then echo 'not installed'; exit 1; fi\n\
-             if [ -e \"$d/tried\" ]; then : >\"$d/again\"; exit 0; fi\n\
-             : >\"$d/tried\"; echo 'Failed to access IPlatform service'\n",
+             if [ \"$2\" = list ]; then echo 'packageName: com.android.vending'; fi\n",
+        );
+        install_script(dir, name, script)
+    }
+
+    /// A root helper whose Android takes a second launch.
+    fn helper_that_needs_two_tries(dir: &std::path::Path) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let (name, script) = (
+            "helper.cmd",
+            "@echo off\r\n\
+             if \"%2\"==\"org.example.gone\" echo absent\r\n\
+             if \"%2\"==\"org.example.gone\" exit /b 0\r\n\
+             if exist \"%~dp0tried\" echo opened\r\n\
+             if exist \"%~dp0tried\" exit /b 0\r\n\
+             echo x>\"%~dp0tried\"\r\n\
+             exit /b 1\r\n",
+        );
+        #[cfg(not(windows))]
+        let (name, script) = (
+            "helper",
+            "#!/bin/sh\nd=$(dirname \"$0\")\n\
+             if [ \"$2\" = org.example.gone ]; then echo absent; exit 0; fi\n\
+             if [ -e \"$d/tried\" ]; then echo opened; exit 0; fi\n\
+             : >\"$d/tried\"; exit 1\n",
         );
         install_script(dir, name, script)
     }
@@ -1108,9 +1320,10 @@ mod tests {
             extra_apps: vec![("org.example.gone".into(), "Radio".into())],
             ..WaydroidConfig::default()
         };
-        let w = Waydroid::new(cfg, ChildEnv::inherit());
+        let mut w = Waydroid::new(cfg, ChildEnv::inherit());
+        Arc::get_mut(&mut w).unwrap().fake_helper = Some(helper_that_needs_two_tries(dir.path()));
         w.launch("com.waze").await.unwrap();
-        assert!(dir.path().join("again").exists());
+        assert!(dir.path().join("tried").exists());
         // An app that is not there is not waited for.
         let err = w.launch("org.example.gone").await.unwrap_err();
         assert_eq!(err, ServiceError::not_found("Radio is not installed yet"));

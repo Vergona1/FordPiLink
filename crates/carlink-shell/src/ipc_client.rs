@@ -67,6 +67,7 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::Launch { .. } => "launch",
         ShellCommand::GoHome => "go_home",
         ShellCommand::FullScreen { .. } => "full_screen",
+        ShellCommand::Zoom { .. } => "zoom",
         ShellCommand::ScreenChanged { .. } => "screen_changed",
         ShellCommand::Suggest { .. } => "suggest",
         ShellCommand::Navigate { .. } => "navigate",

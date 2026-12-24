@@ -77,8 +77,8 @@ impl EncoderSettings {
     pub fn for_display(cfg: &Config, display: DisplayInfo) -> Self {
         let video = &cfg.carplay.video;
         Self {
-            width: even_down(video.force_width.unwrap_or(display.width_px)),
-            height: even_down(video.force_height.unwrap_or(display.height_px)),
+            width: even_down(video.force_width.unwrap_or(display.stream_size().0)),
+            height: even_down(video.force_height.unwrap_or(display.stream_size().1)),
             fps: video.max_fps.min(display.max_fps.max(1)).max(1),
             bitrate_kbps: video.bitrate_kbps,
             keyframe_interval: video.keyframe_interval,

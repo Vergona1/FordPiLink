@@ -13,8 +13,8 @@ use carlink_assistant::{Assistant, AssistantDeps};
 use carlink_core::config::CurrentConfig;
 use carlink_core::task::keep_running;
 use carlink_core::{
-    Config, CoreEvent, DisplayInfo, EventBus, LocalAudio, Shutdown, ShutdownHandle, ToastLevel,
-    VehicleBus, VoiceTrigger,
+    Config, CoreEvent, DisplayInfo, EventBus, LocalAudio, MusicPlayer, Shutdown, ShutdownHandle,
+    ToastLevel, VehicleBus, VoiceTrigger,
 };
 use carlink_media::AudioGraph;
 use carlink_phone::PhoneDeps;
@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
+use crate::phone_sound::{EitherMusic, PhoneSound};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
 use crate::watch::Sources;
@@ -320,7 +321,8 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         PhoneDeps {
             events: events.clone(),
             speech: speech.clone(),
-            audio: graph,
+            audio: graph.clone(),
+            settings: settings.watch(),
         },
         shutdown.clone(),
     )
@@ -331,12 +333,29 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         Err(e) => return Err(give_up(&stop, usb, vec![carplay_task], e).await),
     };
 
+    let sound = PhoneSound::new(
+        hub.clone(),
+        phone.music.clone(),
+        apps.music.clone(),
+        apps.video.clone(),
+    );
+    let music: Arc<dyn MusicPlayer> = Arc::new(EitherMusic(sound.clone()));
+    let (sink, bus, stop_rx) = (
+        cfg.media.media_sink.clone(),
+        events.clone(),
+        shutdown.clone(),
+    );
+    restarting("phone sound", &shutdown, move || {
+        let (sound, graph) = (sound.clone(), graph.clone());
+        sound.run(graph, sink.clone(), bus.subscribe(), stop_rx.clone())
+    });
+
     // Voice.
     let (triggers, triggers_rx) = mpsc::channel(8);
     let deps = AssistantDeps {
         speech,
         navigator: apps.navigator.clone(),
-        music: apps.music.clone(),
+        music: music.clone(),
         video: apps.video.clone(),
         telephony: phone.telephony.clone(),
         launcher: apps.launcher.clone(),
@@ -354,7 +373,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             settings.watch(),
             ToolDeps {
                 navigator: apps.navigator.clone(),
-                music: apps.music.clone(),
+                music: music.clone(),
                 video: apps.video.clone(),
                 telephony: phone.telephony.clone(),
                 launcher: apps.launcher.clone(),
@@ -371,7 +390,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     // Buttons and calls.
     let media = Media {
         hub: hub.clone(),
-        music: apps.music.clone(),
+        music: music.clone(),
         video: apps.video.clone(),
     };
     let (calls_tx, calls_rx) = mpsc::channel(8);
@@ -482,7 +501,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         refresh,
         triggers,
         navigator: apps.navigator,
-        music: apps.music,
+        music,
         video: apps.video,
         launcher: apps.launcher,
         telephony: phone.telephony,

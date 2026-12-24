@@ -86,6 +86,9 @@ fn transfer(resource: i64, transfer_type: i64) -> Value {
 }
 
 async fn full_session(options: FakeCarOptions) {
+    let whole = (options.width_px, options.height_px);
+    let areas = options.view_areas.clone();
+    let (left, _, width, height) = areas.first().copied().unwrap_or((0, 0, whole.0, whole.1));
     let car = FakeCar::start_with(options).await.expect("fake car");
 
     let dir = std::env::temp_dir().join(format!("carlink-simulate-{}", uuid::Uuid::new_v4()));
@@ -169,7 +172,8 @@ async fn full_session(options: FakeCarOptions) {
     let VideoRequest::Start { display } = start else {
         unreachable!("filtered above")
     };
-    assert_eq!((display.width_px, display.height_px), (800, 480));
+    assert_eq!((display.width_px, display.height_px), (width, height));
+    assert_eq!(display.stream_size(), whole);
     let send_idr = async || {
         let config = EncodedVideo::Config {
             sps: Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f, 0xe9]),
@@ -187,8 +191,8 @@ async fn full_session(options: FakeCarOptions) {
     until("a decrypted frame", || car.observed().video_frames == 1).await;
     assert_eq!(car.observed().bad_video_frames, 0);
 
-    // Touch, in display pixels both ways.
-    assert_eq!(car.touch(123, 77, true).await.expect("touch"), 200);
+    // Touch, in display pixels both ways; we count from the corner of our part.
+    assert_eq!(car.touch(left + 123, 77, true).await.expect("touch"), 200);
     let touch = next("touch down", &mut input, |e| {
         matches!(e, InputEvent::Touch(_))
     })
@@ -201,7 +205,32 @@ async fn full_session(options: FakeCarOptions) {
         (finger.x, finger.y, finger.phase),
         (123, 77, TouchPhase::Down)
     );
-    assert_eq!(car.touch(123, 77, false).await.expect("lift"), 200);
+    assert_eq!(car.touch(left + 123, 77, false).await.expect("lift"), 200);
+
+    // The car gives us another part of its screen, at once and without a new session.
+    if let Some(&(x, _, width, height)) = areas.get(1) {
+        assert_eq!(car.update_view_area(1).await.expect("another area"), 200);
+        let start = next("a picture of the new size", &mut video_requests, |r| {
+            matches!(r, VideoRequest::Start { .. })
+        })
+        .await;
+        let VideoRequest::Start { display } = start else {
+            unreachable!("filtered above")
+        };
+        assert_eq!((display.width_px, display.height_px), (width, height));
+        assert_eq!(display.stream_size(), whole);
+        assert_eq!(car.touch(x + 700, 77, true).await.expect("touch"), 200);
+        let touch = next("touch in the new part", &mut input, |e| {
+            matches!(e, InputEvent::Touch(t)
+                if t.contacts.iter().any(|c| c.phase == TouchPhase::Down))
+        })
+        .await;
+        let InputEvent::Touch(touch) = touch else {
+            unreachable!("filtered above")
+        };
+        assert_eq!((touch.contacts[0].x, touch.contacts[0].y), (700, 77));
+        assert_eq!(car.touch(x + 700, 77, false).await.expect("lift"), 200);
+    }
 
     // Media audio.
     let stereo = AudioFormat::new(48_000, 2);
@@ -333,6 +362,15 @@ async fn full_session(options: FakeCarOptions) {
 #[tokio::test(flavor = "multi_thread")]
 async fn full_session_unpaired() {
     full_session(FakeCarOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_session_on_a_part_of_the_screen_that_grows() {
+    full_session(FakeCarOptions {
+        view_areas: vec![(240, 0, 560, 480), (0, 0, 800, 480)],
+        ..FakeCarOptions::default()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

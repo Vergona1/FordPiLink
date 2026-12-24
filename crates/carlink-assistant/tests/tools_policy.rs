@@ -988,6 +988,7 @@ async fn phone_status_names_the_waiting_caller() {
         waiting: Some(WaitingCall {
             number: Some("+1 512 555 9000".into()),
             name: Some("Bob".into()),
+            ..WaitingCall::default()
         }),
         ..CallState::default()
     };

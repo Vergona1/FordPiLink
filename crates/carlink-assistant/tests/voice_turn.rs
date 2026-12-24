@@ -270,6 +270,8 @@ impl AppLauncher for FakeLauncher {
     }
 }
 
+type PlayedAt = Arc<Mutex<std::time::Instant>>;
+
 /// Car audio double: the car's microphone plays a scripted utterance, the speaker output is
 /// collected, and the session close is counted.
 struct FakeSpeech {
@@ -283,10 +285,14 @@ struct FakeSpeech {
     /// Opening the stream takes this long.
     open_ms: u64,
     mic: Option<Vec<(u32, bool)>>,
+    noise_from_ms: Option<u32>,
     dead_mic: bool,
+    slow_speaker: bool,
 }
 
 struct FakeControl {
+    /// When everything sent to the car has been played. Only with a speaker that takes time.
+    played_at: Option<PlayedAt>,
     closed: watch::Sender<Option<SpeechCloseReason>>,
     closes: Arc<AtomicU32>,
     log: Arc<Mutex<Vec<&'static str>>>,
@@ -303,10 +309,19 @@ impl SpeechControl for FakeControl {
     }
     async fn flush_playout(&self) -> ServiceResult<()> {
         self.log.lock().unwrap().push("flush");
+        if let Some(at) = &self.played_at {
+            *at.lock().unwrap() = std::time::Instant::now();
+        }
         Ok(())
     }
     fn queued_ms(&self) -> u32 {
-        0
+        self.played_at.as_ref().map_or(0, |at| {
+            let left = at
+                .lock()
+                .unwrap()
+                .saturating_duration_since(std::time::Instant::now());
+            left.as_millis() as u32
+        })
     }
     async fn close(&self) -> ServiceResult<()> {
         if self.closed.borrow().is_none() {
@@ -332,9 +347,18 @@ impl SpeechAudio for FakeSpeech {
         let (speaker_tx, mut speaker_rx) = mpsc::channel::<PcmChunk>(64);
         let out = self.speaker_out.clone();
         let log = Arc::clone(&self.log);
+        let now = std::time::Instant::now();
+        let played_at = self.slow_speaker.then(|| Arc::new(Mutex::new(now)));
+        let playing = played_at.clone();
         tokio::spawn(async move {
             while let Some(chunk) = speaker_rx.recv().await {
                 log.lock().unwrap().push("chunk");
+                if let Some(at) = &playing {
+                    let mut at = at.lock().unwrap();
+                    let us = chunk.samples.len() as u64 * 1_000_000;
+                    let length = Duration::from_micros(us / u64::from(chunk.format.sample_rate));
+                    *at = (*at).max(std::time::Instant::now()) + length;
+                }
                 if out.send(chunk).is_err() {
                     break;
                 }
@@ -353,11 +377,19 @@ impl SpeechAudio for FakeSpeech {
         };
         if let Some(parts) = &self.mic {
             script.clear();
-            for (ms, voice) in parts {
-                let level = if *voice { 0.3 } else { 0.0 };
-                script.extend(tone(format.sample_rate, 300.0, *ms, level));
+            let mut at = 0;
+            for (ms, voice) in parts.iter().chain(&[(30_000, false)]) {
+                for _ in 0..ms / 50 {
+                    // The noise is above the detector's thresholds and never steady.
+                    let level = match self.noise_from_ms {
+                        _ if *voice => 0.3,
+                        Some(from) if at >= from => [0.04, 0.065][at as usize / 100 % 2],
+                        _ => 0.0,
+                    };
+                    script.extend(tone(format.sample_rate, 300.0, 50, level));
+                    at += 50;
+                }
             }
-            script.extend(vec![0i16; format.sample_rate as usize * 30]);
         }
         tokio::spawn(async move {
             // An interval catches up, so coarse timers do not slow the audio down.
@@ -382,6 +414,7 @@ impl SpeechAudio for FakeSpeech {
             mic: mic_rx,
             speaker: speaker_tx,
             control: Arc::new(FakeControl {
+                played_at,
                 closed,
                 closes: Arc::clone(&self.closes),
                 log: Arc::clone(&self.log),
@@ -445,6 +478,10 @@ struct Mock {
     always_call: bool,
     /// What the microphone hears: `(length in ms, voice)`, then quiet. Default: one utterance.
     mic: Option<Vec<(u32, bool)>>,
+    /// From here on the car is noisy: the scripted microphone is never quiet again.
+    noise_from_ms: Option<u32>,
+    /// The car takes as long to play audio as it lasts. Otherwise it is played at once.
+    slow_speaker: bool,
     /// The car opens the audio session but sends no microphone audio.
     dead_mic: bool,
 }
@@ -472,6 +509,8 @@ impl Default for Mock {
             preamble: None,
             always_call: false,
             mic: None,
+            noise_from_ms: None,
+            slow_speaker: false,
             dead_mic: false,
         }
     }
@@ -838,6 +877,8 @@ async fn harness_with(format: AudioFormat, mock: Mock, tweak: impl FnOnce(&mut C
             repeat: mock.repeat_mic,
             open_ms: mock.open_ms,
             mic: mock.mic.clone(),
+            noise_from_ms: mock.noise_from_ms,
+            slow_speaker: mock.slow_speaker,
             dead_mic: mock.dead_mic,
         }),
         navigator: Arc::new(FakeNav {

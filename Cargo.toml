@@ -16,6 +16,7 @@ members = [
     "crates/carlink-shell",
     "crates/carlinkd",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -108,6 +109,10 @@ egui = "0.38"
 # --- optional, need a C toolchain: only behind off-by-default features ------
 openh264 = "0.9"
 librespot = { version = "0.8", default-features = false }
+
+# See vendor/librespot-connect/PATCHES.md.
+[patch.crates-io]
+librespot-connect = { path = "vendor/librespot-connect" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -207,6 +207,11 @@ pub enum CallCommand {
         /// New state.
         muted: bool,
     },
+    /// Move the sound of the call to the car or to the phone.
+    SetAudio {
+        /// To the car.
+        in_car: bool,
+    },
     /// Search contacts; answered by [`ShellEvent::Contacts`].
     FindContacts {
         /// Echoed in the answer.
@@ -311,6 +316,12 @@ pub enum ShellCommand {
     FullScreen {
         /// The whole screen.
         on: bool,
+    },
+    /// How large the apps draw, in per cent: the car's screen knows one finger only,
+    /// so nobody can pinch.
+    Zoom {
+        /// 100 is the usual size.
+        percent: u16,
     },
     /// The shell switched between its own screens (the daemon keeps track of
     /// the foreground app for audio routing and the motion gates).
@@ -449,6 +460,12 @@ pub struct SettingsSnapshot {
     pub allow_video_in_motion: bool,
     /// `safety.allow_keyboard_in_motion`.
     pub allow_keyboard_in_motion: bool,
+    /// `phone.bluetooth`.
+    pub bluetooth: bool,
+    /// `phone.auto_connect`.
+    pub phone_auto_connect: bool,
+    /// `phone.play_audio`.
+    pub phone_audio: bool,
     /// Imperial units in the UI.
     pub imperial_units: bool,
     /// Assistant enabled.
@@ -769,6 +786,7 @@ mod tests {
         let commands = vec![
             ShellCommand::GoHome,
             ShellCommand::FullScreen { on: true },
+            ShellCommand::Zoom { percent: 125 },
             ShellCommand::ScreenChanged { app: AppId::Search },
             ShellCommand::Suggest {
                 request_id: 1,
@@ -812,6 +830,7 @@ mod tests {
             }),
             ShellCommand::Call(CallCommand::RejectWaiting),
             ShellCommand::Call(CallCommand::Swap),
+            ShellCommand::Call(CallCommand::SetAudio { in_car: true }),
             ShellCommand::Call(CallCommand::HangUpAll),
             ShellCommand::Spotify(SpotifyCommand::SignIn {
                 account: SpotifyAccount::WebApi,
@@ -880,8 +899,11 @@ mod tests {
             ShellEvent::Call(CallState {
                 waiting: Some(WaitingCall {
                     number: Some("+15125550101".into()),
-                    name: None,
+                    incoming: true,
+                    ..WaitingCall::default()
                 }),
+                held: Some(WaitingCall::default()),
+                can_hold: true,
                 ..CallState::default()
             }),
             ShellEvent::Spotify(SpotifyStatus {

@@ -30,13 +30,19 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::capture::{self, FrameSource, OutputMode};
-use crate::convert::{I420Buffer, to_i420_padded};
+use crate::convert::{I420Buffer, to_i420, to_i420_padded};
 use crate::encoder::{EncoderSettings, H264Encoder, make_encoder};
 use crate::error::MediaError;
 use crate::pacing::{FramePacer, KeyframeSchedule, VideoControl, WorkerCommand};
 
-/// Delays before a failed worker is started again, in order; the last one repeats.
-const RESTART_BACKOFF: [Duration; 4] = [
+/// Delays before a failed worker is started again, in order; the last one repeats. Short at
+/// first: when the car starts the Pi, the compositor is ready a moment after the car.
+const RESTART_BACKOFF: [Duration; 9] = [
+    Duration::from_millis(300),
+    Duration::from_millis(300),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -397,9 +403,19 @@ fn video_thread(
     let settings = EncoderSettings::for_display(cfg, display);
     log_stream_size(&cfg.carplay.video, display, &settings);
     let mode = OutputMode {
-        width: settings.width,
-        height: settings.height,
+        // With view areas our screen is smaller than the stream.
+        width: settings.width.min(display.width_px.max(2) & !1),
+        height: settings.height.min(display.height_px.max(2) & !1),
         fps: settings.fps,
+    };
+    let mode = if display.stream.is_some() {
+        mode
+    } else {
+        OutputMode {
+            width: settings.width,
+            height: settings.height,
+            ..mode
+        }
     };
     let mut source = capture::make_source(&cfg.media, mode)?;
     let mut encoder = make_encoder(cfg, display)?;
@@ -414,6 +430,7 @@ fn video_thread(
     );
     run_loop(
         &settings,
+        display,
         source.as_mut(),
         encoder.as_mut(),
         commands,
@@ -437,11 +454,11 @@ fn size_notes(
     settings: &EncoderSettings,
 ) -> SizeNotes {
     let wanted = (
-        video.force_width.unwrap_or(display.width_px),
-        video.force_height.unwrap_or(display.height_px),
+        video.force_width.unwrap_or(display.stream_size().0),
+        video.force_height.unwrap_or(display.stream_size().1),
     );
     SizeNotes {
-        forced: wanted != (display.width_px, display.height_px),
+        forced: wanted != display.stream_size(),
         rounded: wanted != (settings.width, settings.height),
     }
 }
@@ -491,6 +508,7 @@ impl MismatchLog {
 /// ends, and `Err` when capture or encoding fails (the supervisor then restarts it).
 fn run_loop(
     settings: &EncoderSettings,
+    shown: DisplayInfo,
     source: &mut dyn FrameSource,
     encoder: &mut dyn H264Encoder,
     commands: &Receiver<WorkerCommand>,
@@ -505,6 +523,7 @@ fn run_loop(
     let mut keys = KeyframeSchedule::new(0);
     keys.request();
     let mut i420 = I420Buffer::new();
+    let mut part = I420Buffer::new();
     // The last picture handed to the encoder stays in `i420` and is re-encoded while the
     // screen is idle, so a pending IDR and the newest frame of a lagging encoder still go out.
     let mut have_picture = false;
@@ -569,7 +588,9 @@ fn run_loop(
             if failure.is_some() || captured {
                 return;
             }
-            if frame.width < settings.width || frame.height < settings.height {
+            if frame.width < shown.width_px.min(settings.width)
+                || frame.height < shown.height_px.min(settings.height)
+            {
                 mismatched = Some((frame.width, frame.height));
             }
             let Some(fitted) = fit_frame(&frame, flip, settings) else {
@@ -579,8 +600,15 @@ fn run_loop(
             // go backwards.
             let pts = micros_since(epoch);
             let (width, height) = (settings.width, settings.height);
-            let encoded = to_i420_padded(&fitted, flip, width, height, &mut i420)
-                .and_then(|()| encoder.encode(&i420.as_frame(pts)?, force, &mut units));
+            let corner = shown.stream_corner();
+            let converted = if corner == (0, 0) {
+                to_i420_padded(&fitted, flip, width, height, &mut i420)
+            } else {
+                to_i420(&fitted, flip, &mut part)
+                    .and_then(|()| i420.place(&part, corner, (width, height)))
+            };
+            let encoded =
+                converted.and_then(|()| encoder.encode(&i420.as_frame(pts)?, force, &mut units));
             match encoded {
                 Ok(()) => {
                     have_picture = true;
@@ -894,17 +922,10 @@ mod tests {
     fn restart_backoff_grows_and_is_capped() {
         let mut policy = RestartPolicy::default();
         let short = Duration::from_secs(1);
-        let delays: Vec<Duration> = (0..5).map(|_| policy.next_delay(short)).collect();
-        assert_eq!(
-            delays,
-            vec![
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            ]
-        );
+        let delays: Vec<Duration> = (0..10).map(|_| policy.next_delay(short)).collect();
+        assert!(delays.is_sorted());
+        assert!(delays[..5].iter().sum::<Duration>() <= Duration::from_secs(2));
+        assert_eq!(delays[8..], [Duration::from_secs(10); 2]);
     }
 
     #[test]
@@ -914,11 +935,11 @@ mod tests {
         policy.next_delay(Duration::ZERO);
         assert_eq!(
             policy.next_delay(HEALTHY_RUN),
-            Duration::from_secs(1),
+            RESTART_BACKOFF[0],
             "a run of at least 30 s starts the backoff again"
         );
         policy.reset();
-        assert_eq!(policy.next_delay(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(policy.next_delay(Duration::ZERO), RESTART_BACKOFF[0]);
     }
 
     #[test]
@@ -1283,6 +1304,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             run_loop(
                 &loop_settings(),
+                DisplayInfo::new(loop_settings().width, loop_settings().height, 30),
                 &mut source,
                 &mut encoder,
                 &cmd_rx,

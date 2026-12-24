@@ -26,6 +26,8 @@ pub struct TrackedCall {
     pub number: Option<String>,
     /// Remote name (from the service or the phone book).
     pub name: Option<String>,
+    /// It has been ringing here: they called us.
+    pub incoming: bool,
     /// Unix time (ms) the call first became active.
     pub active_since_unix_ms: Option<u64>,
 }
@@ -74,6 +76,7 @@ impl CallTracker {
                         state: *state,
                         number: number.clone(),
                         name: name.clone(),
+                        incoming: rings_here(*state),
                         active_since_unix_ms: active_since,
                     },
                 );
@@ -104,6 +107,7 @@ impl CallTracker {
                     call.active_since_unix_ms.get_or_insert(now_unix_ms);
                 }
                 call.state = *state;
+                call.incoming |= rings_here(*state);
                 call.number = number.clone();
                 // A name the service stopped reporting keeps the one we had
                 // (the phone book may still know it).
@@ -114,7 +118,7 @@ impl CallTracker {
             HfpEvent::CallRemoved { id } => {
                 self.calls.remove(id);
             }
-            HfpEvent::PhoneBook(_) => {}
+            HfpEvent::PhoneBook(_) | HfpEvent::AudioLink(_) => {}
         }
     }
 
@@ -150,31 +154,25 @@ impl CallTracker {
         self.calls.len()
     }
 
-    /// The call being shown: an active call first, then held, alerting,
-    /// dialing, ringing, and finally a waiting call.
+    /// The call being shown, which is also the one "end" acts on: an active call
+    /// first, then an outgoing one, a held one, and one that rings.
     pub fn primary_id(&self) -> Option<&str> {
         const ORDER: [RemoteState; 6] = [
             RemoteState::Active,
-            RemoteState::Held,
             RemoteState::Alerting,
             RemoteState::Dialing,
+            RemoteState::Held,
             RemoteState::Incoming,
             RemoteState::Waiting,
         ];
         ORDER.iter().find_map(|s| self.first_in(*s))
     }
 
-    /// The call "end" acts on: the one in the foreground. A held call comes
-    /// after an outgoing one here, as PipeWire cannot end a held call by itself.
-    pub fn hang_up_id(&self) -> Option<&str> {
-        [
-            RemoteState::Active,
-            RemoteState::Alerting,
-            RemoteState::Dialing,
-        ]
-        .iter()
-        .find_map(|s| self.first_in(*s))
-        .or_else(|| self.primary_id())
+    /// The call on hold behind the one being shown.
+    pub fn held_behind_id(&self) -> Option<&str> {
+        let primary = self.primary_id();
+        self.first_in(RemoteState::Held)
+            .filter(|id| Some(*id) != primary)
     }
 
     /// `true` when the only call is on hold.
@@ -234,42 +232,41 @@ impl CallTracker {
 
     /// The public snapshot for the shell and the event bus.
     pub fn snapshot(&self) -> CallState {
-        let primary = self
-            .primary_id()
-            .and_then(|id| self.calls.get(id).map(|c| (id, c)));
-        let (status, number, name, active_since) = match primary {
-            Some((_, c)) => (
-                status_of(c.state),
-                c.number.clone(),
-                c.name.clone(),
-                c.active_since_unix_ms,
-            ),
-            None => (CallStatus::Idle, None, None, None),
+        let call = |id: Option<&str>| id.and_then(|id| self.calls.get(id));
+        let other = |id: Option<&str>| {
+            call(id).map(|c| WaitingCall {
+                number: c.number.clone(),
+                name: c.name.clone(),
+                incoming: c.incoming,
+            })
         };
+        let primary = call(self.primary_id());
         CallState {
             phone_connected: self.phone.is_some(),
             phone_name: self.phone.as_ref().and_then(|p| p.name.clone()),
-            status,
-            number,
-            name,
-            active_since_unix_ms: active_since,
+            status: primary.map_or(CallStatus::Idle, |c| status_of(c.state)),
+            number: primary.and_then(|c| c.number.clone()),
+            name: primary.and_then(|c| c.name.clone()),
+            incoming: primary.is_some_and(|c| c.incoming),
+            active_since_unix_ms: primary.and_then(|c| c.active_since_unix_ms),
             muted: self.muted,
             signal: self.levels.signal,
             battery: self.levels.battery,
-            waiting: self
-                .waiting_id()
-                .and_then(|id| self.calls.get(id))
-                .map(|c| WaitingCall {
-                    number: c.number.clone(),
-                    name: c.name.clone(),
-                }),
+            waiting: other(self.waiting_id()),
+            held: other(self.held_behind_id()),
+            // The backend knows this, not the calls.
+            can_hold: false,
+            audio_in_car: None,
         }
     }
 
+    /// The first call in `state`. PipeWire may list a dialled call twice, once
+    /// without its number, so one with a number comes first.
     fn first_in(&self, state: RemoteState) -> Option<&str> {
         self.calls
             .iter()
-            .find(|(_, c)| c.state == state)
+            .filter(|(_, c)| c.state == state)
+            .min_by_key(|(_, c)| c.number.is_none())
             .map(|(id, _)| id.as_str())
     }
 
@@ -277,6 +274,11 @@ impl CallTracker {
     pub fn has_active_or_held(&self) -> bool {
         self.first_in(RemoteState::Active).is_some() || self.first_in(RemoteState::Held).is_some()
     }
+}
+
+/// The call rings on our side.
+const fn rings_here(state: RemoteState) -> bool {
+    matches!(state, RemoteState::Incoming | RemoteState::Waiting)
 }
 
 /// Maps a service phase to the public phase.
@@ -448,11 +450,49 @@ mod tests {
         let mut t = CallTracker::new();
         connect(&mut t);
         add(&mut t, "a", RemoteState::Held, Some("1"));
-        assert_eq!(t.hang_up_id(), Some("a"));
+        assert_eq!(t.primary_id(), Some("a"));
         assert!(t.only_held());
         add(&mut t, "b", RemoteState::Dialing, Some("2"));
-        assert_eq!(t.hang_up_id(), Some("b"));
+        assert_eq!(t.primary_id(), Some("b"));
         assert!(!t.only_held());
+    }
+
+    #[test]
+    fn a_held_call_is_shown_as_held_and_behind_another_one() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Incoming, Some("1"));
+        t.apply(
+            &HfpEvent::CallChanged {
+                id: "a".into(),
+                state: RemoteState::Held,
+                number: Some("1".into()),
+                name: None,
+            },
+            NOW,
+        );
+        let alone = t.snapshot();
+        assert_eq!(alone.status, CallStatus::Held);
+        assert!(alone.incoming);
+        assert_eq!(alone.held, None);
+
+        add(&mut t, "b", RemoteState::Dialing, Some("2"));
+        let two = t.snapshot();
+        assert_eq!(two.status, CallStatus::Dialing);
+        assert_eq!(two.number.as_deref(), Some("2"));
+        assert!(!two.incoming);
+        let held = two.held.expect("the first call is behind it");
+        assert_eq!(held.number.as_deref(), Some("1"));
+        assert!(held.incoming);
+    }
+
+    #[test]
+    fn a_dialled_call_listed_twice_shows_its_number() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "call1", RemoteState::Dialing, None);
+        add(&mut t, "call2", RemoteState::Dialing, Some("2"));
+        assert_eq!(t.snapshot().number.as_deref(), Some("2"));
     }
 
     #[test]

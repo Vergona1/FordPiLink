@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -163,7 +163,11 @@ where
 /// What the session keeps from `/info` (spec 03 §5.6, §5.7).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InfoDigest {
+    /// Our screen, in the view area the car starts with.
     pub(crate) display: DisplayInfo,
+    /// The whole stream.
+    whole: DisplayInfo,
+    areas: Vec<Option<ViewArea>>,
     pub(crate) display_uuid: String,
     pub(crate) car: CarInfo,
     pub(crate) formats: Vec<AudioFormatEntry>,
@@ -219,6 +223,62 @@ fn rect_of(area: &Value) -> Option<Rect> {
     (rect.width > 0 && rect.height > 0).then_some(rect)
 }
 
+/// One entry of `viewAreas`, in stream pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewArea {
+    rect: Rect,
+    safe: Option<Rect>,
+}
+
+/// Our screen when the car shows it in `area` of the stream `whole`.
+fn display_in(whole: DisplayInfo, area: ViewArea) -> DisplayInfo {
+    let rect = Rect {
+        x: area.rect.x & !1,
+        y: area.rect.y & !1,
+        width: area.rect.width & !1,
+        height: area.rect.height & !1,
+    };
+    let inside = |r: &Rect, outer: &Rect| {
+        r.x >= outer.x
+            && r.y >= outer.y
+            && r.x.saturating_add(r.width) <= outer.x.saturating_add(outer.width)
+            && r.y.saturating_add(r.height) <= outer.y.saturating_add(outer.height)
+    };
+    if rect.width == 0 || rect.height == 0 || !inside(&rect, &whole.safe_area) {
+        tracing::warn!(?area, "unusable view area");
+        return whole;
+    }
+    let mut display = DisplayInfo::new(rect.width, rect.height, whole.max_fps);
+    let part =
+        |mm: u32, of: u32, all: u32| (u64::from(mm) * u64::from(of) / u64::from(all.max(1))) as u32;
+    display.width_mm = part(whole.width_mm, rect.width, whole.width_px);
+    display.height_mm = part(whole.height_mm, rect.height, whole.height_px);
+    if let Some(safe) = area.safe.filter(|safe| inside(safe, &rect)) {
+        display.safe_area = Rect {
+            x: safe.x - rect.x,
+            y: safe.y - rect.y,
+            ..safe
+        };
+    }
+    if rect != whole.safe_area {
+        display.stream = Some(Rect {
+            x: rect.x,
+            y: rect.y,
+            width: whole.width_px,
+            height: whole.height_px,
+        });
+    }
+    display
+}
+
+/// Failed sessions in a row in which we asked for view areas.
+static AREA_FAILURES: AtomicU32 = AtomicU32::new(0);
+const MAX_AREA_FAILURES: u32 = 2;
+
+fn wants_view_areas(cfg: &CarPlayConfig) -> bool {
+    cfg.view_areas && AREA_FAILURES.load(Ordering::Relaxed) < MAX_AREA_FAILURES
+}
+
 /// A plist value as short text for `CarInfo.extra`.
 fn text_of(value: &Value) -> String {
     match value {
@@ -268,24 +328,35 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
     if let Some(mm) = dim(chosen.dict_i64("heightPhysical")) {
         display.height_mm = mm;
     }
-    // Draw inside the initial view area, important controls in its safe area.
-    if let Some(areas) = chosen.dict_array("viewAreas") {
-        let index = chosen
-            .dict_i64("initialViewArea")
-            .and_then(|i| usize::try_from(i).ok())
-            .unwrap_or(0);
-        if let Some(area) = areas.get(index).or_else(|| areas.first()) {
-            let safe = area
-                .get("safeArea")
-                .and_then(rect_of)
-                .or_else(|| rect_of(area));
-            if let Some(rect) = safe.filter(|r| {
-                r.x.saturating_add(r.width) <= width && r.y.saturating_add(r.height) <= height
-            }) {
-                display.safe_area = rect;
-            }
-        }
+    // We draw in the view area the car shows, important controls in its safe area. An
+    // entry we cannot read keeps its place, because the car names them by index.
+    let whole = display;
+    let forced = (width, height) != (offered_w & !1, offered_h & !1);
+    let areas: Vec<Option<ViewArea>> = chosen
+        .dict_array("viewAreas")
+        .filter(|_| !forced)
+        .unwrap_or(&[])
+        .iter()
+        .map(|area| {
+            Some(ViewArea {
+                rect: rect_of(area)?,
+                safe: area.get("safeArea").and_then(rect_of),
+            })
+        })
+        .collect();
+    let index = chosen
+        .dict_i64("initialViewArea")
+        .and_then(|i| usize::try_from(i).ok())
+        .unwrap_or(0);
+    if let Some(area) = areas
+        .get(index)
+        .or_else(|| areas.first())
+        .copied()
+        .flatten()
+    {
+        display = display_in(whole, area);
     }
+    tracing::info!(width, height, ?areas, index, "screen of the car");
     let display_uuid = match chosen.dict_str("uuid") {
         Some(uuid) => uuid.to_owned(),
         None => {
@@ -348,6 +419,8 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
         .collect();
     Ok(InfoDigest {
         display,
+        whole,
+        areas,
         display_uuid,
         car,
         formats: parse_audio_formats(info.dict_array("audioFormats")),
@@ -463,6 +536,10 @@ struct Live<'a> {
     feedback: Option<(Pending, u64)>,
     feedback_slow: bool,
     screen_paused: bool,
+    display: DisplayInfo,
+    /// The whole stream, and the parts the car may show us in.
+    whole: DisplayInfo,
+    areas: Vec<Option<ViewArea>>,
 }
 
 /// Runs one session towards `target`. Returns when it ends for any reason.
@@ -561,6 +638,13 @@ pub(crate) async fn run(
     };
     if let End::Failed(error) = &finished.end {
         log.failed(&error.to_string());
+    }
+    match (&finished.end, finished.streamed) {
+        (_, true) => AREA_FAILURES.store(0, Ordering::Relaxed),
+        (End::Failed(_), false) => {
+            AREA_FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
     }
     // Local cleanup, whatever happened (spec 03 §12 Closing).
     stop_timing.trigger();
@@ -701,7 +785,14 @@ impl<'a> Boot<'a> {
             ("updateSessionRequest", Value::Bool(false)),
             ("keepAliveLowPower", Value::Bool(true)),
             ("isScreenMirroringSession", Value::Bool(false)),
-            ("features", Value::Array(Vec::new())),
+            (
+                "features",
+                Value::Array(if wants_view_areas(&self.cfg) {
+                    vec![Value::text("viewAreas")]
+                } else {
+                    Vec::new()
+                }),
+            ),
         ];
         if unpaired {
             body.push(("et", Value::Int(1)));
@@ -1137,12 +1228,9 @@ impl<'a> Boot<'a> {
         // The paired-sender header variant only exists in profile B.
         let extended =
             self.cfg.video.extended_video_config && matches!(profile, Profile::Paired { .. });
-        let mut packetizer = ScreenPacketizer::new(
-            display.width_px,
-            display.height_px,
-            profile.screen_cipher(sid),
-            extended,
-        );
+        let (width, height) = display.stream_size();
+        let mut packetizer =
+            ScreenPacketizer::new(width, height, profile.screen_cipher(sid), extended);
         packetizer.request_keyframe();
 
         // 13. Audio, on its own task: it can never stall video.
@@ -1184,7 +1272,7 @@ impl<'a> Boot<'a> {
         // Set before the event: who hears it may use the handle at once.
         shared.streaming.store(true, Ordering::SeqCst);
         self.publish_link(LinkPhase::Streaming, None);
-        let (width, height, fps) = (display.width_px, display.height_px, display.max_fps);
+        let fps = display.max_fps;
         tracing::info!(profile = ?profile, width, height, fps, "CarPlay session streaming");
         let voice = VoiceButton::new(self.cfg.voice);
         Ok(Live {
@@ -1207,6 +1295,9 @@ impl<'a> Boot<'a> {
             feedback: None,
             feedback_slow: false,
             screen_paused: false,
+            display,
+            whole: digest.whole,
+            areas: digest.areas,
         })
     }
 
@@ -1531,7 +1622,32 @@ impl Live<'_> {
             CarEvent::NightMode(on) => {
                 self.ports.events.publish(CoreEvent::NightMode(on));
             }
+            CarEvent::ViewArea(index) => self.use_area(index),
         }
+    }
+
+    /// The car shows our screen in another part of the stream.
+    fn use_area(&mut self, index: usize) {
+        let Some(area) = self.areas.get(index).copied().flatten() else {
+            return;
+        };
+        let display = display_in(self.whole, area);
+        if display == self.display {
+            return;
+        }
+        self.display = display;
+        tracing::info!(index, screen = ?self.display, "the car changed the size of our screen");
+        // A finger that is down belongs to the old layout.
+        let held = lock(&self.hid).release_all(mono_ms());
+        self.on_car_event(CarEvent::Input(held));
+        lock(&self.hid).set_display(display);
+        self.ports.shared.set_display(Some(display));
+        self.ports.events.publish(CoreEvent::Display(display));
+        self.video_request(VideoRequest::Start { display });
+        if self.screen_paused {
+            self.video_request(VideoRequest::Pause);
+        }
+        self.packetizer.request_keyframe();
     }
 
     /// The screen is ours again: fresh VideoConfig and IDR (spec 03 §9.4).
@@ -1755,18 +1871,23 @@ mod tests {
         assert_eq!(d.display_uuid, "large");
         assert_eq!((d.display.width_px, d.display.height_px), (1200, 512));
         assert_eq!(d.display.max_fps, 30);
-        // Several and one has view areas: that one, with its safe area.
+        // Several and one has view areas: that one, in the area it starts with.
         let d = digest_info(&info(vec![large, with_areas, small]), &cfg()).expect("digest");
         assert_eq!(d.display_uuid, "areas");
         assert_eq!(
             d.display.safe_area,
             Rect {
-                x: 120,
+                x: 20,
                 y: 10,
                 width: 760,
                 height: 480
             }
         );
+        assert_eq!((d.display.width_px, d.display.height_px), (800, 500));
+        assert_eq!(d.display.stream_size(), (900, 500));
+        assert_eq!(d.display.stream_corner(), (100, 0));
+        let wide = display_in(d.whole, d.areas[0].expect("the first area"));
+        assert_eq!(wide, d.whole);
         // Only a cluster display, or none: an error, not a panic.
         assert!(digest_info(&info(vec![cluster]), &cfg()).is_err());
         assert!(digest_info(&Value::dict(Vec::<(String, Value)>::new()), &cfg()).is_err());

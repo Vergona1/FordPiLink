@@ -207,6 +207,15 @@ impl AppLauncher for Launcher {
         self.waydroid.set_full_screen(on).await
     }
 
+    async fn set_zoom(&self, percent: u16) -> ServiceResult<()> {
+        let percent = percent.clamp(50, 200);
+        match self.foreground().await? {
+            AppId::YouTube => self.youtube.set_zoom(percent).await,
+            AppId::Browser => self.sign_in.set_zoom(percent).await,
+            _ => self.waydroid.set_zoom(percent).await,
+        }
+    }
+
     async fn go_home(&self) -> ServiceResult<()> {
         self.set_foreground(AppId::Home);
         Ok(())
@@ -246,7 +255,10 @@ impl AppLauncher for Launcher {
             entry(AppId::Assistant, "Assistant", true, &running),
             entry(AppId::Settings, "Settings", true, &running),
         ];
-        for (pkg, title) in &apps.waydroid.extra_apps {
+        let configured = &apps.waydroid.extra_apps;
+        let mut installed = self.waydroid.tiles();
+        installed.retain(|(pkg, _)| !configured.iter().any(|(p, _)| p == pkg));
+        for (pkg, title) in configured.iter().chain(&installed) {
             if valid_package(pkg) {
                 out.push(entry(
                     AppId::Android(pkg.clone()),

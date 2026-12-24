@@ -438,7 +438,7 @@ fn parse_response(delegation: String, event: &Value) -> Option<LiveEvent> {
                 None => LiveEvent::Progress,
             })
         }
-        "response.completed" | "response.incomplete" => {
+        "response.completed" | "response.incomplete" | "response.cancelled" => {
             Some(LiveEvent::ResponseDone { delegation })
         }
         "response.failed" => Some(LiveEvent::Failed(

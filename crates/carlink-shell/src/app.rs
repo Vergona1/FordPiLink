@@ -127,6 +127,8 @@ pub enum UiAction {
     Home,
     /// Put the dock away (`true`), or show it again.
     FullScreen(bool),
+    /// The next size for what the app in front draws.
+    Zoom,
     /// Open (`true`) or close the assistant overlay.
     Assistant(bool),
     /// Answer the arrival banner: Go (`true`) or Dismiss (`false`).
@@ -221,6 +223,8 @@ pub struct ShellApp {
     dock_until: Option<u64>,
     /// The owner put the dock away, and what the daemon knows of it.
     dock_away: bool,
+    /// How large the apps draw, per cent.
+    zoom: u16,
     dock_away_sent: bool,
     /// The window has not got the size it was asked to take.
     size_miss: Option<SizeMiss>,
@@ -233,14 +237,6 @@ pub struct ShellApp {
     seen_call: CallStatus,
     /// A call was ringing as of the last pump.
     seen_ringing: bool,
-    /// The last call that waited behind the connected one. Forgotten when no call is
-    /// connected any more.
-    seen_waiting: Option<WaitingCall>,
-    /// The other side of the current call, as of the last pump.
-    seen_party: Option<WaitingCall>,
-    /// A waiting call was answered while another one was up, so there are two calls
-    /// (the daemon reports only the current one). Cleared when the phone is idle.
-    pub(crate) second_call: bool,
     /// `state.hello_count` as of the last pump.
     seen_hello_count: u64,
     /// When the current connection's `Hello` was seen, ms.
@@ -304,6 +300,7 @@ impl ShellApp {
             window_handle: false,
             dock_until: None,
             dock_away: false,
+            zoom: 100,
             dock_away_sent: false,
             size_miss: None,
             fullscreen: options.fullscreen,
@@ -313,9 +310,6 @@ impl ShellApp {
             seen_foreground: None,
             seen_call: CallStatus::Idle,
             seen_ringing: false,
-            seen_waiting: None,
-            seen_party: None,
-            second_call: false,
             seen_hello_count: 0,
             hello_at_ms: 0,
             seen_passkey: false,
@@ -382,10 +376,11 @@ impl ShellApp {
         }
     }
 
-    /// Whether the dock is away. The launcher always has it.
+    /// Whether the dock is away. The launcher always has it, and during a call it is
+    /// there to show the call and to end it.
     pub(crate) fn full_screen(&self) -> bool {
         let launcher = self.stack.current() == Screen::Home && !self.state.external_foreground();
-        self.dock_away && !launcher
+        self.dock_away && !launcher && !self.state.in_call()
     }
 
     /// The size of the window while an external app is in front: the dock, or
@@ -651,6 +646,7 @@ impl ShellApp {
             | Screen::NowPlaying
             | Screen::Video
             | Screen::Display
+            | Screen::Bluetooth
             | Screen::Pairing => {}
         }
     }
@@ -702,6 +698,17 @@ impl ShellApp {
                 self.list_offset = 0;
             }
             UiAction::FullScreen(on) => self.dock_away = on,
+            UiAction::Zoom => {
+                // Smaller first: what does not fit is why one looks for this button.
+                self.zoom = match self.zoom {
+                    100 => 75,
+                    75 => 60,
+                    60 => 150,
+                    150 => 125,
+                    _ => 100,
+                };
+                self.send(ShellCommand::Zoom { percent: self.zoom });
+            }
             UiAction::Home => {
                 self.dock_away = false;
                 self.finish_arranging();
@@ -1011,18 +1018,21 @@ impl ShellApp {
             }
         }
 
-        // A call that starts (dialled, ringing, answered) shows the phone screen. An
-        // incoming call is shown by the call card over any screen instead. Over an
-        // external app nothing opens: a call placed by voice while navigating must
-        // not take the map away. The dock shows the caller and a green Phone button.
+        // A call that starts or is answered shows the phone screen; one that rings has
+        // the call card over any screen instead. Over an external app nothing opens: a
+        // call placed by voice while navigating must not take the map away. The dock
+        // shows the call there, with a button to end it.
         let status = self.state.call.status;
         if status != self.seen_call {
             let was = self.seen_call;
             self.seen_call = status;
-            if was == CallStatus::Idle
+            if matches!(was, CallStatus::Idle | CallStatus::Incoming)
                 && matches!(
                     status,
-                    CallStatus::Dialing | CallStatus::Alerting | CallStatus::Active
+                    CallStatus::Dialing
+                        | CallStatus::Alerting
+                        | CallStatus::Active
+                        | CallStatus::Held
                 )
                 && self.stack.current() != Screen::Phone
                 && !self.state.external_foreground()
@@ -1030,8 +1040,6 @@ impl ShellApp {
                 self.open(Screen::Phone);
             }
         }
-
-        self.watch_second_call();
 
         // A Bluetooth passkey to confirm needs the pairing screen.
         let passkey = self.state.pairing.bluetooth_passkey.is_some();
@@ -1068,35 +1076,6 @@ impl ShellApp {
         {
             self.close_assistant();
         }
-    }
-
-    /// Notices that a waiting call was answered: it is now the current call, and the
-    /// call before it is on hold behind it. A waiting call that rings on because the
-    /// connected one ended is a single call.
-    fn watch_second_call(&mut self) {
-        let call = &self.state.call;
-        if !matches!(call.status, CallStatus::Active | CallStatus::Held) {
-            self.second_call = false;
-            self.seen_waiting = None;
-            self.seen_party = None;
-            return;
-        }
-        let party = WaitingCall {
-            number: call.number.clone(),
-            name: call.name.clone(),
-        };
-        // The phone may report the answered call as connected before it reports the
-        // other one as held, so the caller is remembered between the two.
-        if let Some(waiting) = &call.waiting {
-            self.seen_waiting = Some(waiting.clone());
-        } else if let (Some(before), Some(waited)) = (&self.seen_party, &self.seen_waiting)
-            && !same_party(before, &party)
-            && same_party(waited, &party)
-        {
-            self.second_call = true;
-            self.seen_waiting = None;
-        }
-        self.seen_party = Some(party);
     }
 
     /// Whether the shell paints the centre: its own screen, opaque. `false` while
@@ -1184,6 +1163,7 @@ impl ShellApp {
     /// as long: the window stays, see-through, to take that touch.
     fn dock_hidden(&mut self, ctx: &egui::Context, now_ms: u64) -> bool {
         let covered = self.window_needs_full()
+            || self.state.in_call()
             || !self.youtube_page_visible()
             || !self.state.video.fullscreen;
         if covered {
@@ -1254,6 +1234,12 @@ impl ShellApp {
         Some(Duration::from_millis(SIZE_RETRY_MS))
     }
 
+    /// Takes an event as if the daemon had sent it, for pictures of the demo.
+    pub fn show_event(&mut self, event: carlink_core::ShellEvent) {
+        let now = self.now_ms();
+        self.state.apply(ShellInput::Event(Box::new(event)), now);
+    }
+
     /// How long until the screen needs the next redraw.
     fn next_repaint(&self, now_ms: u64) -> Duration {
         let mut wait = IDLE_REPAINT_MS;
@@ -1283,6 +1269,10 @@ impl ShellApp {
             && let Some(soon) = self.music_repaint_ms()
         {
             wait = wait.min(soon);
+        }
+        // The running time of a call.
+        if self.state.in_call() {
+            wait = wait.min(ANIMATION_REPAINT_MS);
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));
@@ -1315,20 +1305,11 @@ pub(crate) fn ringing_call(call: &CallState) -> Option<(WaitingCall, bool)> {
             WaitingCall {
                 number: call.number.clone(),
                 name: call.name.clone(),
+                incoming: true,
             },
             false,
         )
     })
-}
-
-/// Whether two reports are about the same caller. The name can arrive later than the
-/// number (phone-book lookup), so it only counts when there is no number.
-fn same_party(a: &WaitingCall, b: &WaitingCall) -> bool {
-    match (&a.number, &b.number) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => a.name == b.name,
-        _ => false,
-    }
 }
 
 /// Wall-clock milliseconds since the Unix epoch.
@@ -1809,44 +1790,23 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_call_rings_over_an_external_app_and_becomes_a_second_call() {
+    fn a_waiting_call_rings_over_an_external_app() {
         let mut app = demo();
         app.pump(0);
         launch(&mut app, AppId::Waze);
-        let active = |number: &str, waiting: Option<&str>| {
-            ShellEvent::Call(CallState {
-                status: CallStatus::Active,
-                number: Some(number.into()),
-                waiting: waiting.map(|n| WaitingCall {
-                    number: Some(n.into()),
-                    name: None,
-                }),
-                ..CallState::default()
-            })
-        };
-        inject(&mut app, active("1", None));
-        app.pump(0);
-        assert!(!app.window_needs_full());
+        for (waiting, needs_full) in [(None, false), (Some("2"), true), (None, false)] {
+            inject(&mut app, call_event(CallStatus::Active, "1", waiting));
+            app.pump(0);
+            assert_eq!(app.window_needs_full(), needs_full, "room for the card");
+            assert!(!app.centre_is_ours());
+        }
+    }
 
-        inject(&mut app, active("1", Some("2")));
-        app.pump(0);
-        assert!(app.window_needs_full(), "room for the waiting-call card");
-        assert!(!app.centre_is_ours());
-
-        // Rejected: the first call goes on, alone.
-        inject(&mut app, active("1", None));
-        app.pump(0);
-        assert!(!app.second_call && !app.window_needs_full());
-
-        // Answered: the second call is the current one, the first is behind it.
-        inject(&mut app, active("1", Some("2")));
-        app.pump(0);
-        inject(&mut app, active("2", None));
-        app.pump(0);
-        assert!(app.second_call);
-        inject(&mut app, ShellEvent::Call(CallState::default()));
-        app.pump(0);
-        assert!(!app.second_call);
+    fn party(number: &str) -> WaitingCall {
+        WaitingCall {
+            number: Some(number.into()),
+            ..WaitingCall::default()
+        }
     }
 
     /// A connected or ringing call with an optional waiting one, by number.
@@ -1854,55 +1814,43 @@ mod tests {
         ShellEvent::Call(CallState {
             status,
             number: Some(number.into()),
-            waiting: waiting.map(|n| WaitingCall {
-                number: Some(n.into()),
-                name: None,
-            }),
+            waiting: waiting.map(party),
             ..CallState::default()
         })
     }
 
     #[test]
-    fn a_waiting_call_that_outlives_the_first_is_a_single_call() {
+    fn a_call_that_is_answered_opens_the_phone_screen() {
         let mut app = demo();
         app.pump(0);
-        for event in [
-            call_event(CallStatus::Active, "1", None),
-            call_event(CallStatus::Active, "1", Some("2")),
-            // The first side hangs up: the waiting call rings on, then is answered.
-            call_event(CallStatus::Incoming, "2", None),
-            call_event(CallStatus::Active, "2", None),
-        ] {
-            inject(&mut app, event);
+        inject(&mut app, call_event(CallStatus::Incoming, "1", None));
+        app.pump(0);
+        assert_ne!(app.stack.current(), Screen::Phone, "the card is enough");
+        inject(&mut app, call_event(CallStatus::Active, "1", None));
+        app.pump(0);
+        assert_eq!(app.stack.current(), Screen::Phone);
+        // Held and resumed does not bring it back.
+        app.apply(UiAction::Home);
+        for status in [CallStatus::Held, CallStatus::Active] {
+            inject(&mut app, call_event(status, "1", None));
             app.pump(0);
-            assert!(!app.second_call);
         }
+        assert_ne!(app.stack.current(), Screen::Phone);
     }
 
     #[test]
-    fn a_second_call_is_seen_through_the_phones_intermediate_reports() {
+    fn a_call_brings_the_dock_back_until_it_ends() {
         let mut app = demo();
         app.pump(0);
+        launch(&mut app, AppId::Waze);
+        app.apply(UiAction::FullScreen(true));
+        assert!(app.full_screen());
         inject(&mut app, call_event(CallStatus::Active, "1", None));
         app.pump(0);
-        inject(&mut app, call_event(CallStatus::Active, "1", Some("2")));
+        assert!(!app.full_screen(), "the call can be seen and ended");
+        inject(&mut app, ShellEvent::Call(CallState::default()));
         app.pump(0);
-        // Both connected for a moment: the first is still the current one.
-        inject(&mut app, call_event(CallStatus::Active, "1", None));
-        app.pump(0);
-        assert!(!app.second_call);
-        // The first is on hold now; the name of the second arrived meanwhile.
-        inject(
-            &mut app,
-            ShellEvent::Call(CallState {
-                status: CallStatus::Active,
-                number: Some("2".into()),
-                name: Some("Sam".into()),
-                ..CallState::default()
-            }),
-        );
-        app.pump(0);
-        assert!(app.second_call);
+        assert!(app.full_screen());
     }
 
     #[test]
@@ -1951,6 +1899,7 @@ mod tests {
                 Screen::Video,
                 Screen::Phone,
                 Screen::Settings,
+                Screen::Bluetooth,
                 Screen::Pairing,
             ] {
                 for busy in [false, true] {
@@ -1966,7 +1915,7 @@ mod tests {
                         app.call_keypad = true;
                         app.state.video.open = true;
                         inject(&mut app, call_event(CallStatus::Active, "1", Some("2")));
-                        app.second_call = true;
+                        app.state.call.held = Some(party("3"));
                         app.state.push_toast(ToastLevel::Error, "x".into(), 0);
                     }
                     let layout = app.layout(w, h);

@@ -531,7 +531,8 @@ impl ShellApp {
                 AppId::Spotify
             };
             let artist = track.artist.as_deref().unwrap_or("");
-            lines(card, Some(app), &track.title, artist);
+            let from_here = track.source != MediaSource::Phone;
+            lines(card, from_here.then_some(app), &track.title, artist);
             if let Some(cover) = cover {
                 let side = l.touch_px * 0.8;
                 let at = pos2(card.left() + pad, card.top() + l.touch_px * 0.22);

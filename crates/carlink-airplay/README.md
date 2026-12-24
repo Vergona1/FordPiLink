@@ -95,7 +95,8 @@ head unit agrees.
 
 Everything is under `[carplay]`. Switches worth knowing on first contact with a
 car: `security_order`, `setup_path`, `record_before_streams`,
-`initial_screen_sync`, `always_content_length`, `audio_sync_packets`,
+`initial_screen_sync`, `view_areas`, `always_content_length`,
+`audio_sync_packets`,
 `video.extended_video_config`, `audio.alt_audio_enabled` and
 `voice.accept_hid_voice_usage`.
 
@@ -103,13 +104,10 @@ car: `security_order`, `setup_path`, `record_before_streams`,
 
 Need the truck:
 
-- No session with a Ford SYNC 4 has been run. Which security profile it
-  accepts, its display size, its audio formats, whether `initial_screen_sync`
-  is needed and the timing of its voice button events are unconfirmed.
-- The Linux socket code (mDNS on the car interface, the ctrl listener, the
-  sysctls) is type-checked for aarch64, never linked or run. The parsers, the
-  start-trigger machine and the handling of a received datagram are tested on
-  every platform.
+- A Ford SYNC 4 (2022) accepts an unpaired session (profile A) and shows
+  1334x882 at 30 fps; its screen reports one finger. Whether it offers a wider
+  view area with `view_areas` on is unconfirmed. After two failed sessions in a
+  row the feature is left out.
 
 Not implemented:
 

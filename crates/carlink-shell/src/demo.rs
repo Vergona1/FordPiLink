@@ -90,8 +90,6 @@ pub struct FakeDaemon {
     video_index: usize,
     call: CallState,
     call_ticks_left: u8,
-    /// The call on hold behind the current one.
-    held: Option<WaitingCall>,
     /// Seconds the first call has been connected; `None` once the second one rang.
     waiting_in: Option<u8>,
     spotify: SpotifyStatus,
@@ -131,6 +129,9 @@ impl FakeDaemon {
                 default_nav_app: NavApp::Waze,
                 allow_video_in_motion: true,
                 allow_keyboard_in_motion: true,
+                bluetooth: true,
+                phone_auto_connect: true,
+                phone_audio: true,
                 imperial_units: true,
                 assistant_enabled: true,
                 openai_key: Some("not used in demo mode".into()),
@@ -169,7 +170,6 @@ impl FakeDaemon {
                 ..CallState::default()
             },
             call_ticks_left: 0,
-            held: None,
             waiting_in: Some(WAITING_CALL_AFTER_S),
             spotify: SpotifyStatus {
                 web_api: SignInState::SignedOut,
@@ -282,6 +282,7 @@ impl FakeDaemon {
             ShellCommand::Hello { .. }
             | ShellCommand::ScreenChanged { .. }
             | ShellCommand::FullScreen { .. }
+            | ShellCommand::Zoom { .. }
             | ShellCommand::TypeText { .. } => {}
             ShellCommand::Dictate { op } => self.dictate(op),
             ShellCommand::Launch { app } => self.launch(app),
@@ -641,12 +642,13 @@ impl FakeDaemon {
                 self.call.status = CallStatus::Dialing;
                 self.call.number = Some(number);
                 self.call.name = None;
+                self.call.incoming = false;
                 self.call_ticks_left = 2;
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             CallCommand::Answer => {
                 if let Some(next) = self.call.waiting.take() {
-                    self.held = Some(self.current_party());
+                    self.call.held = Some(self.current_party());
                     self.set_party(next);
                     self.begin_active();
                 } else if self.call.status == CallStatus::Incoming {
@@ -658,8 +660,8 @@ impl FakeDaemon {
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             CallCommand::Swap => {
-                if let Some(other) = self.held.take() {
-                    self.held = Some(self.current_party());
+                if let Some(other) = self.call.held.take() {
+                    self.call.held = Some(self.current_party());
                     self.set_party(other);
                 } else {
                     self.call.status = match self.call.status {
@@ -671,14 +673,14 @@ impl FakeDaemon {
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             // Ending one of two calls goes on with the other.
-            CallCommand::HangUp if self.held.is_some() => {
-                if let Some(other) = self.held.take() {
+            CallCommand::HangUp if self.call.held.is_some() => {
+                if let Some(other) = self.call.held.take() {
                     self.set_party(other);
                 }
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             CallCommand::HangUp | CallCommand::HangUpAll => {
-                self.held = None;
+                self.call.held = None;
                 self.call.waiting = None;
                 self.call.status = CallStatus::Idle;
                 self.call.number = None;
@@ -694,6 +696,10 @@ impl FakeDaemon {
             }),
             CallCommand::SetMuted { muted } => {
                 self.call.muted = muted;
+                self.push(ShellEvent::Call(self.call.clone()));
+            }
+            CallCommand::SetAudio { in_car } => {
+                self.call.audio_in_car = Some(in_car);
                 self.push(ShellEvent::Call(self.call.clone()));
             }
             CallCommand::FindContacts { request_id, query } => {
@@ -719,12 +725,14 @@ impl FakeDaemon {
         WaitingCall {
             number: self.call.number.clone(),
             name: self.call.name.clone(),
+            incoming: self.call.incoming,
         }
     }
 
     fn set_party(&mut self, party: WaitingCall) {
         self.call.number = party.number;
         self.call.name = party.name;
+        self.call.incoming = party.incoming;
     }
 
     fn begin_active(&mut self) {
@@ -808,6 +816,9 @@ impl FakeDaemon {
                 }
                 Err(_) => false,
             },
+            "phone.bluetooth" => put(&mut self.settings.bluetooth, value),
+            "phone.auto_connect" => put(&mut self.settings.phone_auto_connect, value),
+            "phone.play_audio" => put(&mut self.settings.phone_audio, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),
             "shell.moving_background" => put(&mut self.settings.look.moving_background, value),
             "shell.reduce_motion" => put(&mut self.settings.look.reduce_motion, value),
@@ -931,6 +942,7 @@ impl FakeDaemon {
             self.call.status = CallStatus::Incoming;
             self.call.number = Some("+15125550123".into());
             self.call.name = Some("Alex Demo".into());
+            self.call.incoming = true;
             self.push(ShellEvent::Call(self.call.clone()));
         }
         if self.call.status == CallStatus::Active
@@ -941,6 +953,7 @@ impl FakeDaemon {
                 self.call.waiting = Some(WaitingCall {
                     number: Some("+15125550199".into()),
                     name: Some("Sam Sample".into()),
+                    incoming: true,
                 });
                 self.push(ShellEvent::Call(self.call.clone()));
             }

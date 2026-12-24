@@ -190,8 +190,8 @@ pub enum Iap2Event {
 pub enum Iap2Command {
     /// What is playing now (rate limited to 2 per second by the daemon).
     NowPlaying(NowPlayingUpdate),
-    /// Phone call state, mirrors `carlink_core::CallState`.
-    CallState(CallStateUpdate),
+    /// Every phone call there is now; none when it is empty.
+    Calls(Vec<CallStateUpdate>),
     /// Tell the car whether CarPlay is available over the wire.
     CarPlayAvailability {
         /// `true` when the wired CarPlay path is available.

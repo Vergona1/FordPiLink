@@ -3,6 +3,9 @@
 //! Two guards keep keys out of the log. Every line passes through
 //! [`carlink_core::secret::redact`], and the network libraries never log below
 //! DEBUG, because their TRACE output contains request headers.
+//!
+//! librespot uses the `log` crate. Its warnings and errors come here too, as
+//! one short line each: it prints whole messages of the account in some.
 
 use std::io::Write;
 
@@ -44,6 +47,92 @@ impl<W: Write> Write for Redacting<W> {
     }
 }
 
+/// The longest line of librespot that is kept, in characters.
+const LIBRESPOT_LINE: usize = 240;
+
+/// A run this long is a token or a key; an id in a Spotify address has 22.
+const TOKEN_LEN: usize = 32;
+
+/// Hands the warnings and errors of librespot to tracing.
+struct Librespot;
+
+impl log::Log for Librespot {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        meta.level() <= log::Level::Warn && meta.target().starts_with("librespot")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let from = record.target();
+        let text = librespot_line(&record.args().to_string());
+        if record.level() == log::Level::Error {
+            tracing::error!(target: "librespot", from, "{text}");
+        } else {
+            tracing::warn!(target: "librespot", from, "{text}");
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// What of a librespot message may be logged: the first line up to a dumped
+/// message, without user names, query strings and tokens.
+fn librespot_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let line = line.split("{\"").next().unwrap_or_default();
+    let line = without_users(line);
+
+    let mut out = String::new();
+    let mut word = String::new();
+    let mut in_query = false;
+    let end_word = |word: &mut String, out: &mut String| {
+        if word.len() >= TOKEN_LEN {
+            out.push('…');
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in line.chars().take(LIBRESPOT_LINE) {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '=' | '%') {
+            if !in_query {
+                word.push(c);
+            }
+            continue;
+        }
+        end_word(&mut word, &mut out);
+        let ends_address = c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')');
+        in_query = c == '?' || (in_query && !ends_address);
+        if !in_query || c == '?' {
+            out.push(c);
+        }
+    }
+    end_word(&mut word, &mut out);
+    out
+}
+
+/// Blanks the name in `spotify:user:<name>` and `/user/<name>`.
+fn without_users(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    let next = |rest: &str| {
+        rest.find("user:")
+            .into_iter()
+            .chain(rest.find("user/"))
+            .min()
+    };
+    while let Some(at) = next(rest) {
+        let (before, name) = rest.split_at(at + "user:".len());
+        out.push_str(before);
+        out.push('…');
+        let ends = |c: char| c.is_whitespace() || matches!(c, ':' | '/' | '"' | '\'' | '>' | ')');
+        rest = &name[name.find(ends).unwrap_or(name.len())..];
+    }
+    out + rest
+}
+
 struct Stderr;
 
 impl<'a> MakeWriter<'a> for Stderr {
@@ -64,6 +153,9 @@ pub fn init(level: &str) {
         .with_filter(levels.and(safe));
     // A second call (tests) keeps the first subscriber.
     let _ = tracing_subscriber::registry().with(layer).try_init();
+    if log::set_logger(&Librespot).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +168,51 @@ mod tests {
         assert!(!header_safe("tokio_tungstenite", Level::TRACE));
         assert!(header_safe("tungstenite::protocol", Level::DEBUG));
         assert!(header_safe("carlink_usb::driver", Level::TRACE));
+    }
+
+    #[test]
+    fn only_warnings_of_librespot_pass() {
+        use log::{Level, Log, Metadata};
+        let passes = |target, level| {
+            Librespot.enabled(&Metadata::builder().target(target).level(level).build())
+        };
+        assert!(passes("librespot_connect::spirc", Level::Warn));
+        assert!(passes("librespot_core::session", Level::Error));
+        assert!(!passes("librespot_core::session", Level::Info));
+        assert!(!passes("hyper::client", Level::Error));
+    }
+
+    #[test]
+    fn librespot_lines_carry_nothing_of_the_account() {
+        let line = "wanted track isn't one of the 100 loaded: uri known true, index Some(3)";
+        assert_eq!(librespot_line(line), line);
+        assert_eq!(
+            librespot_line("no <spotify:user:some.one:collection> or hm://x/user/some%20one/y"),
+            "no <spotify:user:…:collection> or hm://x/user/…/y"
+        );
+        assert_eq!(
+            librespot_line("tail spotify:user:someone"),
+            "tail spotify:user:…"
+        );
+        assert_eq!(
+            librespot_line("a user/one and user:two"),
+            "a user/… and user:…"
+        );
+        assert_eq!(
+            librespot_line("failed: https://a.example/f?token=abc&b=c/d (again)"),
+            "failed: https://a.example/f? (again)"
+        );
+        let token = "Ab1-".repeat(12);
+        assert_eq!(
+            librespot_line(&format!("got {token}, sorry")),
+            "got …, sorry"
+        );
+        assert_eq!(
+            librespot_line("Message was {\"name\":\"x\"}"),
+            "Message was "
+        );
+        assert_eq!(librespot_line("Context {\n    uri: 1\n}"), "Context {");
+        assert!(librespot_line(&"é b ".repeat(500)).chars().count() <= LIBRESPOT_LINE);
     }
 
     #[test]

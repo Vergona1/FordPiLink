@@ -34,7 +34,7 @@ pub struct Tile {
 }
 
 /// Most extra Android tiles shown after the fixed ones.
-pub const MAX_ANDROID_TILES: usize = 8;
+pub const MAX_ANDROID_TILES: usize = 40;
 
 /// Usual order of the grid. The daemon may disable these through [`AppInfo`] and
 /// add Android apps by package (see [`launcher_tiles`]); the shell never invents
@@ -74,7 +74,7 @@ pub fn icon_for(app: &AppId) -> IconKind {
 /// Builds the grid. With no daemon list yet (bench, reconnect) every tile is
 /// shown available; with a list, tiles the daemon does not report are unavailable.
 /// After the fixed tiles comes one tile per Android app the daemon lists by
-/// package (`AppId::Android`, configured by the owner), in the daemon's order, at
+/// package (`AppId::Android`, installed or configured by the owner), in the daemon's order, at
 /// most [`MAX_ANDROID_TILES`] and each package once.
 pub fn launcher_tiles(apps: &[AppInfo]) -> Vec<Tile> {
     let mut tiles = fixed_tiles(apps);
@@ -182,7 +182,7 @@ mod tests {
         );
 
         // Never more than the cap, however many the daemon lists.
-        for i in 0..20 {
+        for i in 0..60 {
             apps.push(android(&format!("com.example.app{i}"), "App"));
         }
         assert_eq!(launcher_tiles(&apps).len(), 8 + MAX_ANDROID_TILES);

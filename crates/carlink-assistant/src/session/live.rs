@@ -9,9 +9,21 @@
 //! * Outdated work. Everything the service sends is marked with the amount of voice heard so far.
 //!   What arrived before the user went on speaking is outdated when he is done: its audio is
 //!   dropped and its calls with an effect are answered as cancelled instead of being run.
+//! * Speaking up while the assistant works. Only the models can tell a correction from an
+//!   addition, so the rule is: words are never lost, and actions are thought over. A reply to the
+//!   earlier request is still played, lookups go on, and an action that has started is finished.
+//!   An action that has not started is refused once, with the user's new words as the reason
+//!   ([`thought_over`]): the Responses model makes the call again when it is still wanted (he only
+//!   added something) and leaves it when it is not (he corrected or withdrew it). Media waiting
+//!   for the end of the conversation is withdrawn, and the voice model is told.
+//! * Noise. A sound in which the service hears no words within [`NO_WORDS`] holds nothing back.
 //! * Half duplex. While a reply plays the service's input is muted, unless
 //!   `assistant.half_duplex` is off; then speaking up stops the reply. The microphone is back as
 //!   soon as the speaker is empty, so that a quick answer is heard; more audio mutes it again.
+//!   It stays closed between the parts of a reply while the Responses model still works, but
+//!   for no longer than [`BETWEEN_PARTS`]: then the user can speak up again.
+//! * The button. A press while the assistant speaks or works silences it at once and gives up
+//!   the request; the session goes on listening.
 //! * The end. Reply audio has no end marker, so a reply is over when the speaker is empty and
 //!   nothing audible has arrived for [`REPLY_GAP`].
 //!
@@ -68,6 +80,26 @@ const FIRST_MIC: Duration = Duration::from_secs(2);
 /// After a press, transcripts of what was said before it are ignored for this long.
 const OLD_TEXT: Duration = Duration::from_secs(1);
 
+/// Reply audio collected before it is played, so that a late packet does not break a word.
+const CUSHION: Duration = Duration::from_millis(300);
+
+/// The user is done when the service has heard no more words for this much longer than
+/// `end_silence_ms`, whatever the detector hears in the noise of the car.
+const NO_MORE_WORDS: Duration = Duration::from_millis(1_500);
+
+/// What the detector hears while the assistant has something to say or do is no speech when the
+/// service has heard no words in it for this long. Longer than its transcripts lag.
+const NO_WORDS: Duration = Duration::from_millis(1_200);
+
+/// Words arriving this long after a turn was taken are not the late rest of its transcript.
+const LATE_TEXT: Duration = Duration::from_millis(1_500);
+
+/// How long the microphone stays closed in the silence between two parts of a reply.
+const BETWEEN_PARTS: Duration = Duration::from_secs(5);
+
+/// How long after the end of its work the answer is taken to be about to be spoken.
+const ANSWER_SOON: Duration = Duration::from_millis(1_500);
+
 /// Audio below this level is silence.
 const AUDIBLE: f32 = 0.002;
 
@@ -79,14 +111,17 @@ const MAX_WAITING_CALLS: usize = 32;
 const MAX_CALLS: usize = 256;
 const MAX_DELEGATIONS: usize = 64;
 const MAX_TEXT: usize = 4_096;
+/// Characters of the user's words quoted to the model.
+const MAX_QUOTE: usize = 500;
 
 const INTERRUPTED: &str = "The user interrupted. Stop speaking and listen.";
 const UNHEARD: &str = "The user kept talking, so your last reply was not played and he did not \
                        hear it. Answer what he has said now.";
 const NOT_DONE: &str = "The user kept talking, so an action asked for before that was not done. If \
                         what he has said now needs an action, delegate his complete request again.";
-const WITHDRAWN: &str = "The user spoke again before the media he had asked for was started. It \
-                         will not start by itself: if he still wants it, call the tool again.";
+const WITHDRAWN: &str = "The user spoke again before the media he had asked for was started, and it \
+                         will not start by itself. If he only added something, delegate the media \
+                         again as well; if he corrected or withdrew it, do not.";
 
 /// The live session being started in the background, while the car opens its audio.
 pub(super) struct LiveStart(AbortOnDrop<Result<Started, LiveFailure>>);
@@ -215,8 +250,22 @@ struct Burst {
 
 /// A call that has not been started.
 struct Waiting {
+    delegation: String,
     call: FunctionCall,
     mark: f32,
+    /// The user has said more since it was asked for.
+    rethink: bool,
+}
+
+/// A task of the Responses model.
+struct Delegation {
+    id: String,
+    /// The voice total when it was first seen, or when the user added to it.
+    mark: f32,
+    /// The user has said more since, and the model does not know that yet.
+    rethink: bool,
+    /// The model has been told; its next answer takes that into account.
+    told: bool,
 }
 
 /// What the loop of [`Talk::run`] woke up for.
@@ -254,6 +303,18 @@ struct Talk<'c, 's> {
     /// Added to the voice total by a press, so that everything before it is outdated.
     extra_voice: f32,
     talking_since: Option<Instant>,
+    /// When the service last transcribed something.
+    text_at: Option<Instant>,
+    /// The voice total at that moment.
+    text_voice: f32,
+    /// The user speaks while his last turn has not been answered.
+    adds: bool,
+    /// The turn being worked on was spoken while the one before it had not been answered.
+    added: bool,
+    /// Where the words of the current turn start in `user_text`.
+    text_from: usize,
+    /// When the user's last turn was taken.
+    taken_at: Option<Instant>,
     /// The user has said something that has not been answered.
     heard: bool,
     /// The detector heard the current turn, so transcripts say nothing about when it ends.
@@ -272,7 +333,10 @@ struct Talk<'c, 's> {
     floor_at: Option<Instant>,
     /// The floor has passed to the assistant.
     has_floor: bool,
+    /// The service has transcribed words of the turn being worked on.
     transcribed: bool,
+    /// The service has transcribed something in this session.
+    transcribes: bool,
     ignore_text_until: Option<Instant>,
     user_text: String,
     /// `user_text` belongs to a turn that has been answered.
@@ -288,11 +352,15 @@ struct Talk<'c, 's> {
     held: VecDeque<Held>,
     held_text: String,
     out: VecDeque<PcmChunk>,
+    /// `out` is kept until then, unless enough has arrived.
+    collect_until: Option<Instant>,
     playing: bool,
     muted: bool,
     unmute_at: Instant,
     /// Since when the speaker has been empty while the reply may still go on.
     drained: Option<Instant>,
+    /// When the last reply ended.
+    reply_end: Option<Instant>,
     /// Reply audio has been played since the last phone call was asked for.
     read_back: bool,
     /// The user's last turn waits for an answer, or for the rest of it.
@@ -305,7 +373,7 @@ struct Talk<'c, 's> {
     turns: u32,
 
     // The Responses model and its tools.
-    delegations: VecDeque<(String, f32)>,
+    delegations: VecDeque<Delegation>,
     /// Delegations whose current answer contained calls.
     called: HashSet<String>,
     /// Delegations with an answer in progress.
@@ -352,6 +420,12 @@ impl<'c, 's> Talk<'c, 's> {
             vad_off: false,
             extra_voice: 0.0,
             talking_since: None,
+            text_at: None,
+            text_voice: 0.0,
+            adds: false,
+            added: false,
+            text_from: 0,
+            taken_at: None,
             heard: false,
             vad_turn: false,
             worded: false,
@@ -362,6 +436,7 @@ impl<'c, 's> Talk<'c, 's> {
             floor_at: Some(open_at + ms(a.vad.end_silence_ms)),
             has_floor: false,
             transcribed: false,
+            transcribes: false,
             ignore_text_until: None,
             user_text: String::new(),
             user_text_old: false,
@@ -374,10 +449,12 @@ impl<'c, 's> Talk<'c, 's> {
             held: VecDeque::new(),
             held_text: String::new(),
             out: VecDeque::new(),
+            collect_until: None,
             playing: false,
             muted: false,
             unmute_at: now,
             drained: None,
+            reply_end: None,
             read_back: false,
             awaiting: false,
             spoke: false,
@@ -419,7 +496,7 @@ impl<'c, 's> Talk<'c, 's> {
                 Some((id, output)) = self.running.next(), if !self.running.is_empty() => {
                     Wake::ToolDone(id, output)
                 }
-                permit = self.s.stream.speaker.reserve(), if !self.out.is_empty() => match permit {
+                permit = self.s.stream.speaker.reserve(), if self.may_play() => match permit {
                     Err(_) => Wake::SpeakerClosed,
                     Ok(permit) => {
                         if let Some(chunk) = self.out.pop_front() {
@@ -465,6 +542,10 @@ impl<'c, 's> Talk<'c, 's> {
         }
     }
 
+    fn may_play(&self) -> bool {
+        !self.out.is_empty() && self.collect_until.is_none_or(|at| Instant::now() >= at)
+    }
+
     /// Silences the car at the end of the session.
     async fn stop(&mut self, end: SessionEnd) -> SessionEnd {
         self.out.clear();
@@ -485,7 +566,7 @@ impl<'c, 's> Talk<'c, 's> {
                 }
             }
             Some(VoiceTrigger::Activate) if self.awaiting || self.playing => {
-                return self.interrupt().await;
+                self.interrupt().await?;
             }
             None | Some(VoiceTrigger::Cancel | VoiceTrigger::Activate) => {
                 let end = self.stop(SessionEnd::Cancelled).await;
@@ -511,7 +592,7 @@ impl<'c, 's> Talk<'c, 's> {
     }
 
     /// A press during the reply or while the assistant is busy: silence, and listen again.
-    async fn interrupt(&mut self) -> Result<Option<SessionEnd>, AssistantError> {
+    async fn interrupt(&mut self) -> Result<(), AssistantError> {
         tracing::info!("the user interrupted the assistant");
         // Calls in flight are given up, like the ones that were waiting. All get an answer.
         self.running = FuturesUnordered::new();
@@ -536,18 +617,17 @@ impl<'c, 's> Talk<'c, 's> {
         self.responding.clear();
         self.starting = false;
         self.awaiting = false;
+        self.adds = false;
+        self.added = false;
         self.request.clear();
         self.user_text_old = true;
-        if self.turns > u32::from(self.a.max_followups) {
-            return Ok(Some(SessionEnd::Completed));
-        }
         let now = Instant::now();
         self.ignore_text_until = Some(now + OLD_TEXT);
         self.vad.reset();
         self.listen_again(now);
         self.has_floor = false;
         self.floor_at = Some(now + ms(self.a.vad.end_silence_ms));
-        Ok(None)
+        Ok(())
     }
 
     /// Ends the reply that is playing, if any.
@@ -597,12 +677,14 @@ impl<'c, 's> Talk<'c, 's> {
                 if self.mic_back() {
                     self.reply_ended(Instant::now()).await;
                 }
-                self.has_floor = false;
-                self.floor_at = None;
                 if !self.heard {
+                    self.adds = self.has_floor && self.owed();
+                    self.text_from = self.user_text.len();
                     self.words = false;
                     self.voice_before = self.vad.voiced_before_ms() + self.extra_voice;
                 }
+                self.has_floor = false;
+                self.floor_at = None;
                 self.worded = self.heard;
                 self.heard = true;
                 self.interrupted = false;
@@ -616,7 +698,9 @@ impl<'c, 's> Talk<'c, 's> {
                     // It has had an effect, so it counts even without a transcript.
                     self.words = true;
                 }
-                self.s.ui.phase(AssistantPhase::Listening);
+                if !self.adds {
+                    self.s.ui.phase(AssistantPhase::Listening);
+                }
             }
             Some(VadEvent::SpeechEnd {
                 speech_ms,
@@ -665,7 +749,8 @@ impl<'c, 's> Talk<'c, 's> {
 
     async fn on_user_text(&mut self, delta: &str) {
         let now = Instant::now();
-        if self.ignore_text_until.is_some_and(|until| now < until) || delta.trim().is_empty() {
+        let old = !self.vad_turn && self.ignore_text_until.is_some_and(|until| now < until);
+        if old || delta.trim().is_empty() {
             return;
         }
         if self.mic_back() && !self.vad_turn {
@@ -673,15 +758,36 @@ impl<'c, 's> Talk<'c, 's> {
         }
         if std::mem::take(&mut self.user_text_old) {
             self.user_text.clear();
+            self.text_from = 0;
         }
+        let from = self.user_text.len();
         append(&mut self.user_text, delta);
-        self.transcribed = true;
+        self.text_at = Some(now);
+        self.text_voice = self.voice();
+        self.transcribes = true;
+        self.transcribed |= self.has_floor;
         self.worded = true;
         self.words = true;
         let text = self.user_text.clone();
-        self.s.ui.update(|u| u.user_text = text);
-        if !self.vad_turn && !self.playing {
+        let speaks_up = self.adds && self.heard;
+        self.s.ui.update(|u| {
+            u.user_text = text;
+            if speaks_up {
+                // Not before it was more than a noise.
+                u.phase = AssistantPhase::Listening;
+            }
+        });
+        let more = self.has_floor && self.taken_at.is_some_and(|at| now >= at + LATE_TEXT);
+        if (!self.vad_turn || more) && !self.playing {
             // The service hears a voice that is too quiet for the detector.
+            if !self.heard {
+                self.adds = self.has_floor && self.owed();
+                self.text_from = from;
+                self.voice_before = self.voice();
+                // What the service starts from now on belongs to these words.
+                self.extra_voice += 1.0;
+            }
+            self.vad_turn = false;
             self.heard = true;
             self.interrupted = false;
             self.has_floor = false;
@@ -695,14 +801,18 @@ impl<'c, 's> Talk<'c, 's> {
     /// The user is done (or has said nothing for as long): what was held back can go ahead.
     async fn take_floor(&mut self) -> Result<(), AssistantError> {
         self.has_floor = true;
-        if self.heard && self.awaiting && !self.words {
-            // A horn or a cough while the assistant was busy: the service heard no words. What
-            // the user asked for goes on. Words that come late start a turn after all.
+        let adds = std::mem::take(&mut self.adds) && self.heard && self.words;
+        if adds {
+            self.keep_work();
+        }
+        let silent = self.transcribes && self.turns > 0 && self.held.is_empty() && !self.busy();
+        if self.heard && !self.words && (self.awaiting || silent) {
+            // A horn, a cough or a bump: the service heard no words. What the user asked for
+            // goes on, or else the listening. Words that come late start a turn after all.
             tracing::info!("a sound without words was ignored");
             self.heard = false;
             self.vad_turn = false;
-            self.forget_voice();
-            self.progress_at = Instant::now();
+            self.forget_voice(self.voice_before);
         }
         if self.heard {
             self.heard = false;
@@ -719,6 +829,13 @@ impl<'c, 's> Talk<'c, 's> {
             self.turns += 1;
             self.rounds = 0;
             self.awaiting = true;
+            self.added = adds;
+            self.taken_at = Some(Instant::now());
+            self.transcribed = self.words;
+            // An answer to what is no longer wanted may never be finished.
+            let old = self.delegations.iter().filter(|d| self.outdated(d.mark));
+            let old: Vec<String> = old.map(|d| d.id.clone()).collect();
+            self.responding.retain(|id| !old.contains(id));
             let answered = std::mem::take(&mut self.answered_early);
             self.spoke = answered;
             self.told_not_done = false;
@@ -768,16 +885,36 @@ impl<'c, 's> Talk<'c, 's> {
         self.vad.voiced_ms() + self.extra_voice
     }
 
-    /// What was heard since the user took the floor was no voice.
-    fn forget_voice(&mut self) {
-        self.extra_voice -= self.voice() - self.voice_before;
+    /// What was heard since the voice total was `before` was no voice.
+    fn forget_voice(&mut self, before: f32) {
+        self.extra_voice -= (self.voice() - before).max(0.0);
         let most = self.voice();
-        let delegations = self.delegations.iter_mut().map(|(_, mark)| mark);
+        let delegations = self.delegations.iter_mut().map(|d| &mut d.mark);
         let calls = self.waiting.iter_mut().map(|w| &mut w.mark);
         let held = self.held.iter_mut().map(|h| &mut h.mark);
         let burst = self.burst.iter_mut().map(|b| &mut b.mark);
         for mark in delegations.chain(calls).chain(held).chain(burst) {
             *mark = mark.min(most);
+        }
+    }
+
+    /// The user has said more before his last turn was answered. What belongs to that turn stays
+    /// wanted, but its actions are thought over first.
+    fn keep_work(&mut self) {
+        let (before, now, least) = (self.voice_before, self.voice(), self.outdated_ms());
+        let wanted = |mark: f32| before - mark + 0.5 < least;
+        // What started while he was speaking may be about the new words already.
+        let earlier = |mark: f32| wanted(mark) && mark <= before + 0.5;
+        for d in self.delegations.iter_mut().filter(|d| earlier(d.mark)) {
+            (d.mark, d.rethink, d.told) = (now, true, false);
+        }
+        for w in self.waiting.iter_mut().filter(|w| earlier(w.mark)) {
+            (w.mark, w.rethink) = (now, true);
+        }
+        let held = self.held.iter_mut().map(|h| &mut h.mark);
+        let burst = self.burst.iter_mut().map(|b| &mut b.mark);
+        for mark in held.chain(burst).filter(|mark| wanted(**mark)) {
+            *mark = now;
         }
     }
 
@@ -813,6 +950,10 @@ impl<'c, 's> Talk<'c, 's> {
             }
             LiveEvent::ResponseStarted { delegation } => {
                 self.starting = false;
+                let mut known = self.delegations.iter_mut();
+                if let Some(d) = known.find(|d| d.id == delegation && d.told) {
+                    (d.rethink, d.told) = (false, false);
+                }
                 if self.work_started(&delegation) && self.responding.len() < MAX_DELEGATIONS {
                     self.responding.insert(delegation);
                 }
@@ -877,13 +1018,18 @@ impl<'c, 's> Talk<'c, 's> {
         if delegation.is_empty() {
             return now;
         }
-        if let Some((_, mark)) = self.delegations.iter().find(|(id, _)| id == delegation) {
-            return *mark;
+        if let Some(known) = self.delegations.iter().find(|d| d.id == delegation) {
+            return known.mark;
         }
         if self.delegations.len() >= MAX_DELEGATIONS {
             self.delegations.pop_front();
         }
-        self.delegations.push_back((delegation.to_string(), now));
+        self.delegations.push_back(Delegation {
+            id: delegation.to_string(),
+            mark: now,
+            rethink: false,
+            told: false,
+        });
         now
     }
 
@@ -950,6 +1096,13 @@ impl<'c, 's> Talk<'c, 's> {
         if queued + car.len() > MAX_REPLY_S * format.sample_rate as usize {
             return Err(reply_too_long());
         }
+        if !self.playing || (self.out.is_empty() && self.drained.is_some()) {
+            self.collect_until = Some(Instant::now() + CUSHION);
+        }
+        let collected = (queued + car.len()) as u64 * 1_000 / u64::from(format.sample_rate.max(1));
+        if u128::from(collected) >= CUSHION.as_millis() {
+            self.collect_until = None;
+        }
         self.drained = None;
         self.read_back |= rms(samples) > AUDIBLE;
         if self.a.half_duplex && !self.muted {
@@ -986,8 +1139,10 @@ impl<'c, 's> Talk<'c, 's> {
 
     /// The car has played the reply, or it was cut off. The microphone comes back.
     async fn reply_over(&mut self) {
+        let now = Instant::now();
         self.playing = false;
-        self.unmute_at = Instant::now() + MIC_GUARD;
+        self.reply_end = Some(now);
+        self.unmute_at = now + MIC_GUARD;
         let control = &self.s.stream.control;
         let _ = control.set_direction(SpeechDirection::Listening).await;
     }
@@ -1037,7 +1192,9 @@ impl<'c, 's> Talk<'c, 's> {
         }
         self.seen.insert(call.call_id.clone());
         let mark = self.mark_of(&delegation);
-        self.called.insert(delegation);
+        let known = self.delegations.iter().find(|d| d.id == delegation);
+        let rethink = known.is_some_and(|d| d.rethink);
+        self.called.insert(delegation.clone());
         let most = u32::from(self.a.responses.max_tool_rounds);
         if self.rounds >= most + 2 {
             return Err(AssistantError::Protocol("too many tool rounds".into()));
@@ -1048,7 +1205,12 @@ impl<'c, 's> Talk<'c, 's> {
                 "error": "too many tool calls for one request; answer with what you have"});
             return self.link.answer(&call.call_id, &refused.to_string());
         }
-        self.waiting.push_back(Waiting { call, mark });
+        self.waiting.push_back(Waiting {
+            delegation,
+            call,
+            mark,
+            rethink,
+        });
         self.start_calls().await
     }
 
@@ -1065,8 +1227,16 @@ impl<'c, 's> Talk<'c, 's> {
             if !go {
                 break;
             }
-            let outdated = !lookup && (self.interrupted || self.outdated(next.mark));
-            let Some(Waiting { call, .. }) = self.waiting.pop_front() else {
+            let new_words = self.new_words();
+            let rethink = !lookup && next.rethink;
+            let outdated = !lookup
+                && (self.interrupted
+                    || self.outdated(next.mark)
+                    || (rethink && new_words.is_empty()));
+            let Some(Waiting {
+                delegation, call, ..
+            }) = self.waiting.pop_front()
+            else {
                 break;
             };
             if outdated {
@@ -1075,6 +1245,15 @@ impl<'c, 's> Talk<'c, 's> {
                 // The model of this task cannot know what else was said; the voice model does.
                 if !self.interrupted && !std::mem::replace(&mut self.told_not_done, true) {
                     self.link.instruct(NOT_DONE)?;
+                }
+                continue;
+            }
+            if rethink {
+                tracing::info!(tool = %call.name, "tool call to be thought over: the user said more");
+                self.link.answer(&call.call_id, &thought_over(&new_words))?;
+                let mut known = self.delegations.iter_mut();
+                if let Some(d) = known.find(|d| d.id == delegation) {
+                    d.told = true;
                 }
                 continue;
             }
@@ -1133,6 +1312,24 @@ impl<'c, 's> Talk<'c, 's> {
             || !self.running_ids.is_empty()
     }
 
+    /// The Responses model is done, and its answer has not been spoken yet but should be soon.
+    fn answer_due(&self, within: Duration) -> bool {
+        let said_at = self.burst.as_ref().map(|b| b.at);
+        self.backend_done
+            .is_some_and(|done| said_at.is_none_or(|said| said <= done) && done.elapsed() < within)
+    }
+
+    /// The user's last turn has not been answered, or not completely.
+    fn owed(&self) -> bool {
+        self.awaiting && (!self.spoke || self.busy() || self.answer_due(ANSWER_GRACE))
+    }
+
+    /// What the user has said in the turn being worked on.
+    fn new_words(&self) -> String {
+        let said = self.user_text.get(self.text_from..).unwrap_or_default();
+        said.trim().chars().take(MAX_QUOTE).collect()
+    }
+
     // ---- time -----------------------------------------------------------------------------
 
     async fn on_tick(&mut self) -> Result<Option<SessionEnd>, AssistantError> {
@@ -1145,6 +1342,30 @@ impl<'c, 's> Talk<'c, 's> {
             self.vad_off = true;
             self.floor_at = Some(now);
         }
+        let wordless = ms(self.a.vad.end_silence_ms) + NO_MORE_WORDS;
+        if self.words
+            && self.talking_since.is_some_and(|t| now >= t + wordless)
+            && self.text_at.is_some_and(|t| now >= t + wordless)
+        {
+            log_vad(&self.vad, "no more words");
+            // Otherwise the noise would count as the user talking over the reply.
+            self.forget_voice(self.text_voice);
+            self.talking_since = None;
+            self.vad.reset();
+            self.floor_at = Some(now);
+        }
+        // Noise delays neither the work and its time limits nor the end of the conversation.
+        let over = self.transcribes && self.turns > 0 && now >= self.listen_until;
+        if (self.awaiting || over)
+            && self.heard
+            && !self.words
+            && self.talking_since.is_some_and(|t| now >= t + NO_WORDS)
+        {
+            log_vad(&self.vad, "no words");
+            self.talking_since = None;
+            self.vad.reset();
+            self.floor_at = Some(now);
+        }
         if !self.has_floor && !self.playing && self.floor_at.is_some_and(|at| now >= at) {
             self.take_floor().await?;
         }
@@ -1152,13 +1373,18 @@ impl<'c, 's> Talk<'c, 's> {
             self.start_calls().await?;
         }
 
-        let quiet = self.burst.as_ref().is_none_or(|b| now >= b.at + REPLY_GAP);
+        let more = self.a.half_duplex
+            && self.has_floor
+            && self.awaiting
+            && (self.busy() || self.answer_due(ANSWER_SOON))
+            && self.drained.is_none_or(|at| now < at + BETWEEN_PARTS);
+        let quiet = !more && self.burst.as_ref().is_none_or(|b| now >= b.at + REPLY_GAP);
         let stream = &self.s.stream;
         if self.playing && self.out.is_empty() && speaker_empty(&stream.speaker, &*stream.control) {
             let since = *self.drained.get_or_insert(now);
             if quiet {
                 self.reply_ended(now).await;
-            } else if self.muted && now >= since + MIC_GUARD {
+            } else if !more && self.muted && now >= since + MIC_GUARD {
                 // The answer to a question may come before the reply counts as over.
                 self.vad.reset();
                 self.muted = false;
@@ -1204,7 +1430,12 @@ impl<'c, 's> Talk<'c, 's> {
         if self.spoke {
             let complete = match (self.backend_done, said_at) {
                 (Some(done), Some(said)) => said > done || now >= done + ANSWER_GRACE,
-                (_, Some(said)) => now >= said + SETTLE,
+                (_, Some(said)) => {
+                    // The reply may have been the one to the request before.
+                    let settle = if self.added { ANSWER_GRACE } else { SETTLE };
+                    // A reply that was held back has arrived long before it was heard.
+                    now >= self.reply_end.map_or(said, |end| end.max(said)) + settle
+                }
                 (_, None) => true,
             };
             return Ok(if complete {
@@ -1256,6 +1487,16 @@ fn cancelled() -> String {
     json!({"ok": false, "kind": "cancelled",
         "error": "not done: the user spoke again first. Do not repeat the call: this task is \
                   over, and what he wants now comes as a new one"})
+    .to_string()
+}
+
+/// The answer to a call that was not run yet because the user has said more meanwhile. It lets the
+/// model decide whether that changes anything.
+fn thought_over(words: &str) -> String {
+    json!({"ok": false, "kind": "user_spoke_again", "user_said": words,
+        "error": "not done yet: the user said more before this was started, see user_said. If he \
+                  only added something, make this call again now. If he corrected or withdrew the \
+                  request, do not. Anything new he wants comes as a separate task"})
     .to_string()
 }
 

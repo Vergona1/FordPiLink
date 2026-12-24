@@ -342,7 +342,7 @@ pub enum MediaSource {
     /// YouTube in Chromium.
     #[serde(rename = "youtube")]
     YouTube,
-    /// The iPhone over Bluetooth (AVRCP metadata), if ever bridged.
+    /// The phone over Bluetooth (AVRCP metadata).
     Phone,
 }
 
@@ -540,6 +540,8 @@ pub struct WaitingCall {
     pub number: Option<String>,
     /// Remote name from the contacts.
     pub name: Option<String>,
+    /// They called us, not we them.
+    pub incoming: bool,
 }
 
 /// Phone and call state.
@@ -556,6 +558,8 @@ pub struct CallState {
     pub number: Option<String>,
     /// Remote name from the contacts.
     pub name: Option<String>,
+    /// They called us, not we them.
+    pub incoming: bool,
     /// When the call became active, ms since the Unix epoch.
     pub active_since_unix_ms: Option<u64>,
     /// Microphone muted by us.
@@ -566,6 +570,13 @@ pub struct CallState {
     pub battery: Option<u8>,
     /// A second call that rings while `status` describes the current one.
     pub waiting: Option<WaitingCall>,
+    /// Another call, on hold behind the current one.
+    pub held: Option<WaitingCall>,
+    /// The phone link can hold and resume this call. Two calls can always be swapped.
+    pub can_hold: bool,
+    /// The sound of the connected call is in the car, not on the phone. `None` when
+    /// the phone link cannot move it.
+    pub audio_in_car: Option<bool>,
 }
 
 /// Spotify has two sign-ins, because it has two services.

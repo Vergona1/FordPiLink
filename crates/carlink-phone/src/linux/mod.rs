@@ -4,6 +4,7 @@
 //!   HFP, the default). Its objects follow the BlueZ-style ObjectManager model.
 //! * [`ofono`]: `org.ofono` on the system bus, the fallback.
 //! * [`bluez`]: pairing agent, discoverable window, phone list and reconnects.
+//! * `player`: the music of the phone and its buttons.
 //! * [`obex`]: phone-book download (PBAP) through obexd.
 //!
 //! The run loop here reads a whole [`HfpSnapshot`] after every bus signal (or
@@ -16,6 +17,7 @@ pub mod bluez;
 pub mod obex;
 pub mod ofono;
 pub mod pipewire;
+mod player;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,13 +25,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_core::config::TelephonyBackend;
+use carlink_core::config::{CurrentConfig, TelephonyBackend};
+use carlink_core::task::keep_running;
 use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use crate::hfp::{HfpEvent, HfpSnapshot, diff};
+use crate::music::{KeyPress, PhoneMusicState};
 use crate::once::Outage;
 use crate::pbap::refresh_due;
 use crate::service::{COMMAND_TIMEOUT, CallBackend};
@@ -66,6 +70,26 @@ pub(crate) trait Session: Send + Sync {
     async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()>;
     /// Sends DTMF tones.
     async fn send_tones(&self, digits: &str) -> ServiceResult<()>;
+    /// Asks the phone for the call audio link.
+    async fn bring_audio(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link cannot ask for the call audio",
+        ))
+    }
+    /// While `refuse` is set the phone may not bring its audio here.
+    async fn refuse_audio(&self, _refuse: bool) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link cannot send the call audio away",
+        ))
+    }
+    /// `true` when the audio can be moved both ways.
+    fn moves_audio(&self) -> bool {
+        false
+    }
+    /// See [`CallBackend::holds_one_call`].
+    fn holds_one_call(&self) -> bool {
+        false
+    }
 }
 
 /// A phone-book download. Dropping it aborts the task, so a download never
@@ -328,6 +352,23 @@ fn report_connect_failure(outage: &mut Outage, reason: &str) {
     );
 }
 
+/// Starts the follower of the phone's player. After a panic it begins again.
+pub(crate) fn spawn_player(
+    settings: CurrentConfig,
+    link: watch::Receiver<HfpLink>,
+    state: watch::Sender<PhoneMusicState>,
+    keys: mpsc::Receiver<KeyPress>,
+    shutdown: Shutdown,
+) {
+    let keys = Arc::new(tokio::sync::Mutex::new(keys));
+    let stop = shutdown.clone();
+    tokio::spawn(keep_running("phone music", shutdown, move || {
+        let (settings, link, state) = (settings.clone(), link.clone(), state.clone());
+        let (keys, stop) = (Arc::clone(&keys), stop.clone());
+        async move { player::run(settings, link, state, &mut *keys.lock().await, stop).await }
+    }));
+}
+
 /// Most signals taken from the queue in one go before the state is re-read.
 const SIGNAL_BURST: usize = 256;
 
@@ -402,6 +443,22 @@ impl CallBackend for DbusBackend {
 
     async fn send_tones(&self, digits: &str) -> ServiceResult<()> {
         self.session()?.send_tones(digits).await
+    }
+
+    async fn bring_audio(&self) -> ServiceResult<()> {
+        self.session()?.bring_audio().await
+    }
+
+    async fn refuse_audio(&self, refuse: bool) -> ServiceResult<()> {
+        self.session()?.refuse_audio(refuse).await
+    }
+
+    fn moves_audio(&self) -> bool {
+        self.session().is_ok_and(|session| session.moves_audio())
+    }
+
+    fn holds_one_call(&self) -> bool {
+        self.session().is_ok_and(|session| session.holds_one_call())
     }
 }
 

@@ -356,7 +356,8 @@ pub struct SpotifyConfig {
     /// Run the in-process librespot Connect device (needs cargo feature
     /// `librespot`).
     pub connect_device: bool,
-    /// Playback bitrate for the Connect device, kbit/s (96, 160 or 320).
+    /// Playback bitrate for the Connect device, kbit/s (96, 160 or 320, the
+    /// best that librespot 0.8 plays).
     pub bitrate_kbps: u32,
     /// Poll interval for now-playing while music plays, ms.
     pub poll_interval_ms: u64,
@@ -375,7 +376,7 @@ impl Default for SpotifyConfig {
             accounts_base: "https://accounts.spotify.com".into(),
             device_name: "Bronco".into(),
             connect_device: true,
-            bitrate_kbps: 160,
+            bitrate_kbps: 320,
             poll_interval_ms: 2_000,
             market: "US".into(),
         }
@@ -612,8 +613,14 @@ pub struct PhoneConfig {
     pub pairing_timeout_s: u32,
     /// Accept "just works" pairing without a tap while pairing is open.
     pub auto_accept_pairing: bool,
-    /// Reconnect to the paired phones, the last one first.
+    /// Bluetooth itself. Off switches the adapter off. Settings can change it.
+    pub bluetooth: bool,
+    /// Connect the paired phones by itself, the last one first. Settings can
+    /// change it.
     pub auto_connect: bool,
+    /// Play what the phone plays (music, videos) in the car. Off leaves it on
+    /// the phone; calls are not affected. Settings can change it.
+    pub play_audio: bool,
     /// Reconnect interval while the phone is away, s (the first two minutes are
     /// denser).
     pub reconnect_interval_s: u32,
@@ -647,7 +654,9 @@ impl Default for PhoneConfig {
             alias: crate::PRODUCT_NAME.into(),
             pairing_timeout_s: 180,
             auto_accept_pairing: false,
+            bluetooth: true,
             auto_connect: true,
+            play_audio: true,
             reconnect_interval_s: 10,
             pbap_enabled: true,
             contacts_cache_path: PathBuf::from("/var/lib/carlink/contacts.json"),

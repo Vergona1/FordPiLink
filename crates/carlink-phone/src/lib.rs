@@ -8,6 +8,7 @@
 //!   [`service`].
 //! * [`BluetoothPairing`]: discoverable window, passkey confirmation, the list
 //!   of phones and forgetting one.
+//! * [`PhoneMusic`]: what the phone plays over Bluetooth, and its buttons.
 //! * The call-audio bridge ([`audio`]): HFP nodes in PipeWire to the CarPlay
 //!   telephony stream, both directions, with a level meter for the bench test.
 //! * [`vcard`] and [`contacts`]: phone-book parsing, caching and name matching.
@@ -24,11 +25,13 @@ pub mod call;
 pub mod contacts;
 pub mod error;
 pub mod hfp;
+pub mod music;
 pub mod number;
 pub mod once;
 pub mod pairing;
 pub mod pbap;
 pub mod reconnect;
+mod route;
 pub mod service;
 pub mod vcard;
 
@@ -38,6 +41,7 @@ pub mod linux;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use carlink_core::config::CurrentConfig;
 use carlink_core::ipc::PairingState;
 use carlink_core::{
     Config, EventBus, LocalAudio, ServiceError, ServiceResult, Shutdown, SpeechAudio, Telephony,
@@ -46,6 +50,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use contacts::ContactBook;
 pub use error::PhoneError;
+pub use music::{PhoneKey, PhoneMusic, PhoneMusicState, PhoneTrack};
 pub use service::{CallBackend, PhoneTelephony};
 
 /// What the phone needs from the rest of the daemon.
@@ -56,6 +61,8 @@ pub struct PhoneDeps {
     pub speech: Arc<dyn SpeechAudio>,
     /// The HFP nodes in PipeWire.
     pub audio: Arc<dyn LocalAudio>,
+    /// The switches of the Settings screen, as they are at the moment.
+    pub settings: CurrentConfig,
 }
 
 impl std::fmt::Debug for PhoneDeps {
@@ -71,6 +78,8 @@ pub struct Phone {
     pub telephony: Arc<dyn Telephony>,
     /// Bluetooth pairing and the phone list.
     pub bluetooth: BluetoothPairing,
+    /// What the phone plays over Bluetooth.
+    pub music: PhoneMusic,
 }
 
 impl std::fmt::Debug for Phone {
@@ -290,6 +299,15 @@ pub async fn start(
         let (link_tx, link) = watch::channel(linux::HfpLink::default());
         let backend = linux::backend(Arc::clone(&cfg), link_tx);
         let events = deps.events.clone();
+        let settings = deps.settings.clone();
+        let (music, music_state, keys) = PhoneMusic::channel();
+        linux::spawn_player(
+            settings.clone(),
+            link.clone(),
+            music_state,
+            keys,
+            shutdown.clone(),
+        );
         let telephony = service::spawn(
             phone_cfg.clone(),
             alert_sink,
@@ -300,6 +318,7 @@ pub async fn start(
         );
         linux::bluez::spawn(
             phone_cfg,
+            settings,
             pairing_rx,
             pairing_state_tx,
             link,
@@ -309,6 +328,7 @@ pub async fn start(
         Phone {
             telephony: Arc::new(telephony),
             bluetooth,
+            music,
         }
     };
 
@@ -346,6 +366,7 @@ fn inert(
     Phone {
         telephony: Arc::new(telephony),
         bluetooth: BluetoothPairing::unavailable(reason),
+        music: PhoneMusic::none(),
     }
 }
 

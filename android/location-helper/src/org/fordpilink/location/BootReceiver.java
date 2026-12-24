@@ -11,7 +11,7 @@ public final class BootReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
-            context.startService(new Intent(context, FeedService.class));
+            Modern.startForegroundService(context, new Intent(context, FeedService.class));
         }
     }
 }

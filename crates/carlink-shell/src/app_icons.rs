@@ -1,5 +1,5 @@
-//! The own icons of Android apps. Waydroid saves one for each installed app; an
-//! app without one keeps the drawn icon.
+//! The own icons of apps. Waydroid saves one for each installed Android app, and
+//! the owner may put others into a folder; an app without one keeps the drawn icon.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -12,6 +12,8 @@ use image::{ImageReader, Limits};
 
 /// Where Waydroid keeps them, under the home folder.
 const FOLDER: &str = ".local/share/waydroid/data/icons";
+/// Where the owner puts icons, under the home folder: `spotify.png`, `youtube.png`.
+const OWN_FOLDER: &str = "icons";
 /// Largest file that is read, bytes.
 const LARGEST_FILE: u64 = 512 * 1024;
 /// Largest picture that is unpacked, px per edge.
@@ -44,9 +46,20 @@ enum Known {
 
 type Icons = HashMap<String, Known>;
 
-/// The Android package behind a tile.
+/// The folder and the name, without `.png`, of the icon of a tile.
+fn file(app: &AppId) -> Option<(&'static str, &str)> {
+    match app {
+        AppId::Spotify => Some((OWN_FOLDER, "spotify")),
+        AppId::YouTube => Some((OWN_FOLDER, "youtube")),
+        app => package(app).map(|name| (FOLDER, name)),
+    }
+}
+
+/// The Android package whose icon a tile has.
 fn package(app: &AppId) -> Option<&str> {
     let name = match app {
+        // The Google app: searching for places looks like searching there.
+        AppId::Search => "com.google.android.googlequicksearchbox",
         AppId::Waze => "com.waze",
         AppId::GoogleMaps => "com.google.android.apps.maps",
         AppId::Android(package) => package,
@@ -57,23 +70,23 @@ fn package(app: &AppId) -> Option<&str> {
     (!name.is_empty() && !name.starts_with('.') && name.chars().all(plain)).then_some(name)
 }
 
-/// The icon of `app`, once Waydroid has saved it.
+/// The icon of `app`, once it is there.
 pub fn get(ctx: &Context, app: &AppId) -> Option<AppIcon> {
-    let package = package(app)?;
+    let (folder, name) = file(app)?;
     let id = Id::unique("app icons");
     let known = ctx.data_mut(|d| {
         let icons: &mut Icons = d.get_temp_mut_or_default(id);
-        icons.get(package).cloned()
+        icons.get(name).cloned()
     });
     match known {
         Some(Known::Icon(icon)) => return Some(icon),
         Some(Known::Missing(since)) if since.elapsed() < RETRY => return None,
         _ => {}
     }
-    let loaded = folder().and_then(|folder| load(&folder, package));
+    let loaded = home().and_then(|home| load(&home.join(folder), name));
     // Not inside `data_mut`: loading a texture locks the context too.
     let icon = loaded.map(|(image, edge)| AppIcon {
-        picture: ctx.load_texture(package, image, TextureOptions::LINEAR),
+        picture: ctx.load_texture(name, image, TextureOptions::LINEAR),
         edge,
     });
     let now = match &icon {
@@ -82,17 +95,17 @@ pub fn get(ctx: &Context, app: &AppId) -> Option<AppIcon> {
     };
     ctx.data_mut(|d| {
         let icons: &mut Icons = d.get_temp_mut_or_default(id);
-        icons.insert(package.to_owned(), now);
+        icons.insert(name.to_owned(), now);
     });
     icon
 }
 
-fn folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join(FOLDER))
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn load(folder: &Path, package: &str) -> Option<(ColorImage, Color32)> {
-    let path = folder.join(format!("{package}.png"));
+fn load(folder: &Path, name: &str) -> Option<(ColorImage, Color32)> {
+    let path = folder.join(format!("{name}.png"));
     if !path.is_file() {
         return None;
     }
@@ -125,6 +138,9 @@ mod tests {
     fn only_android_apps_with_a_plain_name_have_one() {
         assert_eq!(package(&AppId::Waze), Some("com.waze"));
         assert_eq!(package(&AppId::Spotify), None);
+        assert_eq!(file(&AppId::Spotify), Some((OWN_FOLDER, "spotify")));
+        assert_eq!(file(&AppId::Waze), Some((FOLDER, "com.waze")));
+        assert_eq!(file(&AppId::Phone), None);
         for bad in ["", "../x", "..", "a/b", "a\\b"] {
             assert_eq!(package(&AppId::Android(bad.into())), None, "{bad}");
         }

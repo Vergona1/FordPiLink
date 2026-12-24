@@ -639,8 +639,17 @@ fn decode_touch(
         else {
             continue;
         };
-        let xpx = scale(xv, xmin, xmax, display.width_px);
-        let ypx = scale(yv, ymin, ymax, display.height_px);
+        let ((width, height), (left, top)) = (display.stream_size(), display.stream_corner());
+        let xpx = scale(xv, xmin, xmax, width);
+        let ypx = scale(yv, ymin, ymax, height);
+        // The car counts over the whole stream, we over our part of it.
+        let ours = |at: u16, start: u32, len: u32| {
+            let last = u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX);
+            at.saturating_sub(u16::try_from(start).unwrap_or(u16::MAX))
+                .min(last)
+        };
+        let xpx = ours(xpx, left, display.width_px);
+        let ypx = ours(ypx, top, display.height_px);
         let id_value = id[ord].unwrap_or(ord as u8);
         let Some(state) = dev.finger_state.get_mut(ord) else {
             continue;

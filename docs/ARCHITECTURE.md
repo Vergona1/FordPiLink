@@ -142,6 +142,15 @@ telephony > speech > alert > media (`AudioStreamKind::main_audio_priority`). Whe
 opens, the manager tears media down, publishes `CoreEvent::MediaInterrupted(true)` (the apps
 pause their players), and restores it afterwards with `MediaInterrupted(false)`.
 
+**Phone.** What the phone plays over Bluetooth (A2DP) arrives as a PipeWire node that is linked to
+nothing. `carlinkd/src/phone_sound.rs` captures it and writes it to `carlink_media` while the phone
+is the player. The phone becomes the player when sound can be heard, never by its state alone: while
+it steers Spotify on this device it names the same song and may stream silence. It then stops
+Spotify and YouTube. An app that starts here takes over at once: the phone is muted, and paused
+(AVRCP) only if it still sounds after 2 s, because a pause could stop the song it steers. While the
+phone is the player, now playing and the play and skip keys are those of the phone. The assistant
+pauses it; for a call it pauses itself.
+
 ### 3.4 Voice button to assistant
 
 Two routes serve the button. **Live** (`assistant.backend = "live"`, the default) is one
@@ -203,6 +212,11 @@ quiet before he counts as finished; GPT-Live has no such setting (`speech_eagern
 So its audio is buffered, not played, until the local VAD has heard `end_silence_ms` of quiet. If the
 user goes on speaking while a reply is held, that reply is dropped. Cost: the first reply is never
 heard sooner than 2 s after the last word, and usually no later, because the model works meanwhile.
+
+**Speaking while it works.** Words are never lost, actions are thought over. When the user speaks
+again before a request is answered, replies still play and lookups go on, but an action that has not
+started is refused once (`kind: "user_spoke_again"`, with the new words), so that the model repeats
+it after an addition and leaves it after a correction.
 
 **Budget.** The assistant estimates its cost from `[assistant.pricing]`, keeps the totals in
 `assistant.usage_path` and refuses new sessions, with a short notice, once
@@ -682,8 +696,9 @@ pub struct PhoneDeps {
     pub events: EventBus,
     pub speech: Arc<dyn SpeechAudio>,    // telephony stream to the car
     pub audio: Arc<dyn LocalAudio>,      // HFP nodes in PipeWire
+    pub settings: CurrentConfig,         // Bluetooth switches, as they are now
 }
-pub struct Phone { pub telephony: Arc<dyn Telephony>, pub bluetooth: BluetoothPairing }
+pub struct Phone { pub telephony: Arc<dyn Telephony>, pub bluetooth: BluetoothPairing, pub music: PhoneMusic }
 pub async fn start(cfg: Arc<Config>, deps: PhoneDeps, shutdown: Shutdown) -> Result<Phone, PhoneError>;
 
 #[derive(Clone)] pub struct BluetoothPairing;
@@ -963,13 +978,13 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[safety]` | daemon, shell, assistant, apps | `allow_video_in_motion = true`, `allow_keyboard_in_motion = true`, `moving_threshold_mps` |
 | `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, `reattach_wait_ms`, `reattach_max`, `transfer_retries`, `known_cars_path`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
-| `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
+| `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name`, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
-| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, auto-connect, PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
+| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
 | `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs (`iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`), NMEA FIFO, ELM327 device / baud / protocol / intervals (`engine_off_interval_ms`) / extra PIDs, gpsd address |
 | `[assistant]`, `.pricing`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "live"` (or `pipeline`), `daily_budget_usd`, `usage_path` and the prices behind the estimate, `.live`: URL, model, voice, `speech_eagerness`, `start_timeout_ms`, `fallback_to_pipeline`, `hold_reply_until_quiet`; `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD (`end_silence_ms = 2000`); Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; Realtime back end (not implemented); tool timeouts, call confirmation, disabled tools |
 | `[mcp]` | assistant | optional loopback HTTP transport for the tool server |

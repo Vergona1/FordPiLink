@@ -23,7 +23,7 @@ telephony (or oFono), and obexd over D-Bus through `zbus` (pure Rust).
 use std::sync::Arc;
 use carlink_phone::{start, PhoneDeps};
 
-let phone = start(cfg, PhoneDeps { events, speech, audio }, shutdown).await?;
+let phone = start(cfg, PhoneDeps { events, speech, audio, settings }, shutdown).await?;
 
 // Calls
 let state = phone.telephony.call_state().await?;
@@ -77,7 +77,9 @@ Section `[phone]` of the carlink configuration:
 | `alias` | `"FordPiLink"` | Name the Pi shows to the phone while pairing. |
 | `pairing_timeout_s` | `180` | How long the pairing window stays open. |
 | `auto_accept_pairing` | `false` | Accepts the passkey without a press on the screen. Use only for bench tests. |
-| `auto_connect` | `true` | Reconnects the paired phones, the last one connected first. |
+| `bluetooth` | `true` | The adapter is on. Can be changed in Settings. |
+| `auto_connect` | `true` | Connects the paired phones, the last one connected first. Can be changed in Settings. |
+| `play_audio` | `true` | The phone may play its music and videos here (A2DP). Off drops only that profile. Can be changed in Settings. |
 | `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
 | `pbap_enabled` | `true` | Downloads the phone book when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |
@@ -99,11 +101,18 @@ connecting gets 20 s; only one request is in flight, with a pause of at least
 1 s after it, because paging shares the antenna with Wi-Fi. Nothing is
 attempted while pairing is open or another phone has hands-free. A phone that
 refuses our key twice (its owner deleted the pairing) gives one toast and is
-asked only every 5 minutes. Only hands-free is connected; the phone book has its
-own link through obexd, and no A2DP role is offered (`deploy/audio`), so the
-music of the phone stays on the phone.
+asked only every 5 minutes. The schedule starts over when the car starts (the
+CarPlay session comes up after at least a minute without one). A phone that its
+owner disconnected is left alone until then, unless it comes back by itself. A
+newer BlueZ gives the reason; with 5.82 the phone is called back once, and left
+alone when that link is ended within a minute. The phone book has its own link
+through obexd.
 
-An adapter that is missing is waited for, and one that is off is powered on.
+Most phones bring their music profile (A2DP) with hands-free; one that does not
+is asked for it three times. `PhoneMusic` follows the transport and the player
+(AVRCP) that BlueZ shows and presses its buttons. `carlinkd` passes the sound on.
+
+An adapter that is missing is waited for, and its power follows `bluetooth`.
 
 The pairing agent checks every 5 s that the bluetoothd it registered with is
 still the one on the bus and sets everything up again when it was restarted.

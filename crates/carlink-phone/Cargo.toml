@@ -23,6 +23,10 @@ tracing.workspace = true
 zbus = { workspace = true, features = ["proxy", "service"] }
 futures-util.workspace = true
 
+# A stand-in for PipeWire to test against, without a bus.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["p2p"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

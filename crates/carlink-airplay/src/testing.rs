@@ -110,6 +110,9 @@ pub struct FakeCarOptions {
     pub audio_setup_delay: Duration,
     /// Refuse a `modesChanged` that gives MainScreen to the car.
     pub refuse_screen_sync: bool,
+    /// The `viewAreas` of the display as `(x, y, width, height)`; the car starts with the
+    /// first. Empty leaves them out.
+    pub view_areas: Vec<(u32, u32, u32, u32)>,
 }
 
 impl Default for FakeCarOptions {
@@ -127,6 +130,7 @@ impl Default for FakeCarOptions {
             screen_setup_delay: Duration::ZERO,
             audio_setup_delay: Duration::ZERO,
             refuse_screen_sync: false,
+            view_areas: Vec::new(),
         }
     }
 }
@@ -401,6 +405,19 @@ impl FakeCarHandle {
         self.send_event(Value::dict([
             ("type", Value::text("forceKeyFrame")),
             ("params", Value::dict([("uuid", Value::text(DISPLAY_UUID))])),
+        ]))
+        .await
+        .map(|(status, _)| status)
+    }
+
+    /// `updateViewArea`: the car shows this entry of `viewAreas` from now on.
+    pub async fn update_view_area(&self, index: i64) -> Result<u16, AirPlayError> {
+        self.send_event(Value::dict([
+            ("type", Value::text("updateViewArea")),
+            (
+                "params",
+                Value::dict([("viewAreaIndex", Value::Int(index))]),
+            ),
         ]))
         .await
         .map(|(status, _)| status)
@@ -940,7 +957,7 @@ impl Car {
     }
 
     fn info(&self) -> Value {
-        let display = Value::dict([
+        let mut display = vec![
             ("widthPixels", Value::Int(i64::from(self.options.width_px))),
             (
                 "heightPixels",
@@ -948,7 +965,21 @@ impl Car {
             ),
             ("maxFPS", Value::Int(i64::from(self.options.max_fps))),
             ("uuid", Value::text(DISPLAY_UUID)),
-        ]);
+        ];
+        if !self.options.view_areas.is_empty() {
+            let area = |&(x, y, width, height): &(u32, u32, u32, u32)| {
+                Value::dict([
+                    ("originXPixels", Value::Int(i64::from(x))),
+                    ("originYPixels", Value::Int(i64::from(y))),
+                    ("widthPixels", Value::Int(i64::from(width))),
+                    ("heightPixels", Value::Int(i64::from(height))),
+                ])
+            };
+            let areas = self.options.view_areas.iter().map(area).collect();
+            display.push(("viewAreas", Value::Array(areas)));
+            display.push(("initialViewArea", Value::Int(0)));
+        }
+        let display = Value::dict(display);
         let hid = |uuid: &str, descriptor: &[u8]| {
             Value::dict([
                 ("uuid", Value::text(uuid)),

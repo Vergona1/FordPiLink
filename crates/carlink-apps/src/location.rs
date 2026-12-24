@@ -2,12 +2,13 @@
 //!
 //! Google Maps shows "Searching for GPS" and Waze cannot route until Android
 //! has a location. The car's own position (CarPlay iAP2 or gpsd, in the
-//! vehicle state) is fed to Android once a second, on one of two routes:
+//! vehicle state) is fed to Android on one of two routes:
 //!
 //! - **Companion** (option L1): our helper app in the container reads the
-//!   position from [`crate::location_feed`], with speed and course.
-//! - **Shell** (option L2): `cmd location` through the root helper; position
-//!   and accuracy only.
+//!   position from [`crate::location_feed`], with speed and course, the moment
+//!   the car reports it.
+//! - **Shell** (option L2): `cmd location` through the root helper, once a second;
+//!   position and accuracy only.
 //!
 //! `apps.waydroid.mock_location_method` picks the route. `auto` takes the
 //! companion when it is installed and falls back to the shell when the app
@@ -30,7 +31,7 @@ use carlink_core::vehicle::{VehicleBus, VehicleState};
 use crate::location_feed::{self, Feed, FeedClock, Motion, Serving, tpv_line};
 use crate::waydroid::AndroidHost;
 
-/// Time between two fixes.
+/// Time between two fixes when the car reports no new one.
 pub const FIX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The last fix is repeated for this long when the car reports nothing new.
@@ -299,12 +300,31 @@ async fn run(
     };
     let mut last: Option<(Motion, Instant)> = None;
     let mut used: Option<Route> = None;
+    let mut news = vehicle.subscribe();
+    let mut sent = None;
     let mut tick = tokio::time::interval(FIX_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stop.wait() => break,
             _ = tick.tick() => {}
+            // The app gets a new position at once: a second is 30 m on a highway,
+            // which is the difference between before and after a turn.
+            Ok(()) = news.changed(), if feed.is_some() => {
+                let now = Stamp::now();
+                let (at, fresh) = {
+                    let state = news.borrow_and_update();
+                    (state.position.map(|p| p.at), motion_of(&state, now, max_age_ms))
+                };
+                if let (Some(feed), Some(fresh)) = (&feed, fresh)
+                    && sent != Some((at, fresh))
+                {
+                    sent = Some((at, fresh));
+                    last = Some((fresh, Instant::now()));
+                    feed.send(tpv_line(Some(&fresh), clock.now_ms()));
+                }
+                continue;
+            }
         }
         let now = Stamp::now();
         let fresh = vehicle.read(|s| motion_of(s, now, max_age_ms));
@@ -446,12 +466,13 @@ mod tests {
     /// The bus of a car that stands at `lat`.
     fn bus_at(lat: f64) -> VehicleBus {
         let bus = VehicleBus::new(5_000);
-        let fix = GeoFix::new(GeoPoint::new(lat, -97.0), FixQuality::Gps);
-        bus.apply(&VehicleReading::now(
-            DataSource::Gpsd,
-            VehicleSample::Position(fix),
-        ));
+        bus.apply(&reading_at(lat));
         bus
+    }
+
+    fn reading_at(lat: f64) -> VehicleReading {
+        let fix = GeoFix::new(GeoPoint::new(lat, -97.0), FixQuality::Gps);
+        VehicleReading::now(DataSource::Gpsd, VehicleSample::Position(fix))
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {
@@ -498,6 +519,45 @@ mod tests {
         }
         assert!(line.contains("\"lat\":30.0"), "{line}");
         assert!(host.located().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_position_reaches_the_app_at_once() {
+        let (feed, _handle) = loopback_feed();
+        until("the server listens", || feed.serving() != Serving::Down).await;
+        let Serving::On(addr) = feed.serving() else {
+            panic!("not listening");
+        };
+        let vehicle = bus_at(30.0);
+        let (_run_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(run(
+            Arc::new(RecordingHost::with_companion()),
+            vehicle.clone(),
+            60_000,
+            MockLocationMethod::Auto,
+            Some(feed),
+            stop,
+        ));
+        let mut app = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        app.get_mut()
+            .write_all(b"?WATCH={\"enable\":true,\"json\":true}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        while !line.contains("\"lat\":30.0") {
+            line.clear();
+            assert!(app.read_line(&mut line).await.unwrap() > 0);
+        }
+        // Three positions within one interval all arrive.
+        let started = Instant::now();
+        for lat in [40.0, 41.0, 42.0] {
+            vehicle.apply(&reading_at(lat));
+            while !line.contains(&format!("\"lat\":{lat:.1}")) {
+                line.clear();
+                assert!(app.read_line(&mut line).await.unwrap() > 0);
+            }
+        }
+        assert!(started.elapsed() < FIX_INTERVAL, "{:?}", started.elapsed());
     }
 
     #[tokio::test]

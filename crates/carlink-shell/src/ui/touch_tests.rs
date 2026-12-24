@@ -322,6 +322,7 @@ fn situations() -> Vec<Situation> {
             waiting: Some(WaitingCall {
                 number: Some("2".into()),
                 name: Some(LONG.into()),
+                incoming: true,
             }),
             ..CallState::default()
         }
@@ -404,11 +405,16 @@ fn situations() -> Vec<Situation> {
         ("two calls with a keypad", |b| {
             b.app.open(Screen::Phone);
             b.app.state.call.status = CallStatus::Active;
-            b.app.second_call = true;
+            b.app.state.call.held = Some(WaitingCall::default());
             b.app.call_keypad = true;
+        }),
+        ("a call beside another screen", |b| {
+            b.app.state.call.status = CallStatus::Active;
+            b.app.state.call.name = Some(LONG.into());
         }),
         ("settings", |b| b.app.open(Screen::Settings)),
         ("display", |b| b.app.open(Screen::Display)),
+        ("bluetooth", |b| b.app.open(Screen::Bluetooth)),
         ("pairing", |b| b.app.open(Screen::Pairing)),
         ("pairing with codes", |b| {
             b.app.open(Screen::Pairing);

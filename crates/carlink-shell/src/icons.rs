@@ -72,6 +72,8 @@ pub enum IconKind {
     Backspace,
     /// Hang up (handset tilted down with a cross).
     HangUp,
+    /// Magnifier with a plus.
+    Zoom,
     /// Fullscreen corners.
     Fullscreen,
     /// Thermometer.
@@ -140,6 +142,7 @@ impl IconKind {
         Self::Minus,
         Self::Backspace,
         Self::HangUp,
+        Self::Zoom,
         Self::Fullscreen,
         Self::Thermometer,
         Self::Gauge,
@@ -192,6 +195,7 @@ impl IconKind {
             Self::Minus => "minus",
             Self::Backspace => "backspace",
             Self::HangUp => "hang up",
+            Self::Zoom => "zoom",
             Self::Fullscreen => "fullscreen",
             Self::Thermometer => "temperature",
             Self::Gauge => "gauge",
@@ -629,6 +633,16 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
             line(c + vec2(-r * 0.1, -r * 0.3), c + vec2(r * 0.5, r * 0.3));
             line(c + vec2(r * 0.5, -r * 0.3), c + vec2(-r * 0.1, r * 0.3));
         }
+        IconKind::Zoom => {
+            let lens = c + vec2(-r * 0.2, -r * 0.2);
+            painter.circle_stroke(lens, r * 0.75, stroke);
+            line(lens + vec2(-r * 0.35, 0.0), lens + vec2(r * 0.35, 0.0));
+            line(lens + vec2(0.0, -r * 0.35), lens + vec2(0.0, r * 0.35));
+            line(
+                lens + vec2(r * 0.75, r * 0.75) * 0.707,
+                c + vec2(r * 1.05, r * 1.05),
+            );
+        }
         IconKind::Fullscreen => {
             for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let corner = c + vec2(sx * r, sy * r);
@@ -812,6 +826,6 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 47);
+        assert_eq!(total, 48);
     }
 }

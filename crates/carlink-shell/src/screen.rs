@@ -24,6 +24,8 @@ pub enum Screen {
     Settings,
     /// Theme, movement and the launcher's layout.
     Display,
+    /// What Bluetooth does with the phone.
+    Bluetooth,
     /// Pairing codes for "send from iPhone" and Bluetooth.
     Pairing,
 }
@@ -40,6 +42,7 @@ impl Screen {
             Self::Phone => "Phone",
             Self::Settings => "Settings",
             Self::Display => "Display",
+            Self::Bluetooth => "Bluetooth",
             Self::Pairing => "Pairing",
         }
     }
@@ -55,7 +58,7 @@ impl Screen {
             Self::NowPlaying => AppId::NowPlaying,
             Self::Video => return None,
             Self::Phone => AppId::Phone,
-            Self::Settings | Self::Display | Self::Pairing => AppId::Settings,
+            Self::Settings | Self::Display | Self::Bluetooth | Self::Pairing => AppId::Settings,
         })
     }
 

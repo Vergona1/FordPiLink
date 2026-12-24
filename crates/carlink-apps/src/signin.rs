@@ -453,6 +453,20 @@ impl SignInWindow {
         Ok(())
     }
 
+    /// Makes the page larger or smaller.
+    pub async fn set_zoom(&self, percent: u16) -> ServiceResult<()> {
+        let mut window = self.window.lock().await;
+        let Some(window) = window.as_mut().filter(|_| self.is_open()) else {
+            return Ok(());
+        };
+        let mut keys = window.take_keys().await.map_err(no_answer)?;
+        field::zoom(&mut keys, percent, COMMAND_BUDGET)
+            .await
+            .map_err(no_answer)?;
+        window.keys = Some(keys);
+        Ok(())
+    }
+
     /// Closes the window; does nothing when none is open.
     pub async fn close(&self) {
         let mut window = self.window.lock().await;

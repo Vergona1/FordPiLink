@@ -470,18 +470,18 @@ impl ShellApp {
             pos2(card.center().x, card.top() + l.gap * 2.0 + l.title_text),
             Align2::CENTER_TOP,
             if second {
-                "Second call: Answer holds this one"
+                "Second incoming call"
             } else {
                 "Incoming call"
             },
             l.body_text,
-            p.text_dim,
+            p.text,
         );
         let (answer, decline) = call_card_buttons(l, card);
         if widgets::button(
             ui,
             answer,
-            "Answer",
+            if second { "Hold & answer" } else { "Answer" },
             Some(IconKind::Phone),
             Look::Ok,
             true,
@@ -494,7 +494,7 @@ impl ShellApp {
             ui,
             decline,
             "Decline",
-            Some(IconKind::Close),
+            Some(IconKind::HangUp),
             Look::Danger,
             true,
             p,
@@ -799,7 +799,7 @@ mod tests {
     fn decline_rejects_the_call_that_rings_not_the_one_that_is_up() {
         let waiting = Some(WaitingCall {
             number: Some("2".into()),
-            name: None,
+            ..WaitingCall::default()
         });
         for (status, waiting, expected) in [
             (CallStatus::Incoming, None, CallCommand::HangUp),

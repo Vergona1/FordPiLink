@@ -1,0 +1,808 @@
+//! The sound of the phone in the car, and who plays: the phone or an app here.
+//!
+//! The phone may stream at any time, also silence, and while it steers Spotify
+//! on this device it names the same song as its own. So only sound that can be
+//! heard makes it the player, and only then is it passed on to the media sink.
+//! One plays at a time: the phone stops the apps, and an app that starts takes
+//! the car back at once.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use carlink_core::apps::{MediaSource, RepeatMode};
+use carlink_core::{
+    AudioFormat, CoreEvent, LocalAudio, MusicItem, MusicKind, MusicPage, MusicPlayer, MusicTarget,
+    NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown, VideoPlayer,
+};
+use carlink_phone::{PhoneKey, PhoneMusic, PhoneMusicState};
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::hub::Hub;
+
+/// Samples up to this are silence: noise of the codec.
+const QUIET: i16 = 64;
+/// Sound this long makes the phone the player when nothing else plays, when it
+/// says that it plays something else, and when it says nothing (a message
+/// tone must not stop the music).
+const HEARD_IDLE: Duration = Duration::from_millis(40);
+const HEARD_PLAYING: Duration = Duration::from_secs(1);
+const HEARD_ANYWAY: Duration = Duration::from_secs(3);
+/// A pause in the sound that is longer starts the count again.
+const GAP: Duration = Duration::from_secs(1);
+/// After this much silence a phone that had to give way may play again.
+const REST: Duration = Duration::from_secs(3);
+/// Time for the phone to say what it does after it gave way. It is only stopped
+/// when it still sounds: it may be steering the app that plays here.
+const SETTLE: Duration = Duration::from_secs(2);
+const TICK: Duration = Duration::from_millis(200);
+/// First and longest pause before the sound is asked for again.
+const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
+/// After an interruption the phone goes on this much later.
+const RESUME_DELAY: Duration = Duration::from_secs(1);
+/// How often an app is asked to be silent, and how long it gets.
+const SILENCE_TRIES: u32 = 3;
+const SILENCE_WAIT: Duration = Duration::from_secs(3);
+
+/// What the apps here do.
+#[derive(Debug, Clone, Default)]
+struct Apps {
+    music: bool,
+    video: bool,
+    /// The song of the music player.
+    title: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Stay,
+    /// The phone plays now; the apps have to stop.
+    Take,
+    /// It lost the car and still sounds.
+    StopPhone,
+}
+
+/// Decides who plays.
+#[derive(Debug)]
+struct Arbiter {
+    phone_plays: bool,
+    /// Cleared when the phone gives way, until it was silent.
+    ready: bool,
+    apps_played: bool,
+    heard: Duration,
+    last_heard: Option<Instant>,
+    gave_way: Option<Instant>,
+}
+
+impl Default for Arbiter {
+    fn default() -> Self {
+        Self {
+            phone_plays: false,
+            ready: true,
+            apps_played: false,
+            heard: Duration::ZERO,
+            last_heard: None,
+            gave_way: None,
+        }
+    }
+}
+
+impl Arbiter {
+    fn hear(&mut self, now: Instant, length: Duration) {
+        if self.silent_for(now, GAP) {
+            self.heard = Duration::ZERO;
+        }
+        self.heard += length;
+        self.last_heard = Some(now);
+    }
+
+    fn silent_for(&self, now: Instant, time: Duration) -> bool {
+        self.last_heard.is_none_or(|at| now >= at + time)
+    }
+
+    /// The phone is not the player any more.
+    fn give_way(&mut self, now: Instant) {
+        if std::mem::take(&mut self.phone_plays) {
+            self.ready = false;
+            self.heard = Duration::ZERO;
+            self.gave_way = Some(now);
+        }
+    }
+
+    fn step(&mut self, now: Instant, phone: &PhoneMusicState, apps: &Apps, held: bool) -> Step {
+        let play = apps.music || apps.video;
+        let started = play && !std::mem::replace(&mut self.apps_played, play);
+        if !phone.connected {
+            *self = Self {
+                apps_played: play,
+                ..Self::default()
+            };
+            return Step::Stay;
+        }
+        if !phone.streaming || self.silent_for(now, REST) {
+            self.ready = true;
+            self.heard = Duration::ZERO;
+        }
+        if self.phone_plays {
+            if started {
+                self.give_way(now);
+            } else if !phone.streaming && phone.track.is_none() {
+                // Nothing to show and nothing to resume.
+                self.phone_plays = false;
+            }
+            return Step::Stay;
+        }
+        let title = phone.track.as_ref().map(|t| &t.title);
+        let other = title.is_some() && title != apps.title.as_ref();
+        if self.gave_way.is_some_and(|at| now >= at + SETTLE) {
+            self.gave_way = None;
+            if phone.streaming && !self.silent_for(now, GAP) && (other || !apps.music) {
+                return Step::StopPhone;
+            }
+        }
+        let needed = if !play {
+            HEARD_IDLE
+        } else if phone.playing && other {
+            HEARD_PLAYING
+        } else {
+            HEARD_ANYWAY
+        };
+        if self.ready && !held && phone.streaming && self.heard >= needed {
+            self.phone_plays = true;
+            self.gave_way = None;
+            return Step::Take;
+        }
+        Step::Stay
+    }
+}
+
+/// The track of the phone for the car and the screen.
+fn shown(phone: &PhoneMusicState, sounds: bool) -> NowPlaying {
+    // An app that does not name what it plays leaves the last song there.
+    let named = phone
+        .track
+        .clone()
+        .filter(|_| phone.playing || !sounds)
+        .unwrap_or_else(|| carlink_phone::PhoneTrack {
+            title: "Phone audio".into(),
+            ..Default::default()
+        });
+    NowPlaying {
+        source: MediaSource::Phone,
+        title: named.title,
+        artist: named.artist,
+        album: named.album,
+        uri: None,
+        artist_uri: None,
+        album_uri: None,
+        shuffle: None,
+        repeat: None,
+        context_title: None,
+        context_uri: None,
+        image_url: None,
+        duration_ms: named.duration_ms,
+        position_ms: named.position_ms,
+        playing: phone.playing || sounds,
+        volume_pct: None,
+        liked: None,
+        updated_unix_ms: named.updated_unix_ms,
+    }
+}
+
+/// The phone as a player beside the apps.
+pub struct PhoneSound {
+    hub: Arc<Hub>,
+    phone: PhoneMusic,
+    music: Arc<dyn MusicPlayer>,
+    video: Arc<dyn VideoPlayer>,
+    arbiter: Mutex<Arbiter>,
+}
+
+impl PhoneSound {
+    pub fn new(
+        hub: Arc<Hub>,
+        phone: PhoneMusic,
+        music: Arc<dyn MusicPlayer>,
+        video: Arc<dyn VideoPlayer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            phone,
+            music,
+            video,
+            arbiter: Mutex::default(),
+        })
+    }
+
+    fn arbiter(&self) -> MutexGuard<'_, Arbiter> {
+        self.arbiter.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn plays(&self) -> bool {
+        self.arbiter().phone_plays
+    }
+
+    /// An app is about to play.
+    fn give_way(&self) {
+        self.arbiter().give_way(Instant::now());
+        self.hub.phone(None);
+    }
+
+    fn apps(&self) -> Apps {
+        self.hub.read(|s| Apps {
+            music: s.local.as_ref().is_some_and(|n| n.playing),
+            video: s.video.playing,
+            title: s.local.as_ref().map(|n| n.title.clone()),
+        })
+    }
+
+    fn press(self: &Arc<Self>, key: PhoneKey) {
+        let phone = self.phone.clone();
+        tokio::spawn(async move {
+            if let Err(e) = phone.press(key).await {
+                tracing::debug!(?key, error = %e, "the player of the phone did not follow");
+            }
+        });
+    }
+
+    /// Stops the apps, and asks again when one of them goes on.
+    fn silence_apps(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            for _ in 0..SILENCE_TRIES {
+                let apps = this.apps();
+                if !this.plays() || !(apps.music || apps.video) {
+                    return;
+                }
+                let music = async {
+                    if apps.music {
+                        let _ = this.music.pause().await;
+                    }
+                };
+                let video = async {
+                    if apps.video {
+                        let _ = this.video.pause().await;
+                    }
+                };
+                let both = async { tokio::join!(music, video) };
+                let _ = tokio::time::timeout(SILENCE_WAIT, both).await;
+                tokio::time::sleep(SILENCE_WAIT).await;
+            }
+        });
+    }
+
+    /// Looks at everybody and acts. Returns whether the phone plays.
+    fn turn(self: &Arc<Self>, phone: &PhoneMusicState, held: bool) -> bool {
+        let now = Instant::now();
+        let apps = self.apps();
+        let (step, plays, sounds) = {
+            let mut arbiter = self.arbiter();
+            let step = arbiter.step(now, phone, &apps, held);
+            let sounds = phone.streaming && !arbiter.silent_for(now, GAP);
+            (step, arbiter.phone_plays, sounds)
+        };
+        match step {
+            Step::Stay => {}
+            Step::Take => {
+                tracing::info!("the phone plays in the car");
+                self.silence_apps();
+            }
+            Step::StopPhone => self.press(PhoneKey::Pause),
+        }
+        self.hub.phone(plays.then(|| shown(phone, sounds)));
+        plays
+    }
+
+    /// Follows the phone and passes its sound on until shutdown.
+    pub async fn run(
+        self: Arc<Self>,
+        graph: Arc<dyn LocalAudio>,
+        sink: String,
+        mut events: Receiver<CoreEvent>,
+        mut shutdown: Shutdown,
+    ) {
+        let mut state = self.phone.watch();
+        let mut open = true;
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut sound: Option<mpsc::Receiver<PcmChunk>> = None;
+        let mut car: Option<mpsc::Sender<PcmChunk>> = None;
+        let mut again = (Instant::now(), RETRY.0);
+        let (mut interrupted, mut in_call) = (false, false);
+        // Stopped by us for the time of an interruption.
+        let mut stopped = false;
+        let mut resume_at: Option<Instant> = None;
+        loop {
+            let mut block = None;
+            tokio::select! {
+                () = shutdown.wait() => return,
+                changed = state.changed(), if open => open = changed.is_ok(),
+                event = events.recv() => match event {
+                    Ok(CoreEvent::MediaInterrupted(on)) => interrupted = on,
+                    Ok(CoreEvent::Call(call)) => in_call = call.status.is_in_call(),
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                },
+                got = next(&mut sound) => match got {
+                    Some(chunk) => block = Some(chunk),
+                    None => {
+                        sound = None;
+                        again.0 = Instant::now() + again.1;
+                    }
+                },
+                _ = tick.tick() => {}
+            }
+            let phone = state.borrow().clone();
+            let held = interrupted || in_call;
+            let now = Instant::now();
+
+            if let Some(chunk) = block {
+                again.1 = RETRY.0;
+                let audible = chunk
+                    .samples
+                    .iter()
+                    .any(|s| s.unsigned_abs() > QUIET as u16);
+                if audible {
+                    let length = Duration::from_micros(chunk.duration_us());
+                    self.arbiter().hear(now, length);
+                }
+                // The regular look is often enough for a phone that plays.
+                let plays = self.plays() || (audible && self.turn(&phone, held));
+                if !plays || held {
+                    car = None;
+                    continue;
+                }
+                if car.is_none() {
+                    car = graph.playback(&sink, AudioFormat::MEDIA).await.ok();
+                }
+                if let Some(out) = &car
+                    && let Err(TrySendError::Closed(_)) = out.try_send(chunk)
+                {
+                    car = None;
+                }
+                continue;
+            }
+
+            let plays = self.turn(&phone, held);
+            if !plays || held || !phone.streaming {
+                car = None;
+            }
+            if !phone.streaming {
+                sound = None;
+                again = (now, RETRY.0);
+            } else if sound.is_none() && now >= again.0 {
+                sound = tokio::select! {
+                    () = shutdown.wait() => return,
+                    opened = open_sound(&graph) => opened,
+                };
+                if sound.is_none() {
+                    again = (Instant::now() + again.1, (again.1 * 2).min(RETRY.1));
+                }
+            }
+
+            // The phone stops for a call by itself.
+            if held {
+                resume_at = None;
+                if plays && phone.playing && !in_call && !stopped {
+                    stopped = true;
+                    self.press(PhoneKey::Pause);
+                }
+            } else if stopped {
+                let at = *resume_at.get_or_insert(now + RESUME_DELAY);
+                if !plays {
+                    stopped = false;
+                } else if now >= at {
+                    stopped = false;
+                    if !phone.playing {
+                        self.press(PhoneKey::Play);
+                    }
+                }
+            } else {
+                resume_at = None;
+            }
+        }
+    }
+}
+
+/// The next block; waits for ever while there is no sound to wait for.
+async fn next(sound: &mut Option<mpsc::Receiver<PcmChunk>>) -> Option<PcmChunk> {
+    match sound {
+        Some(sound) => sound.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn open_sound(graph: &Arc<dyn LocalAudio>) -> Option<mpsc::Receiver<PcmChunk>> {
+    let node = match carlink_phone::music::find_node(graph).await {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            tracing::debug!("the phone streams, but its sound is not there yet");
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "the sound of the phone was not found");
+            return None;
+        }
+    };
+    let opened = graph.capture(&node, AudioFormat::MEDIA).await;
+    opened
+        .inspect_err(|e| tracing::warn!(error = %e, "the sound of the phone was not opened"))
+        .ok()
+}
+
+/// The music player of the daemon: Spotify, and the buttons of the phone while
+/// that plays.
+pub struct EitherMusic(pub Arc<PhoneSound>);
+
+impl EitherMusic {
+    fn not_on_the_phone(&self, what: &str) -> ServiceResult<()> {
+        if self.0.plays() {
+            let text = format!("The phone is playing; {what} on the phone");
+            return Err(ServiceError::not_supported(text));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MusicPlayer for EitherMusic {
+    async fn search(
+        &self,
+        query: &str,
+        kinds: &[MusicKind],
+        limit: usize,
+    ) -> ServiceResult<Vec<MusicItem>> {
+        self.0.music.search(query, kinds, limit).await
+    }
+
+    async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        self.0.give_way();
+        self.0.music.play(target).await
+    }
+
+    async fn pause(&self) -> ServiceResult<()> {
+        if self.0.plays() {
+            return self.0.phone.press(PhoneKey::Pause).await;
+        }
+        self.0.music.pause().await
+    }
+
+    async fn resume(&self) -> ServiceResult<()> {
+        if self.0.plays() {
+            return self.0.phone.press(PhoneKey::Play).await;
+        }
+        self.0.music.resume().await
+    }
+
+    async fn next(&self) -> ServiceResult<()> {
+        if self.0.plays() {
+            return self.0.phone.press(PhoneKey::Next).await;
+        }
+        self.0.music.next().await
+    }
+
+    async fn previous(&self) -> ServiceResult<()> {
+        if self.0.plays() {
+            return self.0.phone.press(PhoneKey::Previous).await;
+        }
+        self.0.music.previous().await
+    }
+
+    async fn seek(&self, to: SeekTo) -> ServiceResult<()> {
+        self.not_on_the_phone("move in the song")?;
+        self.0.music.seek(to).await
+    }
+
+    async fn queue(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        self.0.music.queue(target).await
+    }
+
+    async fn set_volume(&self, percent: u8) -> ServiceResult<()> {
+        self.0.music.set_volume(percent).await
+    }
+
+    async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>> {
+        if let Some(now) = self.0.hub.read(|s| s.phone.clone()) {
+            return Ok(Some(now));
+        }
+        self.0.music.now_playing().await
+    }
+
+    async fn set_liked(&self, liked: bool) -> ServiceResult<()> {
+        self.not_on_the_phone("like the song")?;
+        self.0.music.set_liked(liked).await
+    }
+
+    async fn set_shuffle(&self, on: bool) -> ServiceResult<()> {
+        self.0.music.set_shuffle(on).await
+    }
+
+    async fn set_repeat(&self, mode: RepeatMode) -> ServiceResult<()> {
+        self.0.music.set_repeat(mode).await
+    }
+
+    async fn browse(&self, uri: &str) -> ServiceResult<MusicPage> {
+        self.0.music.browse(uri).await
+    }
+
+    async fn radio(&self, uri: &str) -> ServiceResult<()> {
+        self.0.give_way();
+        self.0.music.radio(uri).await
+    }
+
+    async fn picture(&self, url: &str) -> ServiceResult<Vec<u8>> {
+        self.0.music.picture(url).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use carlink_core::services::AudioNode;
+    use carlink_core::{EventBus, ShutdownHandle};
+    use carlink_phone::PhoneTrack;
+
+    fn phone(title: &str) -> PhoneMusicState {
+        PhoneMusicState {
+            connected: true,
+            streaming: true,
+            playing: true,
+            track: Some(PhoneTrack {
+                title: title.into(),
+                ..PhoneTrack::default()
+            }),
+        }
+    }
+
+    fn spotify(title: &str, playing: bool) -> Apps {
+        Apps {
+            music: playing,
+            video: false,
+            title: Some(title.into()),
+        }
+    }
+
+    /// Plays 100 ms blocks from `from` to `until` (ms) and collects what happens.
+    fn play(
+        a: &mut Arbiter,
+        start: Instant,
+        (from, until): (u64, u64),
+        audible: bool,
+        phone: &PhoneMusicState,
+        apps: &Apps,
+    ) -> Vec<(u64, Step)> {
+        let mut out = Vec::new();
+        for ms in (from..until).step_by(100) {
+            let now = start + Duration::from_millis(ms);
+            if audible {
+                a.hear(now, Duration::from_millis(100));
+            }
+            match a.step(now, phone, apps, false) {
+                Step::Stay => {}
+                step => out.push((ms, step)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sound_makes_the_phone_the_player_and_silence_never_does() {
+        let start = Instant::now();
+        let mut a = Arbiter::default();
+        let quiet = play(
+            &mut a,
+            start,
+            (0, 9_000),
+            false,
+            &phone("A"),
+            &Apps::default(),
+        );
+        assert!(quiet.is_empty() && !a.phone_plays);
+        let heard = play(
+            &mut a,
+            start,
+            (9_000, 9_500),
+            true,
+            &phone("A"),
+            &Apps::default(),
+        );
+        assert_eq!(heard, [(9_000, Step::Take)]);
+    }
+
+    #[test]
+    fn a_phone_that_steers_spotify_here_does_not_stop_it() {
+        let start = Instant::now();
+        let mut a = Arbiter::default();
+        let here = spotify("A", true);
+        assert!(play(&mut a, start, (0, 60_000), false, &phone("A"), &here).is_empty());
+        // A short tone is not music either.
+        assert!(play(&mut a, start, (60_000, 62_000), true, &phone("A"), &here).is_empty());
+        // Something else on the phone is.
+        let mut a = Arbiter::default();
+        let heard = play(&mut a, start, (0, 1_500), true, &phone("B"), &here);
+        assert_eq!(heard, [(900, Step::Take)]);
+    }
+
+    #[test]
+    fn an_app_that_starts_takes_the_car_and_the_phone_is_stopped_only_if_it_goes_on() {
+        let start = Instant::now();
+        // The song moves from the phone to this device: the phone falls silent.
+        // A pause now would stop the song here.
+        let mut a = Arbiter::default();
+        play(
+            &mut a,
+            start,
+            (0, 1_000),
+            true,
+            &phone("A"),
+            &Apps::default(),
+        );
+        assert!(a.phone_plays);
+        let here = spotify("A", true);
+        assert!(play(&mut a, start, (1_000, 9_000), false, &phone("A"), &here).is_empty());
+        assert!(!a.phone_plays);
+
+        // A video on the phone goes on: it is stopped, and cannot come back
+        // before it was silent.
+        let mut a = Arbiter::default();
+        play(
+            &mut a,
+            start,
+            (0, 1_000),
+            true,
+            &phone("B"),
+            &Apps::default(),
+        );
+        let steps = play(&mut a, start, (1_000, 20_000), true, &phone("B"), &here);
+        assert_eq!(steps, [(3_000, Step::StopPhone)]);
+        assert!(play(&mut a, start, (20_000, 24_000), false, &phone("B"), &here).is_empty());
+        let steps = play(&mut a, start, (24_000, 26_000), true, &phone("C"), &here);
+        assert_eq!(steps, [(24_900, Step::Take)]);
+    }
+
+    #[test]
+    fn a_paused_phone_stays_the_player_until_it_is_gone() {
+        let start = Instant::now();
+        let mut a = Arbiter::default();
+        play(
+            &mut a,
+            start,
+            (0, 1_000),
+            true,
+            &phone("A"),
+            &Apps::default(),
+        );
+        let mut paused = phone("A");
+        (paused.playing, paused.streaming) = (false, false);
+        play(
+            &mut a,
+            start,
+            (1_000, 60_000),
+            false,
+            &paused,
+            &Apps::default(),
+        );
+        assert!(a.phone_plays, "the play button resumes it");
+        let gone = PhoneMusicState::default();
+        play(
+            &mut a,
+            start,
+            (60_000, 60_100),
+            false,
+            &gone,
+            &Apps::default(),
+        );
+        assert!(!a.phone_plays);
+    }
+
+    #[test]
+    fn sound_without_a_name_does_not_show_the_last_song() {
+        let mut state = phone("Old song");
+        state.playing = false;
+        let now = shown(&state, true);
+        assert_eq!((now.title.as_str(), now.playing), ("Phone audio", true));
+        let now = shown(&state, false);
+        assert_eq!((now.title.as_str(), now.playing), ("Old song", false));
+    }
+
+    /// The node of the phone, and what reaches the media sink.
+    struct Graph {
+        phone: Mutex<Option<mpsc::Receiver<PcmChunk>>>,
+        car: mpsc::Sender<PcmChunk>,
+    }
+
+    #[async_trait]
+    impl LocalAudio for Graph {
+        async fn capture(
+            &self,
+            node: &str,
+            _: AudioFormat,
+        ) -> ServiceResult<mpsc::Receiver<PcmChunk>> {
+            assert_eq!(node, "bluez_input.x");
+            let gone = || ServiceError::unavailable("captured already");
+            self.phone.lock().unwrap().take().ok_or_else(gone)
+        }
+        async fn playback(
+            &self,
+            node: &str,
+            _: AudioFormat,
+        ) -> ServiceResult<mpsc::Sender<PcmChunk>> {
+            assert_eq!(node, "carlink_media");
+            Ok(self.car.clone())
+        }
+        async fn find_nodes(&self, _: &str) -> ServiceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn find_nodes_by_property(&self, _: &str, _: &str) -> ServiceResult<Vec<AudioNode>> {
+            Ok(vec![AudioNode {
+                name: "bluez_input.x".into(),
+                media_class: "Stream/Output/Audio".into(),
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn the_phone_is_heard_steered_and_silenced_for_the_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop_apps) = crate::ipc::tests::services(dir.path()).await;
+        let (phone_music, state, mut keys) = PhoneMusic::channel();
+        let hub = Hub::new(20);
+        let sound = PhoneSound::new(hub.clone(), phone_music, to.music.clone(), to.video.clone());
+        let (phone_tx, phone_rx) = mpsc::channel(4);
+        let (car, mut heard) = mpsc::channel(64);
+        let graph = Arc::new(Graph {
+            phone: Mutex::new(Some(phone_rx)),
+            car,
+        });
+        let events = EventBus::default();
+        let (stop, shutdown) = ShutdownHandle::new();
+        let run = sound
+            .clone()
+            .run(graph, "carlink_media".into(), events.subscribe(), shutdown);
+        let task = tokio::spawn(run);
+
+        state.send_replace(phone("Song"));
+        let chunk = |sample| PcmChunk::new(AudioFormat::MEDIA, vec![sample; 960]);
+        for _ in 0..8 {
+            phone_tx.send(chunk(900)).await.unwrap();
+        }
+        let first = heard.recv().await.unwrap();
+        assert_eq!(first.samples[0], 900);
+        let now = hub.read(|s| s.now.clone()).unwrap();
+        assert_eq!(
+            (now.source, now.title.as_str()),
+            (MediaSource::Phone, "Song")
+        );
+
+        // The buttons go to the phone.
+        let music = EitherMusic(sound.clone());
+        let pressed = tokio::spawn(async move { music.next().await });
+        let (key, reply) = keys.recv().await.unwrap();
+        assert_eq!(key, PhoneKey::Next);
+        reply.send(Ok(())).unwrap();
+        pressed.await.unwrap().unwrap();
+
+        // The assistant speaks: the phone is stopped, and goes on after it.
+        events.publish(CoreEvent::MediaInterrupted(true));
+        let (key, reply) = keys.recv().await.unwrap();
+        assert_eq!(key, PhoneKey::Pause);
+        reply.send(Ok(())).unwrap();
+        let mut paused = phone("Song");
+        paused.playing = false;
+        state.send_replace(paused);
+        events.publish(CoreEvent::MediaInterrupted(false));
+        let (key, _) = keys.recv().await.unwrap();
+        assert_eq!(key, PhoneKey::Play);
+
+        // An app takes the car: what it plays is shown again.
+        sound.give_way();
+        assert!(hub.read(|s| s.now.is_none()));
+        stop.trigger();
+        task.await.unwrap();
+    }
+}

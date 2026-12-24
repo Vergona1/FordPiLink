@@ -125,6 +125,12 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   `lxc-attach` stays behind.
 - `companion <ipv4>` grants the mock-location right to `org.fordpilink.location`
   only. The package is a constant in the helper, not an argument.
+- `open <package>` starts an app inside the one window of Android
+  (`waydroid.active_apps Waydroid`). `waydroid app launch` is not used: it gives
+  each app a window of its own. Creating one can hang Waydroid's composer until
+  the next touch, and the window of the app before can take the focus back.
+- `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
+  app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
 - Pairing: open for 5 minutes and for one phone. The QR code holds a 256-bit secret in
   the fragment of the link, which a browser never sends. The page takes it out of
@@ -290,8 +296,11 @@ Scopes: the spec list plus `user-library-modify`, which the like action needs
 **Connect device (the player on the Pi).** With `apps.spotify.enabled` and
 `connect_device` on, and the crate built with `--features librespot`, a
 Spotify Connect device named `device_name` (type automobile) runs inside the
-daemon. It plays at `bitrate_kbps` (96, 160 or 320; other values pick the
-next one below) and writes 44.1 kHz s16 stereo into
+daemon. It plays at `bitrate_kbps` (96, 160 or 320, which is the default and the
+best librespot 0.8 plays: it has no lossless; other values pick the next one
+below), without volume normalisation and always at full volume, because the
+volume knob of the car is the control. The phone shows no volume slider for it.
+It writes 44.1 kHz s16 stereo into
 `<media.pw_cat_path> --playback --raw --target <media.media_sink>`.
 It signs in with librespot's reusable credentials in
 `<general.data_dir>/spotify/credentials.json` (mode 0600). They come from a tap in
@@ -310,6 +319,8 @@ aarch64. State of verification:
 - `cargo check --target aarch64-unknown-linux-gnu --features librespot` fails
   in the `ring` build script (`aarch64-linux-gnu-gcc` not found).
 - `connect.rs` and `discovery.rs` were **never run against Spotify** by the tests.
+- `librespot-connect` comes from `vendor/librespot-connect`, with a few changes so
+  that the song picked on the phone is the one that plays (see `PATCHES.md` there).
 - `Cargo.lock` pins `vergen` to 9.0.6; with 9.1.0 the build script of
   `librespot-core` 0.8.0 does not compile.
 

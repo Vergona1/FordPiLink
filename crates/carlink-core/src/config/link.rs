@@ -474,6 +474,9 @@ pub struct CarPlayConfig {
     pub initial_screen_sync: bool,
     /// Send audio sync (0xD4) packets.
     pub audio_sync_packets: bool,
+    /// Tell the car that we can follow its view areas, so that it gives us its
+    /// wide layout too. Left out after two failed sessions in a row.
+    pub view_areas: bool,
     /// Send `Content-Length: 0` on requests without a body (spec 03 §4.1
     /// allows both forms).
     pub always_content_length: bool,
@@ -514,6 +517,7 @@ impl Default for CarPlayConfig {
             record_before_streams: true,
             initial_screen_sync: true,
             audio_sync_packets: false,
+            view_areas: true,
             always_content_length: false,
             video: CarPlayVideoConfig::default(),
             audio: CarPlayAudioConfig::default(),

@@ -180,7 +180,7 @@ public final class FeedService extends Service {
     }
 
     private Notification notification() {
-        return new Notification.Builder(this)
+        return Modern.notification(this)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle("FordPiLink location")
                 .setContentText(shownText)

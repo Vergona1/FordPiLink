@@ -30,7 +30,12 @@ pub struct Snapshot {
     pub gates: Option<(bool, bool)>,
     pub foreground: Option<AppId>,
     pub nav: NavStatus,
+    /// What the screen and the car show: the phone while it plays, else `local`.
     pub now: Option<NowPlaying>,
+    /// The music player here.
+    pub local: Option<NowPlaying>,
+    /// The phone, while it is the player.
+    pub phone: Option<NowPlaying>,
     pub video: VideoStatus,
     pub sign_in_field: Option<TextField>,
     pub call: CallState,
@@ -249,6 +254,20 @@ impl Hub {
         }
     }
 
+    /// The phone is the player with this track, or no more.
+    pub fn phone(&self, track: Option<NowPlaying>) {
+        let mut inner = self.lock();
+        if put(&mut inner.now.phone, track) {
+            self.show_player(&mut inner);
+        }
+    }
+
+    fn show_player(&self, inner: &mut Inner) {
+        let state = &inner.now;
+        let now = state.phone.clone().or_else(|| state.local.clone());
+        self.show_locked(inner, ShellEvent::NowPlaying { now });
+    }
+
     /// Takes over an event of the daemon.
     pub fn on_core(&self, event: CoreEvent) {
         let event = match event {
@@ -261,9 +280,12 @@ impl Hub {
                 destination: Destination::clone(&d),
                 timeout_s: self.banner_s,
             },
-            CoreEvent::NowPlaying(v) => ShellEvent::NowPlaying {
-                now: v.map(|n| NowPlaying::clone(&n)),
-            },
+            CoreEvent::NowPlaying(v) => {
+                let mut inner = self.lock();
+                inner.now.local = v.map(|n| NowPlaying::clone(&n));
+                self.show_player(&mut inner);
+                return;
+            }
             CoreEvent::Video(v) => ShellEvent::Video(v),
             CoreEvent::Spotify(v) => ShellEvent::Spotify(v),
             CoreEvent::Foreground(app) => {

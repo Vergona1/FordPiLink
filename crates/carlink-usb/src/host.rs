@@ -1311,4 +1311,50 @@ mod tests {
                 .contains("1 frames and 0 NTBs")
         );
     }
+
+    /// Claims a real USB device with the car's interfaces and moves iAP2 bytes
+    /// and Ethernet frames, as after the role switch. Needs root and a device
+    /// under `CARLINK_TEST_CONTROLLER` that echoes on its bulk pair, such as a
+    /// gadget on `usbip-vudc`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs root and a USB device that acts as the car"]
+    async fn a_real_device_is_claimed_and_carries_data() {
+        let _ = tracing_subscriber::fmt().try_init();
+        let controller = std::env::var("CARLINK_TEST_CONTROLLER").unwrap();
+        let usb = UsbConfig::default();
+        let wait = Duration::from_secs(5);
+        let candidate = wait_for_car(&usb, &controller, wait, &mut Scanner::new())
+            .await
+            .unwrap();
+        assert!(candidate.shape.ncm.is_some());
+        let (stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let mac = [2, 0, 0, 0, 0, 9];
+        let begun = Instant::now();
+        let mut session = open(&usb, candidate, &controller, "carlinktest", mac, shutdown)
+            .await
+            .unwrap();
+        println!("claimed in {:?}", begun.elapsed());
+        for size in [6usize, 512, 3000] {
+            let sent = Bytes::from(vec![size as u8; size]);
+            session.iap2.tx.send(sent.clone()).await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < size {
+                let part = tokio::time::timeout(wait, session.iap2.rx.recv()).await;
+                got.extend_from_slice(&part.expect("no answer").expect("pipe closed"));
+            }
+            assert_eq!(got, sent);
+        }
+        // The other side of the link has fe80::1.
+        let to = format!("fe80::1%{}", session.net.ifname);
+        let ping = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("ping")
+                .args(["-6", "-c", "5", "-i", "0.2", "-w", "8", &to])
+                .output()
+        });
+        let ping = ping.await.unwrap().unwrap();
+        println!("{}", String::from_utf8_lossy(&ping.stdout));
+        assert!(ping.status.success());
+        stop.trigger();
+        session.ended.wait_for(Option::is_some).await.unwrap();
+    }
 }

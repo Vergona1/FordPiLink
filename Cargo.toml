@@ -90,7 +90,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 mdns-sd = "0.23"
 
 # --- platform ---------------------------------------------------------------
-nusb = "0.2.10"
+# `tokio`: without it, awaiting any nusb call that blocks panics at run time.
+nusb = { version = "0.2.10", features = ["tokio"] }
 zbus = { version = "6.8", default-features = false, features = ["tokio"] }
 wayland-client = "0.31.15"
 wayland-protocols = "0.32.13"

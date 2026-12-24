@@ -302,12 +302,10 @@ fn key_stamp_of(cfg: &Config) -> Option<KeyStamp> {
     Some((meta.modified().ok()?, meta.len(), inode))
 }
 
-/// `"configured (...)"` with the last four characters of the key, or `None` when the key
+/// `"configured (ends in ...)"` with the last four characters of the key, or `None` when the key
 /// cannot be read. For `SettingsSnapshot.openai_key`; the key itself is never returned.
 pub fn key_status(cfg: &Config) -> Option<String> {
-    cfg.load_openai_key()
-        .ok()
-        .map(|key| format!("configured ({})", key.hint()))
+    cfg.load_openai_key().ok().map(|key| key.hint())
 }
 
 #[cfg(test)]

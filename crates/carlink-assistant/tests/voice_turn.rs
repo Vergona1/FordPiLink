@@ -203,6 +203,15 @@ impl VideoPlayer for FakeVideo {
     async fn status(&self) -> ServiceResult<VideoStatus> {
         Ok(VideoStatus::default())
     }
+    async fn back(&self) -> ServiceResult<bool> {
+        Ok(false)
+    }
+    async fn type_text(&self, _text: &str) -> ServiceResult<()> {
+        Ok(())
+    }
+    async fn leave_field(&self) -> ServiceResult<()> {
+        Ok(())
+    }
 }
 
 /// Phone double whose call state the test drives.

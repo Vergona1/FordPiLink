@@ -171,6 +171,15 @@ impl VideoPlayer for FakeVideo {
     async fn status(&self) -> ServiceResult<VideoStatus> {
         Ok(self.status.lock().unwrap().clone())
     }
+    async fn back(&self) -> ServiceResult<bool> {
+        Ok(false)
+    }
+    async fn type_text(&self, _text: &str) -> ServiceResult<()> {
+        Ok(())
+    }
+    async fn leave_field(&self) -> ServiceResult<()> {
+        Ok(())
+    }
 }
 
 /// Records dialled numbers. Two contacts: Alice and Bob.

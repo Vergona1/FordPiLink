@@ -121,20 +121,12 @@ pub trait VideoPlayer: Send + Sync {
     async fn previous(&self) -> ServiceResult<()>;
     /// Leaves fullscreen, or goes one page back on the site. `false` when there is
     /// no page to go back to: the caller then shows the launcher.
-    async fn back(&self) -> ServiceResult<bool> {
-        Err(ServiceError::not_supported(
-            "this player has no page history",
-        ))
-    }
+    async fn back(&self) -> ServiceResult<bool>;
     /// Replaces the text of the page's focused field and submits it (a field
     /// with several lines is only filled). `NotFound` when no field has the focus.
-    async fn type_text(&self, _text: &str) -> ServiceResult<()> {
-        Err(ServiceError::not_supported("typing is not supported"))
-    }
+    async fn type_text(&self, text: &str) -> ServiceResult<()>;
     /// Takes the focus off the page's text field.
-    async fn leave_field(&self) -> ServiceResult<()> {
-        Err(ServiceError::not_supported("typing is not supported"))
-    }
+    async fn leave_field(&self) -> ServiceResult<()>;
     /// Enters or leaves fullscreen.
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()>;
     /// Stops playback and closes the player.

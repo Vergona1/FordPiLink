@@ -220,10 +220,17 @@ impl ShellApp {
             None => widgets::paragraph(
                 &painter,
                 Rect::from_min_size(pos2(left.left(), y), vec2(left.width(), left.bottom() - y)),
-                if self.state.spotify.web_api == SignInState::SignedOut {
-                    "Spotify is not signed in. Open Settings to sign in."
-                } else {
-                    "Nothing is playing. Use Search to find music."
+                match self.state.spotify.web_api {
+                    SignInState::SignedIn => "Nothing is playing. Use Search to find music.",
+                    SignInState::SignedOut => {
+                        "Spotify is not signed in. Open Settings to sign in, or open Spotify \
+                         on your phone, tap the devices icon and choose this car."
+                    }
+                    // Search needs the library; the phone's app does not.
+                    _ => {
+                        "Nothing is playing. Open Spotify on your phone, tap the devices icon \
+                         and choose this car."
+                    }
                 },
                 l.body_text,
                 p.text_dim,

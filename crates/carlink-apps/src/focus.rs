@@ -196,6 +196,18 @@ impl VideoPlayer for FocusedVideo {
         self.video.previous().await
     }
 
+    async fn back(&self) -> ServiceResult<bool> {
+        self.video.back().await
+    }
+
+    async fn type_text(&self, text: &str) -> ServiceResult<()> {
+        self.video.type_text(text).await
+    }
+
+    async fn leave_field(&self) -> ServiceResult<()> {
+        self.video.leave_field().await
+    }
+
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()> {
         self.video.set_fullscreen(fullscreen).await
     }

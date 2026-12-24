@@ -1334,7 +1334,9 @@ mod tests {
             .await
             .unwrap();
         println!("claimed in {:?}", begun.elapsed());
-        for size in [6usize, 512, 3000] {
+        // Not a multiple of 512: a test device that reads with a large buffer
+        // sees the end of a transfer only at a short packet.
+        for size in [6usize, 700, 3000] {
             let sent = Bytes::from(vec![size as u8; size]);
             session.iap2.tx.send(sent.clone()).await.unwrap();
             let mut got = Vec::new();

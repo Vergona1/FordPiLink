@@ -24,8 +24,8 @@ use crate::apps::{
 use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
 use crate::nav::{
-    Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
-    PlaceSuggestion, ReportKind, RouteOption, RoutePreferences, RouteProgress,
+    Destination, FuelQuery, GeoPoint, MapTurn, NavOutcome, NavRequest, NavStatus, Place,
+    PlaceQuery, PlaceSuggestion, ReportKind, RouteOption, RoutePreferences, RouteProgress,
 };
 use crate::shutdown::Shutdown;
 use crate::vehicle::{DataSource, VehicleReading};
@@ -82,9 +82,9 @@ pub trait Navigator: Send + Sync {
     async fn set_route_preferences(&self, _roads: RoutePreferences) -> ServiceResult<()> {
         Err(no_app_control())
     }
-    /// Makes the map of Waze turn with the car again: off with its setting "north up",
-    /// and back to the car when the map was moved away.
-    async fn turn_map_with_car(&self) -> ServiceResult<()> {
+    /// Makes the map of Waze turn with the car again. One step for each call: back to the
+    /// car when the map was moved away, else off with its setting "north up".
+    async fn turn_map_with_car(&self) -> ServiceResult<MapTurn> {
         Err(no_app_control())
     }
     /// Reports something at the car's position to other drivers. Other people
@@ -128,9 +128,14 @@ pub trait MusicPlayer: Send + Sync {
     async fn pick_up(&self, _music: PickUp) -> ServiceResult<()> {
         Err(ServiceError::not_supported("this player cannot do that"))
     }
-    /// Starts the player itself anew. What played goes on.
-    async fn restart(&self) -> ServiceResult<()> {
+    /// Starts the player itself anew and returns at once. What played is returned: it can
+    /// go on with [`Self::pick_up`] as soon as [`Self::is_online`] says so.
+    async fn restart(&self) -> ServiceResult<Option<PickUp>> {
         Err(ServiceError::not_supported("this player cannot do that"))
+    }
+    /// Whether the player itself has its connection.
+    async fn is_online(&self) -> bool {
+        true
     }
     /// Next track.
     async fn next(&self) -> ServiceResult<()>;
@@ -308,8 +313,9 @@ pub trait AppLauncher: Send + Sync {
         self.close(app.clone()).await?;
         self.launch(app).await
     }
-    /// Starts Android, with all its apps, anew. Returns before it is back.
-    async fn restart_android(&self) -> ServiceResult<()> {
+    /// Starts all apps anew that are no part of this daemon: Android with everything in it,
+    /// and YouTube. Returns before Android is back.
+    async fn restart_all(&self) -> ServiceResult<()> {
         Err(ServiceError::not_supported("there is no Android here"))
     }
     /// Makes what the app in front draws larger or smaller; 100 is the usual size.

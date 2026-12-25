@@ -16,14 +16,15 @@ use carlink_core::apps::{
 };
 use carlink_core::config::{Config, CurrentConfig, Units};
 use carlink_core::nav::{
-    Destination, FuelQuery, GeoPoint, NavDelivery, NavOutcome, NavRequest, NavStatus, Place,
-    PlaceQuery, PlaceSuggestion, ReportKind, RouteOption, RoutePreferences, RouteProgress,
+    Destination, DestinationSource, FuelQuery, GeoPoint, MapTurn, NavApp, NavDelivery, NavOutcome,
+    NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind, RouteOption,
+    RoutePreferences, RouteProgress,
 };
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, Telephony, VideoPlayer};
 use carlink_core::shutdown::ShutdownHandle;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::{DataSource, VehicleBus, VehicleReading, VehicleSample};
-use carlink_core::{AppId, NavApp, ServiceError, ServiceResult};
+use carlink_core::{AppId, ServiceError, ServiceResult};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -200,8 +201,8 @@ impl Navigator for FakeNav {
         self.roads.lock().unwrap().push(roads);
         self.works()
     }
-    async fn turn_map_with_car(&self) -> ServiceResult<()> {
-        self.works()
+    async fn turn_map_with_car(&self) -> ServiceResult<MapTurn> {
+        self.works().map(|()| MapTurn::BackToCar)
     }
     async fn report(&self, kind: ReportKind) -> ServiceResult<()> {
         self.reports.lock().unwrap().push(kind);
@@ -351,8 +352,14 @@ impl Telephony for FakePhone {
 #[derive(Default)]
 struct FakeLauncher {
     launched: Mutex<Vec<AppId>>,
-    /// `None` is Android as a whole.
+    /// `None` is all of them.
     restarted: Mutex<Vec<Option<AppId>>>,
+}
+
+impl FakeLauncher {
+    fn restarted(&self) -> Vec<Option<AppId>> {
+        self.restarted.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -368,7 +375,7 @@ impl AppLauncher for FakeLauncher {
         self.restarted.lock().unwrap().push(Some(app));
         Ok(())
     }
-    async fn restart_android(&self) -> ServiceResult<()> {
+    async fn restart_all(&self) -> ServiceResult<()> {
         self.restarted.lock().unwrap().push(None);
         Ok(())
     }
@@ -1027,12 +1034,17 @@ async fn open_app_takes_its_apps_from_the_configuration() {
 }
 
 #[tokio::test]
-async fn an_app_or_all_of_them_start_anew_on_request() {
+async fn one_app_starts_anew_on_request() {
     let r = rig(Config::default(), false);
-    for app in ["waze", "all"] {
-        let v = r.tools.invoke("restart_app", &json!({ "app": app })).await;
-        assert_eq!(v["ok"], json!(true), "{app}: {v}");
-    }
+    // A route that is known goes on by itself.
+    *r.nav.status.lock().unwrap() = NavStatus {
+        navigating: true,
+        app: Some(NavApp::Waze),
+        destination: Some(Destination::from_query("lake", DestinationSource::Screen)),
+        ..NavStatus::default()
+    };
+    let v = r.tools.invoke("restart_app", &json!({"app": "waze"})).await;
+    assert_eq!(v["restarted"], json!("waze"), "{v}");
     // The player is no app of Android, and this one cannot do it.
     let v = r
         .tools
@@ -1044,8 +1056,61 @@ async fn an_app_or_all_of_them_start_anew_on_request() {
         .invoke("restart_app", &json!({"app": "phone"}))
         .await;
     assert_eq!(kind_of(&v), "invalid_argument", "{v}");
-    let restarted = r.launcher.restarted.lock().unwrap();
-    assert_eq!(*restarted, [Some(AppId::Waze), None]);
+    assert_eq!(r.launcher.restarted(), [Some(AppId::Waze)]);
+}
+
+#[tokio::test]
+async fn a_restart_that_loses_something_needs_a_yes() {
+    let by_hand = NavStatus {
+        navigating: true,
+        app: Some(NavApp::Waze),
+        ..NavStatus::default()
+    };
+    for (app, status, id) in [
+        ("all", NavStatus::default(), None),
+        ("all", by_hand.clone(), None),
+        ("waze", by_hand.clone(), Some(AppId::Waze)),
+    ] {
+        for (answer, other, goes) in [
+            ("Yes.", false, true),
+            ("Yes, restart.", false, true),
+            ("No.", false, false),
+            ("Yes, but later", false, false),
+            ("Yes.", true, false),
+        ] {
+            let r = rig(Config::default(), false);
+            *r.nav.status.lock().unwrap() = status.clone();
+            r.tools.begin_user_turn("the map shows nothing");
+            // Whatever the model claims, the first call restarts nothing.
+            for confirmed in [false, true] {
+                let args = json!({"app": app, "confirmed": confirmed});
+                let v = r.tools.invoke("restart_app", &args).await;
+                assert_eq!(v["needs_confirmation"], json!(true), "{v}");
+            }
+            assert!(r.launcher.restarted().is_empty());
+            r.tools.reply_heard();
+            r.tools.begin_user_turn(answer);
+            if other {
+                // A yes to something else.
+                let args = json!({"kind": "police", "confirmed": true});
+                r.tools.invoke("report_road", &args).await;
+            }
+            let args = json!({"app": app, "confirmed": true});
+            let v = r.tools.invoke("restart_app", &args).await;
+            let done = if goes { vec![id.clone()] } else { Vec::new() };
+            assert_eq!(r.launcher.restarted(), done, "{app} {answer}: {v}");
+        }
+    }
+    // Nobody can be asked there. An app without a route is no question.
+    let r = rig(Config::default(), false);
+    *r.nav.status.lock().unwrap() = by_hand;
+    let all = json!({"app": "all", "confirmed": true});
+    let v = r.immediate.invoke("restart_app", &all).await;
+    assert_eq!(kind_of(&v), "denied", "{v}");
+    let maps = json!({"app": "google_maps"});
+    let v = r.tools.invoke("restart_app", &maps).await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(r.launcher.restarted(), [Some(AppId::GoogleMaps)]);
 }
 
 #[tokio::test]

@@ -265,8 +265,6 @@ impl AppLauncher for Launcher {
                     self.set_foreground(app);
                     Ok(())
                 }
-                // A screen of ours begins anew whenever it opens.
-                AppId::Search => self.launch(app).await,
                 _ => Err(ServiceError::not_supported(
                     "this app has nothing to restart",
                 )),
@@ -288,8 +286,15 @@ impl AppLauncher for Launcher {
         stopped
     }
 
-    async fn restart_android(&self) -> ServiceResult<()> {
-        self.waydroid.restart()
+    async fn restart_all(&self) -> ServiceResult<()> {
+        if self.cfg.apps.waydroid.enabled {
+            self.waydroid.restart()?;
+        }
+        if self.foreground().await? == AppId::YouTube {
+            return self.youtube.restart().await;
+        }
+        self.youtube.end().await;
+        Ok(())
     }
 
     async fn open_sign_in_page(&self, url: &str) -> ServiceResult<()> {
@@ -593,8 +598,14 @@ pub(crate) mod tests {
         );
         assert!(l.restart(AppId::Home).await.is_err());
         assert!(l.restart(AppId::Android("bad".into())).await.is_err());
-        l.restart_android().await.unwrap();
+        assert!(l.restart(AppId::Search).await.is_err());
+        let mut seen = events.subscribe();
+        l.restart_all().await.unwrap();
         assert_eq!(host.steps().last().unwrap(), "restart");
+        // YouTube ends too, and nothing opens by itself.
+        let ended = std::iter::from_fn(|| seen.try_recv().ok());
+        let ended: Vec<_> = ended.collect();
+        assert!(matches!(ended.as_slice(), [CoreEvent::Video(v)] if !v.playing));
     }
 
     #[tokio::test]

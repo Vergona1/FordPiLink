@@ -664,9 +664,8 @@ impl ShellApp {
             // Its connection is made anew; the daemon tells when it is there.
             _ if app == AppId::Spotify => self.send(command),
             TileAction::Launch(app) => self.bring_up(app, command),
-            // A screen of ours begins from nothing when it opens.
-            TileAction::Open(screen) => self.open(screen),
-            TileAction::Assistant => {}
+            // A screen of ours has nothing to start anew.
+            TileAction::Open(_) | TileAction::Assistant => {}
         }
     }
 
@@ -1645,7 +1644,7 @@ impl ShellApp {
             return true;
         }
         let settings = match name {
-            "apps" | "apps-asks" => Some(SettingsPage::Apps),
+            "apps" | "apps-asks" | "apps-route" => Some(SettingsPage::Apps),
             "driving" => Some(SettingsPage::Driving),
             "spotify" => Some(SettingsPage::Spotify),
             "vehicle" => Some(SettingsPage::Vehicle),
@@ -1656,6 +1655,10 @@ impl ShellApp {
             (Some(page), _) => {
                 self.open(Screen::Settings);
                 self.stack.open_page(page);
+                if name == "apps-route" {
+                    self.state.nav.navigating = true;
+                    self.state.nav.app = Some(carlink_core::NavApp::Waze);
+                }
                 if name == "apps-asks" {
                     let all = crate::ui::settings::ALL_APPS.to_owned();
                     self.forgets = Some((all, self.now_ms()));

@@ -116,8 +116,12 @@ impl MusicPlayer for FocusedMusic {
         Ok(())
     }
 
-    async fn restart(&self) -> ServiceResult<()> {
+    async fn restart(&self) -> ServiceResult<Option<PickUp>> {
         self.music.restart().await
+    }
+
+    async fn is_online(&self) -> bool {
+        self.music.is_online().await
     }
 
     async fn next(&self) -> ServiceResult<()> {

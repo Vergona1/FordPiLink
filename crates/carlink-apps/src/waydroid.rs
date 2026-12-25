@@ -71,6 +71,7 @@ const SESSION_RETRY: Duration = Duration::from_secs(3);
 const SIZE_TRIES: u32 = 8;
 
 /// Pause between two tries to launch an app while Android is still starting.
+const REOPEN_TRIES: u32 = 3;
 const LAUNCH_RETRY: Duration = Duration::from_secs(2);
 
 /// Readiness seen this long ago is no longer trusted.
@@ -336,11 +337,9 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn set_zoom(&self, _percent: u16) -> Result<(), ServiceError> {
         Ok(())
     }
-    /// How fine the maps are drawn. `false` when apps are open: then it changes as soon
-    /// as no route runs.
-    async fn set_map_quality(&self, _quality: MapQuality) -> bool {
-        true
-    }
+    /// How fine the maps are drawn. When apps are open it changes later, and the driver is
+    /// told when (see `android_watch.rs`).
+    async fn set_map_quality(&self, _quality: MapQuality) {}
     /// Starts Android anew, with every app in it. Returns before it is back.
     fn restart(&self) -> Result<(), ServiceError> {
         Err(ServiceError::not_supported("there is no Android here"))
@@ -936,18 +935,17 @@ impl Waydroid {
     }
 
     /// See [`AndroidHost::set_map_quality`].
-    pub async fn set_map_quality(&self, quality: MapQuality) -> bool {
+    pub async fn set_map_quality(&self, quality: MapQuality) {
         self.lock().quality = Some(quality);
         if !self.recently_ready() {
             // It gets the scale when it starts.
             self.lock().fitted = false;
-            return true;
+            return;
         }
         if !self.scale_stays() {
             self.fit_area().await;
         }
         self.quality_news.send_modify(|n| *n += 1);
-        !self.has_other_scale()
     }
 
     /// Changes when the owner has chosen a map quality.
@@ -973,8 +971,9 @@ impl Waydroid {
         self.last_map().into_iter().collect()
     }
 
-    /// After a change of size a map app is hidden and shown again inside Android: its
-    /// map can stay empty when its surface changes while it draws. Its route goes on.
+    /// After a change of size a map app is hidden and shown again inside Android, if the
+    /// owner turned that on: its map may stay empty when its surface changes while it
+    /// draws. That this helps is not proven, and Android's home screen is seen meanwhile.
     async fn redraw(&self) {
         let Some(app) = self.last_map().filter(|_| self.cfg.redraw_after_resize) else {
             return;
@@ -983,17 +982,28 @@ impl Waydroid {
         if self.opening.borrow().is_some() {
             return;
         }
-        match self.help(&["redraw", app.package()]).await {
-            Ok(out) if out.success => {
-                let answer = out.stdout.trim().to_owned();
-                tracing::info!(app = app.package(), answer, "a map draws anew");
-            }
-            Ok(out) => {
-                let detail = helper_detail(&out.stderr);
-                tracing::info!(%detail, "a map was not drawn anew");
-            }
-            Err(e) => tracing::info!(error = %e, "a map was not drawn anew"),
+        let app = app.package();
+        let answer = self.help(&["redraw", app]).await;
+        let said = |word| matches!(&answer, Ok(out) if out.success && says(out, word));
+        if said("redrawn") {
+            tracing::info!(app, "a map draws anew");
+            return;
         }
+        if said("other") || matches!(&answer, Ok(out) if heal::is_too_old(out)) {
+            tracing::info!(app, "not in front: its map was not drawn anew");
+            return;
+        }
+        tracing::warn!(app, "a map app that was hidden did not come back");
+        for _ in 0..REOPEN_TRIES {
+            let opened = self.help(&["open", app]).await;
+            if matches!(&opened, Ok(out) if out.success && says(out, "opened")) {
+                tracing::info!(app, "opened again");
+                return;
+            }
+            tokio::time::sleep(LAUNCH_RETRY).await;
+        }
+        tracing::warn!(app, "it could not be opened again");
+        self.doubt();
     }
 
     /// See [`AndroidHost::restart`].
@@ -1727,8 +1737,8 @@ impl AndroidHost for Waydroid {
         Waydroid::set_zoom(self, percent).await
     }
 
-    async fn set_map_quality(&self, quality: MapQuality) -> bool {
-        Waydroid::set_map_quality(self, quality).await
+    async fn set_map_quality(&self, quality: MapQuality) {
+        Waydroid::set_map_quality(self, quality).await;
     }
 
     fn restart(&self) -> Result<(), ServiceError> {
@@ -2221,6 +2231,7 @@ pub(crate) mod tests {
                      if \"%1\"==\"area\" if exist \"%~dp0window\" type \"%~dp0window\"\r\n\
                      if \"%1\"==\"area\" if not exist \"%~dp0window\" echo session=1920x882\r\n\
                      if \"%1\"==\"density\" if exist \"%~dp0density\" type \"%~dp0density\"\r\n\
+                     if \"%1\"==\"redraw\" if exist \"%~dp0redraws\" type \"%~dp0redraws\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
                      if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
                      if \"%1\"==\"drawn\" if exist \"%~dp0picture\" type \"%~dp0picture\"\r\n\
@@ -2268,6 +2279,7 @@ pub(crate) mod tests {
                      area) if [ -e \"$d/window\" ]; then cat \"$d/window\"; \
                      else echo session=1920x882; fi;;\n\
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
+                     redraw) if [ -e \"$d/redraws\" ]; then cat \"$d/redraws\"; fi;;\n\
                      open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
                      drawn) if [ -e \"$d/picture\" ]; then cat \"$d/picture\"; \
                      else echo drawn; fi;;\n\

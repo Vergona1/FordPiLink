@@ -394,9 +394,15 @@ impl Waze {
             .set_route_preferences(roads))
     }
 
-    /// Lets the map turn with the car again.
-    pub async fn turn_with_car(&self) -> ServiceResult<()> {
-        task!(self, "turn_with_car", LONG_LIMIT, |run| run.turn_with_car())
+    /// Brings the map back to the car. `false` when it was not moved away.
+    pub async fn recenter(&self) -> ServiceResult<bool> {
+        task!(self, "recenter", LIMIT, |run| run.recenter())
+    }
+
+    /// Lets the map turn with the car: opens the settings of Waze over the map, and
+    /// switches "north up" off.
+    pub async fn north_up_off(&self) -> ServiceResult<()> {
+        task!(self, "north_up_off", LONG_LIMIT, |run| run.north_up_off())
     }
 
     /// What the map shows about the drive. `NotFound` without a route.

@@ -578,7 +578,7 @@ impl FakeDaemon {
                     self.launch(app);
                 }
             }
-            ShellCommand::RestartAndroid => {}
+            ShellCommand::RestartAll => {}
             ShellCommand::TurnMapWithCar => self.launch(AppId::Waze),
             ShellCommand::GoHome => {
                 self.browser_front = false;

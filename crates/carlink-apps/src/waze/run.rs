@@ -1002,15 +1002,23 @@ impl Run {
             .await
     }
 
+    /// Brings the map back to the car if it was moved away.
+    pub async fn recenter(&mut self) -> ServiceResult<bool> {
+        self.reach_map().await?;
+        if !matches!(self.view.find(El::Recenter), Ok(Some(_))) {
+            return Ok(false);
+        }
+        self.press("recenter", El::Recenter).await?;
+        let back = |v: &View| Ok((!v.has(El::Recenter)).then_some(()));
+        self.wait("recenter", STEP, back).await?;
+        Ok(true)
+    }
+
     /// Lets the map turn with the car again. North at the top is a setting that Waze
     /// keeps; a tap on its compass sets it too. The compass itself is not pressed: it
     /// turns the setting over, whatever it is.
-    pub async fn turn_with_car(&mut self) -> ServiceResult<()> {
+    pub async fn north_up_off(&mut self) -> ServiceResult<()> {
         self.reach_map().await?;
-        if matches!(self.view.find(El::Recenter), Ok(Some(_))) {
-            self.press("recenter", El::Recenter).await?;
-            self.reach_map().await?;
-        }
         let off = vec![(El::NorthUp, false)];
         self.set_switches("map_display", El::MapDisplay, off).await
     }

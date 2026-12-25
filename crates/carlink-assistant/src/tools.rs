@@ -14,7 +14,9 @@
 //!   `confirmed: true` for the same contact or number, within 30 seconds, when a reply was
 //!   heard after the first call and the driver's very next words were a clear yes;
 //! * `report_road` is seen by other drivers, so it always needs the same yes, for that one kind of
-//!   report. No setting turns that off, and outside a voice session it is refused.
+//!   report. No setting turns that off, and outside a voice session it is refused;
+//! * `restart_app` needs the same yes when something is lost by it: for all apps at once, and for a
+//!   navigation app with a route whose destination is not known here.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -24,8 +26,9 @@ use std::time::{Duration, Instant};
 use carlink_core::apps::{MusicKind, MusicTarget, SeekTo, VideoTarget};
 use carlink_core::config::{Config, CurrentConfig, assistant::McpConfig};
 use carlink_core::nav::{
-    Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavDelivery, NavOutcome,
-    NavRequest, Place, PlaceQuery, ReportKind, RouteOption, RoutePreferences, RouteProgress,
+    Destination, DestinationSource, FuelQuery, GeoPoint, MapTurn, NavAction, NavDelivery,
+    NavOutcome, NavRequest, Place, PlaceQuery, ReportKind, RouteOption, RoutePreferences,
+    RouteProgress,
 };
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, Telephony, VideoPlayer};
 use carlink_core::time::Stamp;
@@ -90,7 +93,7 @@ pub fn is_read_only(name: &str) -> bool {
 
 /// `true` when the tool reads back what it is about to do and waits for the driver's yes.
 pub fn asks_first(name: &str) -> bool {
-    matches!(name, "phone_call" | "report_road")
+    matches!(name, "phone_call" | "report_road" | "restart_app")
 }
 
 const NOT_SURE: &str = "Tell the driver you are not sure that it was done. Do not call again \
@@ -230,7 +233,13 @@ fn restart_app_schema<S: AsRef<str>>(apps: &[S]) -> Value {
     let apps = apps.filter(|name| !NEVER_RESTARTED.contains(name));
     let apps: Vec<&str> = apps.chain([ALL_APPS]).collect();
     object(
-        vec![("app", choice("App to restart, or all of them.", &apps))],
+        vec![
+            ("app", choice("App to restart, or all of them.", &apps)),
+            (
+                "confirmed",
+                boolean("True only after the driver said yes to the read-back."),
+            ),
+        ],
         &["app"],
     )
 }
@@ -521,8 +530,9 @@ fn build_definitions() -> Vec<ToolDef> {
         t(
             "turn_map_with_car",
             Group::Navigation,
-            "Make the map of Waze turn with the car again, when it stays with north at the top or \
-             was moved away from the car.",
+            "Make the map of Waze turn with the car again, when the driver asks for it because it \
+             stays with north at the top or was moved away. A call does one step: back to the car, \
+             or, when the car stands, Waze's setting for north up.",
             empty(),
         ),
         t(
@@ -687,8 +697,11 @@ fn build_definitions() -> Vec<ToolDef> {
         t(
             "restart_app",
             Group::Apps,
-            "End an app and open it again, when the driver asks for it or says that it hangs or \
-             shows nothing. A route in it goes on. All apps together take about a minute.",
+            "End an app and open it again. Only when the driver asks for a restart: when he says \
+             that an app hangs or shows nothing, offer to restart that one app and wait for his \
+             answer. Take all apps only when he asks for all of them. When a route or more would be \
+             lost the first call restarts nothing: read back what is lost, and call again with \
+             confirmed true only after the driver says yes.",
             restart_app_schema(BUILTIN_APPS),
         ),
         t("go_home", Group::Apps, "Return to the launcher.", empty()),
@@ -733,6 +746,8 @@ enum Question {
         contact: Option<String>,
     },
     Report(ReportKind),
+    /// The name of the app, or [`ALL_APPS`].
+    Restart(String),
 }
 
 #[derive(Debug, Clone)]
@@ -774,6 +789,11 @@ impl Pending {
             Question::Report(kind) => {
                 let mut asked = words("report send");
                 asked.extend(words(spoken_report(*kind)));
+                asked
+            }
+            Question::Restart(app) => {
+                let mut asked = words("restart start them all of apps app again anew");
+                asked.extend(words(&app.replace('_', " ")));
                 asked
             }
         };
@@ -1109,7 +1129,13 @@ impl CarTools {
             "route_preferences" => self.route_preferences(args).await,
             "turn_map_with_car" => {
                 let turned = self.deps.navigator.turn_map_with_car().await;
-                Ok(done(turned, |()| json!({"map": "turns with the car"})))
+                Ok(done(turned, |step| match step {
+                    MapTurn::BackToCar => json!({
+                        "map": "follows the car again",
+                        "note": "if it still has north at the top, call this again"
+                    }),
+                    MapTurn::NorthUpOff => json!({"map": "turns with the car"}),
+                }))
             }
             "trip_progress" => self.trip_progress(args).await,
             "report_road" => self.report_road(args).await,
@@ -1623,7 +1649,7 @@ impl CarTools {
                 });
                 same_contact || wanted_number.is_some_and(|n| digits(n) == digits(number))
             }
-            Question::Report(_) => false,
+            Question::Report(_) | Question::Restart(_) => false,
         });
         match agreed {
             Some(Question::Call { number, name, .. }) => Some((number, name)),
@@ -1640,18 +1666,73 @@ impl CarTools {
         Ok(ok_with(json!({"opened": name})))
     }
 
+    /// What a restart of this app, or of all (`None`), takes away for good or for long.
+    async fn lost_by_restart(&self, app: Option<&AppId>) -> Option<&'static str> {
+        let status = self.deps.navigator.status().await;
+        let route = status.as_ref().is_ok_and(|s| s.navigating);
+        let Some(app) = app else {
+            return Some(if route {
+                "All apps are away for about a minute, and the route that runs ends."
+            } else {
+                "All apps are away for about a minute."
+            });
+        };
+        let its_route = app.nav_app()?;
+        let status = status.ok()?;
+        let unknown = route
+            && status.destination.is_none()
+            && status.app.is_none_or(|guiding| guiding == its_route);
+        unknown
+            .then_some("The route that was started by hand in it ends and cannot be brought back.")
+    }
+
+    /// Whether the driver has said yes to this restart. If not he is to be asked.
+    fn agreed_to_restart(&self, name: &str, args: &Value) -> ServiceResult<bool> {
+        if !self.in_session {
+            return Err(ServiceError::denied(
+                "this restart needs a spoken confirmation in a voice session",
+            ));
+        }
+        let what = Question::Restart(name.to_lowercase());
+        if flag(args, "confirmed") == Some(true)
+            && take_agreed(&mut lock(&self.pending), |asked| *asked == what).is_some()
+        {
+            return Ok(true);
+        }
+        *lock(&self.pending) = Some(Pending::asked(what));
+        Ok(false)
+    }
+
     async fn restart_app(&self, args: &Value) -> ServiceResult<Value> {
         let name = str_arg(args, "app")?;
-        if name.eq_ignore_ascii_case(ALL_APPS) {
-            self.deps.launcher.restart_android().await?;
+        let app = if name.eq_ignore_ascii_case(ALL_APPS) {
+            None
+        } else {
+            let app = self.app_id(name);
+            Some(app.ok_or_else(|| ServiceError::invalid("unknown app"))?)
+        };
+        if let Some(lost) = self.lost_by_restart(app.as_ref()).await
+            && !self.agreed_to_restart(name, args)?
+        {
+            return Ok(ok_with(json!({
+                "needs_confirmation": true,
+                "will_restart": name,
+                "lost": lost,
+                "instruction": "Nothing was restarted. Tell the driver what is lost, ask whether to go on, and call again with confirmed true only after an explicit yes.",
+            })));
+        }
+        let Some(app) = app else {
+            match self.deps.music.restart().await {
+                // Spotify is turned off, or plays on another device.
+                Ok(_) | Err(ServiceError::NotSupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+            self.deps.launcher.restart_all().await?;
             return Ok(ok_with(json!({
                 "restarting": ALL_APPS,
                 "note": "the apps are back in about a minute"
             })));
-        }
-        let app = self
-            .app_id(name)
-            .ok_or_else(|| ServiceError::invalid("unknown app"))?;
+        };
         if app == AppId::Spotify {
             self.deps.music.restart().await?;
         } else {

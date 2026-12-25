@@ -373,6 +373,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         apps.video.clone(),
         apps.android.clone(),
         apps.wishes.clone(),
+        events.clone(),
     );
     let music: Arc<dyn MusicPlayer> = Arc::new(EitherMusic(sound.clone()));
     let (sink, bus, stop_rx) = (

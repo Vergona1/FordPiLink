@@ -17,6 +17,7 @@ use carlink_core::ipc::{
     CallCommand, DestinationInput, DictationCommand, IPC_VERSION, LineBuffer, MusicCommand,
     PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
 };
+use carlink_core::nav::MapTurn;
 use carlink_core::{
     AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
     MusicPlayer, NavDelivery, NavOutcome, NavRequest, Navigator, ServiceError, ServiceResult,
@@ -274,8 +275,9 @@ fn lane(command: &ShellCommand) -> Lane {
             | CallCommand::HangUpAll
             | CallCommand::RejectWaiting,
         ) => Lane::Free,
-        // A tap on another app must not end it half way.
-        C::RestartApp { app } if is_music(app) => Lane::Music,
+        // It must not wait behind a command that hangs, nor hold up the ones after it.
+        C::RestartApp { app } if is_music(app) => Lane::Free,
+        C::RestartAll => Lane::Free,
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
@@ -285,7 +287,7 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::ResolveArrival { .. }
         | C::TurnMapWithCar
         | C::TypeText { .. } => Lane::Screen,
-        C::RestartAndroid | C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
+        C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
     }
 }
 
@@ -309,7 +311,7 @@ fn replaces_launch(command: &ShellCommand) -> bool {
 fn trouble(name: &str) -> &'static str {
     match name {
         "launch" => "Could not open the app",
-        "restart_app" | "restart_android" => "Could not restart",
+        "restart_app" | "restart_all" => "Could not restart",
         "turn_map_with_car" => "Could not turn the map",
         "zoom" => "Could not change the size of the apps",
         "switch_screen_size" => "Could not change the size",
@@ -358,7 +360,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Hello { .. } => "hello",
         C::Launch { .. } => "launch",
         C::RestartApp { .. } => "restart_app",
-        C::RestartAndroid => "restart_android",
+        C::RestartAll => "restart_all",
         C::TurnMapWithCar => "turn_map_with_car",
         C::GoHome => "go_home",
         C::Zoom { .. } => "zoom",
@@ -684,11 +686,24 @@ async fn perform(
             }
             return to.launcher.restart(app).await;
         }
-        ShellCommand::RestartAndroid => return to.launcher.restart_android().await,
+        ShellCommand::RestartAll => {
+            let music = restart_music(to).await;
+            to.launcher.restart_all().await?;
+            return match music {
+                // Spotify is turned off, or plays on another device.
+                Err(ServiceError::NotSupported(_)) => Ok(()),
+                music => music,
+            };
+        }
         ShellCommand::TurnMapWithCar => {
-            to.navigator.turn_map_with_car().await?;
-            let text = "Waze turns the map with the car";
-            to.events.toast(ToastLevel::Info, text);
+            let text = match to.navigator.turn_map_with_car().await? {
+                MapTurn::BackToCar => {
+                    "The map follows the car again. Still north up? Tap Fix again"
+                }
+                MapTurn::NorthUpOff => "Waze turns the map with the car",
+            };
+            // The map is in front, and over an app only a warning is shown.
+            to.events.toast(ToastLevel::Warning, text);
             return Ok(());
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
@@ -733,10 +748,7 @@ async fn perform(
             }
             if key == "shell.map_quality" {
                 let quality = to.settings.current().shell.map_quality;
-                if !to.android.set_map_quality(quality).await {
-                    let text = "The map changes as soon as no route is running";
-                    to.events.toast(ToastLevel::Info, text);
-                }
+                to.android.set_map_quality(quality).await;
             }
             to.refresh.notify_one();
             return result;
@@ -755,11 +767,11 @@ async fn perform(
     Ok(())
 }
 
-/// The player needs some seconds to be there again, and shows no sign of it.
+/// The player needs some seconds to be there again, and shows no sign of it. It tells
+/// when it is.
 async fn restart_music(to: &Services) -> ServiceResult<()> {
-    to.events.toast(ToastLevel::Info, "Spotify restarts");
     to.music.restart().await?;
-    to.events.toast(ToastLevel::Info, "Spotify is ready again");
+    to.events.toast(ToastLevel::Info, "Spotify restarts");
     Ok(())
 }
 
@@ -1249,73 +1261,12 @@ pub(crate) mod tests {
         assert_eq!(choose("shell.theme", "dark").await, Some(true));
     }
 
-    #[tokio::test]
-    async fn a_map_quality_that_has_to_wait_is_told() {
-        use carlink_core::CoreEvent;
-        #[derive(Debug)]
-        struct Open;
-        #[async_trait::async_trait]
-        impl AndroidHost for Open {
-            async fn is_ready(&self) -> bool {
-                true
-            }
-            async fn launch(&self, _: &str) -> ServiceResult<()> {
-                Ok(())
-            }
-            async fn force_stop(&self, _: &str) -> ServiceResult<()> {
-                Ok(())
-            }
-            async fn fire_intent(&self, _: carlink_core::NavApp, _: &str) -> ServiceResult<()> {
-                Ok(())
-            }
-            async fn type_text(&self, _: &str) -> ServiceResult<()> {
-                Ok(())
-            }
-            async fn press(&self, _: carlink_apps::waydroid::AndroidKey) -> ServiceResult<()> {
-                Ok(())
-            }
-            async fn set_location(
-                &self,
-                _: carlink_core::GeoPoint,
-                _: f64,
-            ) -> ServiceResult<String> {
-                Ok(String::new())
-            }
-            async fn companion_installed(&self) -> ServiceResult<bool> {
-                Ok(false)
-            }
-            async fn start_companion(
-                &self,
-                _: std::net::Ipv4Addr,
-                _: Option<&carlink_apps::app_link::LinkToken>,
-            ) -> ServiceResult<carlink_apps::waydroid::CompanionStart> {
-                Err(ServiceError::not_supported("no app here"))
-            }
-            async fn set_map_quality(&self, quality: carlink_core::config::MapQuality) -> bool {
-                quality == carlink_core::config::MapQuality::Smooth
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (mut to, _stop) = services(dir.path()).await;
-        Arc::get_mut(&mut to).unwrap().android = Arc::new(Open);
-        let mut seen = to.events.subscribe();
-        let (reply, _replies) = mpsc::channel(8);
-        for (value, told) in [("smooth", false), ("balanced", true)] {
-            let (key, value) = ("shell.map_quality".to_owned(), serde_json::json!(value));
-            let command = ShellCommand::SetSetting { key, value };
-            run(&to, command, &AppId::Home, &reply).await;
-            let toast = std::iter::from_fn(|| seen.try_recv().ok())
-                .any(|event| matches!(event, CoreEvent::Toast { .. }));
-            assert_eq!(toast, told);
-        }
-    }
-
     #[test]
-    fn a_restart_is_ended_by_no_tap_but_one_on_an_app_of_android() {
+    fn a_restart_of_spotify_holds_up_no_other_music() {
         let restart = |app| lane(&ShellCommand::RestartApp { app });
-        assert_eq!(restart(AppId::Spotify), Lane::Music);
+        assert_eq!(restart(AppId::Spotify), Lane::Free);
         assert_eq!(restart(AppId::Waze), Lane::Front);
-        assert_eq!(lane(&ShellCommand::RestartAndroid), Lane::Setup);
+        assert_eq!(lane(&ShellCommand::RestartAll), Lane::Free);
     }
 
     /// Waze waits for Android for ever; everything else opens at once.

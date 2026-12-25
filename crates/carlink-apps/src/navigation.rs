@@ -24,14 +24,14 @@ use carlink_core::apps::AppId;
 use carlink_core::config::{Config, VehicleConfig};
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::nav::{
-    Destination, DestinationSource, FuelQuery, GeoPoint, Guidance, NavAction, NavApp, NavDelivery,
-    NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind, RouteOption,
-    RoutePreferences, RouteProgress,
+    Destination, DestinationSource, FuelQuery, GeoPoint, Guidance, MapTurn, NavAction, NavApp,
+    NavDelivery, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind,
+    RouteOption, RoutePreferences, RouteProgress,
 };
 use carlink_core::services::Navigator;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
-use carlink_core::vehicle::{VehicleBus, VehicleState};
+use carlink_core::vehicle::{MotionState, VehicleBus, VehicleState};
 use carlink_core::{ServiceError, ServiceResult, ToastLevel};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
@@ -48,6 +48,12 @@ use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
 
 mod confirm;
 mod lost;
+
+/// Why the settings of Waze are not opened now.
+const SETTINGS_COVER: &str = "Waze has to open its settings for that. Stop the car first";
+/// The names are those of `waze/labels.rs`.
+const NORTH_UP_BY_HAND: &str =
+    "In the settings of Waze, under Map display, turn off Keep map north up";
 
 /// Default result count for place and fuel searches.
 const DEFAULT_LIMIT: usize = 5;
@@ -1180,6 +1186,11 @@ impl NavigationService {
     }
 
     /// Waze for something that needs a route in it.
+    /// The screens of the navigation apps can be read now.
+    pub(crate) fn can_look(&self) -> bool {
+        self.control().is_ok()
+    }
+
     async fn waze_in_front(&self) -> ServiceResult<Waze> {
         let control = self.control()?;
         self.bring_front(control, NavApp::Waze).await?;
@@ -1985,10 +1996,30 @@ impl Navigator for NavigationService {
         .await
     }
 
-    async fn turn_map_with_car(&self) -> ServiceResult<()> {
+    async fn turn_map_with_car(&self) -> ServiceResult<MapTurn> {
         self.control()?;
-        self.operate(async { self.waze_in_front().await?.turn_with_car().await })
-            .await
+        self.operate(async {
+            let waze = self.waze_in_front().await?;
+            if waze.recenter().await? {
+                return Ok(MapTurn::BackToCar);
+            }
+            // The rest covers the map with the settings of Waze.
+            let (age, limit) = (
+                self.cfg.vehicle.max_age_ms,
+                self.cfg.safety.moving_threshold_mps,
+            );
+            let motion = self.vehicle.read(|s| s.motion(Stamp::now(), age, limit));
+            if motion == MotionState::Moving {
+                return Err(ServiceError::denied(SETTINGS_COVER));
+            }
+            let text = "Waze opens its settings for a moment";
+            self.events.toast(ToastLevel::Warning, text);
+            let turned = waze.north_up_off().await;
+            // What went wrong is in the log. The driver needs the way by hand.
+            turned.map_err(|_| ServiceError::backend(NORTH_UP_BY_HAND))?;
+            Ok(MapTurn::NorthUpOff)
+        })
+        .await
     }
 
     async fn report(&self, kind: ReportKind) -> ServiceResult<()> {

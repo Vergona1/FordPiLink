@@ -1474,3 +1474,28 @@ async fn a_route_that_the_driver_ended_in_waze_is_over_for_the_colours_only() {
     b.car.state().page = Page::Away;
     assert!(b.nav.may_have_route().await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_settings_of_waze_do_not_cover_the_map_of_a_car_that_moves() {
+    use carlink_core::vehicle::{DataSource, VehicleReading, VehicleSample};
+    let bench = Bench::in_waze(None).await;
+    let mut seen = bench.nav.events.subscribe();
+    let speed = |mps| {
+        let sample = VehicleSample::SpeedMps(mps);
+        let reading = VehicleReading::now(DataSource::Iap2Location, sample);
+        bench.nav.vehicle.apply(&reading);
+    };
+    speed(15.0);
+    let e = bench.nav.turn_map_with_car().await.unwrap_err();
+    assert!(matches!(&e, ServiceError::Denied(why) if why.contains("Stop the car")));
+    assert!(bench.pressed().is_empty());
+    // It stands. This Waze has no such setting, so the driver hears how to do it.
+    speed(0.0);
+    let e = bench.nav.turn_map_with_car().await.unwrap_err();
+    assert!(e.message().contains("Keep map north up"), "{e}");
+    let mut told = std::iter::from_fn(|| seen.try_recv().ok());
+    assert!(told.any(|event| matches!(
+        event,
+        CoreEvent::Toast { text, .. } if text.contains("opens its settings")
+    )));
+}

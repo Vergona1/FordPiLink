@@ -372,6 +372,16 @@ pub struct NavOutcome {
     pub reason: Option<String>,
 }
 
+/// What was done to make a map turn with the car.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapTurn {
+    /// The map had been moved away, and follows the car again. A "north up" of the app
+    /// was not looked at.
+    BackToCar,
+    /// "North up" is off.
+    NorthUpOff,
+}
+
 /// What a driver can report to other drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

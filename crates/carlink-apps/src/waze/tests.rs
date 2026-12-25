@@ -1356,12 +1356,17 @@ async fn only_switches_in_the_wrong_position_are_pressed() {
 #[tokio::test(start_paused = true)]
 async fn the_map_turns_with_the_car_again() {
     let (waze, fake) = waze(|s| (s.north_up, s.moved) = (true, true));
-    waze.turn_with_car().await.unwrap();
-    assert!(!fake.state().north_up && !fake.state().moved);
+    // Back to the car is a step of its own, and opens nothing.
+    assert!(waze.recenter().await.unwrap());
+    assert!(fake.state().north_up && !fake.state().moved);
+    assert_eq!(fake.log(), ["recenter"]);
+    assert!(!waze.recenter().await.unwrap());
+    waze.north_up_off().await.unwrap();
+    assert!(!fake.state().north_up);
     assert_eq!(fake.pressed("Keep map north up"), 1);
     assert_eq!(fake.page(), Page::Map, "the route is on the screen again");
     // It does already: nothing is turned over.
-    waze.turn_with_car().await.unwrap();
+    waze.north_up_off().await.unwrap();
     assert!(!fake.state().north_up);
     assert_eq!(fake.pressed("Keep map north up"), 1);
     assert_eq!(fake.pressed("compass"), 0);
@@ -1369,7 +1374,7 @@ async fn the_map_turns_with_the_car_again() {
     // A switch that does not say its state is left alone.
     fake.state().blind_switches = true;
     fake.state().north_up = true;
-    assert!(waze.turn_with_car().await.is_err());
+    assert!(waze.north_up_off().await.is_err());
     assert!(fake.state().north_up);
     assert_eq!(fake.page(), Page::Map);
 }

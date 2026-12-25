@@ -1641,20 +1641,22 @@ impl MusicPlayer for SpotifyPlayer {
         local::play(player.as_ref(), command).await.map(drop)
     }
 
-    async fn restart(&self) -> ServiceResult<()> {
+    async fn restart(&self) -> ServiceResult<Option<PickUp>> {
         let Some(player) = self.local.get() else {
             let text = "Spotify plays on another device: restart it there";
             return Err(ServiceError::not_supported(text));
         };
-        let Some(played) = local::restart(player.as_ref()).await? else {
-            return Ok(());
-        };
-        self.pick_up(PickUp {
+        let played = player.now().filter(|n| n.playing);
+        player.restart();
+        Ok(played.map(|played| PickUp {
             uri: played.uri,
             context_uri: played.context_uri,
             position_ms: played.position_ms.unwrap_or(0),
-        })
-        .await
+        }))
+    }
+
+    async fn is_online(&self) -> bool {
+        self.local.get().is_none_or(|player| player.online())
     }
 
     async fn next(&self) -> ServiceResult<()> {
@@ -1946,7 +1948,7 @@ impl MusicPlayer for SpotifyPlayer {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn a_player_that_starts_anew_goes_on_with_what_played() {
+    async fn a_player_that_starts_anew_tells_what_played_and_waits_for_nothing() {
         use crate::spotify_local::fake::FakeLocal;
         use crate::spotify_pages::fake::uri;
         for playing in [true, false] {
@@ -1957,14 +1959,22 @@ mod tests {
             let fake = Arc::new(FakeLocal::new(false));
             player.attach_local(fake.clone());
             fake.load(&uri("track", "s1"), playing);
-            player.restart().await.unwrap();
-            let sent = fake.sent.lock().unwrap();
-            let goes_on = matches!(
-                sent.as_slice(),
+            assert!(player.is_online().await);
+            let played = player.restart().await.unwrap();
+            assert!(!player.is_online().await);
+            let song = played.clone().and_then(|p| p.uri);
+            assert_eq!(song, playing.then(|| uri("track", "s1")));
+            // Too early, and then as soon as it is there.
+            let Some(played) = played else { continue };
+            let early = player.pick_up(played.clone()).await;
+            assert!(matches!(early, Err(ServiceError::Unavailable(_))));
+            fake.offline
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            player.pick_up(played).await.unwrap();
+            assert!(matches!(
+                fake.sent.lock().unwrap().as_slice(),
                 [LocalCommand::PlayFrom { uri: song, .. }] if *song == uri("track", "s1")
-            );
-            assert_eq!(goes_on, playing);
-            assert_eq!(sent.is_empty(), !playing);
+            ));
         }
     }
 

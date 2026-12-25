@@ -533,12 +533,20 @@ fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
 const DRAWN_LOOKS: u32 = 8;
 
 /// Hides an app and shows it again, so that Android gives it a new surface to draw on.
-/// Only the app that is in front: `redrawn`, else `other`.
+/// `redrawn`; `other` when another app is in front and nothing was done; `hidden` when
+/// the app did not come back.
 fn redraw(package: &str) -> Result<String> {
     let out = shell(&redraw_script(package)?, one_call())?;
-    let redrawn = out.stdout.lines().any(|l| l.trim() == "redrawn");
-    let word = if redrawn { "redrawn" } else { "other" };
-    Ok(format!("{word}\n"))
+    Ok(format!("{}\n", redraw_answer(&out.stdout)))
+}
+
+fn redraw_answer(stdout: &str) -> &'static str {
+    let said = |word: &&str| stdout.lines().any(|l| l.trim() == *word);
+    // No word at all: it may have broken off after Home.
+    ["redrawn", "other"]
+        .into_iter()
+        .find(said)
+        .unwrap_or("hidden")
 }
 
 /// Its process goes on, and with it a route: this is what a press on Home and a tap on
@@ -563,7 +571,14 @@ fn redraw_script(package: &str) -> Result<String> {
          am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null\n\
          n=0\n\
          while [ $n -lt 10 ] && front; do sleep 0.1; n=$((n + 1)); done\n\
-         am start {LAUNCHER} -f 0x10200000 -n \"$c\" >/dev/null && echo redrawn\nexit\n"
+         n=0\n\
+         while [ $n -lt 3 ]; do\n\
+         am start {LAUNCHER} -f 0x10200000 -n \"$c\" >/dev/null\n\
+         i=0\n\
+         while [ $i -lt 5 ]; do front && {{ echo redrawn; exit 0; }}; sleep 0.1; i=$((i + 1)); done\n\
+         n=$((n + 1))\n\
+         done\n\
+         echo hidden\nexit\n"
     ))
 }
 
@@ -1318,6 +1333,16 @@ mod tests {
         let at = |part: &str| script.find(part).expect(part);
         assert!(at("front || { echo other; exit 0; }") < at("category.HOME"));
         assert!(at("category.HOME") < at("-n \"$c\""));
+        // More than one try to come back, and the truth about it.
+        assert!(at("-lt 3") < at("-n \"$c\"") && at("-n \"$c\"") < at("echo redrawn"));
+        for (said, word) in [
+            ("redrawn\n", "redrawn"),
+            ("other\n", "other"),
+            ("hidden\n", "hidden"),
+            ("", "hidden"),
+        ] {
+            assert_eq!(redraw_answer(said), word);
+        }
         // The process stays, and the route in it.
         assert!(!script.contains("force-stop") && !script.contains("kill"));
         assert!(redraw_script("com.waze; reboot").is_err());

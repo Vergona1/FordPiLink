@@ -6,6 +6,7 @@
 //! One plays at a time: the phone stops the apps, and an app that starts takes
 //! the car back at once.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -14,8 +15,9 @@ use carlink_apps::focus::Wishes;
 use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::{MediaSource, PickUp, RepeatMode};
 use carlink_core::{
-    AudioFormat, CoreEvent, LocalAudio, MusicItem, MusicKind, MusicPage, MusicPlayer, MusicTarget,
-    NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown, VideoPlayer,
+    AudioFormat, CoreEvent, EventBus, LocalAudio, MusicItem, MusicKind, MusicPage, MusicPlayer,
+    MusicTarget, NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown, ToastLevel,
+    VideoPlayer,
 };
 use carlink_phone::{PhoneKey, PhoneMusic, PhoneMusicState};
 use tokio::sync::broadcast::Receiver;
@@ -46,6 +48,11 @@ const TICK: Duration = Duration::from_millis(200);
 const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
 /// After an interruption the phone goes on this much later.
 const RESUME_DELAY: Duration = Duration::from_secs(1);
+/// After a restart of Spotify: time between two looks at its connection, when the driver
+/// is told that it has none, and how much later music may still begin by itself.
+const ONLINE_LOOK: Duration = Duration::from_millis(250);
+const ONLINE_SOON: Duration = Duration::from_secs(40);
+const GO_ON_LIMIT: Duration = Duration::from_secs(600);
 /// How often an app is asked to be silent, and how long it gets.
 const SILENCE_TRIES: u32 = 3;
 const SILENCE_WAIT: Duration = Duration::from_secs(3);
@@ -203,7 +210,13 @@ pub struct PhoneSound {
     video: Arc<dyn VideoPlayer>,
     android: Arc<dyn AndroidHost>,
     wishes: Wishes,
+    events: EventBus,
     arbiter: Mutex<Arbiter>,
+    /// Counts the restarts of Spotify.
+    restarts: AtomicU64,
+    /// What played when Spotify was started anew, until it goes on or the driver wants
+    /// something else.
+    goes_on: Mutex<Option<PickUp>>,
 }
 
 impl PhoneSound {
@@ -214,6 +227,7 @@ impl PhoneSound {
         video: Arc<dyn VideoPlayer>,
         android: Arc<dyn AndroidHost>,
         wishes: Wishes,
+        events: EventBus,
     ) -> Arc<Self> {
         Arc::new(Self {
             hub,
@@ -222,7 +236,10 @@ impl PhoneSound {
             video,
             android,
             wishes,
+            events,
             arbiter: Mutex::default(),
+            restarts: AtomicU64::new(0),
+            goes_on: Mutex::default(),
         })
     }
 
@@ -232,6 +249,51 @@ impl PhoneSound {
 
     fn plays(&self) -> bool {
         self.arbiter().phone_plays
+    }
+
+    fn goes_on(&self) -> MutexGuard<'_, Option<PickUp>> {
+        self.goes_on.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Follows Spotify after it was started anew, until it has its connection, and lets
+    /// go on what played. Nobody waits for this. After [`GO_ON_LIMIT`] music would come
+    /// as a surprise.
+    async fn follow_restart(self: Arc<Self>) {
+        let number = self.restarts.load(Ordering::SeqCst);
+        let wishes = self.wishes.count();
+        let began = tokio::time::Instant::now();
+        let mut told = false;
+        loop {
+            tokio::time::sleep(ONLINE_LOOK).await;
+            if self.restarts.load(Ordering::SeqCst) != number {
+                return;
+            }
+            // A video, the phone, or silence.
+            if self.wishes.count() != wishes || self.plays() {
+                self.goes_on().take();
+            }
+            let waits = began.elapsed();
+            if waits > GO_ON_LIMIT {
+                self.goes_on().take();
+                return;
+            }
+            if self.music.is_online().await {
+                break;
+            }
+            if !told && waits > ONLINE_SOON {
+                told = true;
+                let text = "Spotify connects as soon as there is internet";
+                self.events.toast(ToastLevel::Info, text);
+            }
+        }
+        self.events
+            .toast(ToastLevel::Info, "Spotify is ready again");
+        let Some(music) = self.goes_on().take() else {
+            return;
+        };
+        if let Err(e) = self.music.pick_up(music).await {
+            tracing::info!(kind = e.kind(), "the music did not go on after the restart");
+        }
     }
 
     /// An app is about to play.
@@ -480,13 +542,19 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        self.0.goes_on().take();
         self.0.give_way();
         self.0.music.play(target).await
     }
 
     async fn pause(&self) -> ServiceResult<()> {
+        let waited = self.0.goes_on().take().is_some();
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Pause).await;
+        }
+        if waited {
+            // It is silent already, and stays so.
+            return Ok(());
         }
         self.0.music.pause().await
     }
@@ -495,19 +563,38 @@ impl MusicPlayer for EitherMusic {
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Play).await;
         }
+        if self.0.goes_on().is_some() {
+            // It will, as soon as it can.
+            return Ok(());
+        }
         self.0.music.resume().await
     }
 
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        self.0.goes_on().take();
         self.not_on_the_phone("go on with other music")?;
         self.0.music.pick_up(music).await
     }
 
-    async fn restart(&self) -> ServiceResult<()> {
-        self.0.music.restart().await
+    /// What played goes on by itself.
+    async fn restart(&self) -> ServiceResult<Option<PickUp>> {
+        let played = self.0.music.restart().await?;
+        {
+            let mut goes_on = self.0.goes_on();
+            // A second restart before the first one was over plays nothing.
+            *goes_on = played.or_else(|| goes_on.take());
+        }
+        self.0.restarts.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(self.0.clone().follow_restart());
+        Ok(None)
+    }
+
+    async fn is_online(&self) -> bool {
+        self.0.music.is_online().await
     }
 
     async fn next(&self) -> ServiceResult<()> {
+        self.0.goes_on().take();
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Next).await;
         }
@@ -515,6 +602,7 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn previous(&self) -> ServiceResult<()> {
+        self.0.goes_on().take();
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Previous).await;
         }
@@ -559,6 +647,7 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn radio(&self, uri: &str) -> ServiceResult<()> {
+        self.0.goes_on().take();
         self.0.give_way();
         self.0.music.radio(uri).await
     }
@@ -832,6 +921,162 @@ mod tests {
         key.await.expect("the phone is asked").unwrap()
     }
 
+    /// Spotify that was started anew: offline until the test says otherwise.
+    struct Anew {
+        online: AtomicBool,
+        played: Mutex<Option<PickUp>>,
+        done: Mutex<Vec<String>>,
+    }
+
+    impl Anew {
+        fn note(&self, what: impl Into<String>) -> ServiceResult<()> {
+            self.done.lock().unwrap().push(what.into());
+            Ok(())
+        }
+        fn done(&self) -> Vec<String> {
+            self.done.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl MusicPlayer for Anew {
+        async fn search(
+            &self,
+            _: &str,
+            _: &[MusicKind],
+            _: usize,
+        ) -> ServiceResult<Vec<MusicItem>> {
+            Ok(Vec::new())
+        }
+        async fn play(&self, _: MusicTarget) -> ServiceResult<MusicItem> {
+            Err(ServiceError::unavailable("Spotify is not connected"))
+        }
+        async fn pause(&self) -> ServiceResult<()> {
+            self.note("pause")
+        }
+        async fn resume(&self) -> ServiceResult<()> {
+            self.note("resume")
+        }
+        async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+            self.note(music.uri.unwrap_or_default())
+        }
+        async fn restart(&self) -> ServiceResult<Option<PickUp>> {
+            Ok(self.played.lock().unwrap().take())
+        }
+        async fn is_online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
+        }
+        async fn set_liked(&self, _: bool) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn next(&self) -> ServiceResult<()> {
+            self.note("next")
+        }
+        async fn previous(&self) -> ServiceResult<()> {
+            self.note("previous")
+        }
+        async fn seek(&self, _: SeekTo) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn queue(&self, _: MusicTarget) -> ServiceResult<MusicItem> {
+            Err(ServiceError::unavailable("Spotify is not connected"))
+        }
+        async fn set_volume(&self, _: u8) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn now_playing(&self) -> ServiceResult<Option<NowPlaying>> {
+            Ok(None)
+        }
+    }
+
+    /// A player that was playing, its restart asked for, and the messages about it.
+    async fn restarted(
+        dir: &std::path::Path,
+    ) -> (EitherMusic, Arc<Anew>, Wishes, Receiver<CoreEvent>) {
+        let (to, _stop) = crate::ipc::tests::services(dir).await;
+        let spotify = Arc::new(Anew {
+            online: AtomicBool::new(false),
+            played: Mutex::new(Some(PickUp {
+                uri: Some("song".into()),
+                ..PickUp::default()
+            })),
+            done: Mutex::default(),
+        });
+        let (wishes, events) = (Wishes::default(), EventBus::default());
+        let seen = events.subscribe();
+        let music = EitherMusic(PhoneSound::new(
+            Hub::new(20),
+            PhoneMusic::channel().0,
+            spotify.clone(),
+            to.video.clone(),
+            Arc::new(FakeAndroid::default()),
+            wishes.clone(),
+            events,
+        ));
+        // From here on no real time passes.
+        tokio::time::pause();
+        let asked = tokio::time::Instant::now();
+        music.restart().await.unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(1), "nobody waits");
+        (music, spotify, wishes, seen)
+    }
+
+    #[tokio::test]
+    async fn music_goes_on_when_spotify_is_back_however_late_the_internet_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (music, spotify, _, mut seen) = restarted(dir.path()).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(spotify.done().is_empty());
+        let told = |seen: &mut Receiver<CoreEvent>| {
+            let all = std::iter::from_fn(|| seen.try_recv().ok());
+            let texts = all.filter_map(|event| match event {
+                CoreEvent::Toast { text, .. } => Some(text),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let early = told(&mut seen);
+        assert!(early.len() == 1 && early[0].contains("internet"));
+        // Play means the same as waiting. Another restart forgets nothing.
+        music.resume().await.unwrap();
+        music.restart().await.unwrap();
+        spotify.online.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(spotify.done(), ["song"]);
+        assert_eq!(told(&mut seen), ["Spotify is ready again"], "once");
+    }
+
+    #[tokio::test]
+    async fn what_the_driver_wants_meanwhile_is_done_at_once_and_counts() {
+        for wish in ["pause", "next", "play", "video"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (music, spotify, wishes, _seen) = restarted(dir.path()).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let asked = tokio::time::Instant::now();
+            match wish {
+                "pause" => music.pause().await.unwrap(),
+                "next" => music.next().await.unwrap(),
+                "play" => {
+                    let uri = "spotify:track:other".into();
+                    assert!(music.play(MusicTarget::Uri { uri }).await.is_err());
+                }
+                _ => wishes.note(),
+            }
+            assert!(asked.elapsed() < Duration::from_millis(1), "{wish}");
+            spotify.online.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(!spotify.done().contains(&"song".to_owned()), "{wish}");
+            tokio::time::resume();
+        }
+        // Music after a long time would be a surprise.
+        let dir = tempfile::tempdir().unwrap();
+        let (_music, spotify, _, _seen) = restarted(dir.path()).await;
+        tokio::time::sleep(GO_ON_LIMIT * 2).await;
+        spotify.online.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(spotify.done().is_empty());
+    }
+
     #[tokio::test]
     async fn the_phone_is_heard_steered_and_silenced_for_the_assistant() {
         let dir = tempfile::tempdir().unwrap();
@@ -847,6 +1092,7 @@ mod tests {
             to.video.clone(),
             android.clone(),
             wishes.clone(),
+            EventBus::default(),
         );
         let (phone_tx, phone_rx) = mpsc::channel(4);
         let (car, mut heard) = mpsc::channel(64);

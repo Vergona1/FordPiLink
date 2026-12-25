@@ -201,8 +201,8 @@ after the microphone opens is the turn's item; the id of the turn before is igno
   2 MiB per Responses answer.
 - Outside a voice session (`serve_http`, `serve_stdio`) the tools must come from
   `CarTools::immediate`; a session's instance is refused. Media then starts at once, `phone_call`
-  is denied while `tools.confirm_calls` is on and `report_road` always, because nobody can confirm by
-  voice. `navigate` ignores `replace`: the banner on the screen asks.
+  is denied while `tools.confirm_calls` is on and `report_road` always, and so is a `restart_app` that has to be
+  confirmed, because nobody can confirm by voice. `navigate` ignores `replace`: the banner on the screen asks.
 - One turn can ask for at most 8 deferred media actions.
 - Deferred media (`spotify_play`, `youtube_play`, ...) starts only after a session that ran to its
   end, and only if no call is in progress then. Cancel, barge-in, a call, an error and the session
@@ -249,7 +249,8 @@ after the microphone opens is the turn's item; the id of the turn before is igno
   turn is committed. The noise floor and thresholds are logged at info at the end of each listen.
 - `open_app` offers the built-in screens plus the titles in `apps.waydroid.extra_apps`; those are
   launched as `AppId::Android(package)`. `restart_app` takes the same apps without our own pages, and
-  `all` for Android as a whole.
+  `all` for all of them. For `all`, and for a navigation app with a route whose destination is not
+  known, the first call restarts nothing: it needs the same read-back and yes as `report_road`.
 - Each spoken sentence is an out-of-band Realtime response (`response.conversation = "none"`,
   hard-coded: there is no config field for it), so earlier sentences are not billed as context.
 

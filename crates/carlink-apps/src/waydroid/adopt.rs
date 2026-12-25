@@ -238,13 +238,14 @@ mod tests {
     async fn the_map_quality_waits_for_an_open_app_and_not_for_a_later_start() {
         let f = Fakes::new();
         // Before the first app it counts at once.
-        assert!(f.android.set_map_quality(MapQuality::Sharp).await);
+        f.android.set_map_quality(MapQuality::Sharp).await;
         f.android.set_screen((1334, 882), LARGEST);
         f.android.launch("com.waze").await.unwrap();
         assert_eq!(f.calls("area"), ["area 1186 882 100 90"]);
         let mut news = f.android.quality_news();
         news.borrow_and_update();
-        assert!(!f.android.set_map_quality(MapQuality::Smooth).await);
+        f.android.set_map_quality(MapQuality::Smooth).await;
+        assert!(f.android.has_other_scale());
         assert!(news.has_changed().unwrap());
         assert_eq!(f.calls("area").len(), 1, "a route may run");
         f.android.take_scale().await;
@@ -255,7 +256,7 @@ mod tests {
         assert_eq!(MapQuality::Sharp.scales(100, 100), (100, 100));
         assert!(!f.android.has_other_scale());
         // The same again changes nothing.
-        assert!(f.android.set_map_quality(MapQuality::Smooth).await);
+        f.android.set_map_quality(MapQuality::Smooth).await;
         assert_eq!(f.calls("area").len(), 2);
     }
 
@@ -267,6 +268,7 @@ mod tests {
             ("com.example.game", true, 0),
         ] {
             let f = Fakes::with_config(|c| c.redraw_after_resize = on);
+            f.put("redraws", "redrawn\n");
             f.android.set_screen((1334, 882), LARGEST);
             f.android.launch(package).await.unwrap();
             assert!(f.calls("redraw").is_empty(), "it draws for the first time");
@@ -275,6 +277,21 @@ mod tests {
             assert_eq!(f.calls("redraw").len(), times, "{package} {on}");
             f.android.ensure_ready().await.unwrap();
             assert_eq!(f.calls("redraw").len(), times, "nothing changed");
+            assert_eq!(f.calls("open").len(), 1, "it came back by itself");
+        }
+        assert!(!carlink_core::config::WaydroidConfig::default().redraw_after_resize);
+    }
+
+    #[tokio::test]
+    async fn a_map_app_that_was_hidden_and_did_not_come_back_is_opened_again() {
+        for (answer, opened) in [("hidden\n", 2), ("", 2), ("other\n", 1), ("redrawn\n", 1)] {
+            let f = Fakes::with_config(|c| c.redraw_after_resize = true);
+            f.put("redraws", answer);
+            f.android.set_screen((1334, 882), LARGEST);
+            f.android.launch("com.waze").await.unwrap();
+            f.android.set_screen((1920, 882), LARGEST);
+            f.android.ensure_ready().await.unwrap();
+            assert_eq!(f.calls("open").len(), opened, "{answer:?}");
         }
     }
 }

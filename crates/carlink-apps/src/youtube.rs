@@ -312,6 +312,12 @@ impl YouTubePlayer {
         if !self.cfg.enabled {
             return Err(ServiceError::not_supported("YouTube is turned off"));
         }
+        self.end().await;
+        self.open().await
+    }
+
+    /// Ends the browser with everything in it. The next look at YouTube starts another.
+    pub async fn end(&self) {
         {
             let mut inner = self.inner.lock().await;
             self.stop_browser(&mut inner).await;
@@ -319,7 +325,6 @@ impl YouTubePlayer {
         }
         self.events
             .publish(CoreEvent::Video(VideoStatus::default()));
-        self.open().await
     }
 
     async fn show_page(&self, inner: &mut Inner) -> ServiceResult<()> {

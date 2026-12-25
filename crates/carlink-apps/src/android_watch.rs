@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use carlink_core::ToastLevel;
 use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::nav::NavApp;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::task::keep_running;
 use tokio::sync::watch;
@@ -25,6 +26,32 @@ const ROUTE_PAUSE: Duration = Duration::from_secs(2);
 const PLAIN_LOOKS: u32 = 3;
 /// Pause after looks that found a route, or could not tell.
 const ROUTE_AGAIN: Duration = Duration::from_secs(20);
+
+/// Whether Android may take another scale now, which can end a route.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// No route runs.
+    Now,
+    /// One runs.
+    Route,
+    /// Only the screen of one of these can tell.
+    Look(Vec<NavApp>),
+    /// Nobody can tell: the app that reads the screens is not linked.
+    Blind,
+}
+
+fn turn(maps: Vec<NavApp>, route: bool, can_look: bool) -> Turn {
+    if route {
+        Turn::Route
+    } else if !can_look {
+        Turn::Blind
+    } else if maps.is_empty() {
+        // A route behind another app would be known from its notification.
+        Turn::Now
+    } else {
+        Turn::Look(maps)
+    }
+}
 
 /// Starts the tasks.
 pub fn spawn(
@@ -60,7 +87,7 @@ pub fn spawn(
         shutdown.clone(),
     );
     tokio::spawn(task);
-    let scale = fit_scale(android.clone(), nav.clone());
+    let scale = fit_scale(android.clone(), nav.clone(), events.clone());
     let mut stop = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -72,52 +99,82 @@ pub fn spawn(
 
 /// With an app open Android keeps its scale when the driver switches to the other
 /// part of the screen or chooses another map quality, because another scale may end a
-/// route. As soon as the map app in front surely has none, Android takes it.
-async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>) {
+/// route. As soon as there surely is none, Android takes it. After a choice of the driver
+/// he is told what it waits for.
+async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: EventBus) {
     let (mut place, mut quality) = (android.window_place(), android.quality_news());
+    // The driver chose, and was not told anything yet.
+    let mut chosen = false;
     loop {
         tokio::select! {
             changed = place.changed() => if changed.is_err() { return },
-            changed = quality.changed() => if changed.is_err() { return },
+            changed = quality.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                chosen = true;
+            }
             () = tokio::time::sleep(ROUTE_AGAIN), if android.has_other_scale() => {}
         }
         if !android.has_other_scale() {
+            chosen = false;
             continue;
         }
-        let free = no_route(|| {
-            let (android, nav) = (android.clone(), nav.clone());
-            async move {
-                for app in android.maps_in_front() {
-                    let found = nav.has_route(app).await;
-                    if found.is_some() {
-                        return found;
+        let route = nav.is_navigating() || nav.is_under_way();
+        let now = match turn(android.maps_in_front(), route, nav.can_look()) {
+            Turn::Look(maps) => {
+                let maps = &maps;
+                let looked = no_route(|| async {
+                    for app in maps {
+                        let found = nav.has_route(*app).await;
+                        if found.is_some() {
+                            return found;
+                        }
                     }
+                    None
+                });
+                match looked.await {
+                    Some(true) => Turn::Now,
+                    Some(false) => Turn::Route,
+                    None => continue,
                 }
-                None
             }
-        });
-        if free.await && android.has_other_scale() {
-            tracing::info!("no route runs: Android takes its new scale");
-            android.take_scale().await;
+            known => known,
+        };
+        let waits_for = match now {
+            Turn::Now => {
+                chosen = false;
+                if android.has_other_scale() {
+                    tracing::info!("no route runs: Android takes its new scale");
+                    android.take_scale().await;
+                }
+                continue;
+            }
+            Turn::Route => "The map changes when your route ends",
+            _ => "The map changes after Restart all apps, in Settings under Apps",
+        };
+        if std::mem::take(&mut chosen) {
+            events.toast(ToastLevel::Info, waits_for);
         }
     }
 }
 
-/// `true` when some looks in a row say that no route runs.
-async fn no_route<F: Future<Output = Option<bool>>>(mut look: impl FnMut() -> F) -> bool {
+/// `Some(true)` when some looks in a row say that no route runs, `Some(false)` when one
+/// shows a route.
+async fn no_route<F: Future<Output = Option<bool>>>(mut look: impl FnMut() -> F) -> Option<bool> {
     let mut plain = 0;
     for _ in 0..ROUTE_LOOKS {
         tokio::time::sleep(ROUTE_PAUSE).await;
         match look().await {
-            Some(true) => return false,
+            Some(true) => return Some(false),
             Some(false) => plain += 1,
             None => plain = 0,
         }
         if plain >= PLAIN_LOOKS {
-            return true;
+            return Some(true);
         }
     }
-    false
+    None
 }
 
 /// Tells the driver when Android starts again, by us or by itself. An app of it that
@@ -346,9 +403,119 @@ mod tests {
             no_route(|| std::future::ready(looks.next().flatten())).await
         };
         let (route, plain) = (Some(true), Some(false));
-        assert!(free(&[None, plain, None, plain, plain, plain]).await);
-        assert!(!free(&[plain, plain, route, plain, plain, plain]).await);
-        assert!(!free(&[plain, plain, None, plain, plain]).await);
-        assert!(!free(&[]).await);
+        let seen = free(&[None, plain, None, plain, plain, plain]).await;
+        assert_eq!(seen, Some(true));
+        let seen = free(&[plain, plain, route, plain, plain, plain]).await;
+        assert_eq!(seen, Some(false));
+        assert_eq!(free(&[plain, plain, None, plain, plain]).await, None);
+        assert_eq!(free(&[]).await, None);
+    }
+
+    #[test]
+    fn a_new_scale_waits_only_for_what_can_be_lost() {
+        let waze = vec![NavApp::Waze];
+        assert_eq!(turn(waze.clone(), true, true), Turn::Route);
+        assert_eq!(turn(Vec::new(), true, false), Turn::Route);
+        assert_eq!(turn(waze.clone(), false, true), Turn::Look(waze.clone()));
+        // Another app of Android was opened last.
+        assert_eq!(turn(Vec::new(), false, true), Turn::Now);
+        for maps in [waze, Vec::new()] {
+            assert_eq!(turn(maps, false, false), Turn::Blind);
+        }
+    }
+
+    /// The Spotify app of Android was opened last.
+    #[tokio::test]
+    async fn the_driver_is_told_what_a_new_map_quality_waits_for() {
+        use crate::app_screen::{Action, AppScreen, Screen};
+        use crate::nav_control::NavControl;
+        use crate::waydroid::tests::Fakes;
+        use crate::waze::WazeOptions;
+        use carlink_core::config::MapQuality;
+        use carlink_core::{ServiceError, VehicleBus};
+
+        /// Linked, and never asked in this test.
+        #[derive(Debug)]
+        struct Linked;
+        #[async_trait::async_trait]
+        impl AppScreen for Linked {
+            fn is_ready(&self) -> bool {
+                true
+            }
+            async fn look(&self, _: NavApp) -> Result<Screen, ServiceError> {
+                Err(ServiceError::NotFound("another app is in front".into()))
+            }
+            async fn act(&self, _: NavApp, _: u64, _: Action) -> Result<Screen, ServiceError> {
+                Err(ServiceError::NotFound("another app is in front".into()))
+            }
+            async fn guidance(&self, _: NavApp) -> Result<Vec<String>, ServiceError> {
+                Ok(Vec::new())
+            }
+        }
+
+        for (linked, route, told) in [
+            (true, false, None),
+            (false, false, Some("after Restart all apps")),
+            (true, true, Some("when your route ends")),
+            (false, true, Some("when your route ends")),
+        ] {
+            let f = Fakes::new();
+            f.android.set_screen((1334, 882), Some((1920, 882)));
+            f.android.launch("com.spotify.music").await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let events = EventBus::new(64);
+            let cfg = crate::testkit::config_in(dir.path());
+            let nav = NavigationService::new(
+                Arc::new(cfg),
+                VehicleBus::new(5_000),
+                events.clone(),
+                Arc::new(RecordingHost::ready()),
+                Arc::new(crate::geocode::GeocoderChain::new(Vec::new(), 3)),
+                None,
+            );
+            if route {
+                let lake = Destination::from_coords(
+                    "Lake",
+                    GeoPoint::new(30.5, -97.5),
+                    DestinationSource::Screen,
+                );
+                let drive = NavRequest {
+                    destination: lake,
+                    app: Some(NavApp::GoogleMaps),
+                    action: NavAction::Navigate,
+                    replace_active: false,
+                };
+                nav.navigate(drive).await.unwrap();
+            }
+            let nav = if linked {
+                let screen = Arc::new(Linked);
+                nav.with_control(NavControl::new(screen, WazeOptions::default()))
+            } else {
+                nav
+            };
+            let mut seen = events.subscribe();
+            let nav = Arc::new(nav);
+            let task = tokio::spawn(fit_scale(f.android.clone(), nav, events));
+            tokio::task::yield_now().await;
+            f.android.set_map_quality(MapQuality::Smooth).await;
+            if let Some(told) = told {
+                let Some(CoreEvent::Toast { text, .. }) = next(&mut seen).await else {
+                    panic!("nothing was told");
+                };
+                assert!(text.contains(told), "{text}");
+                assert!(f.android.has_other_scale());
+            } else {
+                let taken = async {
+                    while f.android.has_other_scale() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), taken)
+                    .await
+                    .expect("it is taken at once");
+                assert!(next(&mut seen).await.is_none(), "nothing to wait for");
+            }
+            task.abort();
+        }
     }
 }

@@ -320,10 +320,11 @@ pub enum ShellCommand {
         /// Which app.
         app: AppId,
     },
-    /// Start Android, and with it every app from it, anew. It takes about a minute.
-    RestartAndroid,
-    /// Make the map of Waze turn with the car again: off with its "north up", and back
-    /// to the car.
+    /// Start every app anew: Android with all apps from it, YouTube and Spotify. It takes
+    /// about a minute.
+    RestartAll,
+    /// Make the map of Waze turn with the car again: back to the car, or off with its
+    /// "north up".
     TurnMapWithCar,
     /// Return to the launcher.
     GoHome,
@@ -831,7 +832,7 @@ mod tests {
             ShellCommand::RestartApp {
                 app: AppId::Android("org.example.app".into()),
             },
-            ShellCommand::RestartAndroid,
+            ShellCommand::RestartAll,
             ShellCommand::TurnMapWithCar,
             ShellCommand::GoHome,
             ShellCommand::Zoom { percent: 125 },

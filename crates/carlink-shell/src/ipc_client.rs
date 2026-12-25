@@ -106,17 +106,20 @@ pub fn spawn(
         })
 }
 
-/// Hands one input to the UI and wakes it. What the car reports every second does
-/// not: beside a map nothing of it is on the screen, and the page that shows it
-/// looks by itself. Returns `false` when the UI has dropped its handle
+/// Hands one input to the UI and wakes it when that changes the picture (see
+/// `Inbox::is_news`). Returns `false` when the UI has dropped its handle
 /// (the only other owner of the inbox), which means the thread should stop.
 fn post(inbox: &SharedInbox, input: ShellInput, wake: &Wake) -> bool {
     if Arc::strong_count(inbox) <= 1 {
         return false;
     }
-    let quiet = matches!(&input, ShellInput::Event(e) if matches!(**e, ShellEvent::Vehicle { .. }));
-    inbox::lock(inbox).push(input);
-    if !quiet {
+    let news = {
+        let mut inbox = inbox::lock(inbox);
+        let news = inbox.is_news(&input);
+        inbox.push(input);
+        news
+    };
+    if news {
         wake();
     }
     true
@@ -592,6 +595,30 @@ mod tests {
         }
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(inbox::lock(&ui_side).take().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_wakes_the_screen_only_with_another_number() {
+        let mut inbox = inbox::Inbox::default();
+        let mut news = |event| inbox.is_news(&ShellInput::Event(Box::new(event)));
+        let turn = |metres| {
+            let mut guidance = crate::demo::turn("turn");
+            if let Some(now) = &mut guidance {
+                now.metres_to_turn = Some(metres);
+            }
+            ShellEvent::Turns { guidance }
+        };
+        assert!(!news(ShellEvent::Turns { guidance: None }), "as before");
+        assert!(news(turn(1_600)));
+        assert!(!news(turn(1_590)), "1.0 mi and 1.6 km");
+        assert!(news(turn(1_500)));
+        // Over an app nothing of it is on the screen.
+        let front = |app| ShellEvent::Foreground { app };
+        assert!(news(front(carlink_core::AppId::Waze)));
+        assert!(!news(turn(150)));
+        assert!(news(front(carlink_core::AppId::Home)));
+        assert!(news(turn(60)));
+        assert!(news(ShellEvent::Turns { guidance: None }));
     }
 
     #[test]

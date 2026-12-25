@@ -230,6 +230,8 @@ pub struct ShellApp {
     pub(crate) bar_place: usize,
     /// The finger on Home.
     pub(crate) home_press: HomePress,
+    /// The next turn, while the map is not in front.
+    pub(crate) turn: crate::ui::turn::TurnWatch,
     /// The colours a fade started from, the ones it goes to, and since when.
     fade: (Palette, Palette, u64),
     /// The player was in front when these colours were chosen.
@@ -319,6 +321,7 @@ impl ShellApp {
             see_through: true,
             bar_place: 0,
             home_press: HomePress::Up,
+            turn: crate::ui::turn::TurnWatch::default(),
             fade: (Palette::DARK, Palette::DARK, 0),
             fade_player: false,
             touched: false,
@@ -1075,6 +1078,7 @@ impl ShellApp {
         if self.state.arrival.is_some() && self.state.arrival_remaining_s(now_ms).is_none() {
             self.state.arrival = None;
         }
+        self.watch_turn(now_ms);
         self.watch_state(now_ms);
         self.watch_setup(now_ms);
         if self.state.ready()
@@ -1529,6 +1533,9 @@ impl ShellApp {
         }
         if let Some(left) = self.opening.as_ref().and_then(|o| o.next_ms(now_ms)) {
             wait = wait.min(left.max(1));
+        }
+        if let Some(left) = self.turn.wait(now_ms) {
+            wait = wait.min(left);
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));

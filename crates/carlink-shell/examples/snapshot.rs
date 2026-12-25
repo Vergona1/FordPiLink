@@ -5,6 +5,7 @@
 //! The screen is `app` (Waze, which draws the rest itself), `app-maps` (one without a place in the side bar), `home`, `arrange`,
 //! `arrange-bar` (an app carried to the side bar), `arrange-order` (one moved inside it), `arrange-off` (one taken off it), `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
 //! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
+//! `turn-home-`, `turn-spotify-` or `turn-call-` with a word of `demo::turn` (the next turn),
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
@@ -21,12 +22,14 @@ use anyhow::{Context as _, bail};
 use carlink_core::config::{Config, ThemeMode};
 use carlink_core::ipc::PairingCommand;
 use carlink_core::ipc::ShellEvent;
+use carlink_core::nav::Guidance;
 use carlink_core::{
     AppId, CallState, CallStatus, Destination, DestinationSource, GeoPoint, ShellCommand,
     WaitingCall,
 };
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
+use carlink_shell::screen::Screen;
 use carlink_shell::sizes;
 use eframe::App as _;
 use egui::epaint::{ImageData, Primitive, Vertex};
@@ -71,6 +74,7 @@ fn main() -> anyhow::Result<()> {
             | "no-signal"
     ) && !PAGES.contains(&screen.as_str())
         && call(screen).is_none()
+        && turn(screen).is_none()
     {
         let name = if screen.starts_with("music") {
             "now-playing"
@@ -199,6 +203,31 @@ fn main() -> anyhow::Result<()> {
             app.show_event(ShellEvent::NowPlaying {
                 now: serde_json::from_value(now).ok(),
             });
+        }
+        if let Some((place, guidance)) = turn(screen) {
+            if i == 2 {
+                match place {
+                    "spotify" => app.open(Screen::NowPlaying),
+                    "call" => app.show_event(ShellEvent::Call(CallState {
+                        phone_connected: true,
+                        status: CallStatus::Active,
+                        name: Some("Alex Demo".into()),
+                        audio_in_car: Some(true),
+                        ..CallState::default()
+                    })),
+                    _ => {}
+                }
+                app.show_event(ShellEvent::Turns {
+                    guidance: Some(guidance),
+                });
+            }
+            if i == 5 && screen == "turn-call-home" {
+                app.apply(UiAction::Home);
+            }
+            // The daemon has none for a moment.
+            if i + 3 == rest && place == "gap" {
+                app.show_event(ShellEvent::Turns { guidance: None });
+            }
         }
         if let Some((state, beside)) = call(screen) {
             if i == 2 && beside {
@@ -391,6 +420,13 @@ fn over_home(screen: &str) -> anyhow::Result<Option<ShellEvent>> {
         }),
         _ => None,
     })
+}
+
+/// Where the turn of a `turn-` screen is seen, and what the daemon says of it.
+fn turn(screen: &str) -> Option<(&str, Guidance)> {
+    let (place, word) = screen.strip_prefix("turn-")?.split_once('-')?;
+    let word = if word == "home" { "turn" } else { word };
+    Some((place, carlink_shell::demo::turn(word)?))
 }
 
 /// The call of a `call-` screen, and whether a map is in front beside it.

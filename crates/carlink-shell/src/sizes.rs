@@ -149,6 +149,30 @@ pub mod bar {
     /// Its button and hit area.
     pub const SLOT: Vec2 = vec2(115.0, 90.0);
 
+    /// The next turn, while neither End nor Back is there: all the room between the
+    /// apps and Home.
+    pub const TURN_HIT: Rect = rect(0.0, 608.0, WIDTH, 142.0);
+    /// Centre of its ground.
+    pub const TURN_CY: f32 = 679.0;
+    /// Its ground.
+    pub const TURN: Vec2 = vec2(132.0, 130.0);
+    /// The corners of the ground.
+    pub const TURN_RADIUS: f32 = 30.0;
+    /// Edge of the arrow.
+    pub const TURN_ARROW: f32 = 74.0;
+    /// Centre of the arrow.
+    pub const TURN_ARROW_CY: f32 = 657.0;
+    /// Text size of the distance. Bold; its unit has [`MIN_TEXT`].
+    pub const TURN_TEXT: f32 = 42.0;
+    /// Centre of the distance.
+    pub const TURN_TEXT_CY: f32 = 714.0;
+    /// Centre of the word above a distance without an arrow.
+    pub const TURN_WORD_CY: f32 = 651.0;
+    /// Centre of that distance.
+    pub const TURN_ALONE_CY: f32 = 699.0;
+    /// Edge of the icon of the map while no turn is known.
+    pub const TURN_APP: f32 = 62.0;
+
     /// Home.
     pub const HOME_CY: f32 = 813.0;
     /// Edge of its rounded square.
@@ -185,6 +209,19 @@ pub mod home {
     pub const ARRANGE_INSET: f32 = 8.0;
     /// From one page dot to the next.
     pub const DOT_PITCH: f32 = 39.0;
+
+    /// The line of the next turn above the icons: its top.
+    pub const TURN_TOP: f32 = 8.0;
+    /// Its lower edge, clear of the badge of an icon.
+    pub const TURN_BOTTOM: f32 = 82.0;
+    /// Lower end of its hit area, which begins at the top of the screen.
+    pub const TURN_HIT_BOTTOM: f32 = 92.0;
+    /// Its corners.
+    pub const TURN_RADIUS: f32 = 28.0;
+    /// Edge of its arrow.
+    pub const TURN_ARROW: f32 = 64.0;
+    /// Between its parts.
+    pub const TURN_GAP: f32 = 20.0;
 }
 
 /// Now playing.
@@ -461,6 +498,10 @@ mod tests {
                     assert!(content.contains_rect(icon), "{icon}");
                 }
             }
+            // The line of the turn ends above the icons and the badge on their corner.
+            let badge = sizes.home_cy[0] - (home::ICON + home::BADGE_HEIGHT) / 2.0;
+            assert!(home::TURN_BOTTOM < badge, "{badge}");
+            const { assert!(home::TURN_HIT_BOTTOM >= MIN_TOUCH) };
             let text = sizes.text_cx - sizes.text_width / 2.0;
             assert!(text >= bar::WIDTH && text + sizes.text_width <= sizes.cover.left());
             for x in sizes.transport_cx {
@@ -526,6 +567,12 @@ mod tests {
         for (top, bottom) in hits {
             assert!(bottom - top >= MIN_TOUCH);
         }
+        // The turn has the room of the slot, up to its neighbours.
+        let turn = bar::TURN_HIT;
+        assert!(around(bar::APP_CY[3], bar::APP_HIT_HEIGHT).1 <= turn.top());
+        assert!(turn.bottom() <= bar::HOME_HIT.top());
+        let ground = Rect::from_center_size(pos2(bar::CX, bar::TURN_CY), bar::TURN);
+        assert!(turn.contains_rect(ground) && bar::PANEL.contains_rect(ground));
         // Signal and Wi-Fi end above the apps, and an arrow of 72 with a line of
         // text fits between the apps and Home.
         let apps = around(bar::APP_CY[0], bar::APP_HIT_HEIGHT).0;

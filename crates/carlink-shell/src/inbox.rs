@@ -14,9 +14,10 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use carlink_core::ShellEvent;
+use carlink_core::{AppId, ShellEvent};
 
 use crate::state::ShellInput;
+use crate::ui::turn::TurnView;
 
 /// Most answers and toasts kept while the UI is not drawing.
 pub const ANSWER_QUEUE_CAP: usize = 256;
@@ -99,6 +100,10 @@ fn is_toast(input: &ShellInput) -> bool {
 #[derive(Debug, Default)]
 pub struct Inbox {
     items: VecDeque<ShellInput>,
+    /// What the screen shows of the last turn, in both units.
+    turn: [Option<TurnView>; 2],
+    /// An app is in front: the turn is not on the screen.
+    app_in_front: bool,
 }
 
 impl Inbox {
@@ -121,6 +126,33 @@ impl Inbox {
             self.make_room();
         }
         self.items.push_back(input);
+    }
+
+    /// Whether an input that is about to be queued changes the picture. What the car
+    /// reports every second does not: beside a map nothing of it is on the screen,
+    /// and the page that shows it looks by itself. The distance to a turn counts only
+    /// when another number is shown, and not at all over an app.
+    pub fn is_news(&mut self, input: &ShellInput) -> bool {
+        let ShellInput::Event(event) = input else {
+            self.turn = [None, None];
+            self.app_in_front = false;
+            return true;
+        };
+        match event.as_ref() {
+            ShellEvent::Vehicle { .. } => false,
+            ShellEvent::Turns { guidance } => {
+                let seen = |imperial| guidance.as_ref().and_then(|g| TurnView::new(g, imperial));
+                let turn = [seen(true), seen(false)];
+                let changed = turn != self.turn;
+                self.turn = turn;
+                changed && !self.app_in_front
+            }
+            ShellEvent::Foreground { app } => {
+                self.app_in_front = *app != AppId::Home && !app.is_shell_screen();
+                true
+            }
+            _ => true,
+        }
     }
 
     /// Takes everything queued, oldest first.

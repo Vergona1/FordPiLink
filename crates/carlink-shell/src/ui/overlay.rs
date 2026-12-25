@@ -52,6 +52,7 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let screen = l.screen();
+        self.card_rects.clear();
         if self.setup.is_some() {
             // Nothing of the settings may show or take taps around the sheet.
             let area = l.beside_dock();
@@ -73,7 +74,9 @@ impl ShellApp {
             self.draw_assistant(ui, l, p, a, card);
             let key = CardKey::Assistant;
             self.motion.card(ui, key, Edge::Bottom, mark, still);
+            self.card_rects.push(card.rect);
         }
+        self.card_rects.extend(self.arrival_card(l));
         if self.state.arrival.is_some() {
             let mark = motion::mark(ui);
             self.draw_arrival(ui, l, p, a, now_ms);
@@ -84,6 +87,7 @@ impl ShellApp {
             let mark = motion::mark(ui);
             self.draw_incoming_call(ui, l, p, a, &card);
             self.motion.card(ui, CardKey::Call, Edge::Top, mark, still);
+            self.card_rects.push(card.rect);
         }
         self.draw_toasts(ui, l, p, card.map(|card| card.rect), still);
         self.motion.end_cards(ui, leaving, still);
@@ -391,6 +395,7 @@ impl ShellApp {
             let room = right - l.px(28.0) - left;
             let lines = widgets::first_lines(painter, &toast.text, size, room, TOAST_LINES);
             let rect = place.next(l, right, lines.len());
+            self.card_rects.push(rect);
             let mark = motion::mark(ui);
             // The id counts from the oldest toast, so it stays with its toast when a
             // newer one arrives.

@@ -644,12 +644,14 @@ dependencies = [
  "egui",
  "image",
  "qrcodegen",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
 ]
 
 [[package]]

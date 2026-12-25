@@ -255,6 +255,9 @@ pub struct ShellApp {
     seen_gate: bool,
     /// The window is marked as see-through. It is made that way.
     see_through: bool,
+    /// The cards of the last picture that lie over the screen.
+    pub(crate) card_rects: Vec<egui::Rect>,
+    touch_area: crate::touch_area::TouchArea,
     /// The place of the side bar that is chosen in the settings.
     pub(crate) bar_place: usize,
     /// The arrangement before it was put back in the settings, while its page is open.
@@ -358,6 +361,8 @@ impl ShellApp {
             seen_uncovered: false,
             seen_gate: false,
             see_through: true,
+            card_rects: Vec::new(),
+            touch_area: crate::touch_area::TouchArea::default(),
             bar_place: 0,
             layout_before: None,
             forgets: None,
@@ -1396,6 +1401,37 @@ impl ShellApp {
         }
     }
 
+    /// The parts of the window that take touches while a card lies over an app: the
+    /// side bar and the cards. `None` for the whole window.
+    pub(crate) fn touch_parts(&self, l: &Layout) -> Option<Vec<egui::Rect>> {
+        let over_an_app = self.config.shell.touch_beside_cards
+            && self.state.ready()
+            && !self.centre_is_ours()
+            && self.window_needs_full();
+        // These fill the screen beside the side bar.
+        let whole = self.opening.is_some() || self.type_sheet.is_some() || self.setup.is_some();
+        if !over_an_app || whole {
+            return None;
+        }
+        let screen = l.screen();
+        let bar = egui::Rect::from_min_max(
+            egui::Pos2::ZERO,
+            egui::pos2(screen.left() + l.dock_w, screen.bottom() + l.origin.y),
+        );
+        // A finger that just misses a card did not mean the map.
+        let near = l.px(12.0);
+        let cards = self.card_rects.iter().map(|card| card.expand(near));
+        Some(std::iter::once(bar).chain(cards).collect())
+    }
+
+    /// Tells the window system of [`Self::touch_parts`]. It counts from this picture on.
+    fn sync_touch_area(&mut self, ctx: &egui::Context, frame: &eframe::Frame, l: &Layout) {
+        let parts = self.touch_parts(l);
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point);
+        self.touch_area
+            .set(frame, parts.as_deref(), scale.unwrap_or(1.0));
+    }
+
     /// Hands the tap limits to egui: how far a finger may move and how long it may
     /// stay down and still click. egui's defaults (6 px, 0.8 s) suit a mouse on a
     /// desk; on a car screen they drop most taps. The distance follows the layout
@@ -1561,6 +1597,30 @@ impl ShellApp {
                 self.open(Screen::Pairing);
                 let first = self.state.pairing.bluetooth_devices.first();
                 self.forgets = first.map(|(id, _)| (id.clone(), self.now_ms()));
+            }
+            (None, "videos") => {
+                self.open(Screen::Video);
+                let video = |n: u32| carlink_core::VideoItem {
+                    id: format!("demo{n}"),
+                    title: format!("Made-up video {n}"),
+                    channel: Some("Demo Channel".into()),
+                    duration_s: Some(60 * n),
+                    url: String::new(),
+                };
+                self.state.video_results = (1..=12).map(video).collect();
+            }
+            (None, "phone-numbers") => {
+                self.open(Screen::Phone);
+                self.stack.phone = PhoneTab::Contacts;
+                let number = |n: u32| carlink_core::PhoneNumber {
+                    label: format!("phone {n}"),
+                    number: format!("55501{n:05}"),
+                };
+                self.contact_shown = Some(carlink_core::Contact {
+                    name: "Demo Person".into(),
+                    numbers: (1..=24).map(number).collect(),
+                    address: None,
+                });
             }
             (None, "iphone") => self.open(Screen::Bluetooth),
             (None, "iphone-no-contacts") => {
@@ -1795,7 +1855,7 @@ impl eframe::App for ShellApp {
         raw_input.events = events;
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // The layout is in window pixels: one point is one pixel.
         ctx.set_pixels_per_point(1.0);
@@ -1846,6 +1906,7 @@ impl eframe::App for ShellApp {
             // The cover needs the whole window, also when the link drops while the
             // window is shrunk to the dock.
             self.sync_window_mode(&ctx, false);
+            self.sync_touch_area(&ctx, frame, &layout);
             let size_wait = self.hold_window_size(&ctx, now);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(palette.background))
@@ -1905,6 +1966,7 @@ impl eframe::App for ShellApp {
             });
 
         self.draw_overlays(&mut root, &layout, &palette, &mut actions, now);
+        self.sync_touch_area(&ctx, frame, &layout);
 
         for action in actions {
             self.apply(action);
@@ -1967,6 +2029,60 @@ mod tests {
     fn inject(app: &mut ShellApp, event: ShellEvent) {
         let now = app.now_ms();
         app.state.apply(ShellInput::Event(Box::new(event)), now);
+    }
+
+    #[test]
+    fn beside_a_card_over_a_map_the_touches_go_to_the_map() {
+        use carlink_core::{CallState, CallStatus, ToastLevel};
+        let l = Layout::new(1334, 882, 200, 12.0, None);
+        let palette = Palette::DARK;
+        let draw = |app: &mut ShellApp| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_overlays(ui, &l, &palette, &mut Vec::new(), 0);
+            });
+            out.textures_delta.clear();
+            app.touch_parts(&l)
+        };
+        let over_a_map = |on: bool| {
+            let mut config = Config::default();
+            config.shell.touch_beside_cards = on;
+            let mut app = demo_app(&options(), Arc::new(config));
+            app.pump(0);
+            app.state.foreground = Some(AppId::Waze);
+            app.state.toasts.clear();
+            app
+        };
+        let ring = |app: &mut ShellApp| {
+            app.state.call = CallState {
+                status: CallStatus::Incoming,
+                ..CallState::default()
+            };
+        };
+        let mut app = over_a_map(true);
+        assert_eq!(draw(&mut app), None, "the window is the side bar");
+        ring(&mut app);
+        let parts = draw(&mut app).expect("the bar and the card");
+        let card = app.call_card(&l).expect("a card").rect;
+        let ours = |at: egui::Pos2| parts.iter().any(|part| part.contains(at));
+        assert_eq!(parts.len(), 2);
+        assert!(ours(card.center()) && ours(egui::pos2(5.0, 5.0)) && ours(egui::pos2(5.0, 880.0)));
+        assert!(!ours(egui::pos2(1_300.0, 860.0)) && !ours(egui::pos2(card.right() + 40.0, 440.0)));
+        // A warning is a part of its own.
+        app.state.call = CallState::default();
+        app.state.push_toast(ToastLevel::Warning, "x".into(), 0);
+        assert_eq!(draw(&mut app).map(|parts| parts.len()), Some(2));
+        // What fills the screen takes everything, and so do our own screens.
+        app.type_sheet = Some(String::new());
+        assert_eq!(app.touch_parts(&l), None);
+        app.type_sheet = None;
+        app.state.foreground = Some(AppId::Home);
+        assert_eq!(draw(&mut app), None);
+        // It is off until it was tried in the car.
+        assert!(!Config::default().shell.touch_beside_cards);
+        let mut app = over_a_map(false);
+        ring(&mut app);
+        assert_eq!(draw(&mut app), None);
     }
 
     fn launch(app: &mut ShellApp, target: AppId) {

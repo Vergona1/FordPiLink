@@ -24,6 +24,11 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", 
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The part of the window that takes touches. The toolkit has no way to name one.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+wayland-client = { workspace = true, features = ["system", "dlopen"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros", "test-util"] }
 

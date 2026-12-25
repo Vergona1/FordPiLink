@@ -232,6 +232,7 @@ min_touch_target_mm = 12.0
 arrival_banner_s = 20
 app_size_pct = 100
 reduce_motion = false
+touch_beside_cards = false
 
 [apps.waydroid]
 enabled = true

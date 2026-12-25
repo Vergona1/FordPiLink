@@ -52,6 +52,11 @@ pub const PILL_MS: f32 = 167.0;
 /// The picture of an app that opens.
 pub const OPENING_MS: f32 = 133.0;
 
+/// The spokes of the sign that something takes a while, and how long each of them is
+/// the brightest, ms: once around in a second.
+pub const SPOKES: u32 = 8;
+const SPOKE_MS: u64 = 125;
+
 /// How fast a page settles: 2 % of its way are left after about 280 ms.
 const SPRING: f32 = std::f32::consts::TAU / 0.30;
 /// How fast a list that was let go slows down, per second.
@@ -619,6 +624,16 @@ impl Motion {
             return 1.0;
         }
         self.watch(Glide::begin(since, TURN_MS))
+    }
+
+    /// The spoke of the waiting sign that is the brightest now, of [`SPOKES`]. It steps
+    /// on, so it needs few pictures.
+    pub(crate) fn spoke(&mut self) -> u32 {
+        if self.reduced {
+            return 0;
+        }
+        self.wake_in(SPOKE_MS - self.now % SPOKE_MS);
+        (self.now / SPOKE_MS % u64::from(SPOKES)) as u32
     }
 
     /// Keeps a place below the cards for those that go away.

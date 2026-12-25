@@ -174,12 +174,20 @@ const fn trouble_help(trouble: WifiTrouble) -> &'static str {
 
 const UNSUPPORTED: &str = "The car cannot join this kind of network.";
 const PARK: &str = "Stop the car to type the password.";
+const WRONG_SAVED: &str = "The saved password did not work. Try again, or type a new one.";
+const PARK_WRONG: &str =
+    "The saved password did not work. Try again, or stop the car to type a new one.";
 const NO_INTERNET: &str = "No internet yet";
 
-/// A password has to be typed before this network can be joined.
-fn needs_password(state: &WifiState, network: &WifiNetwork) -> bool {
-    let wrong = state.trouble(&network.name) == Some(WifiTrouble::WrongPassword);
-    network.lock == WifiLock::Password && (!network.known || wrong)
+/// A password has to be typed before this network can be joined. For a known one the
+/// saved password is tried first, whatever went wrong the last time.
+fn needs_password(network: &WifiNetwork) -> bool {
+    network.lock == WifiLock::Password && !network.known
+}
+
+/// One that hides can be there all the same.
+fn in_range(network: &WifiNetwork) -> bool {
+    network.bars > 0 || network.hidden
 }
 
 /// A part of the list, from the top.
@@ -391,8 +399,7 @@ impl ShellApp {
             top = next;
         }
         if let Some(network) = tapped {
-            let typing = !network.known && needs_password(&state, &network);
-            if typing && self.state.gates.keyboard_allowed {
+            if needs_password(&network) && self.state.gates.keyboard_allowed {
                 self.open_wifi_typing(WifiPage::Password(network.name));
             } else {
                 self.open_wifi_page(WifiPage::Network(network.name));
@@ -443,20 +450,20 @@ impl ShellApp {
         };
         group.row(pen, "Security", None, End::Value(lock), false);
 
-        let top = FIRST + ROW * 2.0 + frame::GROUP_GAP;
+        let mut top = FIRST + ROW * 2.0 + frame::GROUP_GAP;
         let mut left = r.left();
         let mut hint = trouble.map(trouble_help);
         if network.lock == WifiLock::Unsupported {
             hint = Some(UNSUPPORTED);
         } else if !joined {
-            let types = needs_password(&state, &network);
+            let types = needs_password(&network);
             let keys = self.state.gates.keyboard_allowed;
             if types && !keys {
                 hint = Some(PARK);
             }
             let width = BUTTON.min((r.width() - TOUCH_GAP) / 2.0);
             let button = area(left, top, width, MAIN_TOUCH);
-            let free = !joining && (keys || !types);
+            let free = !joining && in_range(&network) && (keys || !types);
             let words = if joining { "Joining…" } else { "Join" };
             if pen.button(button, words, None, Look::Primary, free) {
                 if types {
@@ -484,6 +491,24 @@ impl ShellApp {
                 a.push(UiAction::Send(ShellCommand::Wifi(forget)));
                 self.open_wifi_page(WifiPage::List);
             }
+        }
+        // The saved password may be the old one.
+        let renew = network.known && trouble == Some(WifiTrouble::WrongPassword);
+        if renew {
+            top += MAIN_TOUCH + TOUCH_GAP;
+            let button = area(r.left(), top, BUTTON.min(r.width()), MAIN_TOUCH);
+            let keys = self.state.gates.keyboard_allowed;
+            let words = "New password";
+            if pen.button(
+                button,
+                words,
+                None,
+                Look::Normal,
+                keys && in_range(&network),
+            ) {
+                self.open_wifi_typing(WifiPage::Password(name.to_owned()));
+            }
+            hint = Some(if keys { WRONG_SAVED } else { PARK_WRONG });
         }
         if let Some(hint) = hint {
             let top = top + MAIN_TOUCH + 28.0;
@@ -555,7 +580,13 @@ impl ShellApp {
             top += 66.0;
         }
         if !words.is_empty() && keyboard.top() - top >= 40.0 {
-            let place = area(x, top, room, keyboard.top() - top);
+            let mut place = area(x, top, room, keyboard.top() - top);
+            if joining {
+                let spoke = self.motion.spoke();
+                let line = pen.g.text(BODY) / pen.g.px(1.0) * 1.2;
+                pen.waiting(x + SIGN / 2.0, top + line / 2.0, SIGN, spoke);
+                place.min.x += SIGN + 18.0;
+            }
             pen.paragraph(place, words, BODY, ink);
         }
 
@@ -604,6 +635,11 @@ impl ShellApp {
         } else {
             "Join"
         };
+        self.keyboard.ready = if name.is_none() && !on_password {
+            !self.wifi.name.is_empty()
+        } else {
+            !joining && self.wifi.wanted().is_some()
+        };
         // Spaces count in a name as in a password.
         self.keyboard.verbatim = true;
         let keys = self.state.gates.keyboard_allowed;
@@ -625,7 +661,7 @@ impl ShellApp {
             text,
             now_ms,
         );
-        self.keyboard.verbatim = false;
+        (self.keyboard.verbatim, self.keyboard.ready) = (false, true);
         let most = if on_password {
             *PASSWORD_CHARS.end()
         } else {
@@ -709,8 +745,14 @@ impl ShellApp {
             "-off" => {
                 *state = WifiState {
                     available: true,
+                    online: Some(false),
                     ..WifiState::default()
                 };
+            }
+            "-old-password" | "-old-password-moving" => {
+                state.failed = Some(("Demo Phone".into(), WifiTrouble::WrongPassword));
+                self.state.gates.keyboard_allowed = !name.ends_with("moving");
+                self.wifi.go(WifiPage::Network("Demo Phone".into()));
             }
             "-alone" => {
                 state.joined = None;
@@ -747,6 +789,11 @@ impl ShellApp {
             }
             "-other" => self.open_wifi_typing(WifiPage::Other),
             _ => return false,
+        }
+        // As the daemon tells it: the dock shows it too.
+        let (joined, online) = (self.state.wifi.joined.clone(), self.state.wifi.online);
+        if let Some(settings) = &mut self.state.settings {
+            (settings.wifi_ssid, settings.online) = (joined, online);
         }
         true
     }
@@ -893,6 +940,7 @@ mod tests {
             // A second tap asks for nothing.
             press(&mut app, size, GO);
             assert_eq!(joins(&app).len(), 1);
+            assert!(app.motion.wait().is_some(), "the sign goes on");
             // Once it is joined the list is back and nothing typed is left.
             app.state.wifi.joining = None;
             app.state.wifi.joined = Some("Blue Door".into());
@@ -1020,11 +1068,61 @@ mod tests {
     }
 
     #[test]
-    fn a_known_network_with_another_password_asks_for_it() {
+    fn a_known_network_out_of_range_cannot_be_joined() {
+        for hidden in [false, true] {
+            let mut app = wifi();
+            let far = app.state.wifi.networks.iter_mut();
+            let far = far.into_iter().find(|n| n.bars == 0).expect("one far away");
+            far.hidden = hidden;
+            let name = far.name.clone();
+            press(&mut app, SIZES[1], &name);
+            press(&mut app, SIZES[1], "\"Join\"");
+            assert_eq!(joins(&app).len(), usize::from(hidden));
+        }
+    }
+
+    #[test]
+    fn the_answer_of_the_daemon_ends_the_joining_each_time() {
+        let mut app = wifi();
+        press(&mut app, SIZES[1], "Blue Door");
+        app.wifi.password = "correct horse".into();
+        let answer = WifiState {
+            failed: Some(("Blue Door".into(), WifiTrouble::OutOfRange)),
+            ..app.state.wifi.clone()
+        };
+        for n in 1..=2 {
+            press(&mut app, SIZES[1], GO);
+            assert_eq!(joins(&app).len(), n);
+            assert!(app.state.wifi.joining.is_some());
+            app.state.wifi = answer.clone();
+        }
+    }
+
+    #[test]
+    fn a_known_network_is_tried_with_the_saved_password_first() {
+        for moving in [false, true] {
+            let mut app = wifi();
+            app.state.gates.keyboard_allowed = !moving;
+            app.state.wifi.failed = Some(("Demo Phone".into(), WifiTrouble::WrongPassword));
+            press(&mut app, SIZES[1], "Demo Phone");
+            press(&mut app, SIZES[1], "New password");
+            let typing = app.wifi.page == WifiPage::Password("Demo Phone".into());
+            assert_eq!(typing, !moving);
+            app.open_wifi_page(WifiPage::Network("Demo Phone".into()));
+            press(&mut app, SIZES[1], "\"Join\"");
+            assert!(matches!(
+                joins(&app)[..],
+                [WifiCommand::Join { password: None, .. }]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_known_network_with_another_password_takes_it() {
         let mut app = wifi();
         app.state.wifi.failed = Some(("Demo Phone".into(), WifiTrouble::WrongPassword));
         press(&mut app, SIZES[1], "Demo Phone");
-        press(&mut app, SIZES[1], "\"Join\"");
+        press(&mut app, SIZES[1], "New password");
         assert_eq!(app.wifi.page, WifiPage::Password("Demo Phone".into()));
         app.apply(UiAction::Back);
         assert_eq!(app.wifi.page, WifiPage::Network("Demo Phone".into()));

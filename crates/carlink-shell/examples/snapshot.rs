@@ -461,7 +461,7 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 44] = [
+const PAGES: [&str; 46] = [
     "wifi-typed",
     "wifi-off",
     "wifi-alone",
@@ -472,6 +472,8 @@ const PAGES: [&str; 44] = [
     "wifi-password",
     "wifi-wrong",
     "wifi-joining",
+    "wifi-old-password",
+    "wifi-old-password-moving",
     "wifi-other",
     "cover",
     "layout-reset",

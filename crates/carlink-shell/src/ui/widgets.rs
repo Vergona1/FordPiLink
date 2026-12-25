@@ -714,7 +714,9 @@ pub fn keyboard(
                             .is_some_and(|at| target.expand(layout.tap_slop()).contains(at))
                 });
         }
-        let typed = released_on(&response, target);
+        let usable = *key != Key::Go || kb.ready;
+        let down = down && usable;
+        let typed = usable && released_on(&response, target);
         presses.push(press_state(ui.ctx(), response.id, down, typed));
         if *key == Key::Backspace {
             if down {
@@ -765,7 +767,7 @@ pub fn keyboard(
             look,
             p,
             size,
-            true,
+            *key != Key::Go || kb.ready,
             press,
         );
     }

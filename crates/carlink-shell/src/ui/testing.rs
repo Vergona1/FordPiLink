@@ -219,6 +219,12 @@ mod screens {
             }),
             ("password", |app| assert!(app.show_page("wifi-typed"))),
             ("password wrong", |app| assert!(app.show_page("wifi-wrong"))),
+            ("saved password wrong", |app| {
+                assert!(app.show_page("wifi-old-password"))
+            }),
+            ("password joining", |app| {
+                assert!(app.show_page("wifi-joining"))
+            }),
             ("other network", |app| assert!(app.show_page("wifi-other"))),
             ("pairing", |app| app.open(Screen::Pairing)),
             ("pairing with codes", |app| {
@@ -515,7 +521,9 @@ mod screens {
                     let keys = what.contains("(\"key\"");
                     // The first page of the results has none before it.
                     let pager = name == "video" && what.contains("\"\"") && r.top() > 250.0;
-                    let holds = what.contains("choice") || pager;
+                    // It is out of range there; a test of the page looks at it.
+                    let far = name == "network" && what.contains("\"Join\"");
+                    let holds = what.contains("choice") || pager || far;
                     if keys || holds || idle.iter().any(|i| what.contains(i)) {
                         continue;
                     }

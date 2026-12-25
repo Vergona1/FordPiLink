@@ -12,6 +12,7 @@ use egui::{
 
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
+use crate::motion::SPOKES;
 use crate::sizes::{self, Sizes, lists, playing};
 use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
@@ -380,6 +381,21 @@ impl<'a> Pen<'a> {
         ];
         let line = Stroke::new(self.g.px(5.0).max(2.0), ink);
         self.painter.add(egui::Shape::line(points, line));
+    }
+
+    /// The sign that something takes a while: spokes in a circle, of which one after the
+    /// other is the brightest. See [`crate::motion::Motion::spoke`].
+    pub(crate) fn waiting(&self, cx: f32, cy: f32, side: f32, brightest: u32) {
+        for spoke in 0..SPOKES {
+            let turn = std::f32::consts::TAU * spoke as f32 / SPOKES as f32;
+            let way = vec2(turn.sin(), -turn.cos()) * (side / 2.0);
+            let age = (brightest + SPOKES - spoke) % SPOKES;
+            let share = 1.0 - 0.8 * age as f32 / (SPOKES - 1) as f32;
+            let ink = self.p.text.gamma_multiply(share);
+            let line = Stroke::new(self.g.px(side * 0.11).max(1.5), ink);
+            let at = |by: f32| self.g.at(cx + way.x * by, cy + way.y * by);
+            self.painter.line_segment([at(0.45), at(0.95)], line);
+        }
     }
 
     /// Keeps the place of a ground whose size is known only after what stands on it.

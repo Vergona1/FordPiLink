@@ -1108,7 +1108,7 @@ impl FakeDaemon {
                 self.wifi_join = None;
                 self.wifi.joining = None;
                 self.wifi.joined = on.then(|| WIFI[0].0.to_owned());
-                self.wifi.online = on.then_some(true);
+                self.wifi.online = Some(on);
             }
             WifiCommand::Join {
                 name,
@@ -1128,7 +1128,7 @@ impl FakeDaemon {
             WifiCommand::Forget { name } => {
                 if self.wifi.joined.as_ref() == Some(&name) {
                     self.wifi.joined = None;
-                    self.wifi.online = None;
+                    self.wifi.online = Some(false);
                 }
                 self.wifi.networks.retain(|n| n.name != name || n.bars > 0);
                 for network in &mut self.wifi.networks {
@@ -1136,7 +1136,15 @@ impl FakeDaemon {
                 }
             }
         }
+        self.tell_wifi();
+    }
+
+    /// The Wi-Fi, and what the dock shows of it.
+    fn tell_wifi(&mut self) {
+        self.settings.wifi_ssid = self.wifi.joined.clone();
+        self.settings.online = self.wifi.online;
         self.push(ShellEvent::Wifi(self.wifi.clone()));
+        self.push(ShellEvent::Settings(self.settings.clone()));
     }
 
     /// The network is joined, or not: eight zeros are the wrong password of the demo.
@@ -1156,8 +1164,9 @@ impl FakeDaemon {
             network.known = true;
             self.wifi.networks.retain(|n| n.name != network.name);
             self.wifi.networks.insert(0, network);
+            self.wifi.online = Some(true);
         }
-        self.push(ShellEvent::Wifi(self.wifi.clone()));
+        self.tell_wifi();
     }
 
     fn pairing_cmd(&mut self, cmd: PairingCommand) {
@@ -1735,6 +1744,21 @@ mod tests {
 
     fn drain(d: &mut FakeDaemon) -> Vec<ShellEvent> {
         std::iter::from_fn(|| d.pop_event()).collect()
+    }
+
+    #[test]
+    fn the_dock_of_the_demo_follows_the_wifi() {
+        let mut daemon = daemon();
+        for on in [false, true] {
+            daemon.wifi_cmd(WifiCommand::SetOn { on });
+            let mut settings = drain(&mut daemon).into_iter().filter_map(|e| match e {
+                ShellEvent::Settings(s) => Some(s),
+                _ => None,
+            });
+            let last = settings.next_back().unwrap();
+            assert_eq!(last.wifi_ssid.is_some(), on);
+            assert_eq!(last.online, Some(on));
+        }
     }
 
     #[test]

@@ -21,7 +21,11 @@ struct Shape {
     second: bool,
     sound: bool,
     can_hold: bool,
+    lost: bool,
 }
+
+/// What is said once when a call gets out of reach while something else is in front.
+pub(super) const LOST_NOTE: &str = "Call connecting again. Check your iPhone";
 
 impl Shape {
     fn of(call: &CallState) -> Self {
@@ -31,6 +35,7 @@ impl Shape {
             second: call.held.is_some(),
             sound: call.audio_in_car.is_some(),
             can_hold: call.can_hold,
+            lost: call.link_lost,
         }
     }
 
@@ -201,6 +206,12 @@ impl ShellApp {
         if before.is_some() && slot.is_some() && before != slot {
             guard.slot_ms = Some(now_ms);
         }
+        if before == Some(Slot::End) && slot == Some(Slot::LostCall) {
+            // Others are not shown over an app.
+            let level = carlink_core::ToastLevel::Warning;
+            self.state.push_toast(level, LOST_NOTE.to_owned(), now_ms);
+        }
+        let (state, guard) = (&self.state, &mut self.guard);
         // The first call on hold is not yet the new one: End would mean the first.
         let begun = matches!(call.status, CallStatus::Dialing | CallStatus::Alerting);
         let over = |d: &Dialled| {
@@ -826,6 +837,40 @@ mod tests {
             car.pass(33);
             assert_eq!(car.tap(answer), [ShellCommand::Call(CallCommand::Answer)]);
         }
+    }
+
+    #[test]
+    fn a_call_that_gets_out_of_reach_beside_an_app_is_told_once_and_leads_to_its_page() {
+        let mut car = Car::new(1334);
+        let waze = ShellEvent::Foreground { app: AppId::Waze };
+        car.app.show_event(waze);
+        car.call(CallStatus::Active);
+        car.pass(2_000);
+        let end = car.place("dock-end");
+        let mut call = car.app.state.call.clone();
+        (call.link_lost, call.phone_connected) = (true, false);
+        car.app.show_event(ShellEvent::Call(call));
+        car.pass(33);
+        let notes = |car: &Car| {
+            let notes = car.app.state.toasts.iter();
+            notes
+                .filter(|t| t.text == LOST_NOTE && t.level == carlink_core::ToastLevel::Warning)
+                .count()
+        };
+        assert_eq!(notes(&car), 1);
+        // A tap that was meant for End neither ends nor opens anything.
+        assert_eq!(car.place("dock-call"), end);
+        assert_eq!(car.tap(end), []);
+        car.pass(NEW_MS);
+        assert_eq!(notes(&car), 1, "once");
+        let sent = car.tap(end);
+        assert!(!sent.contains(&ShellCommand::Call(CallCommand::HangUp)));
+        assert_eq!(car.app.stack.current(), Screen::Phone);
+        car.app
+            .show_event(ShellEvent::Foreground { app: AppId::Home });
+        car.pass(NEW_MS);
+        let close = car.place("\"Close\"");
+        assert_eq!(car.tap(close), [ShellCommand::Call(CallCommand::HangUp)]);
     }
 
     #[test]

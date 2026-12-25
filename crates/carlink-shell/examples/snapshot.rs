@@ -13,6 +13,8 @@
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
 //! folder with `Inter-Regular.otf` and `Inter-SemiBold.otf`.
 //!
+//! With `SNAPSHOT_UNDER=map.ppm` that picture of the same size is behind it, as an app is.
+//!
 //! With `SNAPSHOT_DRAG=-150` a finger moves the list of the screen up by that many pixels.
 //!
 //! With `SNAPSHOT_FILM=8` it writes the first 8 pictures of the way to that screen,
@@ -251,12 +253,18 @@ fn main() -> anyhow::Result<()> {
                 ..CallState::default()
             }));
         }
+        if i == 12
+            && screen == "call-lost-map"
+            && let Some((call, _)) = call(screen)
+        {
+            app.show_event(ShellEvent::Call(call));
+        }
         if i == 12 && screen.starts_with("toast") {
             let words = [
                 "No route in Google Maps. Choose the destination again",
                 "Phone connected",
             ];
-            let truck = "Your iPhone may be on the truck's own Bluetooth. See Settings, iPhone";
+            let truck = "Your iPhone refuses calls here. See Settings, iPhone";
             let words = match screen == "toast-truck" {
                 true => [truck, ""],
                 false => words,
@@ -266,10 +274,7 @@ fn main() -> anyhow::Result<()> {
                 .take(if screen == "toast" { 2 } else { 1 })
             {
                 app.show_event(ShellEvent::Toast {
-                    level: match screen == "toast-truck" {
-                        true => ToastLevel::Info,
-                        false => ToastLevel::Warning,
-                    },
+                    level: ToastLevel::Warning,
                     text: text.into(),
                 });
             }
@@ -313,7 +318,13 @@ fn main() -> anyhow::Result<()> {
                 app.show_event(ShellEvent::Foreground { app: AppId::Waze });
             }
             if i == 3 {
-                app.show_event(ShellEvent::Call(state));
+                // Beside the map it gets out of reach later, with a note.
+                let near = screen == "call-lost-map";
+                app.show_event(ShellEvent::Call(CallState {
+                    link_lost: state.link_lost && !near,
+                    phone_connected: state.phone_connected || near,
+                    ..state
+                }));
             }
             if i == 5 && screen == "call-home" {
                 app.apply(UiAction::Home);
@@ -404,6 +415,13 @@ fn write_picture(
     h: usize,
 ) -> anyhow::Result<()> {
     let mut picture = vec![[0.0_f32; 3]; w * h];
+    if let Some(under) = std::env::var_os("SNAPSHOT_UNDER") {
+        let file = std::fs::read(under)?;
+        let at = file.len().checked_sub(w * h * 3).context("under: size")?;
+        for (pixel, rgb) in picture.iter_mut().zip(file[at..].as_chunks::<3>().0) {
+            *pixel = rgb.map(f32::from);
+        }
+    }
     for clipped in shapes {
         let Primitive::Mesh(mesh) = &clipped.primitive else {
             continue;
@@ -575,8 +593,7 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
             _ => Some("Alex Demo".into()),
         },
         muted: word == "muted",
-        audio_in_car: (status == CallStatus::Active)
-            .then_some(!word.ends_with("phone") && word != "muted"),
+        audio_in_car: (status == CallStatus::Active).then_some(!word.ends_with("phone")),
         active_since_unix_ms: connected.then_some(since),
         held: matches!(word, "two" | "two-phone" | "second" | "three")
             .then(|| party("Sam Sample"))

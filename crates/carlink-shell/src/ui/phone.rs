@@ -376,12 +376,14 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
     }
     let mut row = vec![CallButton::send("End", IconKind::HangUp, Style::End, end).only_if(live)];
     // Mute follows the daemon's state, so it stays right after a reconnect. Nobody hears
-    // a call on hold, and only the phone can go on with this one.
+    // a call on hold, and only the phone can go on with this one. While the sound is not
+    // in the car its microphone is not heard, and there is nothing to mute.
     let muted = call.muted;
     let label = if muted { "Unmute" } else { "Mute" };
     let mute = CallCommand::SetMuted { muted: !muted };
     let mute = CallButton::send(label, IconKind::MicOff, on(muted), mute);
-    row.push(mute.only_if(live && !held_on_phone(call)));
+    let ours = call.audio_in_car != Some(false);
+    row.push(mute.only_if(live && ours && !held_on_phone(call)));
 
     let mut quiet = Vec::new();
     if live && call.held.is_some() {
@@ -509,33 +511,35 @@ fn quiet_button(pen: &Pen<'_>, right: f32, button: &CallButton) -> (f32, bool) {
     (left, button.enabled && response.clicked())
 }
 
-/// How long a call is connected before it is said that its sound is on the iPhone: at
-/// first it is still on its way to the car.
+/// How long a call is connected before it is said that its sound is not here: at first
+/// it is still on its way to the car.
 const SOUND_COMES_MS: u64 = 3_000;
 
-/// What stands below the time of a call, line by line.
-fn beside_time(call: &CallState) -> Vec<String> {
+/// What stands below the time of a call: one line, the one that matters most. Of two
+/// calls that is who waits; the filled button at the top speaks of the sound.
+fn beside_time(call: &CallState) -> Option<String> {
     if call.link_lost {
-        return vec!["The call may continue on your iPhone".to_owned()];
-    }
-    let mut lines = Vec::new();
-    if call.status == CallStatus::Active && call.audio_in_car == Some(false) {
-        let since = call.active_since_unix_ms;
-        let ran = |at: u64| crate::app::unix_ms().saturating_sub(at) >= SOUND_COMES_MS;
-        if since.is_none_or(ran) {
-            lines.push("The sound is on your iPhone".to_owned());
-        }
+        return Some("The call may continue on your iPhone".to_owned());
     }
     if let Some(held) = &call.held {
         let (name, number) = (held.name.as_deref(), held.number.as_deref());
-        lines.push(format!(
+        return Some(format!(
             "{} is on hold",
             who(name, number, "Unknown number")
         ));
-    } else if held_on_phone(call) {
-        lines.push("Resume it on your iPhone".to_owned());
     }
-    lines
+    if held_on_phone(call) {
+        return Some("Resume it on your iPhone".to_owned());
+    }
+    if call.status == CallStatus::Active && call.audio_in_car == Some(false) {
+        let since = call.active_since_unix_ms;
+        let ran = |at: u64| crate::app::unix_ms().saturating_sub(at) >= SOUND_COMES_MS;
+        // Where it is instead nobody tells: the iPhone, a headset, another car kit.
+        return since
+            .is_none_or(ran)
+            .then(|| "The sound is not coming through here".to_owned());
+    }
+    None
 }
 
 /// How the call stands: how long it has run, else a word.
@@ -568,15 +572,8 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
     }
     let cy = if two { 404.0 } else { 380.0 };
     pen.figures(cx, cy, middle, &standing(call), CALL_TIME, p.text);
-    let mut lines = beside_time(call);
-    if two && lines.len() > 1 {
-        // There is room for one. The button above speaks of the sound.
-        lines.remove(0);
-    }
-    let mut cy = cy + if lines.len() > 1 { 50.0 } else { 56.0 };
-    for text in lines {
-        pen.text(cx, cy, middle, &text, CONTROL, p.text_dim, room);
-        cy += 42.0;
+    if let Some(text) = beside_time(call) {
+        pen.text(cx, cy + 56.0, middle, &text, CONTROL, p.text_dim, room);
     }
 }
 
@@ -856,23 +853,26 @@ mod tests {
             audio_in_car: Some(false),
             ..CallState::default()
         };
-        let words = "The sound is on your iPhone";
-        assert_eq!(beside_time(&call), [words]);
-        let (_, quiet) = call_row(&call, false, true);
+        let words = "The sound is not coming through here";
+        assert_eq!(beside_time(&call).as_deref(), Some(words));
+        let (row, quiet) = call_row(&call, false, true);
         assert_eq!(quiet[0].label, "Sound to car");
+        // The car's microphone is not the one that is heard.
+        assert_eq!((row[1].label, row[1].enabled), ("Mute", false));
         call.held = Some(WaitingCall {
             name: Some("Sam".into()),
             ..WaitingCall::default()
         });
-        assert_eq!(beside_time(&call), [words, "Sam is on hold"]);
+        assert_eq!(beside_time(&call).as_deref(), Some("Sam is on hold"));
         call.held = None;
         // It is on its way as a call begins.
         call.active_since_unix_ms = Some(now - 500);
-        assert!(beside_time(&call).is_empty());
+        assert_eq!(beside_time(&call), None);
         for other in [None, Some(true)] {
             call.active_since_unix_ms = None;
             call.audio_in_car = other;
-            assert!(beside_time(&call).is_empty());
+            assert_eq!(beside_time(&call), None);
+            assert!(call_row(&call, false, true).0[1].enabled);
         }
     }
 

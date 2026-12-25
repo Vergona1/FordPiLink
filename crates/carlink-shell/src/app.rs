@@ -205,6 +205,8 @@ pub struct ShellApp {
     pub(crate) call_keypad: bool,
     /// Somebody is looked for to call beside the call that is up.
     pub(crate) adding_call: bool,
+    /// Asks an iPhone that refuses its calls again, from its page.
+    pub(crate) connect_ask: crate::ui::settings::ConnectAsk,
     /// Somebody tapped a tab of the phone: it opens there again.
     pub(crate) phone_tab_chosen: bool,
     /// The phone book in its order, and who has which number.
@@ -340,6 +342,7 @@ impl ShellApp {
             phone_digits: String::new(),
             call_keypad: false,
             adding_call: false,
+            connect_ask: Default::default(),
             phone_tab_chosen: false,
             book: crate::ui::people::Book::default(),
             contact_filter: String::new(),

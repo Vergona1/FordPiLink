@@ -268,10 +268,13 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   has Hold, or is not there. They have
   a thin line of 2.5 and no fill; one that is switched on is filled with `text`, its sign in the colour of the ground.
   One that does nothing now stays in its place at 35 %.
-- **Below the time of a call** at most two quiet lines (34, `text dim`): "The sound is on your iPhone" once that lasts
-  3 s, and who is on hold. The filled pill "Sound to car" brings it back.
+- **Below the time of a call** at most one quiet line (34, `text dim`): who is on hold, else "The sound is not coming
+  through here" once that lasts 3 s. Where it is instead is not known, so it is not said. The filled pill "Sound to car"
+  brings it back. Mute is off (35 %) meanwhile: the microphone that is heard is not the car's.
 - **A call whose phone is out of reach** stays, up to a minute: "Connecting again…" in the place of the time, "The call
-  may continue on your iPhone", and one plain button, Close, here and in the side bar. It is not red: it ends nothing on the phone.
+  may continue on your iPhone", and one plain button, Close. It is not red: it ends nothing on the phone. In the side bar
+  a plain handset stands in the place of End and opens this page. When it happens beside something else, one note
+  says it: "Call connecting again. Check your iPhone".
 - **What a call needs less often** stands as thin pills at the top right: where the sound goes, End all,
   and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
@@ -306,7 +309,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   enough. "Calling" is there with the tap, and nobody else can be called until it began or failed. A single call on
   hold says "Resume it on your iPhone", and its Mute is off.
 - When the iPhone keeps refusing the link for calls, one calm note says where to look, once. The page of the iPhone
-  has "Refused by your iPhone" and, below the list, that the truck's own Bluetooth may hold it and what to do.
+  has "Refused by your iPhone" and, below the list, that the truck's own Bluetooth may hold it and what to do. "Connect"
+  at its top right asks at once and says "Asking" for 6 s; while the page is open it is also asked every 12 s, for
+  3 minutes. The note does not come again before the link has worked.
 - Driving has "Play music at startup" below "Pick up where I left off". Neither needs the other.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.

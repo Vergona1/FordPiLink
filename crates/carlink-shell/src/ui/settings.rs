@@ -491,6 +491,25 @@ impl ShellApp {
                 a.push(UiAction::Send(ShellCommand::Call(CallCommand::ReadLists)));
             }
         }
+        if self.is_turned_down() {
+            let asked = self.connect_ask.look(now_ms);
+            let words = if asked.answer_due {
+                "Asking"
+            } else {
+                "Connect"
+            };
+            let ask = area(r.right() - ASK_WIDTH, 12.0, ASK_WIDTH, MAIN_TOUCH);
+            let tapped = pen.button(ask, words, None, Look::Primary, !asked.answer_due);
+            if tapped {
+                self.connect_ask.tapped(now_ms);
+            }
+            if tapped || asked.again {
+                let command = PairingCommand::ConnectBluetooth;
+                a.push(UiAction::Send(ShellCommand::Pairing(command)));
+            }
+            let soon = std::time::Duration::from_secs(1);
+            pen.ui.ctx().request_repaint_after(soon);
+        }
         let rows = self.iphone_rows(crate::app::unix_ms());
         let mut group = Group::new(pen, FIRST, rows.len() + 1);
         for row in &rows {
@@ -920,8 +939,63 @@ const SWITCH_HINT: &str = "On the iPhone open Settings > Bluetooth, tap (i) next
                            and turn on what is missing.";
 
 /// What may help when the iPhone turns the link for calls down.
-const TRUCK_HINT: &str = "The truck's own Bluetooth may hold your iPhone. Disconnect it on the \
-                          truck's phone page. It comes back here by itself.";
+const TRUCK_HINT: &str = "The truck's Bluetooth may hold your iPhone. Disconnect it on the \
+                          truck's phone page, then tap Connect.";
+
+/// "Asking" stands this long after a tap on Connect. The phone answers in a second or two.
+const CONNECT_MS: u64 = 6_000;
+/// While its page is open the phone is asked again this often, since somebody may have
+/// just disconnected it from the truck.
+const CONNECT_EVERY_MS: u64 = 12_000;
+/// But not for longer than this after the page opened or the last tap: the truck may have
+/// a call right now.
+const CONNECT_FOR_MS: u64 = 180_000;
+/// Not drawn for this long, the page was closed in between.
+const CONNECT_AWAY_MS: u64 = 5_000;
+
+/// Asking the iPhone for its calls while its page is open.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectAsk {
+    seen_ms: Option<u64>,
+    since_ms: u64,
+    last_ms: u64,
+    tapped_ms: Option<u64>,
+}
+
+/// What [`ConnectAsk::look`] found.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// It is time to ask again without a tap.
+    again: bool,
+    /// Somebody has just tapped.
+    answer_due: bool,
+}
+
+impl ConnectAsk {
+    /// Called with every picture of the page.
+    fn look(&mut self, now_ms: u64) -> Asked {
+        let seen = self.seen_ms.replace(now_ms);
+        let away = seen.is_none_or(|at| now_ms.saturating_sub(at) > CONNECT_AWAY_MS);
+        if away {
+            (self.since_ms, self.tapped_ms) = (now_ms, None);
+        }
+        let ran = |at: u64| now_ms.saturating_sub(at);
+        let again =
+            away || (ran(self.last_ms) >= CONNECT_EVERY_MS && ran(self.since_ms) < CONNECT_FOR_MS);
+        if again {
+            self.last_ms = now_ms;
+        }
+        Asked {
+            again,
+            answer_due: self.tapped_ms.is_some_and(|at| ran(at) < CONNECT_MS),
+        }
+    }
+
+    fn tapped(&mut self, now_ms: u64) {
+        (self.since_ms, self.last_ms) = (now_ms, now_ms);
+        self.tapped_ms = Some(now_ms);
+    }
+}
 
 /// What may help when the iPhone turns the link for its contacts down.
 const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
@@ -1315,6 +1389,37 @@ mod tests {
         assert!(value_colour(&mut app, TRUCK_HINT).is_none());
         app.state.settings.as_mut().unwrap().bluetooth = false;
         assert_eq!(known(&app)[..2], ["Bluetooth is off"; 2]);
+    }
+
+    #[test]
+    fn a_phone_that_refuses_can_be_asked_again_from_its_page() {
+        let mut app = demo();
+        app.open(Screen::Bluetooth);
+        assert!(value_colour(&mut app, "Connect").is_none(), "it is here");
+        app.state.call.phone_connected = false;
+        app.state.pairing.bluetooth_turned_down = true;
+        app.set_clock(20_000);
+        let ask = || UiAction::Send(ShellCommand::Pairing(PairingCommand::ConnectBluetooth));
+        assert!(tap_row(&mut app, SIZES[0], "Connect").contains(&ask()));
+        assert!(value_colour(&mut app, "Asking").is_some());
+        assert!(tap_row(&mut app, SIZES[0], "Asking").is_empty());
+        app.set_clock(20_000 + CONNECT_MS);
+        assert!(value_colour(&mut app, "Connect").is_some());
+    }
+
+    #[test]
+    fn an_open_page_asks_the_phone_now_and_then_and_not_for_ever() {
+        let mut ask = ConnectAsk::default();
+        let asked = |ask: &mut ConnectAsk, from: u64, to: u64| {
+            let times = (from..to).step_by(1_000).filter(|ms| ask.look(*ms).again);
+            times.count()
+        };
+        assert_eq!(asked(&mut ask, 0, 36_000), 3, "at once, then every 12 s");
+        assert_eq!(asked(&mut ask, 36_000, 600_000), 12, "3 minutes in all");
+        ask.tapped(600_000);
+        assert!(ask.look(600_500).answer_due);
+        assert_eq!(asked(&mut ask, 601_000, 1_200_000), 14, "after a tap again");
+        assert_eq!(asked(&mut ask, 1_300_000, 1_301_000), 1, "opened again");
     }
 
     /// What can be tapped on the page of the iPhone.

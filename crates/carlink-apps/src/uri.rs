@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use carlink_core::nav::{Destination, GeoPoint, NavAction, NavApp, Passthrough};
+use carlink_core::nav::{Destination, GeoPoint, NavAction, NavApp, Passthrough, RoutePreferences};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
@@ -127,6 +127,63 @@ pub fn nav_uri(app: NavApp, dest: &Destination, action: NavAction) -> Result<Str
         }
     };
     check_fire(app, &uri)?;
+    Ok(uri)
+}
+
+/// Most stops Google Maps takes in one URL.
+pub const MAX_STOPS: usize = 9;
+
+/// The URI that starts Google Maps to `dest` over `stops`, in that order, and
+/// avoids the roads set in `avoid`. Only the forms Google documents: the
+/// `google.navigation:` intent, and for stops, which that one does not have,
+/// the directions URL with `waypoints`.
+pub fn gmaps_route_uri(
+    dest: &Destination,
+    stops: &[Destination],
+    avoid: RoutePreferences,
+) -> Result<String, UriError> {
+    let place = |d: &Destination, comma: &str| match d.coords {
+        Some(c) => {
+            check_coords(c)?;
+            Ok(format!("{:.6}{comma}{:.6}", c.lat, c.lon))
+        }
+        // A "|" would separate two stops.
+        None => text_query(d).map(|q| enc_plus(&normalise_text(&q.replace('|', " ")))),
+    };
+    let roads: Vec<(&str, &str)> = [
+        (avoid.avoid_tolls, ("t", "tolls")),
+        (avoid.avoid_highways, ("h", "highways")),
+        (avoid.avoid_ferries, ("f", "ferries")),
+    ]
+    .into_iter()
+    .filter_map(|(on, names)| (on == Some(true)).then_some(names))
+    .collect();
+
+    let mut uri;
+    if stops.is_empty() {
+        uri = format!("google.navigation:q={}&mode=d", place(dest, ",")?);
+        if !roads.is_empty() {
+            uri.push_str("&avoid=");
+            uri.extend(roads.iter().map(|r| r.0));
+        }
+    } else {
+        if stops.len() > MAX_STOPS {
+            return Err(UriError::TooLong);
+        }
+        let stops: Result<Vec<String>, UriError> = stops.iter().map(|s| place(s, "%2C")).collect();
+        uri = format!(
+            "https://www.google.com/maps/dir/?api=1&destination={}&waypoints={}&travelmode=driving",
+            place(dest, "%2C")?,
+            stops?.join("%7C"),
+        );
+        if !roads.is_empty() {
+            let roads: Vec<&str> = roads.iter().map(|r| r.1).collect();
+            uri.push_str("&avoid=");
+            uri.push_str(&roads.join("%2C"));
+        }
+        uri.push_str("&dir_action=navigate");
+    }
+    check_fire(NavApp::GoogleMaps, &uri)?;
     Ok(uri)
 }
 
@@ -765,6 +822,58 @@ mod tests {
         let d = dest_at(40.758895, -73.985131);
         let u = nav_uri(NavApp::GoogleMaps, &d, NavAction::Navigate).unwrap();
         assert_eq!(u, "google.navigation:q=40.758895,-73.985131&mode=d");
+    }
+
+    #[test]
+    fn maps_routes_have_the_documented_forms() {
+        let dest = dest_at(30.5, -97.5);
+        let stop = dest_at(30.25, -97.25);
+        let none = RoutePreferences::default();
+        let avoid = RoutePreferences {
+            avoid_tolls: Some(true),
+            avoid_highways: Some(false),
+            avoid_ferries: Some(true),
+        };
+        assert_eq!(
+            gmaps_route_uri(&dest, &[], none).unwrap(),
+            nav_uri(NavApp::GoogleMaps, &dest, NavAction::Navigate).unwrap()
+        );
+        assert_eq!(
+            gmaps_route_uri(&dest, &[], avoid).unwrap(),
+            "google.navigation:q=30.500000,-97.500000&mode=d&avoid=tf"
+        );
+        let text = Destination::from_query("Oak St | 5 & 'x'", DestinationSource::Screen);
+        let both = gmaps_route_uri(&dest, &[stop.clone(), text], avoid).unwrap();
+        assert_eq!(
+            both,
+            "https://www.google.com/maps/dir/?api=1&destination=30.500000%2C-97.500000\
+             &waypoints=30.250000%2C-97.250000%7COak+St+5+%26+%27x%27&travelmode=driving\
+             &avoid=tolls%2Cferries&dir_action=navigate"
+        );
+        assert!(starts_guidance(NavApp::GoogleMaps, &both));
+        let many = vec![stop; MAX_STOPS + 1];
+        assert!(gmaps_route_uri(&dest, &many, none).is_err());
+        assert!(gmaps_route_uri(&dest, &[dest_at(99.0, 1.0)], none).is_err());
+    }
+
+    /// The gate took these forms before; it has not been widened for them.
+    #[test]
+    fn the_gate_takes_a_route_only_for_google_and_only_encoded() {
+        let ok = "https://www.google.com/maps/dir/?api=1&destination=1.5%2C2.5\
+                  &waypoints=1.1%2C2.1%7C1.2%2C2.2&travelmode=driving&dir_action=navigate";
+        let gate = |uri: &str| check_fire(NavApp::GoogleMaps, uri);
+        assert_eq!(gate(ok), Ok(()));
+        assert_eq!(check_fire(NavApp::Waze, ok), Err(UriError::NotAllowed));
+        assert_eq!(gate(&ok.replace("%7C", "|")), Err(UriError::BadCharacter));
+        assert_eq!(
+            gate(&ok.replace("https", "http")),
+            Err(UriError::NotAllowed)
+        );
+        assert_eq!(
+            gate(&ok.replace("www.google.com", "www.google.com.example.com")),
+            Err(UriError::NotAllowed)
+        );
+        assert_eq!(gate("intent://maps/dir/?x=1"), Err(UriError::NotAllowed));
     }
 
     #[test]

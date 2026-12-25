@@ -668,7 +668,10 @@ async fn stop_speaking(
 /// because the turn was interrupted.
 fn call_output(call_id: &str, result: Option<String>) -> Value {
     let output = result.unwrap_or_else(|| {
-        json!({"ok": false, "kind": "cancelled", "error": "interrupted"}).to_string()
+        json!({"ok": false, "kind": "cancelled",
+            "error": "interrupted: it may or may not have been done. Do not repeat it unless the \
+                      user asks again"})
+        .to_string()
     });
     json!({"type": "function_call_output", "call_id": call_id, "output": output})
 }

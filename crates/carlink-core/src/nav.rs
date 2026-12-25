@@ -370,6 +370,73 @@ pub struct NavOutcome {
     pub reason: Option<String>,
 }
 
+/// What a driver can report to other drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// Police.
+    Police,
+    /// Slow or standing traffic.
+    Traffic,
+    /// A crash.
+    Crash,
+    /// Something dangerous on the road or the shoulder.
+    Hazard,
+    /// A closed road.
+    Closure,
+    /// A blocked lane.
+    BlockedLane,
+    /// Bad weather.
+    BadWeather,
+}
+
+/// Roads to avoid. `None` leaves a setting as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutePreferences {
+    /// Toll roads.
+    pub avoid_tolls: Option<bool>,
+    /// Highways.
+    pub avoid_highways: Option<bool>,
+    /// Ferries.
+    pub avoid_ferries: Option<bool>,
+}
+
+/// One of the routes an app offers to the active destination.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteOption {
+    /// Place in the list, from 1.
+    pub number: u8,
+    /// The roads it takes ("I-35 N"), as the app words it.
+    pub via: Option<String>,
+    /// Driving time, minutes.
+    pub minutes: Option<u32>,
+    /// Length as the app words it ("12 mi").
+    pub distance: Option<String>,
+    /// It has a toll.
+    pub toll: bool,
+    /// The one in use.
+    pub active: bool,
+}
+
+/// What the app says about the drive, in its own words. A field it does not
+/// show is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteProgress {
+    /// Time of arrival ("5:42 PM").
+    pub arrival: Option<String>,
+    /// Minutes left.
+    pub minutes_left: Option<u32>,
+    /// Distance left ("12 mi").
+    pub distance_left: Option<String>,
+    /// The next manoeuvre or street ("Turn right onto Main St").
+    pub next_turn: Option<String>,
+    /// How far it is ("0.4 mi").
+    pub next_turn_distance: Option<String>,
+}
+
 /// Navigation status for the shell, the HTTP API and the assistant.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]

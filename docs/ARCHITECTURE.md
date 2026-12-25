@@ -269,6 +269,88 @@ gpsd TPV (optional USB GNSS) ─────────────────
                                                                                            ─► Waydroid mock location
 ```
 
+### 3.8 Operating Waze and Google Maps by voice
+
+```
+assistant tool (report_road, add_stop, remove_stops, route_options, choose_route, route_preferences,
+trip_progress, cancel_navigation)
+  ─► Navigator (apps::NavigationService): one operation at a time, 35 s at most
+       Waze:        waze.rs (the driver) ─► AppScreen ─► app_link.rs, TCP 2948 on the Waydroid bridge
+                      ◄─ our app in Android connects out, hello with token
+                    ScreenService (accessibility) ─► looks at Waze and presses its buttons
+       Google Maps: stops and roads to avoid: the route is fired again with Google's documented URL;
+                    the state of the drive: its notification, else its screen
+```
+
+Waze has no interface for reports, stops and routes, so the driver looks at its screen, presses one
+button, and looks again. It knows the buttons by a table of labels; `nav.control.waze_labels` corrects
+the table without a new build. It presses nothing when two elements fit equally well.
+
+* **Reports are seen by other people.** The assistant reads back what it would report and sends it only
+  after a clear yes in the same voice session. The driver presses "Report" once, on the sheet of that
+  kind only, and at most one report a minute. When it is not known whether a report went out, that is
+  what the assistant says. A report has to be open within 12 s of the yes: later the car is somewhere
+  else, and nothing is sent.
+* **A new destination or a cancel ends an operation at once.** The driver is cut off from the screen, so
+  it cannot press anything on the new route. Only a report whose second screen is open is waited for
+  (11 s at most), because that screen sends itself. If Waze has a route already, the driver then answers
+  its question about the new drive. The old route on the map does not count as an answer: without a
+  question and without another drive the screen of the car says that Waze may ask.
+* **An operation that the user interrupts, or that takes too long, takes no further step** but still
+  closes in Waze what it has opened. The next one waits for that.
+* **A stop** is made a name, an address and a position by the geocoder first. Waze is searched by name,
+  and the address picks the result. If that leads to no place or to several, the position is opened by a
+  link.
+* **Waze comes to the front only when it has to**: not for the state of the drive when its notification
+  has it. Google Maps comes to the front for that when the notification does not have it.
+* **`NavStatus`**: a route started by hand becomes known when an operation sees it (without its
+  destination). It ends when an operation finds no route, when a look before the next destination finds
+  none, or 10 minutes after it was last seen. Cancel presses Waze's own Stop when Waze is in front and
+  shows a route, and otherwise stops the app, as it always did. If no app is known to guide, it says so.
+* **Without the link** (older app, `mock_location` off, `mock_location_method = "shell"`,
+  `nav.control.enabled = false`) navigation works as before, Google Maps still takes stops and roads to
+  avoid, and everything else answers that it cannot be done.
+
+Limits: only Waze takes reports and lists routes; Google Maps answers `NotSupported`. Waze takes one stop
+per route. Google Maps gets the stops this service was told; one that the car has come within 250 m of is
+taken as reached. Roads to avoid are a setting of Waze that stays, and for Google Maps they are kept
+until the daemon restarts. Left or right is often only a picture in Waze and is then not said.
+
+**Threat model**
+
+* *What the accessibility service could do.* Android's accessibility permission lets an app read and press
+  any window. The XML config with `packageNames` limits only the events Android sends, **not** what the
+  service may read. The limit to `com.waze` and `com.google.android.apps.maps` for reading and pressing is
+  a check in our own code before every look and act. Messages, accounts and Google Play in the same
+  container are therefore protected by that check, not by Android. Password fields are never read.
+* *Who can use it.* Every app in Android can reach the bridge. The app connects out, so it offers no port.
+  It proves itself with a token of 32 random bytes that is new at each start of the daemon, compared in
+  constant time and never logged. The port listens on the bridge address only and accepts only its
+  subnet. A foreign app without the token gets nothing; it could hold connections and delay the link.
+  The token is handed over as an extra of `am start-foreground-service`, so for a moment it is in an
+  argument list that other users of the Pi can see. Apps in the container may see it too, unless its
+  `/proc` is mounted with `hidepid`; nobody has checked that yet (test list in the README of
+  `carlink-apps`). An app with the token could take the place of the link, get the typed names of stops
+  and invent screens.
+* *Only the app proves itself.* The daemon does not. While `carlinkd` is not running, another local
+  program on the Pi could take port 2948 on the bridge address, get the token, and read and press Waze
+  and Google Maps through the app. That needs code that already runs on the Pi. Apps in Android cannot
+  take that address.
+* *What the root helper adds.* One verb turns on one service, whose name is a constant in the helper, and
+  leaves other services as they are. Another verb takes exactly that one out again and has the app forget
+  its token. The daemon calls it once per start of Android when it runs without the link
+  (`nav.control.enabled = false`).
+* *What a screen can do to us.* The app's answers are bounded and cleaned; texts on a screen are data. They
+  can make a button not match, but they cannot name one to press.
+* *What leaves the Pi.* The assistant's service gets the results of a tool: route names and times, arrival,
+  next street, the name of a stop and the places to choose from, each cut to 80 characters because other
+  people can write them. It never gets a screen, a picture or a
+  list of elements. Screens, typed text and places are not logged; logs have kinds, counts and times.
+  `nav.control.diagnostic` (off) writes names, classes and flags of an unknown screen to one private file,
+  and of the texts only those that equal a known label.
+* The driver works by touching another company's app and can break with any update of it. Whether its terms
+  allow that is for the owner to decide.
+
 ---
 
 ## 4. `carlink-core`: the shared contract
@@ -286,9 +368,9 @@ module; the summary below is what other crates may rely on.
 | `vehicle` | `VehicleState`, `Sourced<T> { value, source, at }`, `DataSource` (+ `rank()`), `VehicleSample`, `VehicleReading`, `GeoFix`, `FixQuality`, `Gear`, `MotionState`, `CarInfo`, `Iap2VehicleStatus`, `VehicleBus` |
 | `media` | `PixelFormat`, `VideoFrame<'a>` (borrows pixels), `EncodedVideo { Config { sps, pps }, Frame { data, keyframe, pts_us } }`, `DisplayInfo`, `Rect`, `VideoRequest`, `AudioFormat`, `PcmChunk`, `AudioStreamKind` |
 | `input` | `TouchEvent { contacts: Vec<TouchContact>, time_ms }`, `TouchPhase`, `Button`, `ButtonEvent`, `KnobEvent`, `SiriAction`, `CarCallCommand` and `CarHidMessage` (requests that arrive over iAP2), `VoiceTrigger { Prewarm, PrewarmExpired, Activate, Release { held_ms }, Cancel }`, `InputEvent` |
-| `nav` | `NavApp`, `GeoPoint` (+ `distance_m`, `bearing_deg`), `Destination`, `DestinationSource`, `NavAction`, `NavRequest`, `NavOutcome`, `NavDelivery`, `NavStatus`, `Place`, `PlaceSuggestion`, `PlaceQuery`, `FuelQuery` |
+| `nav` | `NavApp`, `GeoPoint` (+ `distance_m`, `bearing_deg`), `Destination`, `DestinationSource`, `NavAction`, `NavRequest`, `NavOutcome`, `NavDelivery`, `NavStatus`, `ReportKind`, `RoutePreferences`, `RouteOption`, `RouteProgress`, `Place`, `PlaceSuggestion`, `PlaceQuery`, `FuelQuery` |
 | `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `Contact`, `PhoneNumber`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
-| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, report, progress}` |
 | `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `SpotifyCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
@@ -785,7 +867,7 @@ Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refe
 |---|---|
 | YouTube | `youtube_search`, `youtube_play`, `youtube_pause`, `youtube_resume`, `youtube_mute`, `youtube_unmute`, `youtube_set_volume`, `youtube_seek`, `youtube_next`, `youtube_previous`, `youtube_fullscreen`, `youtube_close`, `youtube_status` |
 | Spotify | `spotify_search`, `spotify_play`, `spotify_pause`, `spotify_resume`, `spotify_next`, `spotify_previous`, `spotify_queue`, `spotify_set_volume`, `spotify_now_playing`, `spotify_like` |
-| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status` |
+| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `trip_progress`, `report_road` |
 | Phone | `phone_call`, `phone_answer`, `phone_hang_up`, `phone_find_contact`, `phone_status` |
 | Vehicle | `get_vehicle_state` |
 | Apps | `open_app`, `go_home` |
@@ -793,7 +875,8 @@ Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refe
 
 Every tool returns a JSON object with `ok: bool` and, on failure, `error` (the `ServiceError`
 kind and a short speakable message). `phone_call` requires `confirmed: true` after a spoken
-read-back when `assistant.tools.confirm_calls` is set. Video tools check
+read-back when `assistant.tools.confirm_calls` is set. `report_road` always does, and is refused
+outside a voice session. Video tools check
 `SafetyConfig::video_allowed`. The API key is read with `Config::load_openai_key`, sent only as
 the `Authorization` header to hosts in `assistant.allowed_hosts`, and is never given to the MCP
 server, the shell or the log.
@@ -982,7 +1065,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name`, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
-| `[nav]`, `.geocoder`, `.link_expansion` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules |
+| `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
 | `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
 | `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs (`iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`), NMEA FIFO, ELM327 device / baud / protocol / intervals (`engine_off_interval_ms`) / extra PIDs, gpsd address |
@@ -1072,6 +1155,7 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 | 14 | truck | engine crank, auto start-stop, ignition off and on | session recovers within 30 s each time, no file corruption | read-only root, hold-up hardware |
 | 15 | truck | Starlink: assistant latency, Waze routing, YouTube 720p, send-from-iPhone over `fordpilink.local` | budgets of section 7; phone reaches the Pi | DHCP reservation + fixed IP in the shortcut |
 | 16 | truck | ELM327 on USB-A (optional) | fuel level, speed, RPM, coolant decoded; no warning lights; bus sleeps after ignition off | `protocol`, `baud`, `pause_when_engine_off`, `engine_off_interval_ms` |
+| 17 | truck, parked | voice control of Waze, in the order of `crates/carlink-apps/README.md` ("First test of the voice control") | drive, routes, settings and a stop work | correct the label in `nav.control.waze_labels` |
 
 ---
 
@@ -1094,6 +1178,9 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 * **Motion gates are off by default** at the owner's request. They are one config line away
   (`[safety]`), and the driver remains responsible for not using the keyboard or video while
   driving.
+* **Voice control of Waze has never met the real Waze.** Its labels come from help pages and other
+  projects. Until the first test (section 10, row 17) expect some of them to be wrong; a wrong one makes
+  a task fail, not press something else.
 * **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
   there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the

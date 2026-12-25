@@ -6,7 +6,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * A small strict JSON reader for gpsd's messages.
+ * A small strict JSON reader for the messages of gpsd and the daemon, and the
+ * little that writing JSON takes.
  *
  * <p>Android's {@code org.json} is not part of a plain JDK, so using it would
  * make the parsing untestable off the device. Objects become {@link Map},
@@ -41,6 +42,33 @@ final class Json {
             throw json.error("trailing text");
         }
         return value;
+    }
+
+    /** Appends a string with its quotes. */
+    static void quote(StringBuilder out, String value) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || c == '\\') {
+                out.append('\\').append(c);
+            } else if (c < 0x20) {
+                out.append("\\u00").append(c < 0x10 ? "0" : "").append(Integer.toHexString(c));
+            } else {
+                out.append(c);
+            }
+        }
+        out.append('"');
+    }
+
+    /** Bytes the text takes in UTF-8. */
+    static int utf8Length(CharSequence text) {
+        int bytes = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            // The two halves of a surrogate pair take four bytes together.
+            bytes += c < 0x80 ? 1 : c < 0x800 || Character.isSurrogate(c) ? 2 : 3;
+        }
+        return bytes;
     }
 
     private ParseException error(String message) {

@@ -3,7 +3,7 @@
 
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,10 +20,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::app_link::LinkToken;
 use crate::geocode::{self, GeocoderChain};
 use crate::navigation::NavigationService;
 use crate::router::DestinationRouter;
-use crate::waydroid::{AndroidHost, AndroidKey};
+use crate::waydroid::{AndroidHost, AndroidKey, CompanionStart};
 
 /// A launcher without a screen.
 pub struct NoLauncher;
@@ -63,6 +64,14 @@ pub struct RecordingHost {
     /// How many more times the app list cannot be read.
     app_list_failures: AtomicUsize,
     companion_starts: Mutex<Vec<Ipv4Addr>>,
+    /// The token of each of those starts.
+    companion_tokens: Mutex<Vec<Option<String>>>,
+    /// Those starts never end.
+    companion_hangs: AtomicBool,
+    /// The app cannot read other apps.
+    companion_is_old: AtomicBool,
+    /// How often the link of the app was switched off.
+    unlinked: AtomicUsize,
 }
 
 impl RecordingHost {
@@ -87,9 +96,32 @@ impl RecordingHost {
         self.app_list_failures.store(times, Ordering::SeqCst);
     }
 
+    /// The calls that start our location app hang from now on.
+    pub fn hang_companion(&self) {
+        self.companion_hangs.store(true, Ordering::SeqCst);
+    }
+
+    /// Our location app is of a version without a link.
+    pub fn old_companion(&self) {
+        self.companion_is_old.store(true, Ordering::SeqCst);
+    }
+
+    /// How often the link of our location app was switched off.
+    pub fn unlinked(&self) -> usize {
+        self.unlinked.load(Ordering::SeqCst)
+    }
+
     /// Feed addresses the location app was started with, in order.
     pub fn companion_starts(&self) -> Vec<Ipv4Addr> {
         self.companion_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The link token of each start, in order.
+    pub fn companion_tokens(&self) -> Vec<Option<String>> {
+        self.companion_tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -181,11 +213,31 @@ impl AndroidHost for RecordingHost {
         Ok(self.companion)
     }
 
-    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
+    async fn start_companion(
+        &self,
+        feed: Ipv4Addr,
+        token: Option<&LinkToken>,
+    ) -> Result<CompanionStart, ServiceError> {
+        self.companion_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(token.map(|t| t.reveal().to_owned()));
         self.companion_starts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(feed);
+        if self.companion_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(if self.companion_is_old.load(Ordering::SeqCst) {
+            CompanionStart::NoScreenService
+        } else {
+            CompanionStart::Started
+        })
+    }
+
+    async fn unlink_companion(&self) -> Result<(), ServiceError> {
+        self.unlinked.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }

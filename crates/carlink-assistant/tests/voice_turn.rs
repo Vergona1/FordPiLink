@@ -28,8 +28,8 @@ use carlink_core::config::Config;
 use carlink_core::config::assistant::AssistantBackend;
 use carlink_core::media::{AudioFormat, PcmChunk};
 use carlink_core::nav::{
-    Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
-    PlaceSuggestion,
+    Destination, FuelQuery, GeoPoint, NavApp, NavDelivery, NavOutcome, NavRequest, NavStatus,
+    Place, PlaceQuery, PlaceSuggestion, ReportKind, RouteProgress,
 };
 use carlink_core::services::{
     AppLauncher, MusicPlayer, Navigator, SpeechAudio, SpeechCloseReason, SpeechControl,
@@ -116,7 +116,7 @@ impl MusicPlayer for FakeMusic {
     }
 }
 
-/// Lookups take `lookup_ms`.
+/// Lookups and adding a stop take `lookup_ms`.
 struct FakeNav {
     lookup_ms: u64,
     log: ToolLog,
@@ -157,6 +157,31 @@ impl Navigator for FakeNav {
     async fn status(&self) -> ServiceResult<NavStatus> {
         self.log.lock().unwrap().push("status");
         Ok(NavStatus::default())
+    }
+    async fn add_stop(&self, stop: Destination) -> ServiceResult<NavOutcome> {
+        tokio::time::sleep(Duration::from_millis(self.lookup_ms)).await;
+        self.log.lock().unwrap().push("stop");
+        Ok(NavOutcome {
+            status: NavDelivery::Started,
+            destination: stop,
+            app: NavApp::Waze,
+            candidates: Vec::new(),
+            reason: None,
+        })
+    }
+    async fn report(&self, kind: ReportKind) -> ServiceResult<()> {
+        self.log.lock().unwrap().push(match kind {
+            ReportKind::Police => "police",
+            _ => "another report",
+        });
+        Ok(())
+    }
+    async fn progress(&self) -> ServiceResult<RouteProgress> {
+        self.log.lock().unwrap().push("progress");
+        Ok(RouteProgress {
+            minutes_left: Some(12),
+            ..RouteProgress::default()
+        })
     }
     async fn recents(&self, _: usize) -> ServiceResult<Vec<Destination>> {
         unavailable()
@@ -470,7 +495,7 @@ struct Mock {
     transcriber_hang: bool,
     /// The speech socket streams audio in real time for this long before it ends a response.
     tts_stream_ms: u64,
-    /// `search_places` takes this long, `find_fuel` half of it.
+    /// `search_places` and `add_stop` take this long, `find_fuel` half of it.
     lookup_ms: u64,
     /// The model says this before its function calls.
     preamble: Option<&'static str>,
@@ -2486,4 +2511,55 @@ async fn an_oversized_socket_message_is_refused() {
         .await
         .expect("answered");
     assert!(event.is_err(), "the message was accepted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pipeline_reports_only_after_the_drivers_own_yes() {
+    const POLICE: &str = r#"{"kind":"police","confirmed":true}"#;
+    const CRASH: &str = r#"{"kind":"crash","confirmed":true}"#;
+    for (answer, confirms, sent) in [
+        ("Yes, please.", POLICE, &["police"][..]),
+        ("No.", POLICE, &[]),
+        ("Yes.", CRASH, &[]),
+    ] {
+        install_crypto();
+        let mock = Mock {
+            calls: vec![("report_road", r#"{"kind":"police"}"#)],
+            later_calls: vec![("report_road", confirms)],
+            transcripts: vec!["Report police", answer],
+            repeat_mic: true,
+            ..Mock::default()
+        };
+        let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+            cfg.assistant.max_followups = 1;
+            cfg.assistant.idle_close_s = 6;
+        })
+        .await;
+        run_once(&h, Duration::from_secs(30)).await;
+        assert_eq!(h.seen.http_bodies.lock().unwrap().len(), 4, "{answer}");
+        assert_eq!(*h.tool_log.lock().unwrap(), sent, "{answer} {confirms}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_navigation_action_is_waited_for() {
+    install_crypto();
+    let mock = Mock {
+        calls: vec![("add_stop", r#"{"place":"the lake"}"#)],
+        lookup_ms: 2_500,
+        ..Mock::default()
+    };
+    let h = harness_with(AudioFormat::SPEECH_16K, mock, |cfg| {
+        cfg.assistant.think_timeout_ms = 1_500;
+        cfg.assistant.tools.default_timeout_ms = 500;
+        // A configuration file from before the tool existed.
+        cfg.assistant.tools.timeouts_ms.clear();
+    })
+    .await;
+    run_once(&h, Duration::from_secs(30)).await;
+    assert_eq!(*h.tool_log.lock().unwrap(), ["stop"]);
+    let bodies = h.seen.http_bodies.lock().unwrap().clone();
+    let last = bodies[1]["input"].as_array().unwrap().last().unwrap();
+    let output: Value = serde_json::from_str(last["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["added"], json!(true), "{output}");
 }

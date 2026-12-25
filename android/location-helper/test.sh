@@ -11,7 +11,10 @@ mkdir -p "$out"
 # The classes that use android.* are left out; build.sh compiles them.
 src=src/org/fordpilink/location
 javac -Xlint:all -Xlint:-options -Xlint:-try -source 8 -target 8 -encoding UTF-8 -d "$out" \
-    "$src/Fix.java" "$src/FixFeed.java" "$src/GpsdClient.java" "$src/IsoTime.java" \
-    "$src/Json.java" "$src/LineReader.java" "$src/Report.java" \
-    test/org/fordpilink/location/Tests.java
+    "$src/ControlClient.java" "$src/ControlRequests.java" "$src/ControlTarget.java" \
+    "$src/Element.java" "$src/Fix.java" "$src/FixFeed.java" "$src/GpsdClient.java" \
+    "$src/Guidance.java" "$src/IsoTime.java" "$src/Json.java" "$src/LineReader.java" \
+    "$src/Look.java" "$src/Node.java" "$src/Refusal.java" "$src/Report.java" \
+    "$src/ScreenControl.java" "$src/Settle.java" \
+    test/org/fordpilink/location/*.java
 java -cp "$out" org.fordpilink.location.Tests

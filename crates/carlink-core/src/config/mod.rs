@@ -33,8 +33,8 @@ pub use link::{
 pub use services::{
     AppsConfig, CaptureBackend, DistanceUnit, EncoderBackend, GeocoderConfig, GeocoderProvider,
     GpsdConfig, HttpConfig, LinkExpansionConfig, MediaConfig, MockLocationMethod, NavConfig,
-    ObdConfig, PhoneConfig, ShellConfig, ShellLook, SpotifyConfig, TelephonyBackend,
-    TemperatureUnit, ThemeMode, VehicleConfig, WaydroidConfig, YouTubeConfig,
+    NavControlConfig, ObdConfig, PhoneConfig, ShellConfig, ShellLook, SpotifyConfig,
+    TelephonyBackend, TemperatureUnit, ThemeMode, VehicleConfig, WaydroidConfig, YouTubeConfig,
 };
 
 use crate::error::CoreError;

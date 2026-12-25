@@ -10,6 +10,7 @@
 //! When something else (a gpsd that listens on every address) already holds
 //! the port, the server stays off and the app reads from that one.
 
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,7 +34,7 @@ pub const FEED_PORT: u16 = 2947;
 /// How often the bridge address is looked up.
 const ADDRESS_POLL: Duration = Duration::from_secs(5);
 
-/// Clients served at the same time; the helper app needs one.
+/// Clients served at the same time on each port; the helper app needs one.
 const MAX_CLIENTS: usize = 4;
 
 /// Longest command accepted from a client, bytes.
@@ -178,7 +179,14 @@ impl Feed {
         let (line, lines) = watch::channel(Arc::from(""));
         let (serving_tx, serving) = watch::channel(Serving::Down);
         let watching = Arc::new(AtomicUsize::new(0));
-        tokio::spawn(run(lookup, port, lines, serving_tx, watching.clone(), stop));
+        let port = Port {
+            number: port,
+            name: "position feed for the Android helper",
+            taken: "another program serves this port; the Android helper reads its position from there",
+        };
+        let count = watching.clone();
+        let client = move |stream| client(stream, lines.clone(), count.clone());
+        tokio::spawn(serve(lookup, port, serving_tx, client, stop));
         Self {
             line,
             serving,
@@ -202,44 +210,56 @@ impl Feed {
     }
 }
 
-async fn run(
+/// A port on the bridge address.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Port {
+    pub(crate) number: u16,
+    /// What is served there, for the log.
+    pub(crate) name: &'static str,
+    /// What it means when another program has the port, for the log.
+    pub(crate) taken: &'static str,
+}
+
+/// Serves `client` on the address `lookup` reports, to peers of its subnet, for
+/// as long as the address is there; again when it comes back. Ends at shutdown,
+/// and every client with it.
+pub(crate) async fn serve<C>(
     lookup: impl Fn() -> Option<(Ipv4Addr, Ipv4Addr)> + Send + Sync + 'static,
-    port: u16,
-    lines: watch::Receiver<Arc<str>>,
+    port: Port,
     serving: watch::Sender<Serving>,
-    watching: Arc<AtomicUsize>,
+    client: impl Fn(TcpStream) -> C + Send + Sync + 'static,
     mut stop: Shutdown,
-) {
+) where
+    C: Future<Output = ()> + Send + 'static,
+{
+    let name = port.name;
     loop {
         let mut next = Serving::Down;
         if let Some((ip, mask)) = lookup().filter(|(ip, _)| !ip.is_unspecified()) {
-            match TcpListener::bind((ip, port)).await {
+            match TcpListener::bind((ip, port.number)).await {
                 Ok(listener) => {
                     if let Ok(addr) = listener.local_addr() {
-                        tracing::info!(%addr, "position feed for the Android helper is on");
+                        tracing::info!(%addr, "{name} is on");
                         serving.send_replace(Serving::On(addr));
                     }
                     let still = || lookup().is_some_and(|now| now == (ip, mask));
                     let peers = PeerNet::Subnet(ip, mask);
                     tokio::select! {
                         _ = stop.wait() => return,
-                        _ = accept(&listener, &peers, &lines, &watching, still) => {}
+                        _ = accept(&listener, &peers, name, &client, still) => {}
                     }
-                    tracing::info!("the container network changed; position feed stopped");
+                    tracing::info!("the container network changed; {name} stopped");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                     next = Serving::Taken(ip);
                 }
-                Err(e) => tracing::debug!(error = %e, "position feed could not bind"),
+                Err(e) => tracing::debug!(error = %e, "{name} could not bind"),
             }
         }
         if serving.send_replace(next) != next
             && let Serving::Taken(ip) = next
         {
-            tracing::warn!(
-                %ip, port,
-                "another program serves this port; the Android helper reads its position from there"
-            );
+            tracing::warn!(%ip, port = port.number, "{}", port.taken);
         }
         tokio::select! {
             _ = stop.wait() => return,
@@ -250,13 +270,15 @@ async fn run(
 
 /// Serves clients until `still` says that the address is gone. Returning
 /// drops every client.
-async fn accept(
+async fn accept<C>(
     listener: &TcpListener,
     peers: &PeerNet,
-    lines: &watch::Receiver<Arc<str>>,
-    watching: &Arc<AtomicUsize>,
+    name: &str,
+    client: impl Fn(TcpStream) -> C,
     still: impl Fn() -> bool,
-) {
+) where
+    C: Future<Output = ()> + Send + 'static,
+{
     let mut clients = JoinSet::new();
     let mut poll = tokio::time::interval(ADDRESS_POLL);
     loop {
@@ -265,10 +287,10 @@ async fn accept(
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
             accepted = listener.accept(), if clients.len() < MAX_CLIENTS => match accepted {
                 Ok((stream, peer)) if peers.allows(peer.ip()) => {
-                    clients.spawn(client(stream, lines.clone(), watching.clone()));
+                    clients.spawn(client(stream));
                 }
                 Ok((_, peer)) => {
-                    tracing::warn!(%peer, "position feed refused a client from another network");
+                    tracing::warn!(%peer, "{name} refused a client from another network");
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
             },
@@ -334,7 +356,7 @@ fn watch_reply(enable: bool) -> String {
 }
 
 /// Writes `text`; `false` when the client is gone or does not read.
-async fn put(stream: &mut (impl AsyncWriteExt + Unpin), text: &str) -> bool {
+pub(crate) async fn put(stream: &mut (impl AsyncWriteExt + Unpin), text: &str) -> bool {
     matches!(
         tokio::time::timeout(WRITE_BUDGET, stream.write_all(text.as_bytes())).await,
         Ok(Ok(()))

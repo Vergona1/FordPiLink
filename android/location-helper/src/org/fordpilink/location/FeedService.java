@@ -16,7 +16,9 @@ import android.util.Log;
 /**
  * Foreground service that feeds gpsd's position to Android's "gps" and "fused"
  * providers. The optional start extras {@code host} (string) and {@code port}
- * (int) say where gpsd is, and are remembered.
+ * (int) say where gpsd is, and are remembered. {@code control_token} (string)
+ * and {@code control_port} (int) are for the {@link ControlLink};
+ * {@code control_off} (true) ends that.
  */
 public final class FeedService extends Service {
     static final String TAG = "FordPiLinkLocation";
@@ -24,6 +26,9 @@ public final class FeedService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final String KEY_HOST = "host";
     private static final String KEY_PORT = "port";
+    private static final String KEY_CONTROL_TOKEN = "control_token";
+    private static final String KEY_CONTROL_PORT = "control_port";
+    private static final String KEY_CONTROL_OFF = "control_off";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final FixFeed feed = new FixFeed();
@@ -89,7 +94,24 @@ public final class FeedService extends Service {
             port = newPort;
             connect();
         }
+        // Last, so that the position never waits for it.
+        if (intent != null && intent.getBooleanExtra(KEY_CONTROL_OFF, false)) {
+            ControlLink.clearTarget(this);
+        } else if (intent != null && intent.hasExtra(KEY_CONTROL_TOKEN)) {
+            startControl(intent);
+        }
         return START_STICKY;
+    }
+
+    private void startControl(Intent intent) {
+        ControlTarget target = ControlTarget.of(host,
+                intent.getIntExtra(KEY_CONTROL_PORT, ControlClient.DEFAULT_PORT),
+                intent.getStringExtra(KEY_CONTROL_TOKEN));
+        if (target == null) {
+            Log.w(TAG, "Ignoring the control extras: not a private address, port and token");
+            return;
+        }
+        ControlLink.setTarget(this, target);
     }
 
     private void connect() {

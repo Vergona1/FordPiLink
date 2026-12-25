@@ -13,6 +13,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -27,7 +28,9 @@ public final class Tests {
     public static void main(String[] args) throws Exception {
         int failed = 0;
         int run = 0;
-        for (Method test : Tests.class.getDeclaredMethods()) {
+        List<Method> tests = new ArrayList<Method>(Arrays.asList(Tests.class.getDeclaredMethods()));
+        tests.addAll(Arrays.asList(ControlTests.class.getDeclaredMethods()));
+        for (Method test : tests) {
             if (!test.getName().startsWith("test")) {
                 continue;
             }
@@ -446,13 +449,13 @@ public final class Tests {
 
     // --- Checks -----------------------------------------------------------
 
-    private static void check(boolean ok) {
+    static void check(boolean ok) {
         if (!ok) {
             throw new AssertionError();
         }
     }
 
-    private static void equal(Object want, Object have) {
+    static void equal(Object want, Object have) {
         if (want == null ? have != null : !want.equals(have)) {
             throw new AssertionError("want " + want + ", have " + have);
         }

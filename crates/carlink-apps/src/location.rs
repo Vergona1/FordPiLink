@@ -27,9 +27,12 @@ use carlink_core::nav::GeoPoint;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::{VehicleBus, VehicleState};
+use tokio::task::JoinHandle;
 
+use crate::app_link::AppLink;
+use crate::app_screen::AppScreen;
 use crate::location_feed::{self, Feed, FeedClock, Motion, Serving, tpv_line};
-use crate::waydroid::AndroidHost;
+use crate::waydroid::{AndroidHost, CompanionStart};
 
 /// Time between two fixes when the car reports no new one.
 pub const FIX_INTERVAL: Duration = Duration::from_secs(1);
@@ -46,6 +49,10 @@ pub const COMPANION_GRACE: Duration = Duration::from_secs(45);
 
 /// Pause between two attempts to start the app's service.
 const START_EVERY: Duration = Duration::from_secs(30);
+
+/// The longest pause between two attempts to link an app that has its position.
+/// An older app never links, and each attempt is a call into the container.
+const LINK_EVERY_MAX: Duration = Duration::from_secs(300);
 
 /// How often a container without the app is asked for it again.
 const INSTALLED_EVERY: Duration = Duration::from_secs(300);
@@ -132,11 +139,27 @@ pub fn route(
     }
 }
 
+/// What a call into the container has answered.
+enum Answer {
+    Installed(Result<bool, ServiceError>),
+    Started(Result<CompanionStart, ServiceError>),
+}
+
 /// The helper app's side of the feed: is it there, was it started.
 struct Companion {
     method: MockLocationMethod,
     host: Arc<dyn AndroidHost>,
-    installed: bool,
+    /// Where the app also has to connect; it gets the token when it is started.
+    link: Option<Arc<AppLink>>,
+    /// Pause before the token is handed over again.
+    link_every: Duration,
+    /// This version of the app never links.
+    cannot_link: bool,
+    /// The one call that is going on. It can take many seconds, and the
+    /// positions must not wait for it.
+    call: Option<JoinHandle<Answer>>,
+    /// `None` until the container has answered once.
+    installed: Option<bool>,
     /// When to look for the app; `None` once it was found.
     look_at: Option<Instant>,
     started: Option<Instant>,
@@ -146,11 +169,19 @@ struct Companion {
 }
 
 impl Companion {
-    fn new(method: MockLocationMethod, host: Arc<dyn AndroidHost>) -> Self {
+    fn new(
+        method: MockLocationMethod,
+        host: Arc<dyn AndroidHost>,
+        link: Option<Arc<AppLink>>,
+    ) -> Self {
         Self {
             method,
             host,
-            installed: false,
+            link,
+            link_every: START_EVERY,
+            cannot_link: false,
+            call: None,
+            installed: None,
             look_at: Some(Instant::now()),
             started: None,
             alone_since: None,
@@ -160,34 +191,73 @@ impl Companion {
 
     /// The container is down: whatever was known about the app is void.
     fn container_gone(&mut self) {
+        if let Some(call) = self.call.take() {
+            call.abort();
+        }
         self.look_at = Some(Instant::now());
         self.started = None;
+        self.link_every = START_EVERY;
+        self.cannot_link = false;
         self.alone_since = None;
     }
 
-    /// Looks for the app, starts its service when it is not connected, and
-    /// returns the route for this second.
-    async fn step(&mut self, serving: Serving, watching: usize) -> Route {
-        if self.method == MockLocationMethod::Shell {
-            return Route::Shell;
-        }
-        let due = |at: Option<Instant>, every: Duration| at.is_none_or(|t| t.elapsed() >= every);
-        if self.look_at.is_some_and(|at| at <= Instant::now()) {
-            let answer = self.host.companion_installed().await;
-            self.look_at = match answer {
-                Ok(true) => None,
-                Ok(false) => Some(Instant::now() + INSTALLED_EVERY),
-                Err(_) => Some(Instant::now() + INSTALLED_RETRY),
-            };
-            match answer {
-                Ok(installed) => {
-                    self.installed = installed;
-                    if !installed && self.method == MockLocationMethod::Companion {
-                        tracing::warn!("the Android location helper is not installed");
+    /// Takes the answer of the last call, if it is there.
+    async fn hear(&mut self) {
+        let Some(call) = self.call.take_if(|c| c.is_finished()) else {
+            return;
+        };
+        match call.await {
+            Ok(Answer::Installed(answer)) => {
+                self.look_at = match answer {
+                    Ok(true) => None,
+                    Ok(false) => Some(Instant::now() + INSTALLED_EVERY),
+                    Err(_) => Some(Instant::now() + INSTALLED_RETRY),
+                };
+                match answer {
+                    Ok(installed) => {
+                        self.installed = Some(installed);
+                        if !installed && self.method == MockLocationMethod::Companion {
+                            tracing::warn!("the Android location helper is not installed");
+                        }
+                    }
+                    Err(e) => {
+                        self.installed.get_or_insert(false);
+                        tracing::debug!(kind = e.kind(), "Android app list not read");
                     }
                 }
-                Err(e) => tracing::debug!(kind = e.kind(), "Android app list not read"),
             }
+            Ok(Answer::Started(Ok(start))) => {
+                self.failure_logged = false;
+                self.cannot_link = start == CompanionStart::NoScreenService;
+                tracing::info!("started the Android location helper");
+            }
+            Ok(Answer::Started(Err(e))) if !self.failure_logged => {
+                self.failure_logged = true;
+                tracing::warn!(
+                    kind = e.kind(),
+                    detail = e.message(),
+                    "the Android location helper did not start"
+                );
+            }
+            Ok(Answer::Started(Err(_))) => {}
+            Err(_) => tracing::warn!("a call into the container broke off"),
+        }
+    }
+
+    /// Looks for the app, starts its service when it is not connected, and
+    /// returns the route for this second; `None` while it is not known whether
+    /// the app is there. Never waits for the container.
+    async fn step(&mut self, serving: Serving, watching: usize) -> Option<Route> {
+        if self.method == MockLocationMethod::Shell {
+            return Some(Route::Shell);
+        }
+        self.hear().await;
+        let due = |at: Option<Instant>, every: Duration| at.is_none_or(|t| t.elapsed() >= every);
+        if self.call.is_none() && self.look_at.is_some_and(|at| at <= Instant::now()) {
+            let host = self.host.clone();
+            self.call = Some(tokio::spawn(async move {
+                Answer::Installed(host.companion_installed().await)
+            }));
         }
         let connected = match serving {
             Serving::Taken(_) => None,
@@ -204,29 +274,40 @@ impl Companion {
             Some(connected) => !connected && due(self.started, START_EVERY),
             None => self.started.is_none(),
         };
-        if self.installed
-            && wants_start
+        // After a restart of the daemon the app finds the position by itself,
+        // but its token is an old one. An app that cannot link is not asked
+        // again until it was away: an update of it ends its connection.
+        let linked = self.link.as_ref().is_none_or(|l| l.is_ready());
+        if linked {
+            self.link_every = START_EVERY;
+        }
+        let wants_token = !linked && !self.cannot_link && due(self.started, self.link_every);
+        if self.installed == Some(true)
+            && self.call.is_none()
+            && (wants_start || wants_token)
             && let Some(ip) = serving.host()
         {
-            self.started = Some(Instant::now());
-            match self.host.start_companion(ip).await {
-                Ok(()) => {
-                    self.failure_logged = false;
-                    tracing::info!(%ip, "started the Android location helper");
-                }
-                Err(e) if !self.failure_logged => {
-                    self.failure_logged = true;
-                    tracing::warn!(
-                        kind = e.kind(),
-                        detail = e.message(),
-                        "the Android location helper did not start"
-                    );
-                }
-                Err(_) => {}
+            if wants_token && self.started.is_some() {
+                self.link_every = (self.link_every * 2).min(LINK_EVERY_MAX);
             }
+            self.started = Some(Instant::now());
+            let (host, link) = (self.host.clone(), self.link.clone());
+            self.call = Some(tokio::spawn(async move {
+                let token = link.as_ref().map(|l| l.token());
+                Answer::Started(host.start_companion(ip, token).await)
+            }));
         }
+        let installed = self.installed?;
         let alone_for = self.alone_since.map(|t| t.elapsed()).unwrap_or_default();
-        route(self.method, self.installed, connected, alone_for)
+        Some(route(self.method, installed, connected, alone_for))
+    }
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        if let Some(call) = &self.call {
+            call.abort();
+        }
     }
 }
 
@@ -273,6 +354,19 @@ pub fn spawn(
     method: MockLocationMethod,
     stop: Shutdown,
 ) {
+    spawn_linked(host, vehicle, max_age_ms, method, None, stop);
+}
+
+/// [`spawn`], and the app gets the token of `link` when it is started. With
+/// [`MockLocationMethod::Shell`] the app is never started, so it never links.
+pub fn spawn_linked(
+    host: Arc<dyn AndroidHost>,
+    vehicle: VehicleBus,
+    max_age_ms: u64,
+    method: MockLocationMethod,
+    link: Option<Arc<AppLink>>,
+    stop: Shutdown,
+) {
     let feed = (method != MockLocationMethod::Shell).then(|| {
         Feed::spawn(
             location_feed::bridge_address,
@@ -280,19 +374,19 @@ pub fn spawn(
             stop.clone(),
         )
     });
-    tokio::spawn(run(host, vehicle, max_age_ms, method, feed, stop));
+    let companion = Companion::new(method, host.clone(), link);
+    tokio::spawn(run(host, vehicle, max_age_ms, companion, feed, stop));
 }
 
 async fn run(
     host: Arc<dyn AndroidHost>,
     vehicle: VehicleBus,
     max_age_ms: u64,
-    method: MockLocationMethod,
+    mut companion: Companion,
     feed: Option<Feed>,
     mut stop: Shutdown,
 ) {
     let clock = FeedClock::start();
-    let mut companion = Companion::new(method, host.clone());
     let mut shell = ShellRoute {
         host: host.clone(),
         reply_logged: false,
@@ -343,7 +437,9 @@ async fn run(
         let (serving, watching) = feed
             .as_ref()
             .map_or((Serving::Down, 0), |f| (f.serving(), f.watching()));
-        let route = companion.step(serving, watching).await;
+        let Some(route) = companion.step(serving, watching).await else {
+            continue;
+        };
         if used.replace(route) != Some(route) {
             tracing::info!(?route, "mock location route");
         }
@@ -495,14 +591,8 @@ mod tests {
         };
         let vehicle = bus_at(30.0);
         let (_run_handle, stop) = ShutdownHandle::new();
-        tokio::spawn(run(
-            host.clone(),
-            vehicle,
-            60_000,
-            MockLocationMethod::Auto,
-            Some(feed),
-            stop,
-        ));
+        let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
+        tokio::spawn(run(host.clone(), vehicle, 60_000, helper, Some(feed), stop));
         until("the app is started", || !host.companion_starts().is_empty()).await;
         assert_eq!(host.companion_starts()[0], Ipv4Addr::LOCALHOST);
         // The app connects and gets the position; the shell stays unused.
@@ -530,11 +620,13 @@ mod tests {
         };
         let vehicle = bus_at(30.0);
         let (_run_handle, stop) = ShutdownHandle::new();
+        let host = Arc::new(RecordingHost::with_companion());
+        let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
         tokio::spawn(run(
-            Arc::new(RecordingHost::with_companion()),
+            host.clone(),
             vehicle.clone(),
             60_000,
-            MockLocationMethod::Auto,
+            helper,
             Some(feed),
             stop,
         ));
@@ -560,19 +652,142 @@ mod tests {
         assert!(started.elapsed() < FIX_INTERVAL, "{:?}", started.elapsed());
     }
 
+    /// Waits for the call that is going on.
+    async fn answered(app: &Companion) {
+        until("the container answers", || {
+            app.call.as_ref().is_none_or(|c| c.is_finished())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn positions_go_on_while_the_app_is_started() {
+        let (_link_handle, link_stop) = ShutdownHandle::new();
+        let mask = Ipv4Addr::new(255, 0, 0, 0);
+        let bridge = move || Some((Ipv4Addr::LOCALHOST, mask));
+        // The app has its position, but it never links.
+        let link = AppLink::spawn(bridge, 0, link_stop);
+        let (feed, _handle) = loopback_feed();
+        until("the server listens", || feed.serving() != Serving::Down).await;
+        let Serving::On(addr) = feed.serving() else {
+            panic!("not listening");
+        };
+        let mut app = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        app.get_mut()
+            .write_all(b"?WATCH={\"enable\":true,\"json\":true}\n")
+            .await
+            .unwrap();
+        until("the app watches", || feed.watching() > 0).await;
+        let host = Arc::new(RecordingHost::with_companion());
+        host.hang_companion();
+        let vehicle = bus_at(30.0);
+        let (_run_handle, stop) = ShutdownHandle::new();
+        let helper = Companion::new(MockLocationMethod::Auto, host.clone(), Some(link));
+        let feeding = run(
+            host.clone(),
+            vehicle.clone(),
+            60_000,
+            helper,
+            Some(feed),
+            stop,
+        );
+        tokio::spawn(feeding);
+        until("the app is started", || !host.companion_starts().is_empty()).await;
+        vehicle.apply(&reading_at(45.0));
+        let mut line = String::new();
+        while !line.contains("\"lat\":45.0") {
+            line.clear();
+            let read = tokio::time::timeout(Duration::from_secs(3), app.read_line(&mut line));
+            assert!(read.await.unwrap().unwrap() > 0);
+        }
+        // The call still hangs, and there is only the one.
+        assert_eq!(host.companion_starts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_cannot_link_is_not_asked_again() {
+        let (_handle, stop) = ShutdownHandle::new();
+        let mask = Ipv4Addr::new(255, 0, 0, 0);
+        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, stop);
+        let host = Arc::new(RecordingHost::with_companion());
+        host.old_companion();
+        let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), Some(link));
+        let serving = Serving::On("127.0.0.1:2947".parse().unwrap());
+        for _ in 0..4 {
+            app.step(serving, 1).await;
+            answered(&app).await;
+        }
+        assert_eq!(host.companion_starts().len(), 1);
+        app.started = Instant::now().checked_sub(LINK_EVERY_MAX);
+        app.step(serving, 1).await;
+        answered(&app).await;
+        assert_eq!(host.companion_starts().len(), 1);
+        // An update of the app ends its connection.
+        app.step(serving, 0).await;
+        answered(&app).await;
+        assert_eq!(host.companion_starts().len(), 2);
+        // Another container may have another version.
+        app.container_gone();
+        assert!(!app.cannot_link);
+    }
+
     #[tokio::test]
     async fn the_app_is_looked_for_again_soon_while_android_starts() {
         let host = Arc::new(RecordingHost::with_companion());
         host.fail_app_list(1);
-        let mut app = Companion::new(MockLocationMethod::Auto, host.clone());
+        let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), None);
         let serving = Serving::On("127.0.0.1:2947".parse().unwrap());
-        assert_eq!(app.step(serving, 0).await, Route::Shell);
+        // The shell must not begin while the app may be there.
+        assert_eq!(app.step(serving, 0).await, None);
+        answered(&app).await;
+        assert_eq!(app.step(serving, 0).await, Some(Route::Shell));
         let again = app.look_at.expect("another look is planned");
         assert!(again <= Instant::now() + INSTALLED_RETRY);
         app.look_at = Some(Instant::now());
-        assert_eq!(app.step(serving, 0).await, Route::Companion);
+        app.step(serving, 0).await;
+        answered(&app).await;
+        assert_eq!(app.step(serving, 0).await, Some(Route::Companion));
+        answered(&app).await;
         assert_eq!(host.companion_starts().len(), 1);
         assert_eq!(app.look_at, None);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_has_its_position_still_gets_the_token() {
+        let (_handle, stop) = ShutdownHandle::new();
+        let mask = Ipv4Addr::new(255, 0, 0, 0);
+        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, stop);
+        until("the link listens", || link.serving() != Serving::Down).await;
+        let host = Arc::new(RecordingHost::with_companion());
+        let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), Some(link.clone()));
+        let serving = Serving::On("127.0.0.1:2947".parse().unwrap());
+        for _ in 0..3 {
+            app.step(serving, 1).await;
+            answered(&app).await;
+        }
+        let token = link.token().reveal().to_owned();
+        assert_eq!(host.companion_tokens(), [Some(token.clone())]);
+        // An app that does not link is asked less and less often.
+        for pause in [60, 120, 240, 300, 300] {
+            app.started = Instant::now().checked_sub(app.link_every);
+            app.step(serving, 1).await;
+            answered(&app).await;
+            assert_eq!(app.link_every, Duration::from_secs(pause));
+        }
+        let starts = host.companion_starts().len();
+        assert_eq!(starts, 6);
+        // One that has linked is left alone.
+        let Serving::On(addr) = link.serving() else {
+            panic!("not listening");
+        };
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hello = format!("{{\"hello\":1,\"token\":\"{token}\"}}\n");
+        stream.write_all(hello.as_bytes()).await.unwrap();
+        until("the app is linked", || link.is_ready()).await;
+        app.started = Instant::now().checked_sub(app.link_every);
+        app.step(serving, 1).await;
+        assert_eq!(host.companion_starts().len(), starts);
+        assert_eq!(app.link_every, START_EVERY);
     }
 
     #[tokio::test]
@@ -580,14 +795,8 @@ mod tests {
         let host = Arc::new(RecordingHost::ready());
         let vehicle = bus_at(31.0);
         let (_handle, stop) = ShutdownHandle::new();
-        tokio::spawn(run(
-            host.clone(),
-            vehicle,
-            60_000,
-            MockLocationMethod::Auto,
-            None,
-            stop,
-        ));
+        let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
+        tokio::spawn(run(host.clone(), vehicle, 60_000, helper, None, stop));
         until("the shell is used", || !host.located().is_empty()).await;
         assert_eq!(host.located()[0].lat, 31.0);
         assert!(host.companion_starts().is_empty());

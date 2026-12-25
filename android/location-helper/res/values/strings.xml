@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="screen_service">Reads Waze and Google Maps and presses their buttons for the car\'s voice assistant. It leaves every other app alone.</string>
+</resources>

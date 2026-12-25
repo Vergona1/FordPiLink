@@ -22,6 +22,7 @@ use carlink_core::nav::{GeoPoint, NavApp};
 use tokio::process::Child;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::app_link::LinkToken;
 use crate::process::{self, APP_LIST_CAPTURE, ChildEnv, CmdOutput};
 use crate::uri;
 
@@ -290,8 +291,27 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     /// `true` when our location app is installed.
     async fn companion_installed(&self) -> Result<bool, ServiceError>;
     /// Gives our location app its rights and starts its service, which then
-    /// reads the position from `feed` (see [`crate::location_feed`]).
-    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError>;
+    /// reads the position from `feed` (see [`crate::location_feed`]). With a
+    /// `token` it also links to [`crate::app_link`] on that address.
+    async fn start_companion(
+        &self,
+        feed: Ipv4Addr,
+        token: Option<&LinkToken>,
+    ) -> Result<CompanionStart, ServiceError>;
+    /// Switches the accessibility service of our location app off again, and
+    /// makes the app forget its token. Services of other apps stay on.
+    async fn unlink_companion(&self) -> Result<(), ServiceError> {
+        Ok(())
+    }
+}
+
+/// How our location app was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionStart {
+    /// It has what it was given.
+    Started,
+    /// It runs, but this version cannot read other apps: it never links.
+    NoScreenService,
 }
 
 #[derive(Debug, Default)]
@@ -366,13 +386,22 @@ impl Waydroid {
 
     /// Runs the root helper.
     async fn help(&self, args: &[&str]) -> Result<CmdOutput, ServiceError> {
+        self.help_with(args, None).await
+    }
+
+    /// Runs the root helper with text on its stdin.
+    async fn help_with(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+    ) -> Result<CmdOutput, ServiceError> {
         #[cfg(test)]
         if let Some(fake) = &self.fake_helper {
             let fake = fake.to_string_lossy();
-            return process::run(&fake, args, &self.helper_env, None, LAUNCH).await;
+            return process::run(&fake, args, &self.helper_env, stdin, LAUNCH).await;
         }
         let args = [&["-n", HELPER_PATH], args].concat();
-        process::run("sudo", &args, &self.helper_env, None, LAUNCH).await
+        process::run("sudo", &args, &self.helper_env, stdin, LAUNCH).await
     }
 
     fn command(&self) -> String {
@@ -723,8 +752,13 @@ impl Waydroid {
     }
 
     /// Starts our location app through the helper. Like
-    /// [`Waydroid::set_location`] it does not start the container.
-    pub async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
+    /// [`Waydroid::set_location`] it does not start the container. The token
+    /// travels on the helper's stdin: every user can read an argument list.
+    pub async fn start_companion(
+        &self,
+        feed: Ipv4Addr,
+        token: Option<&LinkToken>,
+    ) -> Result<CompanionStart, ServiceError> {
         if self.cfg.companion_package != COMPANION_PACKAGE {
             return Err(ServiceError::not_supported(format!(
                 "only {COMPANION_PACKAGE} can be started; start the configured package by hand"
@@ -733,21 +767,38 @@ impl Waydroid {
         if !self.recently_ready() {
             return Err(ServiceError::unavailable("Waydroid is not ready"));
         }
-        let out = process::run(
-            "sudo",
-            &["-n", HELPER_PATH, "companion", &feed.to_string()],
-            &self.helper_env,
-            None,
-            LAUNCH,
-        )
-        .await?;
+        let line = token.map(|t| format!("{}\n", t.reveal()));
+        let args = ["companion", &feed.to_string()];
+        let out = self.help_with(&args, line.as_deref()).await?;
         if out.success {
-            Ok(())
+            match out.stdout.trim() {
+                "" | "screen=on" => {}
+                "screen=absent" => {
+                    tracing::info!("the Android helper app is too old to read navigation apps");
+                    return Ok(CompanionStart::NoScreenService);
+                }
+                _ => tracing::warn!("Android did not let the helper app read navigation apps"),
+            }
+            Ok(CompanionStart::Started)
         } else {
             Err(ServiceError::backend(format!(
                 "the location app was refused: {}",
                 helper_detail(&out.stderr)
             )))
+        }
+    }
+
+    /// See [`AndroidHost::unlink_companion`].
+    pub async fn unlink_companion(&self) -> Result<(), ServiceError> {
+        if !self.recently_ready() {
+            return Err(ServiceError::unavailable("Waydroid is not ready"));
+        }
+        let out = self.help(&["companion-off"]).await?;
+        match out.stdout.trim() {
+            "screen=off" | "screen=absent" if out.success => Ok(()),
+            _ => Err(ServiceError::unavailable(
+                "Android did not switch the screen service off",
+            )),
         }
     }
 
@@ -1051,8 +1102,16 @@ impl AndroidHost for Waydroid {
         }
     }
 
-    async fn start_companion(&self, feed: Ipv4Addr) -> Result<(), ServiceError> {
-        Waydroid::start_companion(self, feed).await
+    async fn start_companion(
+        &self,
+        feed: Ipv4Addr,
+        token: Option<&LinkToken>,
+    ) -> Result<CompanionStart, ServiceError> {
+        Waydroid::start_companion(self, feed, token).await
+    }
+
+    async fn unlink_companion(&self) -> Result<(), ServiceError> {
+        Waydroid::unlink_companion(self).await
     }
 }
 
@@ -1206,7 +1265,8 @@ mod tests {
         let w = Waydroid::new(cfg, ChildEnv::inherit());
         w.mark_ready();
         assert!(matches!(
-            w.start_companion(Ipv4Addr::new(192, 168, 240, 1)).await,
+            w.start_companion(Ipv4Addr::new(192, 168, 240, 1), None)
+                .await,
             Err(ServiceError::NotSupported(_))
         ));
         assert_eq!(
@@ -1336,6 +1396,33 @@ mod tests {
         // An app that is not there is not waited for.
         let err = w.launch("org.example.gone").await.unwrap_err();
         assert_eq!(err, ServiceError::not_found("Radio is not installed yet"));
+    }
+
+    #[tokio::test]
+    async fn the_token_reaches_the_helper_on_stdin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let (name, script) = (
+            "helper.cmd",
+            "@echo off\r\n\
+             echo %*>\"%~dp0args\"\r\n\
+             findstr \"^\">\"%~dp0stdin\"\r\n",
+        );
+        #[cfg(not(windows))]
+        let (name, script) = (
+            "helper",
+            "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >\"$d/args\"\ncat >\"$d/stdin\"\n",
+        );
+        let mut w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        let helper = install_script(dir.path(), name, script);
+        Arc::get_mut(&mut w).unwrap().fake_helper = Some(helper);
+        w.mark_ready();
+        let token = LinkToken::parse(&"5a".repeat(32)).unwrap();
+        let feed = Ipv4Addr::new(192, 168, 240, 1);
+        w.start_companion(feed, Some(&token)).await.unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("args").trim(), "companion 192.168.240.1");
+        assert_eq!(read("stdin").trim(), token.reveal());
     }
 
     #[tokio::test]

@@ -55,7 +55,7 @@ use crate::audio::{Earcon, LinearResampler, rms};
 use crate::bridge::ToolBridge;
 use crate::openai::{FunctionCall, LiveEvent, LiveFailure, LiveSession, PING_EVERY, Room};
 use crate::prompt;
-use crate::tools::{CarTools, is_read_only};
+use crate::tools::{CarTools, asks_first, is_read_only};
 use crate::vad::{EnergyVad, VadEvent};
 
 /// Timers are checked this often.
@@ -361,7 +361,7 @@ struct Talk<'c, 's> {
     drained: Option<Instant>,
     /// When the last reply ended.
     reply_end: Option<Instant>,
-    /// Reply audio has been played since the last phone call was asked for.
+    /// Reply audio has been played since the last call of a tool that asks first.
     read_back: bool,
     /// The user's last turn waits for an answer, or for the rest of it.
     awaiting: bool,
@@ -1281,8 +1281,8 @@ impl<'c, 's> Talk<'c, 's> {
 
     async fn on_tool_done(&mut self, id: &str, output: &str) -> Result<(), AssistantError> {
         self.progress_at = Instant::now();
-        let call = |(running, name): &(String, String)| running == id && name == "phone_call";
-        if self.running_ids.iter().any(call) {
+        let asked = |(running, name): &(String, String)| running == id && asks_first(name);
+        if self.running_ids.iter().any(asked) {
             self.read_back = false;
         }
         self.running_ids.retain(|(running, _)| running != id);

@@ -7,8 +7,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.fordpilink.location"
-    android:versionCode="2"
-    android:versionName="1.1">
+    android:versionCode="3"
+    android:versionName="1.2">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33" />
 
@@ -28,6 +28,23 @@
         <service
             android:name=".FeedService"
             android:exported="false" />
+
+        <!--
+          Reads and operates Waze and Google Maps while it is switched on. The
+          permission lets only Android itself bind it.
+        -->
+        <service
+            android:name=".ScreenService"
+            android:exported="true"
+            android:label="FordPiLink voice control"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_service" />
+        </service>
 
         <receiver
             android:name=".BootReceiver"

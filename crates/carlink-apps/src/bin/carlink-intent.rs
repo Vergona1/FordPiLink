@@ -16,7 +16,13 @@
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
-//!   app's service with the address it reads the position from
+//!   app's service with the address it reads the position from. With the token
+//!   of the app link as a line on stdin, the app gets it too, and its own
+//!   accessibility service (and no other) is turned on; prints `screen=on`,
+//!   `screen=absent` (an app without that service) or `screen=refused`
+//! - `companion-off`: takes that service (and no other) out of the ones that are
+//!   on, and has the app forget its token; prints `screen=off`, or
+//!   `screen=absent` and `screen=refused` as above
 //! - `has-companion`: prints `yes` or `no`, whether that app is installed
 //!
 //! The number and length of the arguments are bounded, and `waydroid` runs
@@ -43,6 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use carlink_apps::app_link::{LINK_PORT, LinkToken};
 use carlink_apps::location_feed::{FEED_PORT, valid_feed_host};
 use carlink_apps::uri::check_fire;
 use carlink_apps::waydroid::{COMPANION_PACKAGE, valid_package, valid_typed_text};
@@ -78,6 +85,8 @@ const SHELL_CAPTURE: u64 = 64 * 1024;
 const FIRE_BUDGET: Duration = Duration::from_secs(15);
 /// The retry of a destination intent is skipped when less than this remains.
 const RETRY_MIN_LEFT: Duration = Duration::from_secs(5);
+/// Our accessibility service, as Android writes it in its settings.
+const SCREEN_SERVICE: &str = "org.fordpilink.location/org.fordpilink.location.ScreenService";
 /// Root-only directory for the helper's own state. Never inside the daemon's
 /// runtime directory, which the unprivileged user can write.
 const MARKER_DIR: &str = "/run/carlink-intent";
@@ -136,10 +145,11 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["area", width, height] => area(width, height).map(|()| None),
         ["zoom", percent] => zoom(percent).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
-        ["companion", host] => companion(host).map(|()| None),
+        ["companion", host] => companion(host, std::io::stdin()).map(Some),
+        ["companion-off"] => companion_off().map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> | zoom <percent> | location <lat> <lon> <acc> | companion <ipv4> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> | zoom <percent> | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
         ),
     }
 }
@@ -529,29 +539,138 @@ fn location(lat: &str, lon: &str, acc: &str) -> Result<String> {
 }
 
 /// The script that lets our location app work and starts it.
-fn companion_script(feed: Ipv4Addr) -> String {
+fn companion_script(feed: Ipv4Addr, token: Option<&LinkToken>) -> String {
+    let link = token.map_or_else(String::new, |t| {
+        let token = t.reveal();
+        format!(" --es control_token {token} --ei control_port {LINK_PORT}")
+    });
     format!(
         "appops set {COMPANION_PACKAGE} android:mock_location allow\n\
          settings put secure location_mode 3\n\
-         am start-foreground-service -n {COMPANION_PACKAGE}/.FeedService --es host {feed} --ei port {FEED_PORT}\nexit\n"
+         am start-foreground-service -n {COMPANION_PACKAGE}/.FeedService --es host {feed} --ei port {FEED_PORT}{link}\nexit\n"
     )
 }
 
+/// The script that turns our accessibility service on. The list may name
+/// services of other apps: they stay, and a list that cannot be read is not
+/// written.
+fn screen_script() -> String {
+    format!(
+        "if ! dumpsys package {COMPANION_PACKAGE} | grep ScreenService >/dev/null; then\n\
+         echo screen=absent; exit 0\n\
+         fi\n\
+         on=$(settings get secure enabled_accessibility_services) || {{ echo screen=refused; exit 0; }}\n\
+         case \"$on\" in\n\
+         null) on=;;\n\
+         esac\n\
+         case \":$on:\" in\n\
+         *:{SCREEN_SERVICE}:*|*:{COMPANION_PACKAGE}/.ScreenService:*) ;;\n\
+         *) settings put secure enabled_accessibility_services \"${{on:+$on:}}{SCREEN_SERVICE}\";;\n\
+         esac\n\
+         settings put secure accessibility_enabled 1\n\
+         case \":$(settings get secure enabled_accessibility_services):\" in\n\
+         *:{SCREEN_SERVICE}:*|*:{COMPANION_PACKAGE}/.ScreenService:*) echo screen=on;;\n\
+         *) echo screen=refused;;\n\
+         esac\nexit\n"
+    )
+}
+
+/// The script that takes our accessibility service off the list again. Other
+/// services stay on it. The app is told to forget its token only when it has
+/// that service: an older one does not know the word.
+fn screen_off_script() -> String {
+    format!(
+        "if ! dumpsys package {COMPANION_PACKAGE} | grep ScreenService >/dev/null; then\n\
+         echo screen=absent; exit 0\n\
+         fi\n\
+         on=$(settings get secure enabled_accessibility_services) || {{ echo screen=refused; exit 0; }}\n\
+         set -f\n\
+         left= found=\n\
+         IFS=:\n\
+         for s in $on; do\n\
+         case \"$s\" in\n\
+         {SCREEN_SERVICE}|{COMPANION_PACKAGE}/.ScreenService) found=1;;\n\
+         ''|null) ;;\n\
+         *) left=\"${{left:+$left:}}$s\";;\n\
+         esac\n\
+         done\n\
+         unset IFS\n\
+         if [ -n \"$found\" ] && [ -n \"$left\" ]; then\n\
+         settings put secure enabled_accessibility_services \"$left\"\n\
+         elif [ -n \"$found\" ]; then\n\
+         settings delete secure enabled_accessibility_services >/dev/null\n\
+         settings put secure accessibility_enabled 0\n\
+         fi\n\
+         am start-foreground-service -n {COMPANION_PACKAGE}/.FeedService --ez control_off true >/dev/null\n\
+         case \":$(settings get secure enabled_accessibility_services):\" in\n\
+         *:{SCREEN_SERVICE}:*|*:{COMPANION_PACKAGE}/.ScreenService:*) echo screen=refused;;\n\
+         *) echo screen=off;;\n\
+         esac\nexit\n"
+    )
+}
+
+/// Takes back what [`companion`] has switched on.
+fn companion_off() -> Result<String> {
+    let out = shell(&screen_off_script(), one_call())?;
+    Ok(screen_answer(&out.stdout).to_owned())
+}
+
+fn screen_answer(stdout: &str) -> &'static str {
+    match stdout.trim() {
+        "screen=on" => "screen=on\n",
+        "screen=off" => "screen=off\n",
+        "screen=absent" => "screen=absent\n",
+        _ => "screen=refused\n",
+    }
+}
+
+/// The token on stdin: a line of exactly 64 hex digits, or nothing at all.
+fn token_from(input: impl Read) -> Result<Option<LinkToken>> {
+    let mut line = String::new();
+    BufReader::new(input.take(80))
+        .read_line(&mut line)
+        .context("could not read the token")?;
+    match line.trim_end_matches(['\r', '\n']) {
+        "" => Ok(None),
+        text => LinkToken::parse(text).map(Some).context("not a token"),
+    }
+}
+
 /// Starts our location app. The package is fixed: a caller must not be able
-/// to give another app the right to publish positions.
-fn companion(host: &str) -> Result<()> {
+/// to give another app the right to publish positions or to read the screen.
+fn companion(host: &str, input: impl Read) -> Result<String> {
     let feed: Ipv4Addr = host.parse().context("not an IPv4 address")?;
     if !valid_feed_host(feed) {
         bail!("not an address of the container network");
     }
-    let out = shell(&companion_script(feed), one_call())?;
-    if location_refused(&out.stdout, &out.stderr) {
-        bail!(
-            "Android refused the location app: {}",
-            reply_detail(&out.stdout, &out.stderr)
-        );
+    let token = token_from(input)?;
+    let deadline = Instant::now() + FIRE_BUDGET;
+    let started = shell(&companion_script(feed, token.as_ref()), deadline).and_then(|out| {
+        if location_refused(&out.stdout, &out.stderr) {
+            bail!(
+                "Android refused the location app: {}",
+                reply_detail(&out.stdout, &out.stderr)
+            );
+        }
+        Ok(())
+    });
+    let Some(token) = token else {
+        return started.map(|()| String::new());
+    };
+    if let Err(e) = started {
+        bail!(without_token(&format!("{e:#}"), &token));
     }
-    Ok(())
+    // The position does not depend on this one.
+    let out = shell(&screen_script(), deadline).unwrap_or_default();
+    Ok(screen_answer(&out.stdout).to_owned())
+}
+
+/// An error text for the log. Android may quote the command, and may cut it.
+fn without_token(text: &str, token: &LinkToken) -> String {
+    if text.contains(&token.reveal()[..8]) {
+        return "Android refused the location app".to_owned();
+    }
+    text.to_owned()
 }
 
 /// Whether our location app is installed. It has no icon, so `waydroid app
@@ -853,7 +972,7 @@ mod tests {
     #[test]
     fn only_our_own_app_can_be_made_a_location_source() {
         for bad in ["8.8.8.8", "127.0.0.1", "192.168.240.1;id", "::1", ""] {
-            assert!(companion(bad).is_err(), "{bad}");
+            assert!(companion(bad, std::io::empty()).is_err(), "{bad}");
         }
         assert!(
             run(&[
@@ -864,12 +983,105 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            companion_script(Ipv4Addr::new(192, 168, 240, 1)),
+            companion_script(Ipv4Addr::new(192, 168, 240, 1), None),
             "appops set org.fordpilink.location android:mock_location allow\n\
              settings put secure location_mode 3\n\
              am start-foreground-service -n org.fordpilink.location/.FeedService \
              --es host 192.168.240.1 --ei port 2947\nexit\n"
         );
+        let digits = "0f".repeat(32);
+        let token = LinkToken::parse(&digits).unwrap();
+        let script = companion_script(Ipv4Addr::new(192, 168, 240, 1), Some(&token));
+        assert!(script.ends_with(&format!(
+            " --ei port 2947 --es control_token {digits} --ei control_port 2948\nexit\n"
+        )));
+        let quoted = without_token(&format!("Error: --es control_token {digits}"), &token);
+        assert!(!quoted.contains("0f"));
+        assert_eq!(without_token("Error: x", &token), "Error: x");
+    }
+
+    #[test]
+    fn a_token_is_64_hex_digits_or_absent() {
+        let digits = "0f".repeat(32);
+        let line = format!("{digits}\n");
+        let token = token_from(line.as_bytes()).unwrap().unwrap();
+        assert_eq!(token.reveal(), digits);
+        assert!(token_from(std::io::empty()).unwrap().is_none());
+        assert!(token_from(&b"\n"[..]).unwrap().is_none());
+        let long = format!("{digits}0");
+        let script = "$(id)".repeat(13);
+        for bad in [&digits[1..], long.as_str(), script.as_str(), " "] {
+            assert!(token_from(bad.as_bytes()).is_err());
+        }
+        // A wrong one is refused before any container is touched.
+        assert!(companion("192.168.240.1", &b"abc"[..]).is_err());
+    }
+
+    /// Runs a script against a pretended Android with this package and this
+    /// list of services, and prints the list at the end.
+    #[cfg(target_os = "linux")]
+    fn screen_run(script: &str, package: &str, list: &str) -> String {
+        let fakes = format!(
+            "list='{list}'\n\
+             dumpsys() {{ echo '{package}'; }}\n\
+             am() {{ echo started; }}\n\
+             settings() {{ if [ $1 = put ]; then [ $3 = accessibility_enabled ] || list=$4; \
+             elif [ $1 = delete ]; then list=null; else [ \"$list\" != fail ] && echo \"$list\"; fi; }}\n"
+        );
+        let script = script.replace("esac\nexit\n", "esac\necho \"$list\"\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        run_script(Command::new("/bin/sh"), &(fakes + &script), deadline)
+            .unwrap()
+            .stdout
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_our_accessibility_service_is_added() {
+        let ours = "org.fordpilink.location/.ScreenService";
+        let on = |list: &str| format!("screen=on\n{list}\n");
+        let script = screen_script();
+        let screen_run = |package: &str, list: &str| screen_run(&script, package, list);
+        assert_eq!(screen_run(ours, "null"), on(SCREEN_SERVICE));
+        assert_eq!(screen_run(ours, ""), on(SCREEN_SERVICE));
+        let both = format!("a.b/.C:{SCREEN_SERVICE}");
+        assert_eq!(screen_run(ours, "a.b/.C"), on(&both));
+        assert_eq!(screen_run(ours, &both), on(&both));
+        assert_eq!(screen_run(ours, ours), on(ours));
+        assert_eq!(screen_run("FeedService", "a.b/.C"), "screen=absent\n");
+        assert_eq!(screen_run(ours, "fail"), "screen=refused\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_our_accessibility_service_is_taken_out() {
+        let ours = "org.fordpilink.location/.ScreenService";
+        let script = screen_off_script();
+        let run = |list: &str| screen_run(&script, ours, list);
+        let off = |list: &str| format!("screen=off\n{list}\n");
+        assert_eq!(run(SCREEN_SERVICE), off("null"));
+        assert_eq!(run(ours), off("null"));
+        assert_eq!(
+            run(&format!("a.b/.C:{SCREEN_SERVICE}:d.e/.F")),
+            off("a.b/.C:d.e/.F")
+        );
+        assert_eq!(run(&format!("{SCREEN_SERVICE}:a.b/.C")), off("a.b/.C"));
+        // Nothing of ours: nothing is written.
+        for list in ["null", "", "a.b/.C", "a.b/.ScreenService"] {
+            assert_eq!(run(list), off(list));
+        }
+        assert_eq!(run("fail"), "screen=refused\n");
+        let old = screen_run(&script, "FeedService", "a.b/.C");
+        assert_eq!(old, "screen=absent\n");
+    }
+
+    #[test]
+    fn the_answer_about_the_screen_service_is_a_known_one() {
+        assert_eq!(screen_answer("screen=off\n"), "screen=off\n");
+        assert_eq!(screen_answer("screen=on\n"), "screen=on\n");
+        assert_eq!(screen_answer("screen=absent\n"), "screen=absent\n");
+        assert_eq!(screen_answer("cmd: what"), "screen=refused\n");
+        assert_eq!(screen_answer(""), "screen=refused\n");
     }
 
     #[test]

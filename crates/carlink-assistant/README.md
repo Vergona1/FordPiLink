@@ -95,7 +95,7 @@ VoiceTrigger::Activate
 | `budget` | `Usage` (what is billed), `SpendMeter` (totals per local day, `assistant.usage_path`), `spend` |
 | `openai/live` | the GPT-Live socket: `session.start`, events, usage, closing |
 | `openai` | `HostPolicy`, `OpenAi` client, `SseParser`, `TranscriptionSession`, `TtsSession`, `Liveness` (WebSocket keep-alive) |
-| `tools` | `definitions()` / `definitions_for(cfg)` (36 tools + hosted web search), `CarTools::{new, immediate}`, `is_read_only`, `McpServer` (rmcp `ServerHandler`) |
+| `tools` | `definitions()` / `definitions_for(cfg)` (43 tools + hosted web search), `CarTools::{new, immediate}`, `is_read_only`, `asks_first`, `McpServer` (rmcp `ServerHandler`) |
 | `bridge` | `ToolBridge`: in-process rmcp client, OpenAI function list, timeouts, truncation |
 | `schema` | JSON Schema subset validator for tool arguments |
 | `vad` | `EnergyVad` (adaptive noise floor, min speech, end silence, steady-noise end) |
@@ -200,8 +200,9 @@ after the microphone opens is the turn's item; the id of the turn before is igno
 - Sizes the service controls are bounded: 1 MiB per WebSocket message and per server-sent event,
   2 MiB per Responses answer.
 - Outside a voice session (`serve_http`, `serve_stdio`) the tools must come from
-  `CarTools::immediate`; a session's instance is refused. Media then starts at once, and `phone_call`
-  is denied while `tools.confirm_calls` is on, because nobody can confirm by voice.
+  `CarTools::immediate`; a session's instance is refused. Media then starts at once, `phone_call`
+  is denied while `tools.confirm_calls` is on and `report_road` always, because nobody can confirm by
+  voice. `navigate` ignores `replace`: the banner on the screen asks.
 - One turn can ask for at most 8 deferred media actions.
 - Deferred media (`spotify_play`, `youtube_play`, ...) starts only after a session that ran to its
   end, and only if no call is in progress then. Cancel, barge-in, a call, an error and the session
@@ -211,6 +212,22 @@ after the microphone opens is the turn's item; the id of the turn before is igno
 - A phone call is dialled only when a reply was played after the read-back and the user's very next
   words, by their transcript, are a clear yes (`is_clear_yes`, English). No transcript, "no" or
   anything else drops the read-back, and the model has to ask again.
+- `report_road` goes to other drivers. It needs the same yes, for the same kind of report, and
+  `confirm_calls` does not turn that off. A call and a report share one open question: a newer one
+  replaces the older. The yes is used up before the report is sent, so a failed one is asked again.
+- `navigate` while a route is active does nothing and answers `route_active`, unless the model sets
+  `replace` because the driver clearly wants the other destination. Otherwise it asks: replace, or
+  `add_stop`? Whether a route is active is what `Navigator::status` believes.
+- The tools that work the navigation app may take 35 s, a report 25 s. Their limits are 40 s and 30 s,
+  also with a configuration file that does not list them. A running tool does not count against `think_timeout_ms`; the time
+  limit of the session still applies.
+- Names of places, roads and turns are cut to 80 characters before the model gets them: other people
+  can write them.
+- Failures of these tools come with an `instruction` for an honest answer: cannot do it, cannot reach
+  the app, or not sure whether it was done. An action that timed out is never called undone, and the
+  model is told not to repeat it by itself.
+- `route_options` counts as having an effect, because it opens a list in the app. `trip_progress` is a
+  lookup.
 - `youtube_status` never tells what is typed on the page, and gives the address only for YouTube
   pages (not the sign-in).
 - An interruption during a tool call is seen at once. The rest of that round is not run; every call
@@ -257,8 +274,7 @@ after the microphone opens is the turn's item; the id of the turn before is igno
 - The spend is an estimate. Hosted web searches are not priced (the spec knows no figure and there is
   no key for it), and `pricing.transcription_usd_per_min` is an assumption. The limit on the OpenAI
   project is the real protection. Transcripts are logged at info only when `log_transcripts` is set.
-- Not covered by a test: the 30 s expiry of a phone read-back (there is no injectable clock),
-  Cancel while the model is thinking, the lost-connection path of the keep-alive against a real
+- Not covered by a test: Cancel while the model is thinking, the lost-connection path of the keep-alive against a real
   dead socket (the counting logic is unit tested), the send and close timeouts on a link whose buffer
   is full, and the one-assistant-message-per-turn history check.
 - `phone_call` read-back is enforced in code (`confirm_calls`), but emergency numbers are not
@@ -292,9 +308,10 @@ For `carlinkd`:
 - `tests/voice_turn/live.rs` (same binary) runs live sessions against a loopback GPT-Live server that
   each test plays by hand: the 2-second rule for replies and effects, early lookups, one output per
   call, resumed speech, button release, every fallback path and its limits, a press and speaking up
-  during the reply, the phone read-back, deferred media, the session limit, a call, cancel, shutdown,
+  during the reply, the read-back of calls and road reports, slow navigation tools, deferred media, the session limit, a call, cancel, shutdown,
   silence, endless tool rounds and audio, the booked cost, and the `realtime` setting.
-- `tests/tools_policy.rs`: the video motion gate, the phone read-back across turns, unsafe media
+- `tests/tools_policy.rs`: the video motion gate, the read-back of calls and reports across turns,
+  replacing a route, the navigation app tools and their failures, unsafe media
   targets, the bridge's refusals, tool timeouts, deferred media and its limit, `open_app` with a
   configured app, the loopback-only HTTP endpoint, and the tool set outside a voice session.
 

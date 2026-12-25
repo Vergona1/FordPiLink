@@ -78,7 +78,7 @@ java -cp "$dx_jar" com.android.dx.command.Main --dex --min-sdk-version=23 \
     --output=build/dex/classes.dex build/classes
 
 echo "Packaging"
-aapt package -f -M AndroidManifest.xml -I "$android_jar" -F build/unsigned.apk
+aapt package -f -M AndroidManifest.xml -S res -I "$android_jar" -F build/unsigned.apk
 (cd build/dex && zip -q -X ../unsigned.apk classes.dex)
 zipalign -f 4 build/unsigned.apk build/aligned.apk
 
@@ -110,6 +110,12 @@ badging=$(aapt dump -I "$android_jar" badging build/fordpilink-location.apk)
 case "$badging" in
     *"package: name='org.fordpilink.location'"*) ;;
     *) die "the APK does not have the expected package name" ;;
+esac
+# The screen service must stay limited to the two navigation apps.
+screen=$(aapt dump xmltree build/fordpilink-location.apk res/xml/screen_service.xml)
+case "$screen" in
+    *'="com.waze,com.google.android.apps.maps"'*) ;;
+    *) die "the screen service is not limited to Waze and Google Maps" ;;
 esac
 rm -f build/unsigned.apk build/aligned.apk
 echo "Built $(pwd)/build/fordpilink-location.apk"

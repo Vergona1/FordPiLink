@@ -6,6 +6,13 @@
 //! destination that arrives while guidance runs waits for a tap on screen
 //! (see [`NavigationService::park`]). A destination that cannot reach the
 //! navigation app yet (container not ready) is parked too, as `Queued`.
+//!
+//! Stops, routes, reports and the state of the drive: in Waze through its
+//! screens ([`crate::waze`]), in Google Maps by firing the route again with
+//! its documented URLs. One such operation runs at a time. A new destination or
+//! a cancel ends it at once; one that the caller drops or that takes too long
+//! closes in Waze what it has opened. Without the link to our app in Android
+//! ([`crate::app_link`]) only what goes by URL works.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,19 +24,24 @@ use carlink_core::config::{Config, VehicleConfig};
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::nav::{
     Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavApp, NavDelivery,
-    NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion,
+    NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind, RouteOption,
+    RoutePreferences, RouteProgress,
 };
 use carlink_core::services::Navigator;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::{VehicleBus, VehicleState};
 use carlink_core::{ServiceError, ServiceResult, ToastLevel};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
+use tokio::time::{timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::geocode::{GeocoderChain, NominatimGeocoder, PlaceSearch};
+use crate::nav_control::{NavControl, read_notification, read_screen};
 use crate::store::RecentStore;
 use crate::uri;
 use crate::waydroid::AndroidHost;
+use crate::waze::{REPORT_REST, StopOutcome, Waze, no_route_in};
 
 /// Default result count for place and fuel searches.
 const DEFAULT_LIMIT: usize = 5;
@@ -60,6 +72,53 @@ pub const ARRIVAL_RADIUS_M: f64 = 150.0;
 
 /// ... held for this long.
 pub const ARRIVAL_HOLD: Duration = Duration::from_secs(60);
+
+/// Time for one operation of an app: to bring it to the front (10 s), the
+/// longest task (16 s) and closing its screens. One that is not done by then
+/// still closes them. The assistant gives up after 40 s.
+const OPERATION: Duration = Duration::from_secs(35);
+
+/// From the driver's yes to the press that opens a report. Later the car would
+/// be somewhere else, and nothing goes out.
+const REPORT_START: Duration = Duration::from_secs(12);
+
+/// How long an app may take to come to the front.
+const FRONT: Duration = Duration::from_secs(7);
+
+/// Time to find the place of a stop, before Waze is searched instead.
+const LOCATE: Duration = Duration::from_secs(5);
+
+/// How long the app's own stop button may take before the app is stopped. With
+/// [`REPORT_REST`] and [`FORCE_STOP`] this stays below the 30 s that the
+/// assistant waits for a cancel.
+const OWN_STOP: Duration = Duration::from_secs(6);
+
+/// How long stopping the app may take.
+const FORCE_STOP: Duration = Duration::from_secs(11);
+
+/// How long a look may take whether a route is still there.
+const CHECK: Duration = Duration::from_secs(2);
+
+/// A route that is known only from the screen has no destination to arrive at.
+/// It counts for this long after it was last seen.
+pub const SEEN_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// A stop this near was reached. The position is looked at every 5 s, so this
+/// is more than a car drives in that time.
+const STOP_REACHED_M: f64 = 250.0;
+
+/// What is known of the drive besides [`NavStatus`].
+#[derive(Debug, Default)]
+struct Trip {
+    /// The stops ahead, in driving order. Google Maps only: Waze keeps its own.
+    stops: Vec<Destination>,
+    /// Roads that Google Maps avoids, until the daemon restarts.
+    avoid: RoutePreferences,
+    /// The last destination was reached or left.
+    ended: bool,
+    /// When Waze was last seen guiding.
+    seen_at: Option<Instant>,
+}
 
 /// A destination waiting for a tap on screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +238,24 @@ pub struct NavigationService {
     status: Mutex<NavStatus>,
     pending: Mutex<HashMap<Uuid, Parked>>,
     arrival: Mutex<ArrivalTimer>,
+    trip: Mutex<Trip>,
+    control: Option<NavControl>,
+    /// Held while an app is operated.
+    turn: Arc<AsyncMutex<()>>,
+    /// Changes when a new destination or a cancel ends what is going on.
+    overtaken: watch::Sender<u64>,
+}
+
+/// Lets the driver close its screens when an operation ends before it is done.
+/// Only for the operation that has the turn.
+struct Unfinished<'a>(Option<&'a NavControl>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(control) = self.0 {
+            control.wind_down();
+        }
+    }
 }
 
 impl std::fmt::Debug for NavigationService {
@@ -211,7 +288,17 @@ impl NavigationService {
             status: Mutex::new(NavStatus::default()),
             pending: Mutex::new(HashMap::new()),
             arrival: Mutex::new(ArrivalTimer::default()),
+            trip: Mutex::new(Trip::default()),
+            control: None,
+            turn: Arc::default(),
+            overtaken: watch::Sender::new(0),
         }
+    }
+
+    /// Lets the service read and press the navigation apps.
+    pub fn with_control(mut self, control: NavControl) -> Self {
+        self.control = Some(control);
+        self
     }
 
     /// The configuration this service was built with.
@@ -319,6 +406,7 @@ impl NavigationService {
             let mut s = lock(&self.status);
             if s.app == Some(app) && s.navigating {
                 s.navigating = false;
+                self.end_trip();
                 true
             } else {
                 false
@@ -332,10 +420,24 @@ impl NavigationService {
     /// One step of the arrival check: clears `navigating` once the car has
     /// been near the destination for [`ARRIVAL_HOLD`]. Returns `true` when it did.
     pub fn check_arrival(&self, car: Option<GeoPoint>, now: Instant) -> bool {
-        let (navigating, target) = {
+        let (navigating, target, only_seen) = {
             let s = lock(&self.status);
-            (s.navigating, s.destination.as_ref().and_then(|d| d.coords))
+            let target = s.destination.as_ref().and_then(|d| d.coords);
+            (s.navigating, target, s.destination.is_none())
         };
+        let stale = |at: Instant| now.saturating_duration_since(at) >= SEEN_FOR;
+        if navigating && only_seen && lock(&self.trip).seen_at.is_none_or(stale) {
+            lock(&self.status).navigating = false;
+            self.publish_status();
+            return false;
+        }
+        if let Some(car) = car {
+            let ahead = |s: &Destination| {
+                s.coords
+                    .is_none_or(|at| car.distance_m(&at) > STOP_REACHED_M)
+            };
+            lock(&self.trip).stops.retain(ahead);
+        }
         if !navigating {
             lock(&self.arrival).update(false, now);
             return false;
@@ -347,6 +449,7 @@ impl NavigationService {
         let arrived = lock(&self.arrival).update(near, now);
         if arrived {
             lock(&self.status).navigating = false;
+            self.end_trip();
             self.publish_status();
         }
         arrived
@@ -392,19 +495,21 @@ impl NavigationService {
     /// them for a real route, and a passthrough link of another app is
     /// better served by its coordinates than by the text.
     async fn locate_into(&self, dest: &mut Destination) {
-        let Some(query) = dest.query.clone() else {
-            return;
-        };
-        let session = Uuid::new_v4().to_string();
-        if let Ok(place) = self.geo.locate(&query, self.car_position(), &session).await {
-            dest.coords = Some(place.location);
-            return;
-        }
-        if let Some(last) = self.last_resort.as_ref()
-            && let Ok(place) = last.lookup(&query).await
+        if let Some(query) = dest.query.clone()
+            && let Some(place) = self.locate(&query).await
         {
             dest.coords = Some(place.location);
         }
+    }
+
+    /// The place a text means.
+    async fn locate(&self, query: &str) -> Option<Place> {
+        let session = Uuid::new_v4().to_string();
+        let found = self.geo.locate(query, self.car_position(), &session).await;
+        if let Ok(place) = found {
+            return Some(place);
+        }
+        self.last_resort.as_ref()?.lookup(query).await.ok()
     }
 
     /// The distance the car can still drive, metres: the car's own range,
@@ -492,10 +597,431 @@ impl NavigationService {
             fuel: true,
         }
     }
+
+    // ---- operating the apps ----
+
+    /// The app that guides now, as far as is known.
+    fn guiding_app(&self) -> Option<NavApp> {
+        let s = lock(&self.status);
+        s.app.filter(|_| s.navigating)
+    }
+
+    /// The app a request without a name means.
+    fn app_in_use(&self) -> NavApp {
+        self.guiding_app().unwrap_or(self.cfg.nav.default_app)
+    }
+
+    /// The link to the apps, when it is up.
+    fn control(&self) -> ServiceResult<&NavControl> {
+        let control = self.control.as_ref().ok_or_else(|| {
+            ServiceError::not_supported("operating the navigation apps is turned off")
+        })?;
+        if !control.is_ready() {
+            return Err(ServiceError::unavailable(
+                "the helper app in Android is not linked, so this cannot be done in the \
+                 navigation app; navigation itself works",
+            ));
+        }
+        Ok(control)
+    }
+
+    /// Runs one operation, after the one before it. A new destination ends it.
+    async fn operate<T>(
+        &self,
+        work: impl Future<Output = ServiceResult<T>> + Send,
+    ) -> ServiceResult<T> {
+        let mut overtaken = self.overtaken.subscribe();
+        let in_turn = async {
+            let _turn = self.turn.lock().await;
+            // Dropped before the turn is given on.
+            let mut unfinished = Unfinished(self.control.as_ref());
+            if let Some(control) = &self.control {
+                // An operation that was dropped may still close its screens.
+                control.waze().idle().await?;
+            }
+            let result = work.await;
+            unfinished.0 = None;
+            result
+        };
+        tokio::select! {
+            biased;
+            _ = overtaken.changed() => {
+                // The driver was told to leave already.
+                Err(ServiceError::backend("a new destination or a stop came in between"))
+            }
+            done = timeout(OPERATION, in_turn) => done.unwrap_or_else(|_| {
+                Err(ServiceError::timeout("the navigation app took too long"))
+            }),
+        }
+    }
+
+    /// Ends the operation that is going on and takes its turn. Only a report
+    /// whose second screen is open is waited for, because that sends itself.
+    async fn overtake(&self) -> Option<OwnedMutexGuard<()>> {
+        self.overtaken.send_modify(|n| *n += 1);
+        if let Some(control) = &self.control {
+            control.leave();
+        }
+        let linked = self.control().is_ok();
+        let wait = if linked { REPORT_REST } else { Duration::ZERO };
+        let turn = timeout(wait, self.turn.clone().lock_owned()).await.ok();
+        if let Some(control) = self.control.as_ref().filter(|_| turn.is_none()) {
+            // A Back now would close what comes next.
+            control.shut_out();
+        }
+        turn
+    }
+
+    /// Brings the app to the front, unless it is there.
+    async fn bring_front(&self, control: &NavControl, app: NavApp) -> ServiceResult<()> {
+        if control.in_front(app).await? {
+            return Ok(());
+        }
+        let name = app.display_name();
+        timeout(FRONT, self.host.launch(app.package()))
+            .await
+            .map_err(|_| ServiceError::unavailable(format!("{name} did not open in time")))??;
+        self.events
+            .publish(CoreEvent::Foreground(AppId::from_nav_app(app)));
+        Ok(())
+    }
+
+    /// Waze was seen guiding. The route may have been started by hand, and
+    /// then its destination is not known.
+    fn saw_waze_guide(&self) {
+        lock(&self.trip).seen_at = Some(Instant::now());
+        {
+            let mut s = lock(&self.status);
+            if s.navigating {
+                return;
+            }
+            s.navigating = true;
+            if s.app != Some(NavApp::Waze) || lock(&self.trip).ended {
+                s.destination = None;
+            }
+            s.app = Some(NavApp::Waze);
+        }
+        self.publish_status();
+    }
+
+    /// Waze has no route. That ends only a route that was itself known from
+    /// the screen: a trip bar hidden for a moment must not end another one.
+    fn saw_waze_idle(&self) {
+        {
+            let mut s = lock(&self.status);
+            if !s.navigating || s.app != Some(NavApp::Waze) || s.destination.is_some() {
+                return;
+            }
+            s.navigating = false;
+        }
+        self.publish_status();
+    }
+
+    /// Keeps what an operation that needs a route has shown about it.
+    fn note_route<T>(&self, result: &ServiceResult<T>) {
+        match result {
+            Ok(_) => self.saw_waze_guide(),
+            Err(e) if no_route_in(e) => self.saw_waze_idle(),
+            Err(_) => {}
+        }
+    }
+
+    /// Looks whether a route that is known only from the screen is still there.
+    /// Does nothing while Waze is operated or when it is not in front.
+    async fn check_seen_route(&self) {
+        let only_seen = {
+            let s = lock(&self.status);
+            s.navigating && s.app == Some(NavApp::Waze) && s.destination.is_none()
+        };
+        if !only_seen {
+            return;
+        }
+        let (Ok(_turn), Ok(control)) = (self.turn.try_lock(), self.control()) else {
+            return;
+        };
+        let mut unfinished = Unfinished(Some(control));
+        let look = async {
+            let waze = control.waze();
+            waze.idle().await?;
+            if control.in_front(NavApp::Waze).await? {
+                self.note_route(&waze.progress().await);
+            }
+            ServiceResult::Ok(())
+        };
+        if timeout(CHECK, look).await.is_ok() {
+            unfinished.0 = None;
+        }
+    }
+
+    /// Waze for something that needs a route in it.
+    async fn waze_in_front(&self) -> ServiceResult<Waze> {
+        let control = self.control()?;
+        self.bring_front(control, NavApp::Waze).await?;
+        Ok(control.waze())
+    }
+
+    fn end_trip(&self) {
+        let mut trip = lock(&self.trip);
+        trip.stops.clear();
+        trip.ended = true;
+    }
+
+    /// Fires the route of Google Maps again with other stops or roads.
+    async fn fire_gmaps_route(
+        &self,
+        stops: &[Destination],
+        avoid: RoutePreferences,
+    ) -> ServiceResult<()> {
+        let mut dest = lock(&self.status)
+            .destination
+            .clone()
+            .ok_or_else(|| ServiceError::not_found("no route is active in Google Maps"))?;
+        if dest.coords.is_none() {
+            self.locate_into(&mut dest).await;
+        }
+        let route = uri::gmaps_route_uri(&dest, stops, avoid)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        self.host.fire_intent(NavApp::GoogleMaps, &route).await?;
+        self.events
+            .publish(CoreEvent::Foreground(AppId::GoogleMaps));
+        Ok(())
+    }
+
+    async fn add_gmaps_stop(&self, mut stop: Destination) -> ServiceResult<Destination> {
+        if self.guiding_app() != Some(NavApp::GoogleMaps) {
+            return Err(ServiceError::not_found("no route is active in Google Maps"));
+        }
+        if stop.coords.is_none() {
+            let _ = timeout(LOCATE, self.locate_into(&mut stop)).await;
+        }
+        let end = lock(&self.status)
+            .destination
+            .as_ref()
+            .and_then(|d| d.coords);
+        let (mut stops, avoid) = {
+            let trip = lock(&self.trip);
+            (trip.stops.clone(), trip.avoid)
+        };
+        if stops.len() >= uri::MAX_STOPS {
+            return Err(ServiceError::invalid("Google Maps takes no more stops"));
+        }
+        let at = place_in_route(self.car_position(), &stops, end, &stop);
+        stops.insert(at, stop.clone());
+        self.fire_gmaps_route(&stops, avoid).await?;
+        lock(&self.trip).stops = stops;
+        Ok(stop)
+    }
+
+    /// Adds a stop in Waze. A place given by its position is opened by a link.
+    /// A text is made a name and an address first and searched in Waze; when
+    /// that does not lead to one place, or to none, the position found for it
+    /// decides.
+    async fn add_waze_stop(&self, mut stop: Destination) -> ServiceResult<NavOutcome> {
+        let waze = self.waze_in_front().await?;
+        let added = |stop| Self::outcome(NavDelivery::Started, stop, NavApp::Waze, None);
+        if stop.coords.is_some() {
+            // On the page of a place "Go" would start a route if there is none.
+            waze.progress().await.map_err(|e| match e {
+                ServiceError::NotFound(_) => e,
+                e => ServiceError::unavailable(e.message().to_owned()),
+            })?;
+            self.open_waze_stop(&waze, &stop).await?;
+            return Ok(added(stop));
+        }
+        let query = stop.query.clone().ok_or_else(|| {
+            ServiceError::invalid("a stop needs a name, an address or a position")
+        })?;
+        let place = timeout(LOCATE, self.locate(&query)).await.ok().flatten();
+        let (name, address) = match &place {
+            Some(p) => (p.name.clone(), p.address.clone()),
+            None => (query, None),
+        };
+        let choices = match waze.add_stop(&name, address.as_deref()).await? {
+            StopOutcome::Added => {
+                stop.coords = place.map(|p| p.location);
+                return Ok(added(stop));
+            }
+            StopOutcome::Choices(choices) => choices,
+        };
+        if let Some(place) = place {
+            stop.coords = Some(place.location);
+            // The driver hears which one it is.
+            stop.label = match place.address {
+                Some(address) if address != place.name => format!("{}, {address}", place.name),
+                _ => place.name,
+            };
+            self.open_waze_stop(&waze, &stop).await?;
+            return Ok(added(stop));
+        }
+        if choices.is_empty() {
+            return Err(ServiceError::not_found(
+                "Waze found no such place for a stop",
+            ));
+        }
+        let mut outcome = Self::outcome(NavDelivery::NeedsChoice, stop, NavApp::Waze, None);
+        outcome.candidates = choices.into_iter().map(unlocated).collect();
+        Ok(outcome)
+    }
+
+    async fn open_waze_stop(&self, waze: &Waze, stop: &Destination) -> ServiceResult<()> {
+        let mut at = stop.clone();
+        // A share link of Waze may start a new drive.
+        at.passthrough = None;
+        let link = uri::nav_uri(NavApp::Waze, &at, NavAction::Preview)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        let host = self.host.clone();
+        let open = async move {
+            let opened = host.fire_intent(NavApp::Waze, &link).await;
+            opened.map_err(|_| ServiceError::unavailable("Waze did not open the place of the stop"))
+        };
+        waze.add_opened_stop(open).await
+    }
+
+    async fn waze_progress(&self, control: &NavControl) -> ServiceResult<RouteProgress> {
+        if !control.in_front(NavApp::Waze).await? {
+            let lines = control.screen().guidance(NavApp::Waze).await?;
+            if let Some(drive) = read_notification(&lines) {
+                return Ok(drive);
+            }
+            if self.guiding_app() != Some(NavApp::Waze) {
+                return Err(ServiceError::not_found("no route is active"));
+            }
+            self.bring_front(control, NavApp::Waze).await?;
+        }
+        let progress = control.waze().progress().await;
+        self.note_route(&progress);
+        progress
+    }
+
+    async fn gmaps_progress(&self, control: &NavControl) -> ServiceResult<RouteProgress> {
+        let app = NavApp::GoogleMaps;
+        let lines = control.screen().guidance(app).await?;
+        let mut drive = read_notification(&lines).unwrap_or_default();
+        if drive.arrival.is_none() {
+            // Android does not tell about silent updates: often there is
+            // no notification to read, and the screen has the rest.
+            self.bring_front(control, app).await?;
+            for _ in 0..4 {
+                match control.screen().look(app).await {
+                    Ok(screen) => {
+                        if let Some(shown) = read_screen(&screen) {
+                            drive.arrival = shown.arrival;
+                            drive.minutes_left = shown.minutes_left;
+                            drive.distance_left = shown.distance_left;
+                            break;
+                        }
+                    }
+                    Err(ServiceError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        if drive == RouteProgress::default() {
+            return Err(ServiceError::unavailable(
+                "Google Maps does not show the drive now",
+            ));
+        }
+        Ok(drive)
+    }
+
+    /// Presses the app's own stop button. After an error the app has to be
+    /// stopped.
+    async fn stop_in_app(&self, app: Option<NavApp>) -> ServiceResult<()> {
+        let control = self.control()?;
+        if app.unwrap_or(NavApp::Waze) != NavApp::Waze {
+            return Err(only_in_waze("stopping without closing the app"));
+        }
+        let stopping = async {
+            if !control.in_front(NavApp::Waze).await? {
+                return Err(ServiceError::unavailable("Waze is not in front"));
+            }
+            control.waze().stop_guidance().await
+        };
+        let stopped = timeout(OWN_STOP, stopping).await;
+        let stopped = stopped.unwrap_or_else(|_| Err(ServiceError::timeout("Waze did not stop")));
+        if stopped.is_err() {
+            control.leave();
+        }
+        stopped
+    }
+
+    /// Waze is in front and shows a route.
+    async fn sees_waze_guide(&self) -> bool {
+        match self.control() {
+            Ok(control) => control.waze().glance().await.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// After a link that replaces a route: Waze may ask whether it is a new
+    /// drive. Runs beside the caller, who has his answer already.
+    /// `before` is the drive that is replaced.
+    fn confirm_new_drive(&self, turn: Option<OwnedMutexGuard<()>>, before: Option<RouteProgress>) {
+        let Some(waze) = self.control.as_ref().map(NavControl::waze) else {
+            return;
+        };
+        let mut overtaken = self.overtaken.subscribe();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            let started = tokio::select! {
+                _ = overtaken.changed() => return,
+                started = waze.start_opened_drive(before) => started,
+            };
+            if let Err(e) = started {
+                tracing::info!(kind = e.kind(), "not seen whether Waze took the new route");
+                events.toast(ToastLevel::Warning, "Waze may ask about the new route");
+            }
+        });
+    }
+}
+
+/// Where a new stop makes the way longest the least.
+fn place_in_route(
+    car: Option<GeoPoint>,
+    stops: &[Destination],
+    end: Option<GeoPoint>,
+    new: &Destination,
+) -> usize {
+    let Some(new) = new.coords else {
+        return stops.len();
+    };
+    let mut points = vec![car];
+    points.extend(stops.iter().map(|s| s.coords));
+    points.push(end);
+    let detour = |i: usize| match (points[i], points[i + 1]) {
+        (Some(a), Some(b)) => a.distance_m(&new) + new.distance_m(&b) - a.distance_m(&b),
+        _ => f64::MAX,
+    };
+    // Without positions to compare it goes to the end.
+    let best = (0..=stops.len()).rev();
+    best.min_by(|a, b| detour(*a).total_cmp(&detour(*b)))
+        .unwrap_or(stops.len())
+}
+
+/// A search result of Waze: it has words but no position, which (0, 0) says.
+fn unlocated(name: String) -> Place {
+    Place {
+        name,
+        address: None,
+        location: GeoPoint::new(0.0, 0.0),
+        distance_m: None,
+        detour_m: None,
+        category: None,
+        place_id: None,
+        open_now: None,
+        rating: None,
+        brand: None,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn only_in_waze(what: &str) -> ServiceError {
+    ServiceError::not_supported(format!("{what} works only in Waze, not in Google Maps"))
 }
 
 /// The car's own range when fresh, else an estimate from the fuel level.
@@ -578,11 +1104,11 @@ impl Navigator for NavigationService {
         // Arrival policy: while guidance runs, a new route from anywhere but
         // the screen waits for a tap, unless the caller already confirmed.
         let from_screen = dest.source == DestinationSource::Screen;
-        if self.is_navigating()
-            && !request.replace_active
-            && request.action == NavAction::Navigate
-            && !from_screen
-        {
+        let may_wait = !request.replace_active && !from_screen;
+        if may_wait && request.action == NavAction::Navigate {
+            self.check_seen_route().await;
+        }
+        if self.is_navigating() && may_wait && request.action == NavAction::Navigate {
             self.park(dest.clone(), app, request.action);
             return Ok(Self::outcome(NavDelivery::PendingConfirm, dest, app, None));
         }
@@ -602,12 +1128,28 @@ impl Navigator for NavigationService {
             app = p.app;
         }
 
-        let uri_text = uri::nav_uri(app, &dest, request.action)
+        let mut uri_text = uri::nav_uri(app, &dest, request.action)
             .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        let avoid = lock(&self.trip).avoid;
+        let own_link = dest.passthrough.as_ref().is_some_and(|p| p.url == uri_text);
+        let avoids = [avoid.avoid_tolls, avoid.avoid_highways, avoid.avoid_ferries];
+        if app == NavApp::GoogleMaps
+            && request.action == NavAction::Navigate
+            && avoids.contains(&Some(true))
+            && !own_link
+        {
+            uri_text = uri::gmaps_route_uri(&dest, &[], avoid).unwrap_or(uri_text);
+        }
         if let Err(e) = self.remember(&dest) {
             tracing::warn!(error = %e, "could not store the destination in recents");
         }
 
+        let turn = self.overtake().await;
+        let replaces = app == NavApp::Waze && self.guiding_app() == Some(NavApp::Waze);
+        let before = match self.control() {
+            Ok(control) if replaces => timeout(FRONT, control.waze().glance()).await,
+            _ => Ok(None),
+        };
         match self.host.fire_intent(app, &uri_text).await {
             Ok(()) => {}
             Err(e @ (ServiceError::Timeout(_) | ServiceError::Unavailable(_))) => {
@@ -638,6 +1180,14 @@ impl Navigator for NavigationService {
             };
         let navigating = delivery == NavDelivery::Started && request.action == NavAction::Navigate;
         let stored = dest.clone();
+        {
+            let mut trip = lock(&self.trip);
+            trip.stops.clear();
+            trip.ended = false;
+        }
+        if replaces && navigating && self.control().is_ok() {
+            self.confirm_new_drive(turn, before.ok().flatten());
+        }
         self.set_status(|s| {
             s.ready = true;
             s.app = Some(app);
@@ -736,10 +1286,24 @@ impl Navigator for NavigationService {
     }
 
     async fn cancel(&self) -> ServiceResult<()> {
+        let _turn = self.overtake().await;
         let app = lock(&self.status).app;
-        if let Some(app) = app {
-            self.host.force_stop(app.package()).await?;
+        if let Err(e) = self.stop_in_app(app).await {
+            let app = match app {
+                Some(app) => app,
+                None if self.sees_waze_guide().await => NavApp::Waze,
+                None if no_route_in(&e) => return Err(e),
+                None => {
+                    return Err(ServiceError::unavailable(
+                        "it is not known which app guides, so nothing was stopped",
+                    ));
+                }
+            };
+            timeout(FORCE_STOP, self.host.force_stop(app.package()))
+                .await
+                .map_err(|_| ServiceError::timeout("the navigation app did not stop in time"))??;
         }
+        self.end_trip();
         self.set_status(|s| {
             s.navigating = false;
             s.destination = None;
@@ -747,7 +1311,167 @@ impl Navigator for NavigationService {
         Ok(())
     }
 
+    async fn add_stop(&self, stop: Destination) -> ServiceResult<NavOutcome> {
+        stop.validate()
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        match self.app_in_use() {
+            NavApp::GoogleMaps => {
+                let stop = self.operate(self.add_gmaps_stop(stop)).await?;
+                Ok(Self::outcome(
+                    NavDelivery::Started,
+                    stop,
+                    NavApp::GoogleMaps,
+                    None,
+                ))
+            }
+            NavApp::Waze => {
+                self.control()?;
+                let outcome = self.operate(self.add_waze_stop(stop)).await;
+                self.note_route(&outcome);
+                outcome
+            }
+        }
+    }
+
+    async fn remove_stops(&self) -> ServiceResult<()> {
+        match self.app_in_use() {
+            NavApp::GoogleMaps => {
+                self.operate(async {
+                    let avoid = {
+                        let trip = lock(&self.trip);
+                        if trip.stops.is_empty() {
+                            return Err(ServiceError::not_found("no stop is known on this route"));
+                        }
+                        trip.avoid
+                    };
+                    self.fire_gmaps_route(&[], avoid).await?;
+                    lock(&self.trip).stops.clear();
+                    Ok(())
+                })
+                .await
+            }
+            NavApp::Waze => {
+                self.control()?;
+                let removed = self
+                    .operate(async { self.waze_in_front().await?.remove_stops().await })
+                    .await;
+                self.note_route(&removed);
+                removed
+            }
+        }
+    }
+
+    async fn route_options(&self) -> ServiceResult<Vec<RouteOption>> {
+        if self.app_in_use() == NavApp::GoogleMaps {
+            return Err(only_in_waze("listing routes"));
+        }
+        self.control()?;
+        let routes = self
+            .operate(async { self.waze_in_front().await?.route_options().await })
+            .await;
+        self.note_route(&routes);
+        routes
+    }
+
+    async fn choose_route(&self, number: u8) -> ServiceResult<RouteOption> {
+        if self.app_in_use() == NavApp::GoogleMaps {
+            return Err(only_in_waze("choosing a route"));
+        }
+        self.control()?;
+        let route = self
+            .operate(async { self.waze_in_front().await?.choose_route(number).await })
+            .await;
+        self.note_route(&route);
+        route
+    }
+
+    async fn set_route_preferences(&self, roads: RoutePreferences) -> ServiceResult<()> {
+        if roads == RoutePreferences::default() {
+            return Err(ServiceError::invalid("no kind of road was given"));
+        }
+        if self.app_in_use() == NavApp::Waze {
+            self.control()?;
+            return self
+                .operate(async {
+                    let waze = self.waze_in_front().await?;
+                    waze.set_route_preferences(roads).await
+                })
+                .await;
+        }
+        self.operate(async {
+            let (mut avoid, stops) = {
+                let trip = lock(&self.trip);
+                (trip.avoid, trip.stops.clone())
+            };
+            avoid.avoid_tolls = roads.avoid_tolls.or(avoid.avoid_tolls);
+            avoid.avoid_highways = roads.avoid_highways.or(avoid.avoid_highways);
+            avoid.avoid_ferries = roads.avoid_ferries.or(avoid.avoid_ferries);
+            if self.guiding_app() == Some(NavApp::GoogleMaps) {
+                self.fire_gmaps_route(&stops, avoid).await?;
+            }
+            lock(&self.trip).avoid = avoid;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn report(&self, kind: ReportKind) -> ServiceResult<()> {
+        if self.guiding_app() == Some(NavApp::GoogleMaps) {
+            return Err(only_in_waze("reporting"));
+        }
+        self.control()?;
+        let latest = tokio::time::Instant::now() + REPORT_START;
+        let mut overtaken = self.overtaken.subscribe();
+        let ready = async {
+            let turn = self.turn.clone().lock_owned().await;
+            let control = self.control()?;
+            let waze = control.waze();
+            waze.idle().await?;
+            self.bring_front(control, NavApp::Waze).await?;
+            ServiceResult::Ok((turn, waze))
+        };
+        let (turn, waze) = tokio::select! {
+            biased;
+            _ = overtaken.changed() => {
+                return Err(ServiceError::unavailable(
+                    "a new destination or a stop came in between; nothing was reported",
+                ));
+            }
+            ready = timeout_at(latest, ready) => ready.unwrap_or_else(|_| {
+                Err(ServiceError::unavailable(
+                    "Waze was not ready in time; nothing was reported",
+                ))
+            })?,
+        };
+        // The driver runs a report to its end, and nothing else may operate
+        // Waze until then: the turn goes with it, not with the caller.
+        let sending = tokio::spawn(async move {
+            let _turn = turn;
+            waze.report_by(kind, latest).await
+        });
+        sending
+            .await
+            .unwrap_or_else(|_| Err(ServiceError::backend("the report broke off; look at Waze")))
+    }
+
+    async fn progress(&self) -> ServiceResult<RouteProgress> {
+        let app = self.app_in_use();
+        self.control()?;
+        self.operate(async {
+            let control = self.control()?;
+            match app {
+                NavApp::Waze => self.waze_progress(control).await,
+                NavApp::GoogleMaps if self.guiding_app().is_none() => {
+                    Err(ServiceError::not_found("no route is active"))
+                }
+                NavApp::GoogleMaps => self.gmaps_progress(control).await,
+            }
+        })
+        .await
+    }
+
     async fn status(&self) -> ServiceResult<NavStatus> {
+        self.check_seen_route().await;
         let mut s = lock(&self.status).clone();
         s.ready = self.host.is_ready().await;
         Ok(s)
@@ -757,6 +1481,9 @@ impl Navigator for NavigationService {
         Ok(lock(&self.recents).list(limit.clamp(1, 200)))
     }
 }
+
+#[cfg(test)]
+mod control_tests;
 
 #[cfg(test)]
 mod tests {
@@ -802,8 +1529,12 @@ mod tests {
         async fn companion_installed(&self) -> Result<bool, ServiceError> {
             Ok(false)
         }
-        async fn start_companion(&self, _: std::net::Ipv4Addr) -> Result<(), ServiceError> {
-            Ok(())
+        async fn start_companion(
+            &self,
+            _: std::net::Ipv4Addr,
+            _: Option<&crate::app_link::LinkToken>,
+        ) -> Result<crate::waydroid::CompanionStart, ServiceError> {
+            Ok(crate::waydroid::CompanionStart::Started)
         }
     }
 

@@ -17,7 +17,7 @@ use carlink_core::ServiceResult;
 use carlink_core::Shutdown;
 use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
-use carlink_core::config::Config;
+use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::task::keep_running;
@@ -27,6 +27,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub mod accounts;
+pub mod app_link;
+pub mod app_screen;
 pub mod cdp;
 #[cfg(feature = "librespot")]
 mod connect;
@@ -41,6 +43,7 @@ pub mod launcher;
 pub mod links;
 pub mod location;
 pub mod location_feed;
+pub mod nav_control;
 pub mod navigation;
 pub mod pairing;
 pub mod process;
@@ -61,6 +64,7 @@ pub mod tailnet;
 mod testkit;
 pub mod uri;
 pub mod waydroid;
+pub mod waze;
 pub mod windows;
 pub mod youtube;
 
@@ -68,11 +72,14 @@ pub use accounts::SpotifyAccounts;
 pub use pairing::{PairError, PairingManager};
 pub use router::{DestinationRouter, Submission};
 
+use app_link::AppLink;
 use focus::{FocusedMusic, FocusedVideo};
+use nav_control::NavControl;
 use process::ChildEnv;
 use setup::Setup;
 use spotify::SpotifyPlayer;
 use waydroid::{AndroidHost, Waydroid};
+use waze::WazeOptions;
 use youtube::YouTubePlayer;
 
 /// How often the phone API checks which address the Wi-Fi interface has.
@@ -310,14 +317,19 @@ pub async fn start(
         &cfg.nav.geocoder.language,
     ));
 
-    let nav = Arc::new(navigation::NavigationService::new(
+    let link = link_to_android(&cfg, &shutdown);
+    let mut nav = navigation::NavigationService::new(
         cfg.clone(),
         deps.vehicle.clone(),
         deps.events.clone(),
         host.clone(),
         geo,
         Some(last_resort),
-    ));
+    );
+    if let Some(link) = &link {
+        nav = nav.with_control(NavControl::new(link.clone(), waze_options(&cfg)));
+    }
+    let nav = Arc::new(nav);
     let router = DestinationRouter::new(
         cfg.clone(),
         nav.clone(),
@@ -382,7 +394,7 @@ pub async fn start(
     }
 
     if cfg.apps.waydroid.enabled {
-        spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, shutdown.clone());
+        spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, link, shutdown.clone());
     }
     #[cfg(feature = "librespot")]
     let mut device_stored = None;
@@ -516,6 +528,34 @@ pub async fn start(
     })
 }
 
+/// The link that reads and presses the navigation apps. The app gets its token
+/// when it is started for the position, so without that there is no link.
+fn link_to_android(cfg: &Config, shutdown: &Shutdown) -> Option<Arc<AppLink>> {
+    let android = &cfg.apps.waydroid;
+    if !cfg.nav.control.enabled || !android.enabled {
+        return None;
+    }
+    if !android.mock_location || android.mock_location_method == MockLocationMethod::Shell {
+        tracing::info!("voice control of the navigation apps needs the Android location helper");
+        return None;
+    }
+    let lookup = location_feed::bridge_address;
+    Some(AppLink::spawn(
+        lookup,
+        app_link::LINK_PORT,
+        shutdown.clone(),
+    ))
+}
+
+fn waze_options(cfg: &Config) -> WazeOptions {
+    let control = &cfg.nav.control;
+    let diagnostic = || cfg.general.data_dir.join("waze-screen.txt");
+    WazeOptions {
+        labels: Some(control.waze_labels.clone()),
+        diagnostic: control.diagnostic.then(diagnostic),
+    }
+}
+
 /// Why the Connect device cannot be signed in when it is not configured.
 const DEVICE_OFF: &str = "The Spotify player on this Pi is turned off";
 
@@ -588,6 +628,35 @@ const fn became_ready(was_ready: bool, ready: bool) -> bool {
     ready && !was_ready
 }
 
+/// Without the link to our app in Android the accessibility service of that app
+/// is switched off, once for each start of Android: it may be on from before.
+struct Unlink {
+    /// `None` with a link.
+    host: Option<Arc<dyn AndroidHost>>,
+    done: bool,
+}
+
+impl Unlink {
+    const fn new(host: Option<Arc<dyn AndroidHost>>) -> Self {
+        Self { host, done: false }
+    }
+
+    /// Tried again at the next heartbeat while Android still starts.
+    async fn beat(&mut self, ready: bool) {
+        if !ready {
+            self.done = false;
+        }
+        let Some(host) = self.host.as_ref().filter(|_| ready && !self.done) else {
+            return;
+        };
+        self.done = match host.companion_installed().await {
+            Ok(false) => true,
+            Ok(true) => host.unlink_companion().await.is_ok(),
+            Err(_) => false,
+        };
+    }
+}
+
 /// Starts the container at boot. The session bus and the compositor may come
 /// later than the daemon, so a failed start is tried again until one works.
 async fn until_started<F>(start: impl Fn() -> F, mut stop: Shutdown)
@@ -626,18 +695,21 @@ fn spawn_container_tasks(
     host: &Arc<dyn AndroidHost>,
     nav: &Arc<navigation::NavigationService>,
     deps: &AppsDeps,
+    link: Option<Arc<AppLink>>,
     shutdown: Shutdown,
 ) {
     waydroid.keep_tiles_in(cfg.general.data_dir.join("android_apps.json"));
     let beat = waydroid.clone();
     let waiting = nav.clone();
     let heart_stop = shutdown.clone();
+    let unlink = link.is_none().then(|| host.clone());
     tokio::spawn(keep_running(
         "container heartbeat",
         shutdown.clone(),
         move || {
             let (beat, waiting) = (beat.clone(), waiting.clone());
             let mut heart_stop = heart_stop.clone();
+            let mut unlink = Unlink::new(unlink.clone());
             async move {
                 let mut tick = tokio::time::interval(CONTAINER_HEARTBEAT);
                 let mut was_ready = false;
@@ -655,6 +727,7 @@ fn spawn_container_tasks(
                                     tracing::info!(offered, "navigation is ready; waiting destinations offered again");
                                 }
                             }
+                            unlink.beat(ready).await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
                             if ready && beats.is_multiple_of(APPS_EVERY) {
@@ -703,11 +776,12 @@ fn spawn_container_tasks(
         });
     }
     if waydroid.mock_location() {
-        location::spawn(
+        location::spawn_linked(
             host.clone(),
             deps.vehicle.clone(),
             cfg.vehicle.max_age_ms,
             cfg.apps.waydroid.mock_location_method,
+            link,
             shutdown,
         );
     }
@@ -1037,6 +1111,48 @@ mod tests {
         assert!(status.detail.as_deref().unwrap().contains("client ID"));
         assert!(matches!(rx.try_recv(), Ok(CoreEvent::Spotify(s)) if s == status));
         assert!(apps.spotify.sign_in(SpotifyAccount::WebApi).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_link_needs_the_switch_and_the_location_helper() {
+        let (_handle, stop) = ShutdownHandle::new();
+        let mut cfg = Config::default();
+        cfg.apps.waydroid.enabled = true;
+        cfg.apps.waydroid.mock_location = true;
+        cfg.apps.waydroid.mock_location_method = MockLocationMethod::Auto;
+        assert!(link_to_android(&cfg, &stop).is_some());
+        cfg.apps.waydroid.mock_location_method = MockLocationMethod::Shell;
+        assert!(link_to_android(&cfg, &stop).is_none());
+        cfg.apps.waydroid.mock_location_method = MockLocationMethod::Auto;
+        cfg.nav.control.enabled = false;
+        assert!(link_to_android(&cfg, &stop).is_none());
+
+        assert_eq!(waze_options(&cfg).diagnostic, None);
+        cfg.nav.control.diagnostic = true;
+        let file = cfg.general.data_dir.join("waze-screen.txt");
+        assert_eq!(waze_options(&cfg).diagnostic, Some(file));
+    }
+
+    #[tokio::test]
+    async fn the_screen_service_is_switched_off_once_for_each_start() {
+        let app = Arc::new(testkit::RecordingHost::with_companion());
+        app.fail_app_list(1);
+        let mut unlink = Unlink::new(Some(app.clone()));
+        for (ready, times) in [
+            (false, 0),
+            (true, 0),
+            (true, 1),
+            (true, 1),
+            (false, 1),
+            (true, 2),
+        ] {
+            unlink.beat(ready).await;
+            assert_eq!(app.unlinked(), times);
+        }
+        let none = Arc::new(testkit::RecordingHost::ready());
+        Unlink::new(Some(none.clone())).beat(true).await;
+        assert_eq!(none.unlinked(), 0);
+        Unlink::new(None).beat(true).await;
     }
 
     #[test]

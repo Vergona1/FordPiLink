@@ -409,6 +409,8 @@ pub struct NavConfig {
     pub fuel_search_radius_km: f32,
     /// Share of the remaining range used as fuel search radius.
     pub fuel_range_fraction: f32,
+    /// Operating the apps by voice.
+    pub control: NavControlConfig,
 }
 
 impl Default for NavConfig {
@@ -425,6 +427,33 @@ impl Default for NavConfig {
             link_expansion: LinkExpansionConfig::default(),
             fuel_search_radius_km: 25.0,
             fuel_range_fraction: 0.5,
+            control: NavControlConfig::default(),
+        }
+    }
+}
+
+/// `[nav.control]`: reports, stops, routes and the next turn, read and pressed
+/// in the navigation apps through our helper app inside Android.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavControlConfig {
+    /// Read and press the navigation apps at all.
+    pub enabled: bool,
+    /// Corrected names of Waze's buttons. The file need not exist, and it is
+    /// read again for every task.
+    pub waze_labels: PathBuf,
+    /// Write what an unknown screen of Waze is made of to `waze-screen.txt` in
+    /// `general.data_dir`: names, classes and flags, no addresses. For
+    /// correcting the labels.
+    pub diagnostic: bool,
+}
+
+impl Default for NavControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            waze_labels: PathBuf::from("/etc/carlink/waze-labels.toml"),
+            diagnostic: false,
         }
     }
 }

@@ -27,6 +27,9 @@ phone-facing destination API with its web page.
 | `windows.rs` | Raises Chromium, Waydroid and the shell through `wlr-foreign-toplevel-management` |
 | `location.rs` | Mock GPS for Android: picks the route (helper app or shell) once a second |
 | `location_feed.rs` | gpsd-compatible position server for `android/location-helper` on the `waydroid0` address |
+| `app_link.rs` | The link to that app for reading and pressing the navigation apps; `app_screen.rs` is its contract |
+| `waze.rs` | The driver for Waze's screens; `waze/labels.rs` has the names of the buttons |
+| `nav_control.rs` | Joins link and driver for `navigation.rs`; reads a guidance notification |
 | `pairing.rs` | Pairing by QR code or six digits, lockout, bearer tokens (only SHA-256 stored), the key and counter of each browser |
 | `seal.rs` | The sealed messages of the setup page (HKDF-SHA256, ChaCha20-Poly1305) |
 | `setup.rs` | What the setup page sees and changes: keys, Spotify, paired browsers; `SetupHost` is what `carlinkd` adds |
@@ -45,6 +48,7 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[nav.geocoder]` `order`, `min_chars`, `timeout_ms`, `max_results`,
   `google_key_file`, `mapbox_key_file`, and the base URLs (`nominatim_base` is the last resort)
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`
+- `[nav.control]` `enabled`, `waze_labels`, `diagnostic`
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
   `extra_apps`, `mock_location`, `mock_location_method`, `companion_package`
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
@@ -124,7 +128,11 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   A call that takes too long is killed with its whole process group, so no root
   `lxc-attach` stays behind.
 - `companion <ipv4>` grants the mock-location right to `org.fordpilink.location`
-  only. The package is a constant in the helper, not an argument.
+  only. The package is a constant in the helper, not an argument. With the token of
+  the app link on stdin it also turns on that app's accessibility service, and no other.
+  `companion-off` takes exactly that service out again and has the app forget its token.
+- The app link binds the `waydroid0` address only and accepts only that subnet and only
+  a client with the token. The threat model is in `docs/ARCHITECTURE.md`, section 3.8.
 - `open <package>` starts an app inside the one window of Android
   (`waydroid.active_apps Waydroid`). `waydroid app launch` is not used: it gives
   each app a window of its own. Creating one can hang Waydroid's composer until
@@ -194,7 +202,7 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
    there also the random TCP port of the Spotify discovery.
 6. Create `/var/lib/carlink/` for recents, tokens and the two Chromium profiles
    (`profile_dir` and `<profile_dir>-signin`).
-7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 in from
+7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 and 2948 in from
    `waydroid0`, and leave gpsd, if used, on 127.0.0.1: the daemon serves the app.
 8. labwc: keep `carlink-shell` above other windows if its dock is to stay visible
    over a fullscreen app.
@@ -255,6 +263,81 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 11. Sign in to Spotify from Settings, both accounts; also close the page half-way.
 12. With the location helper installed, check the log for `route=Companion`, and
     that Google Maps shows the position with a heading.
+
+## First test of the voice control
+
+Do this **parked**, with Waze open and signed in, and with a second person if you try it on the
+road. Nothing of it has been tried on the real Waze.
+
+Before:
+
+1. Build version 3 of `android/location-helper` and install it over the old one. It must be signed
+   with the same key, or Android refuses it.
+2. In `/etc/carlink/carlink.toml`:
+
+   ```toml
+   [nav.control]
+   diagnostic = true
+   ```
+
+   Restart `carlinkd`. If the file has its own `assistant.responses.instructions`, compare them with
+   `deploy/carlink.example.toml`: the sentences about stops and reports are new.
+3. `journalctl -u carlinkd | grep "the app in Android is linked"` has to show a line within a few
+   minutes after Android has started. If not: `sudo waydroid shell -- logcat -s FordPiLinkLocation`,
+   and look in Android's settings under Accessibility for "FordPiLink voice control".
+
+Then, one after the other, from harmless to visible. After each, look at Waze: the map has to be back.
+
+| | Say | Good when |
+|---|---|---|
+| 1 | "Take me to ..." and, on the way, "When do we arrive?" | the time is the one on the screen |
+| 2 | "What other routes are there?" | they are the ones Waze lists |
+| 3 | "Take the second one" | Waze drives that one |
+| 4 | "Avoid tolls", then "Tolls are fine" | the switch in Waze's settings has moved, and back |
+| 5 | "Add a stop at ..." | the stop is on the route and the destination is the same |
+| 6 | "Remove the stop" | it is gone |
+| 7 | "Take me to ... instead" | Waze drives there without a tap |
+| 8 | "Stop navigation" | the route ends and Waze stays open |
+| 9 | "Report police", then "no" | nothing was reported |
+
+A report cannot be tested without sending it, and other drivers rely on it. So say "yes" only when
+there is something to report. The first real one shows whether it works.
+
+**When a step fails** the log has a line `Waze shows something else step=... place=...`, and
+`waze-screen.txt` in `general.data_dir` (`/var/lib/carlink`) shows the last such screen: one line per
+element with its class, resource name and flags. A text that is not in the label table is only
+`(other)`, so read the real text off the screen.
+
+**To correct a label** write it into `/etc/carlink/waze-labels.toml`. The file is read again for every
+task, so no restart is needed:
+
+```toml
+# The step "trip_bar" failed, and waze-screen.txt has: View res=etaBar clickable
+[trip_bar]
+res = ["etaBar"]
+
+# The button is called something else.
+[add_stop]
+text = ["Add stop on the way"]
+```
+
+- The element names in `[ ]` are those in quotes in `src/waze/labels.rs`; most are close to the step.
+- `text` is the whole visible text, `desc` the whole text for screen readers, `res` the resource name,
+  `words` some words out of a longer text. Prefer `res` where there is one: it is the same in every
+  language.
+- A list replaces the built-in one, so repeat what should stay. Each list stands on one line.
+- With any mistake in the file all of it is ignored, and the log names the line.
+
+At the end set `diagnostic` back to `false` and delete `waze-screen.txt`.
+
+**Who can see the token.** With the daemon running: `sudo waydroid shell -- grep ' /proc ' /proc/mounts`.
+With `hidepid=2` or `hidepid=invisible` in that line an app in Android cannot read the arguments of other
+programs, where the token is for a moment. Without it, it may.
+
+**To turn it all off** set `enabled = false` and restart `carlinkd`. When Android next runs, the daemon
+switches the accessibility service of the helper app off and has the app forget its token; services of
+other apps stay on. Check it in Android's settings under Accessibility: "FordPiLink voice control" has to
+be off. With an older `carlink-intent`, or while `carlinkd` does not run, switch it off there by hand.
 
 ## Spotify login and device
 
@@ -362,6 +445,11 @@ whether that works. The container is asked for the app again after 10 s when it
 cannot list its apps (Android is still starting), and after 5 minutes when the
 app is missing.
 
+The same start hands over the token of the app link (`app_link.rs`, port 2948), and is repeated with
+growing pauses, up to 5 minutes, while the app has its position but is not linked. It is not repeated for
+a version of the app that cannot link. Positions go on meanwhile. So voice control of
+the navigation apps needs `mock_location` and a method other than `shell`.
+
 **Shell** (position and accuracy). `carlink-intent location <lat> <lon> <acc>`
 adds a `gps` test provider once (marker `/run/carlink-intent/location-provider`)
 and then sets its location. When Android answers with an error or a usage text the
@@ -376,6 +464,9 @@ less than 5 s remain); the daemon waits 20 s for it.
 
 - The in-process librespot Connect device and the tap in the Spotify app were never
   tested with a real account (see above).
+- Voice control of Waze has not been tried on the real Waze (see "First test of the voice control").
+- A route started by hand in Waze is known only after an operation has seen it. Until then a new
+  destination replaces it without a question.
 - `find_fuel` with a destination samples the straight line between the car and
   the destination (up to 4 search centres within the driving range), not the
   real route geometry.

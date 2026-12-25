@@ -25,10 +25,14 @@ use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
 use crate::nav::{
     Destination, FuelQuery, GeoPoint, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery,
-    PlaceSuggestion,
+    PlaceSuggestion, ReportKind, RouteOption, RoutePreferences, RouteProgress,
 };
 use crate::shutdown::Shutdown;
 use crate::vehicle::{DataSource, VehicleReading};
+
+fn no_app_control() -> ServiceError {
+    ServiceError::not_supported("the navigation app cannot be operated from here")
+}
 
 /// Navigation: Waze and Google Maps, place search, fuel stops.
 #[async_trait]
@@ -57,6 +61,36 @@ pub trait Navigator: Send + Sync {
     async fn find_fuel(&self, query: FuelQuery) -> ServiceResult<Vec<Place>>;
     /// Stops guidance.
     async fn cancel(&self) -> ServiceResult<()>;
+    /// Adds a stop on the way to the active destination and keeps that
+    /// destination. Fails with `NotFound` when no route is active.
+    async fn add_stop(&self, _stop: Destination) -> ServiceResult<NavOutcome> {
+        Err(no_app_control())
+    }
+    /// Takes the stops out again; the destination stays.
+    async fn remove_stops(&self) -> ServiceResult<()> {
+        Err(no_app_control())
+    }
+    /// The routes the app offers to the active destination.
+    async fn route_options(&self) -> ServiceResult<Vec<RouteOption>> {
+        Err(no_app_control())
+    }
+    /// Takes the route with this [`RouteOption::number`]; returns it.
+    async fn choose_route(&self, _number: u8) -> ServiceResult<RouteOption> {
+        Err(no_app_control())
+    }
+    /// Changes which roads are avoided. An active route is planned again.
+    async fn set_route_preferences(&self, _roads: RoutePreferences) -> ServiceResult<()> {
+        Err(no_app_control())
+    }
+    /// Reports something at the car's position to other drivers. Other people
+    /// see it: callers ask the driver first.
+    async fn report(&self, _kind: ReportKind) -> ServiceResult<()> {
+        Err(no_app_control())
+    }
+    /// Arrival, distance left and next turn, as far as the app shows them.
+    async fn progress(&self) -> ServiceResult<RouteProgress> {
+        Err(no_app_control())
+    }
     /// Current status.
     async fn status(&self) -> ServiceResult<NavStatus>;
     /// Most recent destinations, newest first.

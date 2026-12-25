@@ -1321,3 +1321,100 @@ async fn a_late_packet_makes_no_gap_and_a_short_reply_is_not_kept() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_road_report_needs_a_yes_to_that_report() {
+    const YES: &str = r#"{"kind":"police","confirmed":true}"#;
+    const OTHER: &str = r#"{"kind":"crash","confirmed":true}"#;
+    for (answer, confirms, sent) in [
+        ("Yes.", YES, &["police"][..]),
+        ("No.", YES, &[]),
+        ("Yes.", OTHER, &[]),
+    ] {
+        let mic = [(200, false), (500, true), (4_000, false), (500, true)];
+        let mut car = car(Start::Accept, &mic, |cfg| {
+            cfg.assistant.max_followups = 1;
+            cfg.assistant.idle_close_s = 6;
+        })
+        .await;
+        let log = Arc::clone(&car.h.tool_log);
+        car.drive(|service, _| async move {
+            service.until_voice(440).await;
+            service.hears("Report police.");
+            let ask = r#"{"kind":"police"}"#;
+            service.delegate("d1", &[("ask", "report_road", ask)]);
+            let asked = service.until_output("ask").await;
+            assert_eq!(asked["needs_confirmation"], true, "{asked}");
+            // The model may not say yes itself.
+            service.answer_with("d1", &[("cheat", "report_road", YES)]);
+            service.until_output("cheat").await;
+            assert!(log.lock().unwrap().is_empty());
+            service.answer_with("d1", &[]);
+            service.say("Report police here?", 300);
+            service.until_voice(900).await;
+            service.hears(answer);
+            service.delegate("d2", &[("second", "report_road", confirms)]);
+            let output = service.until_output("second").await;
+            let key = ["needs_confirmation", "reported"][sent.len()];
+            assert!(!output[key].is_null(), "{answer}: {output}");
+            // Once sent, the yes is used up.
+            service.answer_with("d2", &[("third", "report_road", confirms)]);
+            let output = service.until_output("third").await;
+            assert_eq!(output["needs_confirmation"], true, "{output}");
+            service.answer_with("d2", &[]);
+            service.say("All right.", 200);
+        })
+        .await;
+        assert_eq!(*car.h.tool_log.lock().unwrap(), sent, "{answer} {confirms}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_words_hold_back_a_stop_but_not_a_look_at_the_trip() {
+    let mic = [(200, false), (500, true), (1_000, false), (500, true)];
+    let mut car = car(Start::Accept, &mic, |_| {}).await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("How long is it, and stop at the lake.");
+        service.hand_over("d1");
+        service.until_voice(900).await;
+        service.hears("No, no stop.");
+        let stop = r#"{"place":"the lake"}"#;
+        service.answer_with(
+            "d1",
+            &[("look", "trip_progress", "{}"), ("act", "add_stop", stop)],
+        );
+        assert_eq!(service.until_output("look").await["minutes_left"], 12);
+        let output = service.until_output("act").await;
+        assert_eq!(output["kind"], "user_spoke_again", "{output}");
+        service.answer_with("d1", &[]);
+        service.say("Twelve minutes.", 300);
+    })
+    .await;
+    assert_eq!(*car.h.tool_log.lock().unwrap(), ["progress"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_navigation_action_outlasts_the_wait_for_the_model() {
+    let mock = Mock {
+        mic: Some(vec![(200, false), (500, true)]),
+        lookup_ms: 2_500,
+        ..Mock::default()
+    };
+    let mut car = car_with(Start::Accept, mock, |cfg| {
+        cfg.assistant.think_timeout_ms = 1_500;
+        cfg.assistant.tools.default_timeout_ms = 500;
+    })
+    .await;
+    car.drive(|service, _| async move {
+        service.until_voice(440).await;
+        service.hears("Stop at the lake.");
+        service.delegate("d1", &[("act", "add_stop", r#"{"place":"the lake"}"#)]);
+        assert_eq!(service.until_output("act").await["added"], true);
+        service.answer_with("d1", &[]);
+        service.say("Added.", 300);
+    })
+    .await;
+    assert_eq!(*car.h.tool_log.lock().unwrap(), ["stop"]);
+    assert_eq!(car.pipeline_requests(), 0);
+}

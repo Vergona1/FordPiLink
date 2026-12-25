@@ -1,4 +1,4 @@
-# FordPiLink location helper
+# FordPiLink helper app
 
 A small Android app (`org.fordpilink.location`) that gives Waze and Google Maps
 inside Waydroid the car's position. Waydroid has no GPS bridge on a desktop Linux
@@ -7,7 +7,11 @@ Android's `gps` and `fused` test providers, with speed and bearing. This is opti
 L1 of `docs/spec/06-apps-phone.md` section 1.3.7 and the one part of the project
 that is not Rust. It is original code without third-party dependencies.
 
-**State: runs on the Pi (Waydroid, Android 13).** With a simulated drive at 2 Hz the
+It also reads and presses the screens of Waze and Google Maps for the voice
+assistant, see "Screen link".
+
+**State: the position part runs on the Pi (Waydroid, Android 13); the screen link
+has not run on Android yet.** With a simulated drive at 2 Hz the
 `gps` and `fused` providers both showed every position, stamped within 1 ms of
 its sending. See "What was checked".
 
@@ -35,6 +39,88 @@ its sending. See "What was checked".
 | `FixFeed` | what is published and when |
 | `LineReader`, `GpsdClient` | the connection |
 | `TestProvider`, `FeedService`, `BootReceiver` | the Android side |
+| `Element`, `Node`, `Look`, `ScreenControl` | what is read and pressed |
+| `ControlRequests`, `ControlClient`, `ControlTarget` | the protocol and its connection |
+| `Settle`, `Guidance` | waiting for a quiet screen; notification texts |
+| `AndroidElement`, `ScreenService`, `ControlLink` | the Android side of the screen link |
+
+## Screen link
+
+`ScreenService` is an accessibility service. While it is on and the daemon has given
+a token, the app connects to the daemon and answers its requests.
+
+**What it can read:** the visible texts, labels, resource names and positions in the
+window in use, if that window belongs to `com.waze` or `com.google.android.apps.maps`,
+and the texts of new ongoing notifications of these two.
+
+**What it does not read:** any other app, password fields, anything invisible. It
+types only what the daemon sends, and it logs only the kind of request, its result and
+its duration.
+
+The limit to two apps is kept in two places. `packageNames` in
+`res/xml/screen_service.xml` makes Android send events of these two only. Android
+does not apply that list to reading a window, so `ScreenControl` compares the package
+of the window before every look and every act, and `Look` that of every element.
+Android itself would let this service read any window: the check in our code is what
+prevents it.
+
+### Protocol
+
+The app connects to the `host` it gets the position from, TCP port 2948. One JSON
+object per line, UTF-8, at most 512 KiB.
+
+    app:    {"hello":1,"token":"<64 hex digits>"}
+    daemon: {"id":7,"app":"com.waze","op":"look"}
+    app:    {"id":7,"ok":{"look":3,"nodes":[{"id":0,"class":"FrameLayout","enabled":true,"bounds":[0,0,800,480]}]}}
+    daemon: {"id":8,"app":"com.waze","op":"act","look":3,"action":{"do":"press","node":5}}
+    daemon: {"id":9,"app":"com.waze","op":"guidance"}
+    app:    {"id":9,"ok":{"lines":["..."]}}
+    daemon: {"id":10,"op":"ping"}
+    app:    {"id":10,"ok":{}}
+
+- Other actions: `{"do":"set_text","node":5,"text":"..."}`, `{"do":"scroll","node":5}`
+  and `{"do":"back"}`. An act answers with a new look, taken when the app has been
+  quiet for 200 ms, after 1 s at most.
+- An error is `{"id":7,"error":{"kind":"...","message":"..."}}`: `not_found` (the app
+  is not in front, or the screen changed), `unavailable` (the button is off, or the
+  app did not take the press), `invalid`, `internal`.
+- A node leaves out what is empty or false. `checked` also stands for a selected
+  entry. A look ends at 1500 nodes, 500 KiB or 1.5 s; what is beyond is missing.
+- An act must name the newest look. The element is read again first, and nothing is
+  pressed when its text, label, resource name or class, or a text inside it, differs.
+  After an act, also one the app did not take, the old look is used up.
+- `not_found` after an act can also mean that the act itself left the app.
+- Scrolling at the end of a list is no error: the screen stays the same.
+- After a failure the app waits 1, 2, 4, 8, 16, then 30 s between attempts. A daemon
+  without this port costs nothing more than that, and the position is not affected.
+
+**Guidance lines are often empty.** Without the permission to read all notifications,
+Android tells the app when a notification is new or makes a sound, not when it is
+updated silently, and not when it goes. Nor does it say what is already there when the
+service starts. So lines are kept for 15 s only. For the next turn, a look at
+the app is the better source.
+
+Only the window in use is read. A bubble the app shows in a separate window that does
+not take the focus is not seen.
+
+### Switch it on and off
+
+The daemon switches it on through its root helper, which also hands over a new token
+at each start. With `nav.control.enabled = false` it switches it off once per start of
+Android, and the app forgets its token (start extra `--ez control_off true`).
+
+By hand, off: in Android's settings, Accessibility, FordPiLink voice control. Or with
+these commands, but **they switch off the accessibility services of all other apps too**:
+
+    sudo waydroid shell -- settings delete secure enabled_accessibility_services
+    sudo waydroid shell -- settings put secure accessibility_enabled 0
+
+While `nav.control.enabled` is true the daemon switches it on again when it next starts
+the app. The position works without it.
+
+The start extras are `--es control_token <64 hex digits> --ei control_port 2948`. The
+app takes them only with a private IPv4 address as `host`, and keeps them in its private
+storage, so that the link comes back when Android restarts the app.
 
 ## Build
 
@@ -93,6 +179,8 @@ Requirements on the Pi:
 |---|---|
 | `Sending the car's position` | working |
 | `Connected to gpsd, no current position` | gpsd has no fix, or no source |
+| `Screen link: connected` | the daemon can read Waze and Google Maps |
+| `Screen link: no connection (...)` | the daemon does not listen, or took a newer token |
 | `No connection to gpsd at ...` | gpsd does not listen on the bridge, or the address differs |
 | `Android refused the position: allow android:mock_location` | the grant is missing; the app retries by itself |
 
@@ -100,8 +188,8 @@ On the bench, `gpsfake` with a recorded NMEA track gives a moving position.
 
 ## Tests
 
-`sh test.sh` runs the tests of parsing, timing and the connection (against a
-local fake server). It needs only a JDK 17 or newer, and works in Git Bash too.
+`sh test.sh` runs the tests of parsing, timing, reading and pressing (on fake
+screens) and both connections (against local fake servers). It needs only a JDK 17 or newer, and works in Git Bash too.
 
 ## What was checked
 
@@ -111,6 +199,12 @@ local fake server). It needs only a JDK 17 or newer, and works in Git Bash too.
   (build tools 35, API 34) in place of the Debian tools, and `d8` in place of `dx`.
   The APK had valid v1, v2 and v3 signatures. This was a check only; the SDK is not
   needed for the build, and that APK was thrown away.
+- For version 3, on Windows: the tests pass, the app compiles against the
+  `android.jar` of API 35, every Android member it names exists since API 23 or
+  earlier by the SDK's own list, and `aapt` packs the manifest and resources. No
+  complete APK of version 3 was built.
+- **UNCONFIRMED on a real Waydroid:** the whole screen link, and how much Waze and
+  Google Maps show to an accessibility service.
 - **Not run:** `build.sh` with the Debian packages, because Docker was not running.
   So the downloads and their checksums, `dx`, the API 23 `android.jar` and Debian
   13's `aapt` are untested. That the two Debian 11 packages contain the needed

@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 
 use crate::AssistantError;
-use crate::tools::{CarTools, serve_in_process};
+use crate::tools::{CarTools, serve_in_process, timed_out};
 
 /// Client side of the in-process MCP connection, with the tool policy applied.
 pub struct ToolBridge {
@@ -115,7 +115,7 @@ impl ToolBridge {
         let timeout = Duration::from_millis(self.cfg.assistant.tools.timeout_ms(&tool.name));
         let params = CallToolRequestParams::new(tool.name.to_string()).with_arguments(map);
         let result = match tokio::time::timeout(timeout, self.client.call_tool(params)).await {
-            Err(_) => return failure("timeout", "the tool took too long").to_string(),
+            Err(_) => return timed_out(&tool.name).to_string(),
             Ok(Err(e)) => {
                 tracing::warn!(tool = %tool.name, error = %e, "tool call failed");
                 return failure("backend", "the tool failed").to_string();

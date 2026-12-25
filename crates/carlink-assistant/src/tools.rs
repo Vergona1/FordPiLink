@@ -12,7 +12,9 @@
 //!   car is moving (default: allowed);
 //! * `phone_call` with `confirm_calls` on only dials after a second call with
 //!   `confirmed: true` for the same contact or number, within 30 seconds, when a reply was
-//!   heard after the first call and the driver's very next words were a clear yes.
+//!   heard after the first call and the driver's very next words were a clear yes;
+//! * `report_road` is seen by other drivers, so it always needs the same yes, for that one kind of
+//!   report. No setting turns that off, and outside a voice session it is refused.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -22,8 +24,8 @@ use std::time::{Duration, Instant};
 use carlink_core::apps::{MusicKind, MusicTarget, SeekTo, VideoTarget};
 use carlink_core::config::{Config, CurrentConfig, assistant::McpConfig};
 use carlink_core::nav::{
-    Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavDelivery, NavRequest, Place,
-    PlaceQuery,
+    Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavDelivery, NavOutcome,
+    NavRequest, Place, PlaceQuery, ReportKind, RouteOption, RoutePreferences, RouteProgress,
 };
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, Telephony, VideoPlayer};
 use carlink_core::time::Stamp;
@@ -66,6 +68,7 @@ const DEFERRED_TOOLS: &[&str] = &[
 const MAX_DEFERRED: usize = 8;
 
 /// Tools that only look something up. `youtube_search` is not one: it drives the player's page.
+/// Nor is `route_options`: it opens the list of routes in the navigation app.
 const READ_ONLY_TOOLS: &[&str] = &[
     "youtube_status",
     "spotify_search",
@@ -73,6 +76,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "search_places",
     "find_fuel",
     "navigation_status",
+    "trip_progress",
     "phone_find_contact",
     "phone_status",
     "get_vehicle_state",
@@ -82,6 +86,24 @@ const READ_ONLY_TOOLS: &[&str] = &[
 /// order. Unknown names count as having an effect.
 pub fn is_read_only(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
+}
+
+/// `true` when the tool reads back what it is about to do and waits for the driver's yes.
+pub fn asks_first(name: &str) -> bool {
+    matches!(name, "phone_call" | "report_road")
+}
+
+const NOT_SURE: &str = "Tell the driver you are not sure that it was done. Do not call again \
+                        unless he asks for it.";
+
+/// The result of a call that ran out of time. An action may have gone through all the same.
+pub(crate) fn timed_out(name: &str) -> Value {
+    if is_read_only(name) {
+        return json!({"ok": false, "kind": "timeout", "error": "the tool took too long"});
+    }
+    json!({"ok": false, "kind": "timeout",
+        "error": "the tool took too long: it may or may not have been done",
+        "instruction": NOT_SURE})
 }
 
 /// Which service a tool belongs to.
@@ -143,6 +165,17 @@ fn object(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
         "additionalProperties": false
     })
 }
+
+/// The names of [`ReportKind`].
+const REPORT_KINDS: &[&str] = &[
+    "police",
+    "traffic",
+    "crash",
+    "hazard",
+    "closure",
+    "blocked_lane",
+    "bad_weather",
+];
 
 const MUSIC_KINDS: &[&str] = &["track", "album", "playlist", "artist", "show", "episode"];
 
@@ -401,7 +434,7 @@ fn build_definitions() -> Vec<ToolDef> {
         t(
             "navigate",
             Group::Navigation,
-            "Start turn-by-turn guidance to a destination in Waze or Google Maps. Give lat and lon when known.",
+            "Start turn-by-turn guidance to a final destination in Waze or Google Maps. Give lat and lon when known. For a stop on the way use add_stop.",
             object(
                 vec![
                     (
@@ -423,8 +456,82 @@ fn build_definitions() -> Vec<ToolDef> {
                             &["waze", "google_maps"],
                         ),
                     ),
+                    (
+                        "replace",
+                        boolean(
+                            "true only when the driver clearly wants to go there instead of the active destination.",
+                        ),
+                    ),
                 ],
                 &["destination"],
+            ),
+        ),
+        t(
+            "add_stop",
+            Group::Navigation,
+            "Add a stop on the way and keep the active destination. Also for a place from search_places or find_fuel; give its lat and lon.",
+            object(
+                vec![
+                    ("place", string("Address or place name of the stop.", 200)),
+                    ("lat", number("Latitude of the stop.", -90.0, 90.0)),
+                    ("lon", number("Longitude of the stop.", -180.0, 180.0)),
+                ],
+                &["place"],
+            ),
+        ),
+        t(
+            "remove_stops",
+            Group::Navigation,
+            "Remove the added stops and keep the destination. To end guidance use cancel_navigation.",
+            empty(),
+        ),
+        t(
+            "route_options",
+            Group::Navigation,
+            "List the alternative routes to the active destination, numbered, with time and roads.",
+            empty(),
+        ),
+        t(
+            "choose_route",
+            Group::Navigation,
+            "Take one of the routes just listed by route_options, by its number. The destination stays.",
+            object(
+                vec![("number", integer("Number from route_options.", 1, 9))],
+                &["number"],
+            ),
+        ),
+        t(
+            "route_preferences",
+            Group::Navigation,
+            "Avoid or allow toll roads, highways or ferries. Give only what the driver mentioned.",
+            object(
+                vec![
+                    ("avoid_tolls", boolean("true avoids, false allows.")),
+                    ("avoid_highways", boolean("true avoids, false allows.")),
+                    ("avoid_ferries", boolean("true avoids, false allows.")),
+                ],
+                &[],
+            ),
+        ),
+        t(
+            "trip_progress",
+            Group::Navigation,
+            "Report the arrival time, the minutes and distance left and the next turn.",
+            empty(),
+        ),
+        t(
+            "report_road",
+            Group::Navigation,
+            "Report something on the road here to other drivers. The first call sends nothing: read back what will be reported, and call again with confirmed true only after the driver says yes.",
+            object(
+                vec![
+                    ("kind", choice("What to report.", REPORT_KINDS)),
+                    (
+                        "confirmed",
+                        boolean("true only after the driver confirmed the read-back."),
+                    ),
+                ],
+                &["kind"],
             ),
         ),
         t(
@@ -578,16 +685,26 @@ pub struct ToolDeps {
     pub vehicle: VehicleBus,
 }
 
+/// What the driver is asked before it is done. Only one question is open at a time, so that a yes
+/// cannot be meant for another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Question {
+    Call {
+        number: String,
+        name: Option<String>,
+        contact: Option<String>,
+    },
+    Report(ReportKind),
+}
+
 #[derive(Debug, Clone)]
-struct PendingCall {
-    number: String,
-    name: Option<String>,
-    contact: Option<String>,
+struct Pending {
+    what: Question,
     at: Instant,
     stage: Stage,
 }
 
-/// How far the confirmation of a call has come.
+/// How far the confirmation has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     /// The model has been told to read it back.
@@ -598,12 +715,62 @@ enum Stage {
     Answered(bool),
 }
 
-impl PendingCall {
+impl Pending {
+    fn asked(what: Question) -> Self {
+        Self {
+            what,
+            at: Instant::now(),
+            stage: Stage::Asked,
+        }
+    }
+
     fn agrees(&self, text: &str) -> bool {
         let known = |name: &Option<String>| name.as_deref().map(words).unwrap_or_default();
-        let mut names = known(&self.name);
-        names.extend(known(&self.contact));
-        is_clear_yes(text, &names)
+        let asked = match &self.what {
+            Question::Call { name, contact, .. } => {
+                let mut asked = words("call dial him her them number");
+                asked.extend(known(name));
+                asked.extend(known(contact));
+                asked
+            }
+            Question::Report(kind) => {
+                let mut asked = words("report send");
+                asked.extend(words(spoken_report(*kind)));
+                asked
+            }
+        };
+        is_clear_yes(text, &asked)
+    }
+}
+
+/// Takes the open question when it is about the `same` thing, still inside the confirmation
+/// window, and the driver has agreed to it in this turn. What the model says about that does not
+/// count.
+fn take_agreed(
+    slot: &mut Option<Pending>,
+    same: impl FnOnce(&Question) -> bool,
+) -> Option<Question> {
+    let pending = slot.as_ref()?;
+    if pending.at.elapsed() > CALL_CONFIRM_WINDOW {
+        *slot = None;
+        return None;
+    }
+    if pending.stage != Stage::Answered(true) || !same(&pending.what) {
+        return None;
+    }
+    slot.take().map(|p| p.what)
+}
+
+/// What the report says, for the read-back.
+const fn spoken_report(kind: ReportKind) -> &'static str {
+    match kind {
+        ReportKind::Police => "police",
+        ReportKind::Traffic => "a traffic jam",
+        ReportKind::Crash => "a crash",
+        ReportKind::Hazard => "a hazard on the road",
+        ReportKind::Closure => "a closed road",
+        ReportKind::BlockedLane => "a blocked lane",
+        ReportKind::BadWeather => "bad weather",
     }
 }
 
@@ -617,7 +784,7 @@ pub struct CarTools {
     deps: ToolDeps,
     /// The tool set for this configuration ([`definitions_for`]).
     defs: Vec<ToolDef>,
-    pending: Mutex<Option<PendingCall>>,
+    pending: Mutex<Option<Pending>>,
     /// Media actions validated during this turn, run once the car stream is closed.
     deferred: Mutex<Vec<(&'static str, Value)>>,
     /// Part of a voice session: media waits for the end of the reply, and calls can be
@@ -641,8 +808,8 @@ impl CarTools {
     }
 
     /// Creates the tool set for clients outside a voice session ([`serve_http`],
-    /// [`serve_stdio`]): media actions run at once, and `phone_call` is refused while
-    /// `confirm_calls` is on, because nobody can be asked.
+    /// [`serve_stdio`]): media actions run at once, `report_road` is refused, and so is
+    /// `phone_call` while `confirm_calls` is on, because nobody can be asked.
     pub fn immediate(cfg: impl Into<CurrentConfig>, deps: ToolDeps) -> Self {
         Self::build(cfg.into(), deps, false)
     }
@@ -663,7 +830,7 @@ impl CarTools {
     }
 
     /// Marks the start of a new driver turn with what was said, empty when that is not known. A
-    /// phone read-back the driver has heard can be confirmed in this turn if that is a clear yes; any
+    /// read-back the driver has heard can be confirmed in this turn if that is a clear yes; any
     /// other one is dropped.
     pub fn begin_user_turn(&self, text: &str) {
         let mut pending = lock(&self.pending);
@@ -682,7 +849,7 @@ impl CarTools {
         }
     }
 
-    /// The driver has heard a reply that was made after the last call of `phone_call`.
+    /// The driver has heard a reply that was made after the last call that [`asks_first`].
     pub fn reply_heard(&self) {
         if let Some(p) = lock(&self.pending).as_mut()
             && p.stage == Stage::Asked
@@ -691,7 +858,7 @@ impl CarTools {
         }
     }
 
-    /// Drops a pending phone read-back (barge-in, cancel, end of session).
+    /// Drops a pending read-back (barge-in, cancel, end of session).
     pub fn clear_pending(&self) {
         *lock(&self.pending) = None;
     }
@@ -806,7 +973,7 @@ impl CarTools {
             done = work => done,
         };
         match done {
-            Err(_) => json!({"ok": false, "kind": "timeout", "error": "the tool took too long"}),
+            Err(_) => timed_out(def.name),
             Ok(Ok(v)) => v,
             Ok(Err(e)) => fail(&e),
         }
@@ -889,6 +1056,21 @@ impl CarTools {
                 self.music_op(self.deps.music.set_liked(liked).await).await
             }
             "navigate" => self.navigate(args).await,
+            "add_stop" => self.add_stop(args).await,
+            "remove_stops" => Ok(done(
+                self.deps.navigator.remove_stops().await,
+                |()| json!({"removed": true}),
+            )),
+            "route_options" => self.route_options().await,
+            "choose_route" => {
+                // A whole number may come as 2.0.
+                let number = args.get("number").and_then(Value::as_f64).unwrap_or(0.0) as u8;
+                let taken = self.deps.navigator.choose_route(number).await;
+                Ok(done(taken, |route| json!({"taken": route_json(&route)})))
+            }
+            "route_preferences" => self.route_preferences(args).await,
+            "trip_progress" => self.trip_progress().await,
+            "report_road" => self.report_road(args).await,
             "search_places" => self.search_places(args).await,
             "find_fuel" => self.find_fuel(args).await,
             "cancel_navigation" => self.nav_op(self.deps.navigator.cancel().await).await,
@@ -1081,12 +1263,9 @@ impl CarTools {
         }
     }
 
-    async fn navigate(&self, args: &Value) -> ServiceResult<Value> {
-        let text = str_arg(args, "destination")?;
-        let app = match opt_str(args, "app") {
-            Some(a) => NavApp::parse_loose(a),
-            None => Some(self.current.get().nav.default_app),
-        };
+    /// The place in the argument `key`, at `lat` and `lon` when both are given.
+    fn place_arg(&self, args: &Value, key: &str) -> ServiceResult<Destination> {
+        let text = str_arg(args, key)?;
         let destination = match (
             args.get("lat").and_then(Value::as_f64),
             args.get("lon").and_then(Value::as_f64),
@@ -1101,6 +1280,30 @@ impl CarTools {
         destination
             .validate()
             .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        Ok(destination)
+    }
+
+    async fn navigate(&self, args: &Value) -> ServiceResult<Value> {
+        let destination = self.place_arg(args, "destination")?;
+        let app = match opt_str(args, "app") {
+            Some(a) => NavApp::parse_loose(a),
+            None => Some(self.current.get().nav.default_app),
+        };
+        // Outside a session the banner on the screen asks, as for a destination from a phone.
+        let replace = self.in_session && flag(args, "replace") == Some(true);
+        if self.in_session
+            && !replace
+            && let Ok(status) = self.deps.navigator.status().await
+            && status.navigating
+        {
+            return Ok(json!({
+                "ok": false,
+                "kind": "route_active",
+                "error": "not started: a route is already active",
+                "active_destination": status.destination.map(|d| d.label),
+                "instruction": "Ask the driver whether to go there instead (navigate with replace true) or to stop there on the way (add_stop). If he has already said which, do that now.",
+            }));
+        }
         let outcome = self
             .deps
             .navigator
@@ -1108,7 +1311,7 @@ impl CarTools {
                 destination,
                 app,
                 action: NavAction::Navigate,
-                replace_active: false,
+                replace_active: replace,
             })
             .await?;
         if outcome.status == NavDelivery::Failed {
@@ -1116,17 +1319,94 @@ impl CarTools {
                 outcome.reason.unwrap_or_else(|| "navigation failed".into()),
             ));
         }
-        let candidates: Vec<String> = outcome
-            .candidates
-            .iter()
-            .take(3)
-            .map(|p| p.name.clone())
-            .collect();
         Ok(ok_with(json!({
             "status": outcome.status,
             "app": outcome.app.display_name(),
             "destination": outcome.destination.label,
-            "candidates": candidates,
+            "candidates": candidate_names(&outcome),
+            "note": open_step(outcome.status),
+        })))
+    }
+
+    async fn add_stop(&self, args: &Value) -> ServiceResult<Value> {
+        let stop = self.place_arg(args, "place")?;
+        let added = match self.deps.navigator.add_stop(stop).await {
+            Ok(outcome) if outcome.status == NavDelivery::Failed => Err(ServiceError::backend(
+                outcome
+                    .reason
+                    .unwrap_or_else(|| "the stop was not added".into()),
+            )),
+            other => other,
+        };
+        Ok(done(added, |outcome| {
+            json!({
+                "added": outcome.status == NavDelivery::Started,
+                "stop": outcome.destination.label,
+                "candidates": candidate_names(&outcome),
+                "note": open_step(outcome.status),
+            })
+        }))
+    }
+
+    async fn route_options(&self) -> ServiceResult<Value> {
+        let routes = match self.deps.navigator.route_options().await {
+            Ok(routes) if routes.is_empty() => {
+                Err(ServiceError::not_found("the app shows no routes"))
+            }
+            other => other,
+        };
+        Ok(looked_up(
+            routes,
+            |routes| json!({"routes": routes.iter().take(5).map(route_json).collect::<Vec<_>>()}),
+        ))
+    }
+
+    async fn route_preferences(&self, args: &Value) -> ServiceResult<Value> {
+        let roads = RoutePreferences {
+            avoid_tolls: flag(args, "avoid_tolls"),
+            avoid_highways: flag(args, "avoid_highways"),
+            avoid_ferries: flag(args, "avoid_ferries"),
+        };
+        if roads == RoutePreferences::default() {
+            return Err(ServiceError::invalid("say which roads to avoid or allow"));
+        }
+        let set = self.deps.navigator.set_route_preferences(roads).await;
+        Ok(done(set, |()| json!({"set": without_nulls(json!(roads))})))
+    }
+
+    async fn trip_progress(&self) -> ServiceResult<Value> {
+        let progress = match self.deps.navigator.progress().await {
+            Ok(p) if p == RouteProgress::default() => {
+                Err(ServiceError::not_found("the app shows no trip"))
+            }
+            other => other,
+        };
+        Ok(looked_up(progress, |p| from_screen(json!(p))))
+    }
+
+    /// Other people see a report, so the driver is always asked first.
+    async fn report_road(&self, args: &Value) -> ServiceResult<Value> {
+        if !self.in_session {
+            return Err(ServiceError::denied(
+                "reports need a spoken confirmation in a voice session",
+            ));
+        }
+        let kind: ReportKind = serde_json::from_value(args["kind"].clone())
+            .map_err(|_| ServiceError::invalid("unknown kind of report"))?;
+        let what = Question::Report(kind);
+        if flag(args, "confirmed") == Some(true) {
+            // Gone before it is sent: another try needs another yes.
+            let agreed = take_agreed(&mut lock(&self.pending), |asked| *asked == what);
+            if agreed.is_some() {
+                let sent = self.deps.navigator.report(kind).await;
+                return Ok(done(sent, |()| json!({"reported": spoken_report(kind)})));
+            }
+        }
+        *lock(&self.pending) = Some(Pending::asked(what));
+        Ok(ok_with(json!({
+            "needs_confirmation": true,
+            "will_report": spoken_report(kind),
+            "instruction": "Nothing was sent. Ask the driver whether to report this to other drivers and call again with confirmed true only after an explicit yes.",
         })))
     }
 
@@ -1218,11 +1498,11 @@ impl CarTools {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        if confirmed && let Some(pending) = self.take_matching_pending(contact, number_arg) {
-            self.deps.telephony.dial(&pending.number).await?;
+        if confirmed && let Some((number, name)) = self.take_agreed_call(contact, number_arg) {
+            self.deps.telephony.dial(&number).await?;
             return Ok(ok_with(json!({
                 "dialed": true,
-                "name": pending.name,
+                "name": name,
             })));
         }
 
@@ -1256,13 +1536,11 @@ impl CarTools {
             return Ok(ok_with(json!({"dialed": true, "name": name})));
         }
 
-        *lock(&self.pending) = Some(PendingCall {
+        *lock(&self.pending) = Some(Pending::asked(Question::Call {
             number: number.clone(),
             name: name.clone(),
             contact: contact.map(str::to_string),
-            at: Instant::now(),
-            stage: Stage::Asked,
-        });
+        }));
         Ok(ok_with(json!({
             "needs_confirmation": true,
             "resolved": {
@@ -1274,34 +1552,29 @@ impl CarTools {
         })))
     }
 
-    /// Takes the pending read-back when `contact` or `number` matches it, it is still inside
-    /// the confirmation window, and the driver has agreed to it in this turn. What the model
-    /// says about that does not count.
-    fn take_matching_pending(
+    /// The number and name of the call the driver has agreed to, when `contact` or `number`
+    /// matches it ([`take_agreed`]).
+    fn take_agreed_call(
         &self,
-        contact: Option<&str>,
-        number: Option<&str>,
-    ) -> Option<PendingCall> {
-        let mut guard = lock(&self.pending);
-        let pending = guard.as_ref()?;
-        if pending.at.elapsed() > CALL_CONFIRM_WINDOW {
-            *guard = None;
-            return None;
-        }
-        if pending.stage != Stage::Answered(true) {
-            return None;
-        }
-        let same_contact = contact.is_some_and(|c| {
-            pending
-                .contact
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(c))
+        wanted_contact: Option<&str>,
+        wanted_number: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let agreed = take_agreed(&mut lock(&self.pending), |asked| match asked {
+            Question::Call {
+                number, contact, ..
+            } => {
+                let same_contact = wanted_contact.is_some_and(|c| {
+                    contact
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(c))
+                });
+                same_contact || wanted_number.is_some_and(|n| digits(n) == digits(number))
+            }
+            Question::Report(_) => false,
         });
-        let same_number = number.is_some_and(|n| digits(n) == digits(&pending.number));
-        if same_contact || same_number {
-            guard.take()
-        } else {
-            None
+        match agreed {
+            Some(Question::Call { number, name, .. }) => Some((number, name)),
+            _ => None,
         }
     }
 
@@ -1500,6 +1773,91 @@ fn fail(e: &ServiceError) -> Value {
     json!({"ok": false, "kind": e.kind(), "error": e.message()})
 }
 
+/// The result of an action in the navigation app, with what to tell the driver when it failed.
+fn done<T>(result: ServiceResult<T>, ok: impl FnOnce(T) -> Value) -> Value {
+    let e = match result {
+        Ok(v) => return ok_with(ok(v)),
+        Err(e) => e,
+    };
+    let instruction = match e {
+        ServiceError::NotSupported(_) => {
+            "Tell the driver that you cannot do this in the navigation app. It was not done."
+        }
+        ServiceError::Unavailable(_) => {
+            "Tell the driver that you cannot reach the navigation app right now, so this did not work as far as you can tell."
+        }
+        ServiceError::Timeout(_) | ServiceError::Backend(_) => NOT_SURE,
+        _ => "Tell the driver that it did not work, and why. Never say it was done.",
+    };
+    failed_with(&e, instruction)
+}
+
+/// The same for something read from the navigation app.
+fn looked_up<T>(result: ServiceResult<T>, ok: impl FnOnce(T) -> Value) -> Value {
+    match result {
+        Ok(v) => ok_with(ok(v)),
+        Err(e) => failed_with(
+            &e,
+            "Tell the driver that you cannot see this in the navigation app right now. Do not guess.",
+        ),
+    }
+}
+
+fn failed_with(e: &ServiceError, instruction: &str) -> Value {
+    let mut out = fail(e);
+    out["instruction"] = json!(instruction);
+    out
+}
+
+/// What is still missing after a request to the navigation app, if anything.
+fn open_step(status: NavDelivery) -> Option<&'static str> {
+    match status {
+        NavDelivery::Started | NavDelivery::Saved => None,
+        NavDelivery::PendingConfirm => Some("not done yet: a banner on the screen waits for a tap"),
+        NavDelivery::NeedsTap => Some("not done yet: the app waits for a tap on the screen"),
+        NavDelivery::Queued => Some("not done yet: the navigation app is not ready"),
+        NavDelivery::NeedsChoice => Some("not done: ask which of the candidates is meant"),
+        NavDelivery::Failed => Some("not done"),
+    }
+}
+
+fn candidate_names(outcome: &NavOutcome) -> Vec<String> {
+    let places = outcome.candidates.iter().take(3);
+    places.map(|p| short(&p.name)).collect()
+}
+
+fn route_json(route: &RouteOption) -> Value {
+    from_screen(json!(route))
+}
+
+/// Longest text of a navigation app that the model gets, characters. Users of
+/// Waze can edit names of places; a real one needs no more.
+const MAX_SCREEN_TEXT: usize = 80;
+
+fn short(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    words.chars().take(MAX_SCREEN_TEXT).collect()
+}
+
+/// What a navigation app shows, with short texts and without the unknown.
+fn from_screen(value: Value) -> Value {
+    let mut value = without_nulls(value);
+    for field in value.as_object_mut().into_iter().flat_map(Map::values_mut) {
+        if let Value::String(text) = field {
+            *text = short(text);
+        }
+    }
+    value
+}
+
+/// Leaves out what is not known, so that the model does not mention it.
+fn without_nulls(mut value: Value) -> Value {
+    if let Some(map) = value.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
+    value
+}
+
 fn ok_with(value: Value) -> Value {
     let mut map = match value {
         Value::Object(m) => m,
@@ -1528,6 +1886,10 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> ServiceResult<&'a str> {
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+fn flag(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
 }
 
 fn usize_arg(args: &Value, key: &str, default: usize) -> usize {
@@ -1644,9 +2006,9 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// `true` when `text` is nothing but a yes to "shall I call ...?": it opens with one of a few
-/// phrases, and what follows adds nothing but politeness or the name that was read back
-/// (`names`). Everything else, a question included, is not a yes: asking again costs little.
-fn is_clear_yes(text: &str, names: &[String]) -> bool {
+/// phrases, and what follows adds nothing but politeness or words of the question
+/// (`asked`). Everything else, a question included, is not a yes: asking again costs little.
+fn is_clear_yes(text: &str, asked: &[String]) -> bool {
     const OPENINGS: &[&[&str]] = &[
         &["yes"],
         &["yeah"],
@@ -1665,8 +2027,7 @@ fn is_clear_yes(text: &str, names: &[String]) -> bool {
         &["please", "do"],
     ];
     const MORE: &[&str] = &[
-        "yes", "please", "go", "ahead", "do", "it", "thats", "correct", "call", "dial", "him",
-        "her", "them", "now", "the", "number",
+        "yes", "please", "go", "ahead", "do", "it", "thats", "correct", "now", "the",
     ];
     if text.contains('?') {
         return false;
@@ -1682,7 +2043,7 @@ fn is_clear_yes(text: &str, names: &[String]) -> bool {
     let thanks = opening[0].starts_with('y');
     said[opening.len()..].iter().all(|w| {
         MORE.contains(&w.as_str())
-            || names.contains(w)
+            || asked.contains(w)
             || (thanks && matches!(w.as_str(), "thanks" | "thank" | "you"))
     })
 }
@@ -1739,7 +2100,7 @@ mod tests {
         let defs = definitions();
         let names: HashSet<&str> = defs.iter().map(|d| d.name).collect();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 13 + 10 + 5 + 5 + 1 + 2);
+        assert_eq!(defs.len(), 13 + 10 + 12 + 5 + 1 + 2);
         for d in defs {
             assert_eq!(
                 d.input_schema["additionalProperties"],
@@ -1758,9 +2119,64 @@ mod tests {
             assert!(definition(name).is_some(), "{name}");
             assert!(!DEFERRED_TOOLS.contains(name), "{name}");
         }
-        for name in ["youtube_search", "navigate", "phone_call", "no_such_tool"] {
+        for name in [
+            "youtube_search",
+            "navigate",
+            "add_stop",
+            "remove_stops",
+            "route_options",
+            "choose_route",
+            "route_preferences",
+            "report_road",
+            "phone_call",
+            "no_such_tool",
+        ] {
             assert!(!is_read_only(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_report_kinds_are_those_of_the_navigator() {
+        for name in REPORT_KINDS {
+            let kind: ReportKind = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(json!(kind), json!(name));
+            // The driver may answer with the words of the question.
+            let asked = Pending::asked(Question::Report(kind));
+            let answer = format!("Yes, report {}.", spoken_report(kind));
+            assert!(asked.agrees(&answer), "{answer}");
+            assert!(!asked.agrees("Yes, call them."), "{name}");
+        }
+        let asked = Pending::asked(Question::Report(ReportKind::Police));
+        assert!(!asked.agrees("Yes, a crash."));
+    }
+
+    #[test]
+    fn an_agreed_question_expires_and_is_taken_once() {
+        let agreed = |at| Pending {
+            what: Question::Report(ReportKind::Police),
+            at,
+            stage: Stage::Answered(true),
+        };
+        let mut slot = Some(agreed(Instant::now()));
+        assert!(take_agreed(&mut slot, |_| false).is_none());
+        assert!(take_agreed(&mut slot, |_| true).is_some());
+        assert!(take_agreed(&mut slot, |_| true).is_none());
+
+        let late = CALL_CONFIRM_WINDOW + Duration::from_secs(1);
+        // Not possible in the first seconds after the computer has started.
+        if let Some(at) = Instant::now().checked_sub(late) {
+            let mut slot = Some(agreed(at));
+            assert!(take_agreed(&mut slot, |_| true).is_none());
+            assert!(slot.is_none());
+        }
+    }
+
+    #[test]
+    fn a_timed_out_action_is_never_called_undone() {
+        let action = timed_out("add_stop");
+        assert!(action["error"].as_str().unwrap().contains("may or may not"));
+        assert_eq!(action["instruction"], json!(NOT_SURE));
+        assert!(timed_out("trip_progress").get("instruction").is_none());
     }
 
     #[test]

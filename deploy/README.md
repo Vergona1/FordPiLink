@@ -145,7 +145,8 @@ sudo bash deploy/waydroid-setup.sh location        # the app that passes on the 
 After the steps that `certify` shows, sign in to Google Play and install Waze and Google Maps there.
 
 Build the location app first (`android/location-helper/README.md`, section Build). The daemon does
-the rest of the "Install" section there by itself.
+the rest of the "Install" section there by itself. The same app lets the assistant operate Waze and
+Google Maps (`[nav.control]`); the first test of that is in `crates/carlink-apps/README.md`.
 
 Google Play refuses to work until *you* register that ID with your Google account at
 `google.com/android/uncertified`; the script only prints the steps. If the Android window stays

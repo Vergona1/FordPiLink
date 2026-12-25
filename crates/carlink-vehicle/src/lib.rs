@@ -5,6 +5,8 @@
 //! * parses the car's NMEA (iAP2 `LocationInformation`) and converts the iAP2
 //!   `VehicleStatusUpdate` into [`VehicleReading`]s, and merges everything into the
 //!   [`VehicleBus`] with the per-field source ranking of `carlink-core`;
+//! * puts the sentences of one car report back together and publishes them on the
+//!   bus as one [`Epoch`] (see [`epoch`]);
 //! * forwards the car's raw NMEA into a FIFO for gpsd (optional);
 //! * runs the configured own-I/O sources ([`obd::ObdSource`], [`gpsd::GpsdSource`]);
 //! * once a second, keeps the car's status values fresh while the link is up,
@@ -17,6 +19,7 @@
 //! checksums, oversized or malformed frames are counted and dropped.
 
 pub mod clock;
+pub mod epoch;
 #[cfg(target_os = "linux")]
 pub mod fifo;
 pub mod gpsd;
@@ -38,16 +41,17 @@ use carlink_core::services::VehicleDataSource;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::{Stamp, mono_ms};
 use carlink_core::vehicle::{
-    DataSource, FixQuality, Iap2VehicleStatus, MotionState, Sourced, VehicleBus, VehicleReading,
-    VehicleSample, VehicleState,
+    DataSource, Epoch, FixQuality, Iap2VehicleStatus, MotionState, Sourced, VehicleBus,
+    VehicleReading, VehicleSample, VehicleState,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::clock::{GateVerdict, StepGate};
+use crate::epoch::Reports;
 use crate::iap2::{DropReason, Dropped, StatusConversion, StatusField};
 use crate::range::{LowRangeMonitor, RangeEstimator, needs_fuel_within};
 
@@ -148,6 +152,10 @@ struct Inner {
     last_gga_ms: AtomicU64,
     last_hdt_ms: AtomicU64,
     last_pascd_speed_ms: AtomicU64,
+    /// The position reports being put together.
+    reports: Mutex<Reports>,
+    /// Woken while a report is open, so that one without its end is not kept.
+    report_open: Notify,
     fifo_tx: Option<mpsc::Sender<String>>,
     fifo_rx: Mutex<Option<mpsc::Receiver<String>>>,
 }
@@ -255,6 +263,7 @@ impl VehicleHub {
         } else {
             (None, None)
         };
+        let stale_after_ms = cfg.vehicle.stale_after_ms;
         Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -273,6 +282,8 @@ impl VehicleHub {
                 last_gga_ms: AtomicU64::new(NEVER),
                 last_hdt_ms: AtomicU64::new(NEVER),
                 last_pascd_speed_ms: AtomicU64::new(NEVER),
+                reports: Mutex::new(Reports::new(stale_after_ms)),
+                report_open: Notify::new(),
                 fifo_tx,
                 fifo_rx: Mutex::new(fifo_rx),
             }),
@@ -313,8 +324,8 @@ impl VehicleHub {
             );
             return;
         }
-        let mut samples = match nmea::parse(sentence) {
-            Ok(samples) => samples,
+        let read = match nmea::read(sentence) {
+            Ok(read) => read,
             Err(e) => {
                 self.inner.counters.nmea_bad.fetch_add(1, Ordering::Relaxed);
                 debug!(sentence = excerpt(sentence), "NMEA dropped: {e}");
@@ -324,16 +335,39 @@ impl VehicleHub {
         self.inner.counters.nmea_ok.fetch_add(1, Ordering::Relaxed);
         let addr = nmea::address(sentence).unwrap_or("");
         self.note_nmea_address(addr, sentence);
+        let mut samples = read.samples.clone();
         self.prefer_gga_and_hdt(addr, &mut samples);
         let readings: Vec<VehicleReading> = samples
             .into_iter()
             .map(|sample| VehicleReading { source, at, sample })
             .collect();
         self.inner.bus.apply_all(&readings);
+        self.collect(|reports| reports.sentence(&read, source, at));
         if source == DataSource::Iap2Location
             && let Some(clean) = nmea::canonical(sentence)
         {
             self.forward_nmea(clean);
+        }
+    }
+
+    /// Lets `step` work on the open reports and publishes the finished ones, under
+    /// the lock so that they keep their order.
+    fn collect(&self, step: impl FnOnce(&mut Reports) -> Vec<Epoch>) {
+        let mut reports = lock(&self.inner.reports);
+        for epoch in step(&mut reports) {
+            self.inner.bus.publish_epoch(epoch);
+        }
+        if reports.is_open() {
+            self.inner.report_open.notify_one();
+        }
+    }
+
+    /// Publishes each report whose end does not come. Never returns.
+    async fn finish_late_reports(self) {
+        loop {
+            self.inner.report_open.notified().await;
+            tokio::time::sleep(epoch::WAIT).await;
+            self.collect(|reports| reports.finish_due(Stamp::now()));
         }
     }
 
@@ -591,6 +625,7 @@ impl VehicleHub {
     /// status and the preference for a recent GGA, HDT or PASCD; one call per lost
     /// link is enough.
     pub fn source_lost(&self, source: DataSource) {
+        lock(&self.inner.reports).forget(source);
         if matches!(
             source,
             DataSource::Iap2VehicleStatus | DataSource::Iap2Location
@@ -636,6 +671,10 @@ impl VehicleHub {
             info!("vehicle.nmea_fifo is ignored on this platform");
         }
 
+        // Aborted when this function returns.
+        let mut late_reports = JoinSet::new();
+        late_reports.spawn(self.clone().finish_late_reports());
+
         let mut gate = StepGate::default();
         let mut ticker = tokio::time::interval(DERIVE_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -649,6 +688,9 @@ impl VehicleHub {
                         break;
                     }
                     self.inner.bus.apply_all(batch.iter());
+                    for reading in &batch {
+                        self.collect(|reports| reports.reading(reading));
+                    }
                     batch.clear();
                 }
                 _ = ticker.tick() => {
@@ -1148,6 +1190,88 @@ mod tests {
                 status_updates: 0
             }
         );
+    }
+
+    /// One report as SYNC 4 sends it: six of ten wheel speed slots are filled.
+    fn car_report(time: &str, day_s: f64, speed: f32) -> [String; 3] {
+        let slots: String = (0..10)
+            .map(|i| format!(",0.{i}0,{:.3}", if i < 6 { speed } else { 0.0 }))
+            .collect();
+        [
+            checked(&format!(
+                "GPGGA,{time},4851.402000,N,00221.102000,E,1,30,0.5,35.0,M,,M,,"
+            )),
+            checked(&format!(
+                "GPRMC,{time},A,4851.402000,N,00221.102000,E,58.3,071.6,210926,,,A"
+            )),
+            checked(&format!("PASCD,{day_s:.3},C,D,0,10{slots}")),
+        ]
+    }
+
+    #[test]
+    fn a_driving_car_is_moving_at_its_speed() {
+        let cfg = test_config();
+        let threshold = cfg.safety.moving_threshold_mps;
+        let (hub, bus, _) = hub_with(cfg);
+        for sentence in car_report("120000.35", 43_200.359, 30.0) {
+            hub.ingest_nmea(&sentence, Src::Iap2Location);
+        }
+        let snap = bus.snapshot();
+        assert!(snap.speed_mps.unwrap().value > 25.0, "{:?}", snap.speed_mps);
+        assert_eq!(
+            snap.motion(Stamp::now(), 3_000, threshold),
+            MotionState::Moving
+        );
+    }
+
+    #[test]
+    fn a_whole_car_report_is_published_once() {
+        let (hub, bus, _) = hub_with(test_config());
+        let mut epochs = bus.epochs();
+        let [gga, rmc, pascd] = car_report("120000.35", 43_200.359, 30.0);
+        hub.ingest_nmea(&gga, Src::Iap2Location);
+        hub.ingest_nmea(&rmc, Src::Iap2Location);
+        assert_eq!(epochs.try_next(), None);
+        hub.ingest_nmea(&pascd, Src::Iap2Location);
+        let epoch = epochs.try_next().expect("complete with PASCD");
+        assert_eq!(epoch.source, Src::Iap2Location);
+        assert_eq!(epoch.position.unwrap().satellites, Some(30));
+        // the bus takes only the wheel speed; the report has both
+        assert!((epoch.gps_speed_mps.unwrap() - 29.99).abs() < 0.01);
+        assert_eq!(epoch.course_deg, Some(71.6));
+        assert_eq!(Some(epoch.gps_ms), nmea::utc_ms("120000.35", "210926"));
+        assert_eq!(epoch.wheel.len(), 6);
+        assert_eq!(epoch.wheel[5].gps_ms, epoch.gps_ms + 509);
+        assert_eq!(epochs.try_next(), None);
+    }
+
+    #[tokio::test]
+    async fn a_report_without_its_end_is_published_after_a_moment() {
+        let (hub, bus, _) = hub_with(test_config());
+        let mut epochs = bus.epochs();
+        let (trigger, shutdown) = carlink_core::ShutdownHandle::new();
+        let run = tokio::spawn(hub.clone().run(shutdown));
+        let [gga, ..] = car_report("120000.35", 43_200.359, 30.0);
+        hub.ingest_nmea(&gga, Src::Iap2Location);
+        assert_eq!(epochs.try_next(), None);
+        let epoch = tokio::time::timeout(Duration::from_secs(5), epochs.next())
+            .await
+            .expect("published without the next report")
+            .unwrap();
+        assert!(epoch.position.is_some() && epoch.wheel.is_empty());
+        trigger.trigger();
+        run.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_lost_link_drops_the_open_report() {
+        let (hub, bus, _) = hub_with(test_config());
+        let mut epochs = bus.epochs();
+        let [gga, _, pascd] = car_report("120000.35", 43_200.359, 30.0);
+        hub.ingest_nmea(&gga, Src::Iap2Location);
+        hub.source_lost(Src::Iap2VehicleStatus);
+        hub.ingest_nmea(&pascd, Src::Iap2Location);
+        assert_eq!(epochs.try_next(), None);
     }
 
     #[test]

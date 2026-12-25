@@ -4,7 +4,8 @@
 //! `/info` reply, the optional ELM327 OBD-II adapter, optional gpsd) emit
 //! [`VehicleReading`]s. `carlink-vehicle` parses, converts units and calls
 //! [`VehicleBus::apply`]; consumers (navigation, assistant tools, the shell)
-//! read snapshots or subscribe to the `tokio::sync::watch` channel.
+//! read snapshots or subscribe to the `tokio::sync::watch` channel. Whoever needs
+//! whole position reports instead of merged fields reads [`VehicleBus::epochs`].
 //!
 //! Units are SI/metric everywhere: metres, m/s, degrees, °C, km, litres, kPa,
 //! volts. Conversion to miles and °F happens only at the presentation edge.
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::nav::GeoPoint;
 use crate::time::Stamp;
@@ -312,6 +313,72 @@ impl VehicleReading {
     }
 }
 
+/// One wheel speed sample of an [`Epoch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelSample {
+    /// GPS time of the sample, on the same scale as [`Epoch::gps_ms`].
+    pub gps_ms: u64,
+    /// Speed, m/s; a magnitude, also in reverse. As the car counts it, not
+    /// scaled to GPS speed.
+    pub speed_mps: f32,
+}
+
+/// One whole report of the car or of a GNSS receiver: what belongs to the same
+/// moment, unmerged and with the time at which it was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Epoch {
+    /// Who reported it.
+    pub source: DataSource,
+    /// When its first part was received.
+    pub arrived: Stamp,
+    /// GPS time of the position, ms since the Unix epoch. The date is a guess
+    /// from the local clock until the source has sent one.
+    pub gps_ms: u64,
+    /// The position; `None` without a fix, for example in a tunnel.
+    pub position: Option<GeoFix>,
+    /// Course over ground, degrees true; the heading when no course came.
+    pub course_deg: Option<f32>,
+    /// Speed over ground measured by GPS, m/s.
+    pub gps_speed_mps: Option<f32>,
+    /// Wheel speeds, oldest first. They start at about `gps_ms`. The zeros at
+    /// the end of a report can be empty slots, so they are left out; a report
+    /// of only zeros is kept whole, and the next one replaces what it overlaps.
+    pub wheel: Vec<WheelSample>,
+}
+
+/// Reports kept for a slow reader of [`VehicleBus::epochs`]; about 20 s.
+const EPOCH_CHANNEL: usize = 32;
+
+/// Receives every [`Epoch`] published after it was made.
+#[derive(Debug)]
+pub struct EpochReceiver(broadcast::Receiver<Epoch>);
+
+impl EpochReceiver {
+    /// Waits for the next report. A reader that fell behind continues with the
+    /// oldest one still kept. `None` when every bus handle is gone. Safe to
+    /// cancel, so it can stand in a `select!`.
+    pub async fn next(&mut self) -> Option<Epoch> {
+        loop {
+            match self.0.recv().await {
+                Ok(epoch) => return Some(epoch),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// The next report if one is waiting.
+    pub fn try_next(&mut self) -> Option<Epoch> {
+        loop {
+            match self.0.try_recv() {
+                Ok(epoch) => return Some(epoch),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 /// Everything known about the vehicle right now.
 ///
 /// Every field is optional: `None` means no source has reported it since boot.
@@ -572,6 +639,7 @@ pub const DEFAULT_STALE_AFTER_MS: u64 = 5_000;
 #[derive(Debug, Clone)]
 pub struct VehicleBus {
     tx: Arc<watch::Sender<VehicleState>>,
+    epochs: broadcast::Sender<Epoch>,
     stale_after_ms: u64,
 }
 
@@ -588,6 +656,7 @@ impl VehicleBus {
         let (tx, _rx) = watch::channel(VehicleState::default());
         Self {
             tx: Arc::new(tx),
+            epochs: broadcast::channel(EPOCH_CHANNEL).0,
             stale_after_ms,
         }
     }
@@ -595,6 +664,18 @@ impl VehicleBus {
     /// A receiver that is notified whenever a value or source changes.
     pub fn subscribe(&self) -> watch::Receiver<VehicleState> {
         self.tx.subscribe()
+    }
+
+    /// A receiver of whole position reports, from now on.
+    pub fn epochs(&self) -> EpochReceiver {
+        EpochReceiver(self.epochs.subscribe())
+    }
+
+    /// Hands one report to every [`VehicleBus::epochs`] receiver. The merged
+    /// state is not touched.
+    pub fn publish_epoch(&self, epoch: Epoch) {
+        // Without a reader there is nobody to tell.
+        let _ = self.epochs.send(epoch);
     }
 
     /// A copy of the current state.
@@ -872,6 +953,35 @@ mod tests {
             ..CarInfo::default()
         });
         assert_eq!(bus.snapshot().car.unwrap().name.as_deref(), Some("SYNC"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_epoch_reader_goes_on_with_the_oldest_kept() {
+        let epoch = |gps_ms| Epoch {
+            source: DataSource::Mock,
+            arrived: Stamp::new(0, 0),
+            gps_ms,
+            position: None,
+            course_deg: None,
+            gps_speed_mps: None,
+            wheel: Vec::new(),
+        };
+        let bus = VehicleBus::new(5000);
+        bus.publish_epoch(epoch(0));
+        let (mut slow, mut second) = (bus.epochs(), bus.clone().epochs());
+        assert_eq!(slow.try_next(), None, "only what comes after subscribing");
+        let count = EPOCH_CHANNEL as u64 + 5;
+        for i in 1..=count {
+            bus.publish_epoch(epoch(i));
+        }
+        assert_eq!(slow.next().await.map(|e| e.gps_ms), Some(6));
+        assert_eq!(second.try_next().map(|e| e.gps_ms), Some(6));
+        for i in 7..=count {
+            assert_eq!(slow.next().await.map(|e| e.gps_ms), Some(i));
+        }
+        assert_eq!(slow.try_next(), None);
+        drop(bus);
+        assert_eq!(slow.next().await, None);
     }
 
     #[test]

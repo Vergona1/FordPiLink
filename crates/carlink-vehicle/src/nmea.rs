@@ -8,12 +8,14 @@
 //! empty list. Every sentence must carry a correct `*HH` XOR checksum; bad ones
 //! are rejected and counted by the caller.
 //!
-//! The `PASCD` field layout is from `docs/spec/02-iap2.md` §6.2 and is
-//! UNCONFIRMED on SYNC 4: the gear is taken from field index 3 (after the address),
-//! and the speed from the newest (time offset, speed) pair, whose index follows the
-//! sample count in field 5, with index 7 as the fallback. A negative speed (reverse)
-//! is kept as a magnitude; speeds above 120 m/s are dropped. Check the constants
-//! against the first-contact log in the truck.
+//! The `PASCD` field layout is from `docs/spec/02-iap2.md` §6.2 and matches what
+//! SYNC 4 sends: seconds of the UTC day in field 1, the gear in field 3 (after the
+//! address), a slot count in field 5, then that many (time offset, speed) pairs.
+//! The car always sends ten slots and fills only the first ones (six in 0.6 s); the
+//! empty ones hold speed zero. The speed is therefore that of the last slot that is
+//! not zero, or zero when all are, so a stop shows at most one sentence late. A
+//! negative speed (reverse) is kept as a magnitude; speeds above 120 m/s are
+//! dropped.
 //!
 //! RMC also carries a position and a course over ground (used when the car sends
 //! no GGA or HDT; the hub prefers those while they are fresh).
@@ -32,9 +34,11 @@ const MIN_COURSE_KNOTS: f64 = 1.0;
 const MAX_SPEED_MPS: f32 = 120.0;
 /// Largest sample count accepted in a `$PASCD` sentence.
 const PASCD_MAX_SAMPLES: usize = 50;
+/// Largest time offset (s) of a `$PASCD` slot that is believed.
+const PASCD_MAX_OFFSET_S: f32 = 10.0;
 
-/// Fallback index of the vehicle speed (m/s) in `$PASCD`, counting the address as
-/// field 0. Used when the sample-count layout does not yield a speed.
+/// Index of the first vehicle speed (m/s) in `$PASCD`, counting the address as
+/// field 0. Its time offset (s) is one field earlier; the next pair follows.
 pub const PASCD_SPEED_FIELD: usize = 7;
 /// Index of the gear letter in `$PASCD`.
 pub const PASCD_GEAR_FIELD: usize = 3;
@@ -93,24 +97,50 @@ pub fn address(sentence: &str) -> Option<&str> {
     rest.get(..end)
 }
 
+/// What one sentence says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sentence<'a> {
+    /// The type without the talker (`GGA`, `RMC`, ...), or `PASCD`.
+    pub kind: &'a str,
+    /// The values in it.
+    pub samples: Vec<VehicleSample>,
+    /// The UTC time of day it was measured at, ms.
+    pub day_ms: Option<u64>,
+    /// The filled wheel speed slots of a `PASCD`: time of day in ms (it can pass
+    /// midnight) and speed in m/s.
+    pub wheel: Vec<(u64, f32)>,
+}
+
 /// Parses one sentence into vehicle samples.
 ///
 /// Returns `Err` only for a bad frame (no delimiters, bad checksum). A valid
 /// sentence that carries nothing usable (no fix, unknown type) gives `Ok(vec![])`.
 pub fn parse(sentence: &str) -> Result<Vec<VehicleSample>, VehicleError> {
+    read(sentence).map(|s| s.samples)
+}
+
+/// Parses one sentence with its time. Errors as [`parse`].
+pub fn read(sentence: &str) -> Result<Sentence<'_>, VehicleError> {
     let body = verify(sentence)?;
     let fields: Vec<&str> = body.split(',').collect();
     let addr = fields[0];
     if addr == "PASCD" {
-        return Ok(pascd(&fields));
+        return Ok(pascd(addr, &fields));
     }
     // Talker ids are two characters (GP, GN, GL, ...): the type is the rest.
     let kind = addr.get(2..).unwrap_or("");
-    Ok(match kind {
-        "GGA" => gga(&fields),
-        "RMC" => rmc(&fields),
-        "HDT" => hdt(&fields),
-        _ => Vec::new(),
+    let time = || fields.get(1).and_then(|t| time_of_day_ms(t));
+    let (samples, day_ms) = match kind {
+        "GGA" => (gga(&fields), time()),
+        "RMC" => (rmc(&fields), time()),
+        "HDT" => (hdt(&fields), None),
+        _ => (Vec::new(), None),
+    };
+    Ok(Sentence {
+        kind,
+        samples,
+        day_ms,
+        wheel: Vec::new(),
     })
 }
 
@@ -183,30 +213,58 @@ fn hdt(f: &[&str]) -> Vec<VehicleSample> {
     }
 }
 
-fn pascd(f: &[&str]) -> Vec<VehicleSample> {
-    let mut out = Vec::new();
+fn pascd<'a>(kind: &'a str, f: &[&str]) -> Sentence<'a> {
+    let mut samples = Vec::new();
     if let Some(letter) = f.get(PASCD_GEAR_FIELD).and_then(|s| s.bytes().next())
         && f[PASCD_GEAR_FIELD].len() == 1
     {
-        out.push(VehicleSample::Gear(Gear::from_pascd(letter)));
+        samples.push(VehicleSample::Gear(Gear::from_pascd(letter)));
     }
-    // Layout (UNCONFIRMED): field 5 is a sample count N, followed by N
-    // (time offset, speed) pairs. The newest pair's speed is at 5 + 2N; a
-    // sentence without that field falls back to the fixed index.
     let count = f
         .get(5)
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, PASCD_MAX_SAMPLES);
-    let speed = f
-        .get(5 + 2 * count)
-        .and_then(|s| parse_f32(s))
-        .or_else(|| f.get(PASCD_SPEED_FIELD).and_then(|s| parse_f32(s)));
-    // Reverse may be reported as a negative speed: the magnitude is kept.
-    if let Some(v) = speed.map(f32::abs).filter(|v| *v <= MAX_SPEED_MPS) {
-        out.push(VehicleSample::SpeedMps(v));
+    let mut slots: Vec<(Option<f32>, f32)> = (0..count)
+        .map(|i| PASCD_SPEED_FIELD + 2 * i)
+        .map_while(|at| Some((f.get(at - 1)?, f.get(at)?)))
+        .filter_map(|(offset, speed)| {
+            // Reverse may be reported as a negative speed: the magnitude is kept.
+            let speed = parse_f32(speed)?.abs();
+            (speed <= MAX_SPEED_MPS).then_some((parse_f32(offset), speed))
+        })
+        .collect();
+    // Zeros after the last speed can be slots the car had not filled yet.
+    if let Some(last) = slots.iter().rposition(|(_, speed)| *speed != 0.0) {
+        slots.truncate(last + 1);
     }
-    out
+    if let Some((_, speed)) = slots.last() {
+        samples.push(VehicleSample::SpeedMps(*speed));
+    }
+    let start = f
+        .get(1)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| (0.0..86_401.0).contains(s));
+    let wheel = start.map_or_else(Vec::new, |start| {
+        slots
+            .iter()
+            .filter_map(|(offset, speed)| {
+                let offset = offset.filter(|o| (0.0..=PASCD_MAX_OFFSET_S).contains(o))?;
+                Some((ms(start + f64::from(offset)), *speed))
+            })
+            .collect()
+    });
+    Sentence {
+        kind,
+        samples,
+        day_ms: start.map(ms),
+        wheel,
+    }
+}
+
+/// Seconds, not negative, to whole milliseconds.
+fn ms(seconds: f64) -> u64 {
+    (seconds * 1000.0).round() as u64
 }
 
 fn parse_f32(text: &str) -> Option<f32> {
@@ -247,13 +305,8 @@ fn position(
 
 /// `hhmmss[.sss]` and `ddmmyy` to milliseconds since the Unix epoch.
 pub fn utc_ms(time: &str, date: &str) -> Option<u64> {
-    if time.len() < 6 || date.len() != 6 {
-        return None;
-    }
-    let hh: u64 = time.get(0..2)?.parse().ok()?;
-    let mm: u64 = time.get(2..4)?.parse().ok()?;
-    let ss: f64 = time.get(4..)?.parse().ok()?;
-    if hh > 23 || mm > 59 || !(0.0..61.0).contains(&ss) {
+    let since_midnight = time_of_day_ms(time)?;
+    if date.len() != 6 {
         return None;
     }
     let day: u32 = date.get(0..2)?.parse().ok()?;
@@ -266,9 +319,22 @@ pub fn utc_ms(time: &str, date: &str) -> Option<u64> {
     if days < 0 {
         return None;
     }
-    let secs_of_day = (hh * 3600 + mm * 60) as f64 + ss;
-    let day_ms = u64::try_from(days).ok()?.checked_mul(86_400_000)?;
-    Some(day_ms + (secs_of_day * 1000.0).round() as u64)
+    let midnight = u64::try_from(days).ok()?.checked_mul(86_400_000)?;
+    Some(midnight + since_midnight)
+}
+
+/// `hhmmss[.sss]` to milliseconds since midnight.
+fn time_of_day_ms(time: &str) -> Option<u64> {
+    if time.len() < 6 {
+        return None;
+    }
+    let hh: u64 = time.get(0..2)?.parse().ok()?;
+    let mm: u64 = time.get(2..4)?.parse().ok()?;
+    let ss: f64 = time.get(4..)?.parse().ok()?;
+    if hh > 23 || mm > 59 || !(0.0..61.0).contains(&ss) {
+        return None;
+    }
+    Some(ms((hh * 3600 + mm * 60) as f64 + ss))
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's
@@ -538,6 +604,57 @@ mod tests {
     }
 
     #[test]
+    fn pascd_empty_slots_at_the_end_are_not_a_stop() {
+        let read_all = |speeds: &[&str]| {
+            let slots: String = speeds
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!(",0.{i}0,{v}"))
+                .collect();
+            let s = with_checksum(&format!("PASCD,86399.700,C,D,0,{}{slots}", speeds.len()));
+            let read = read(&s).unwrap();
+            let speed = read.samples.iter().find_map(|s| match s {
+                VehicleSample::SpeedMps(v) => Some(*v),
+                _ => None,
+            });
+            assert_eq!(read.kind, "PASCD");
+            assert_eq!(read.day_ms, Some(86_399_700));
+            (speed.unwrap(), read.wheel)
+        };
+        let zero = "0.000";
+        // ten slots, six of them filled
+        let (speed, wheel) = read_all(&[
+            "30.1", "30.2", "30.3", "30.4", "30.5", "30.6", zero, zero, zero, zero,
+        ]);
+        assert_eq!(speed, 30.6);
+        assert_eq!(wheel.len(), 6);
+        assert_eq!(wheel[0], (86_399_700, 30.1));
+        assert_eq!(wheel[5], (86_400_200, 30.6), "goes on past midnight");
+        // a zero in front of a speed was measured
+        let (speed, wheel) = read_all(&[zero, zero, "0.4", zero]);
+        assert_eq!((speed, wheel.len()), (0.4, 3));
+        // at rest
+        let (speed, wheel) = read_all(&[zero; 10]);
+        assert_eq!((speed, wheel.len()), (0.0, 10));
+        // every slot filled
+        let (speed, wheel) = read_all(&["1.0", "2.0"]);
+        assert_eq!((speed, wheel.len()), (2.0, 2));
+    }
+
+    #[test]
+    fn pascd_with_a_bad_time_keeps_the_speed() {
+        for start in ["", "-1", "nan", "1e9"] {
+            let s = with_checksum(&format!("PASCD,{start},C,D,0,1,0.00,5.0"));
+            let read = read(&s).unwrap();
+            assert_eq!(read.day_ms, None, "{start}");
+            assert!(read.wheel.is_empty());
+            assert!(read.samples.contains(&VehicleSample::SpeedMps(5.0)));
+        }
+        let s = with_checksum("PASCD,1.0,C,D,0,2,0.00,5.0,99,6.0");
+        assert_eq!(read(&s).unwrap().wheel, vec![(1_000, 5.0)]);
+    }
+
+    #[test]
     fn pascd_reverse_is_a_magnitude_and_implausible_speed_is_dropped() {
         let s = with_checksum("PASCD,43200.000,C,R,1,1,0.00,-2.0");
         assert_eq!(
@@ -553,7 +670,7 @@ mod tests {
 
     #[test]
     fn pascd_sample_count_is_clamped() {
-        // a huge count falls back to the fixed index instead of panicking
+        // a huge count reads the slots that are there instead of panicking
         let s = with_checksum("PASCD,1,C,D,0,999999999,0.00,7.5");
         assert_eq!(
             parse(&s).unwrap(),

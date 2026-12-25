@@ -1611,6 +1611,10 @@ impl MusicPlayer for SpotifyPlayer {
         Ok(())
     }
 
+    fn is_connected(&self) -> bool {
+        self.local.get().is_none_or(|p| p.online())
+    }
+
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
         let Some(player) = self.local.get() else {
             // Another device plays for the car. It remembers its own position.
@@ -1620,7 +1624,7 @@ impl MusicPlayer for SpotifyPlayer {
             return Err(ServiceError::unavailable("Spotify is not connected"));
         }
         let Some(uri) = music.uri else {
-            return local::resume(player.as_ref()).await;
+            return local::go_on(player.as_ref()).await;
         };
         parse_spotify_uri(&uri).ok_or_else(|| ServiceError::invalid("not a Spotify URI"))?;
         let context = music.context_uri.filter(|c| pages::is_list(c));
@@ -1638,7 +1642,7 @@ impl MusicPlayer for SpotifyPlayer {
             uri,
             position_ms: u32::try_from(music.position_ms).unwrap_or(0),
         };
-        local::play(player.as_ref(), command).await.map(drop)
+        local::pick_up(player.as_ref(), command).await
     }
 
     async fn next(&self) -> ServiceResult<()> {

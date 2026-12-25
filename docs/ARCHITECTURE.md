@@ -406,7 +406,10 @@ The music has a switch of its own, `general.play_at_start` ("Play music at start
   song the account's last one plays.
 - It waits for the internet without a limit (a try every 3 s, after 90 s every 10 s; the player itself connects
   again at least every 10 s), and for the end of a call, the assistant and the car's radio. A touch does not
-  stop it. Another wish for music does (`carlink_apps::focus::Wishes`: play, pause, the phone, a video), and so
+  stop it. The song counts only once it plays: `pick_up` answers `Denied` when Spotify itself answered and played
+  nothing, and anything else is tried again. After three such answers it waits for the next connection to Spotify.
+  For 3 minutes after the song began, a connection that is lost starts it again when it is back.
+  Another wish for music does stop it (`carlink_apps::focus::Wishes`: play, pause, the phone, a video), and so
   does music that plays already.
 - "Each start" is also a car that showed no picture for 2 minutes while the Pi stayed on. After a shorter gap the
   guard in `carlink-apps` goes on with what played.

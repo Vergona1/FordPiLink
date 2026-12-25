@@ -498,6 +498,10 @@ impl MusicPlayer for EitherMusic {
         self.0.music.resume().await
     }
 
+    fn is_connected(&self) -> bool {
+        self.0.music.is_connected()
+    }
+
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
         self.not_on_the_phone("go on with other music")?;
         self.0.music.pick_up(music).await

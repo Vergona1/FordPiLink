@@ -129,6 +129,10 @@ struct FakeMusic {
     offline: AtomicUsize,
     /// It is connected, and Spotify plays nothing.
     refuses: AtomicBool,
+    /// It has not noticed yet that its connection is dead: nothing answers.
+    dead: AtomicBool,
+    /// It noticed.
+    lost: AtomicBool,
     asked: AtomicUsize,
 }
 
@@ -146,7 +150,13 @@ impl MusicPlayer for FakeMusic {
     async fn resume(&self) -> ServiceResult<()> {
         Ok(())
     }
+    fn is_connected(&self) -> bool {
+        !self.lost.load(Ordering::SeqCst)
+    }
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(ServiceError::unavailable("not connected"));
+        }
         let left = self.offline.load(Ordering::SeqCst);
         if left > 0 {
             self.offline.store(left - 1, Ordering::SeqCst);
@@ -154,8 +164,12 @@ impl MusicPlayer for FakeMusic {
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
         if self.refuses.load(Ordering::SeqCst) {
-            sleep(Duration::from_secs(5)).await;
-            return Err(ServiceError::timeout("Spotify did not start that"));
+            sleep(Duration::from_secs(9)).await;
+            return Err(ServiceError::denied("Spotify does not play that"));
+        }
+        if self.dead.load(Ordering::SeqCst) {
+            sleep(Duration::from_secs(16)).await;
+            return Err(ServiceError::timeout("Spotify does not answer"));
         }
         let Some(uri) = music.uri else {
             // What the player holds, or the last song of the account.
@@ -283,6 +297,8 @@ impl Bench {
                 log: log.clone(),
                 offline: AtomicUsize::new(0),
                 refuses: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                lost: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
             }),
             car: Arc::default(),
@@ -841,6 +857,78 @@ async fn a_song_that_spotify_does_not_start_is_left() {
     b.streams(true);
     pass(600).await;
     assert_eq!(b.music.asked.load(Ordering::SeqCst), REFUSALS as usize);
+    // The next connection gets its own chance.
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(5).await;
+    b.music.refuses.store(false, Ordering::SeqCst);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_died_unnoticed_does_not_use_up_the_tries() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    b.music.dead.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(5 * 60).await;
+    assert!(b.songs().is_empty());
+    assert!(b.music.asked.load(Ordering::SeqCst) > REFUSALS as usize);
+    b.music.dead.store(false, Ordering::SeqCst);
+    pass(30).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_song_that_ran_dry_starts_again_with_the_next_connection() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(10).await;
+    assert_eq!(b.songs().len(), 1);
+    // What was loaded played on a dead connection, and now the player knows.
+    pass(60).await;
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(240).await;
+    assert_eq!(b.songs().len(), 1);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 2);
+    // One that held is left alone, also when the connection goes later.
+    pass(200).await;
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(20).await;
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(60).await;
+    assert_eq!(b.songs().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_truck_may_go_while_the_song_is_still_waited_for() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    b.music.lost.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(60).await;
+    b.streams(false);
+    pass(140).await;
+    b.streams(true);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

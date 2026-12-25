@@ -118,8 +118,14 @@ pub trait MusicPlayer: Send + Sync {
     async fn pause(&self) -> ServiceResult<()>;
     /// Resumes.
     async fn resume(&self) -> ServiceResult<()>;
+    /// Whether the player has its connection to the service. One that died a moment
+    /// ago may still count.
+    fn is_connected(&self) -> bool {
+        true
+    }
     /// Goes on with music of an earlier drive. Unlike [`MusicPlayer::play`] it
-    /// leaves the screen alone.
+    /// leaves the screen alone. `Ok` once it plays. `Denied` only when the service
+    /// answered and still played nothing: everything else may be the internet.
     async fn pick_up(&self, _music: PickUp) -> ServiceResult<()> {
         Err(ServiceError::not_supported("this player cannot do that"))
     }

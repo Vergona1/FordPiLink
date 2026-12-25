@@ -97,8 +97,13 @@ const MUSIC_RETRY: Duration = Duration::from_secs(3);
 const MUSIC_RETRY_LATER: Duration = Duration::from_secs(10);
 const SOON: Duration = Duration::from_secs(90);
 
-/// Spotify was there and did not play it this often: then it is left.
+/// Spotify answered and did not play it this often: then it is left until the player
+/// has another connection.
 const REFUSALS: u32 = 3;
+
+/// A connection that is still there this long after the song began was a good one. It
+/// takes the player a while to notice a dead one.
+const PROVEN: Duration = Duration::from_secs(180);
 
 /// The car was off when it shows no picture for this long. The guard of the players
 /// in `carlink-apps` goes on by itself after a shorter gap.
@@ -925,41 +930,42 @@ impl Resume {
     /// it, or stayed on in between. `last` is what the first start goes on with.
     async fn play_at_each_start(&self, mut last: Option<Saved>) {
         let began = Instant::now();
+        while !self.d.car.streams() {
+            sleep(Duration::from_millis(250)).await;
+        }
+        let mut play = false;
+        if let Some(last) = last.take() {
+            // Only the daemon started again, in the middle of a drive: music that
+            // the driver had stopped stays quiet, and so does a song that began
+            // right before a crash. After a power cut the song is no suspect.
+            let same_boot = last.boot.is_some() && last.boot == self.d.boot;
+            let suspect = last.trying.contains(&AppId::Spotify);
+            if suspect {
+                self.unmark(&AppId::Spotify).await;
+            }
+            let played = last
+                .music
+                .is_some_and(|m| m.playing && m.player == Player::Spotify);
+            play = !same_boot || (played && !suspect) || began.elapsed() >= CAR_AWAY;
+        }
         loop {
-            while !self.d.car.streams() {
+            // The car may have gone while the song was still waited for.
+            let mut there = if play {
+                self.play_last_song().await
+            } else {
+                Instant::now()
+            };
+            // After a shorter gap the players go on by themselves with what played.
+            loop {
+                if self.d.car.streams() {
+                    if there.elapsed() >= CAR_AWAY {
+                        break;
+                    }
+                    there = Instant::now();
+                }
                 sleep(Duration::from_millis(250)).await;
             }
-            if let Some(last) = last.take() {
-                // Only the daemon started again, in the middle of a drive: music that
-                // the driver had stopped stays quiet, and so does a song that began
-                // right before a crash. After a power cut the song is no suspect.
-                let same_boot = last.boot.is_some() && last.boot == self.d.boot;
-                let suspect = last.trying.contains(&AppId::Spotify);
-                if suspect {
-                    self.unmark(&AppId::Spotify).await;
-                }
-                let played = last
-                    .music
-                    .is_some_and(|m| m.playing && m.player == Player::Spotify);
-                let goes_on = played && !suspect;
-                if !same_boot || goes_on || began.elapsed() >= CAR_AWAY {
-                    self.play_last_song().await;
-                }
-            }
-            loop {
-                while self.d.car.streams() {
-                    sleep(Duration::from_millis(250)).await;
-                }
-                let gone = Instant::now();
-                while !self.d.car.streams() {
-                    sleep(Duration::from_millis(250)).await;
-                }
-                // After a shorter gap the players go on by themselves with what played.
-                if gone.elapsed() >= CAR_AWAY {
-                    break;
-                }
-            }
-            self.play_last_song().await;
+            play = true;
         }
     }
 
@@ -976,64 +982,109 @@ impl Resume {
 
     /// Goes on with the last song in the player of this process, where it was. It
     /// waits for the internet as long as that takes, and ends when the driver does
-    /// something else with music, or the car goes for longer than a moment.
-    async fn play_last_song(&self) {
+    /// something else with music, or the car goes for longer than a moment. Returns
+    /// when the car was there last.
+    async fn play_last_song(&self) -> Instant {
         let start = Instant::now();
-        let wishes = self.d.wishes.count();
+        let mut wishes = self.d.wishes.count();
         let mut streamed = start;
         let mut marked = false;
         let mut refused = 0;
         sleep(MUSIC_AFTER).await;
-        while self.music_at_start() && refused < REFUSALS {
+        while self.music_at_start() {
             if self.d.car.streams() {
                 streamed = Instant::now();
             } else if streamed.elapsed() >= CAR_AWAY {
                 break;
             }
-            if self.music_is_decided(wishes) {
+            if !self.d.music.is_connected() {
+                // The next connection may play what this one did not.
+                refused = 0;
+            }
+            // It was asked for before, and came late.
+            let late = marked && self.local_plays() && self.d.wishes.count() == wishes;
+            if !late && self.music_is_decided(wishes) {
                 tracing::info!("the last song is not started: other music was chosen");
                 break;
             }
-            let mut pause = if start.elapsed() < SOON {
+            let mut pause = if refused >= REFUSALS {
+                LOOK
+            } else if start.elapsed() < SOON {
                 MUSIC_RETRY
             } else {
                 MUSIC_RETRY_LATER
             };
-            if self.may_sound() {
+            let mut plays = late;
+            if !late && refused < REFUSALS && self.may_sound() {
                 if !marked {
                     self.mark(&AppId::Spotify).await;
                     marked = true;
                 }
                 let tried = Instant::now();
                 match self.d.music.pick_up(self.last_song().await).await {
-                    Ok(()) => {
-                        let after_s = start.elapsed().as_secs();
-                        tracing::info!(after_s, "the last song goes on");
-                        // What is too much shows soon after the first sound.
-                        self.mark(&AppId::Spotify).await;
-                        sleep(HEALTHY).await;
-                        break;
-                    }
+                    Ok(()) => plays = true,
                     Err(e) => {
                         tracing::debug!(kind = e.kind(), "the last song does not start yet");
-                        // Without the internet it fails at once, and that does not
-                        // count. A slow answer came from Spotify; it may still start,
-                        // and asking too soon could stop it again.
+                        refused += u32::from(is_refusal(&e));
+                        if refused == REFUSALS {
+                            tracing::info!(
+                                "Spotify answers and does not play the last song; it is left \
+                                 until the player connects again"
+                            );
+                        }
+                        // It may still start, and asking too soon could stop it again.
                         if tried.elapsed() >= Duration::from_secs(1) {
-                            refused += 1;
                             pause = MUSIC_RETRY_LATER;
                         }
                     }
                 }
             }
-            sleep(pause).await;
-        }
-        if refused >= REFUSALS {
-            tracing::info!("Spotify did not start the last song");
+            if !plays {
+                sleep(pause).await;
+                continue;
+            }
+            let after_s = start.elapsed().as_secs();
+            tracing::info!(after_s, "the last song goes on");
+            wishes = self.d.wishes.count();
+            self.mark(&AppId::Spotify).await;
+            let holds = self.song_holds(wishes).await;
+            streamed = Instant::now();
+            if holds {
+                break;
+            }
+            tracing::info!("the player lost its connection; the last song waits for the next one");
         }
         if marked {
             self.unmark(&AppId::Spotify).await;
         }
+        streamed
+    }
+
+    /// Watches the song that has just begun. `false` when the player loses its
+    /// connection soon after: it was dead already, and only what was loaded played.
+    async fn song_holds(&self, wishes: u64) -> bool {
+        let start = Instant::now();
+        let mut healthy = false;
+        while start.elapsed() < PROVEN {
+            sleep(LOOK).await;
+            // What is too much shows soon after the first sound.
+            if !healthy && start.elapsed() >= HEALTHY {
+                healthy = true;
+                self.unmark(&AppId::Spotify).await;
+            }
+            if !self.d.car.streams() || self.d.wishes.count() != wishes {
+                return true;
+            }
+            if !self.d.music.is_connected() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn local_plays(&self) -> bool {
+        let plays = |s: &Snapshot| s.local.as_ref().is_some_and(|n| n.playing);
+        self.d.hub.read(plays)
     }
 
     /// What [`MusicPlayer::pick_up`] has to play. Empty: what the player holds, or
@@ -1097,6 +1148,11 @@ impl Resume {
             sleep(LOOK).await;
         }
     }
+}
+
+/// Spotify answered, and will not play it. Everything else may be the internet.
+fn is_refusal(e: &ServiceError) -> bool {
+    matches!(e.kind(), "denied" | "invalid_argument" | "not_supported")
 }
 
 /// What came of starting an app.

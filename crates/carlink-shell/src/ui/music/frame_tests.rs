@@ -109,11 +109,16 @@ impl Stage {
 
     fn night(&mut self, night: bool) {
         let settings = self.app.state.settings.as_mut().expect("settings");
-        settings.look.theme = if night {
+        let mode = if night {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
         };
+        settings.look.theme = mode;
+        // The settings screens ask for them again.
+        let value = serde_json::to_value(mode).expect("a word");
+        let key = "shell.theme".into();
+        self.app.send(ShellCommand::SetSetting { key, value });
     }
 
     fn draw(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {

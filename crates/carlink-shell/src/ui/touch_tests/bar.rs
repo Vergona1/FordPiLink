@@ -97,23 +97,35 @@ impl Bench {
 
     /// The middles of the icons and free places drawn in the bar, from top to bottom.
     fn drawn(&mut self) -> Vec<f32> {
-        let side = self.layout().px(bar::APP_ICON);
-        let right = self.layout().dock_rect().right();
+        let l = self.layout();
+        let (side, x) = (l.px(bar::APP_ICON), self.place(0).x);
         let shapes = self.shapes();
-        let rects = shapes.iter().filter_map(|s| match s {
-            Shape::Rect(r) if r.rect.right() < right => Some(r.rect),
+        // A tile, whose picture has room for its shadow, or the line of a free place.
+        let all = shapes.iter().filter_map(|s| match s {
+            Shape::Mesh(m) => Some(m.calc_bounds()),
+            Shape::Path(path) if path.closed => Some(path.visual_bounding_rect()),
             _ => None,
         });
-        let icons = rects.filter(|r| (r.size() - vec2(side, side)).length() < 0.1);
+        let icons = all.filter(|r| {
+            let tile = r.width() > side * 0.9 && r.width() < side * 1.5;
+            tile && (r.center().x - x).abs() < 1.0
+        });
         let mut all: Vec<f32> = icons.map(|r| r.center().y).collect();
         all.sort_by(f32::total_cmp);
-        all.dedup_by(|a, b| (*a - *b).abs() < 0.1);
+        all.dedup_by(|a, b| (*a - *b).abs() <= 1.0);
         all
     }
 
     fn says(&mut self, words: &str) -> bool {
         self.draw().iter().any(|(text, _)| text == words)
     }
+}
+
+/// Something is in each of the four places and nowhere else. Tiles lie on whole pixels.
+fn assert_places(drawn: &[f32], picture: usize) {
+    let near = |(a, b): (&f32, f32)| (a - b).abs() <= 1.0;
+    let all = drawn.len() == 4 && drawn.iter().zip(bar::APP_CY).all(near);
+    assert!(all, "picture {picture}: {drawn:?}");
 }
 
 #[test]
@@ -304,27 +316,29 @@ fn the_assistant_during_a_drag_leaves_the_app_in_the_hand() {
 #[test]
 fn the_app_in_front_is_marked_in_the_bar_or_inside_home() {
     let mut b = Bench::new(1334, 882);
-    let (mark, inside) = (bar::FRONT, bar::HOME_APP);
     let seen = |b: &mut Bench| {
         let shapes = b.shapes();
-        let of = |size: egui::Vec2| {
-            let rects = shapes.iter().filter_map(|s| match s {
-                Shape::Rect(r) if r.rect.right() < bar::WIDTH => Some(r.rect),
-                _ => None,
-            });
-            let mut found = rects.filter(|r| (r.size() - size).length() < 0.1);
-            found.next().map(|r| r.center().y)
-        };
-        (of(mark), of(vec2(inside, inside)))
+        let mark = shapes.iter().find_map(|s| match s {
+            Shape::Rect(r) if (r.rect.size() - bar::FRONT).length() < 0.1 => {
+                Some(r.rect.center().y)
+            }
+            _ => None,
+        });
+        let home = pos2(bar::CX, bar::HOME_CY);
+        let inside = shapes.iter().any(|s| match s {
+            Shape::Mesh(m) => m.calc_bounds().center().distance(home) < 1.0,
+            _ => false,
+        });
+        (mark, inside)
     };
-    assert_eq!(seen(&mut b), (None, None), "home itself");
+    assert_eq!(seen(&mut b), (None, false), "home itself");
     b.app.open(Screen::Phone);
-    assert_eq!(seen(&mut b), (Some(bar::APP_CY[2]), None));
+    assert_eq!(seen(&mut b), (Some(bar::APP_CY[2]), false));
     b.app.open(Screen::Settings);
-    assert_eq!(seen(&mut b), (None, Some(bar::HOME_CY)));
+    assert_eq!(seen(&mut b), (None, true));
     b.app.apply(UiAction::Home);
     b.waze();
-    assert_eq!(seen(&mut b), (Some(bar::APP_CY[0]), None));
+    assert_eq!(seen(&mut b), (Some(bar::APP_CY[0]), false));
 }
 
 #[test]
@@ -367,7 +381,7 @@ fn an_app_that_is_let_go_stays_where_it_landed() {
         b.draw();
         b.touch(1, TouchPhase::End, to);
         for picture in 0..4 {
-            assert_eq!(b.drawn(), bar::APP_CY, "picture {picture}");
+            assert_places(&b.drawn(), picture);
         }
         assert_eq!(b.bar(), [Spotify, Phone, Waze, Assistant]);
     }
@@ -384,7 +398,7 @@ fn an_app_that_comes_back_does_not_come_from_its_old_place() {
     let arranging = b.app.home.arranging.as_mut().expect("still arranging");
     arranging.change(|l| l.pins.push(Waze));
     for picture in 0..4 {
-        assert_eq!(b.drawn(), bar::APP_CY, "picture {picture}");
+        assert_places(&b.drawn(), picture);
     }
 }
 
@@ -404,5 +418,39 @@ fn a_double_tap_takes_one_app_off() {
         b.time += 0.5;
         b.tap(b.place(0));
         assert_eq!(b.bar(), [Spotify, Assistant], "a new tap counts");
+    }
+}
+
+#[test]
+fn a_double_tap_on_a_badge_of_home_hides_one_app() {
+    for (w, h) in CAR {
+        let mut b = Bench::arranging(w, h);
+        let hidden = |b: &Bench| {
+            let arranging = b.app.home.arranging.as_ref();
+            arranging.expect("still arranging").layout.hidden.clone()
+        };
+        let badge = |b: &Bench, i: usize| {
+            let l = b.layout();
+            l.home().icon_rect(i).left_top() + vec2(l.px(5.0), l.px(5.0))
+        };
+        let first = badge(&b, 1);
+        b.tap(first);
+        // The next app has moved below the finger.
+        b.tap(first);
+        b.time += 0.25;
+        b.tap(first);
+        assert_eq!(hidden(&b), [Waze]);
+        // The bar has its own taps, and does not have to wait for this one.
+        b.tap(b.place(0));
+        assert_eq!(b.bar(), [Spotify, Phone, Assistant]);
+        b.time += 0.5;
+        b.tap(first);
+        assert_eq!(hidden(&b).len(), 2, "a new tap counts");
+        // A double tap on a hidden one brings it back, once and for good.
+        b.time += 0.5;
+        let last = badge(&b, 7);
+        b.tap(last);
+        b.tap(last);
+        assert_eq!(hidden(&b).len(), 1);
     }
 }

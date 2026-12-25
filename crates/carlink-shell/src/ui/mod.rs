@@ -16,6 +16,8 @@ pub(crate) mod setup;
 pub mod widgets;
 
 #[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
 mod touch_tests;
@@ -25,6 +27,7 @@ use egui::Ui;
 
 use crate::app::{ShellApp, UiAction};
 use crate::layout::Layout;
+use crate::motion;
 use crate::screen::Screen;
 use crate::theme::Palette;
 
@@ -55,11 +58,13 @@ impl ShellApp {
         actions: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
+        let page = motion::mark(ui);
         match self.stack.current() {
-            Screen::Home => self.draw_home(ui, layout, palette, actions, now_ms),
+            // These two keep their ground, and move what stands on it.
+            Screen::Home => return self.draw_home(ui, layout, palette, actions, now_ms),
             Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
             Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
-            Screen::NowPlaying => self.draw_music(ui, layout, palette, actions, now_ms),
+            Screen::NowPlaying => return self.draw_music(ui, layout, palette, actions, now_ms),
             Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
@@ -70,6 +75,10 @@ impl ShellApp {
                 self.draw_bluetooth_switches(ui, layout, palette, actions);
             }
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
+        }
+        // What lies below the setup sheet stays, and the sheet comes in.
+        if self.setup.is_none() {
+            self.motion.enter(ui, page);
         }
     }
 }

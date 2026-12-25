@@ -168,6 +168,11 @@ for s in window transition; do sudo waydroid shell -- settings put global ${s}_a
 An Android that was set up earlier gets the change the same way with `0` instead of `1`, or by
 running `configure` again with the same `--density` as before.
 
+Android starts dark and then follows the colours of the car screen: `carlinkd` tells it day or night
+once that has lasted 5 s, and never while a route may run: when Waze or Google Maps has been open, it
+waits until that app is in front with its plain map. Waze and Google Maps follow only when their
+own setting for colours follows the system.
+
 After the change to the 4 KiB kernel, repeat the USB role check of `fordpilink status`.
 
 ## Options

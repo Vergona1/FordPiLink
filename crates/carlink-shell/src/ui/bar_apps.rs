@@ -4,27 +4,28 @@
 //! because an icon goes from one to the other. This module tells it what lies in the
 //! bar and draws the bar as it will be when the finger is lifted.
 
-use egui::{Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Pos2, Rect, Sense, Stroke, Ui, vec2};
 
 use carlink_core::{AppId, HomeLayout};
 
 use crate::app::{ShellApp, UiAction};
 use crate::arrange::Under;
-use crate::icons::IconKind;
+use crate::icons::{self, IconKind};
 use crate::layout::Layout;
+use crate::motion;
 use crate::pins;
 use crate::screen::Screen;
 use crate::sizes::bar;
 use crate::theme::Palette;
 use crate::tiles;
-use crate::ui::home::{REORDER_S, paint_app, paint_badge};
+use crate::ui::home::{paint_app, paint_badge};
 use crate::ui::widgets;
 
 /// How strong the picture of an app is in the place where it will land.
 const LANDING_OPACITY: f32 = 0.45;
 /// After a tap took an app off, how long another tap takes nothing off, s: until the
 /// icons are still, and the time in which a second tap belongs to the first.
-const TAP_AGAIN_S: f64 = REORDER_S as f64 + 0.3;
+const TAP_AGAIN_S: f64 = motion::ROOM_MS as f64 / 1_000.0 + 0.3;
 
 /// The side bar as the launcher sees it while apps are arranged.
 #[derive(Debug, Default)]
@@ -39,25 +40,25 @@ pub(crate) struct BarView {
     pub(super) tapped: bool,
     /// The app in the hand, or under the finger, is one of the bar.
     pub(super) grabbed: bool,
-    /// The finger on it came too soon after a tap that took an app off. It can drag,
-    /// but its tap was meant for an app that is not there any more.
+    /// The finger, here or on the launcher, came too soon after a tap there that took
+    /// an app away or brought it back. It can drag, but its tap was meant for an app
+    /// that is not there any more.
     pub(super) again: bool,
-    /// When a tap took an app off, in egui's time.
-    taken_off: Option<f64>,
-    /// The apps in the picture before. Only they slide to another place.
-    shown: Vec<AppId>,
+    /// When a tap did that last, in egui's time, and whether it was in the bar.
+    changed: Option<(f64, bool)>,
 }
 
 impl BarView {
     /// A finger may have come down: what it can do is settled now, until it is lifted.
     pub(super) fn finger_down(&mut self, time: f64) {
         self.grabbed = self.down || self.tapped;
-        self.again = self.taken_off.is_some_and(|t| time - t < TAP_AGAIN_S);
+        let soon = |(t, here)| here == self.grabbed && time - t < TAP_AGAIN_S;
+        self.again = self.changed.is_some_and(soon);
     }
 
-    /// A tap took an app off.
-    pub(super) fn tap_took_off(&mut self, time: f64) {
-        self.taken_off = Some(time);
+    /// The tap of this finger took an app away or brought it back.
+    pub(super) fn tap_changed(&mut self, time: f64) {
+        self.changed = Some((time, self.grabbed));
     }
 
     /// The place that belongs to a finger in the bar: the nearest one, so that a way
@@ -145,58 +146,44 @@ impl ShellApp {
             self.home.bar = BarView::default();
         }
         let front = if editing { None } else { self.front_app() };
-        let slide_s = if editing && !look.reduce_motion {
-            REORDER_S
-        } else {
-            0.0
-        };
         let places = self.places(&layout);
-        let now_shown = places.iter().flatten().cloned().collect();
-        let before = std::mem::replace(&mut self.home.bar.shown, now_shown);
         let painter = ui.painter();
-        let radius = l.px(bar::APP_RADIUS);
         let size = vec2(l.px(bar::APP_ICON), l.px(bar::APP_ICON));
         for (slot, app) in slots.into_iter().zip(places) {
             let place = Rect::from_center_size(slot.center(), size);
             let Some(app) = app else {
                 if editing {
                     let line = Stroke::new(2.0, p.text_dim);
-                    painter.rect_stroke(place, radius, line, StrokeKind::Inside);
+                    icons::paint_tile_line(painter, place.shrink(1.0), line);
                 }
                 continue;
             };
             let kind = tiles::icon_for(&app);
             let lands = landing.as_ref() == Some(&app);
-            // One that lands or was not there is in its place at once.
-            let time = if lands || !before.contains(&app) {
-                0.0
-            } else {
-                slide_s
-            };
-            let id = ui.scope_id().with(("bar-app-y", &app));
-            let ctx = ui.ctx();
-            let y = ctx.animate_value_with_time(id, place.center().y, time);
+            // One that lands is in its place at once.
+            let moves = editing && !lands;
+            let (off, share) = self.motion.bar_icon(&app, place.center(), moves);
             if lands {
-                paint_app(painter, &app, kind, place, LANDING_OPACITY, p);
+                paint_app(painter, &app, kind, place, LANDING_OPACITY);
                 let width = l.px(bar::LANDING);
                 let line = Stroke::new(width, p.accent);
-                let ring = place.expand(width);
-                painter.rect_stroke(ring, radius + width, line, StrokeKind::Inside);
+                icons::paint_tile_line(painter, place.expand(width / 2.0), line);
                 continue;
             }
-            let icon = Rect::from_center_size(pos2(place.center().x, y), size);
             if editing {
-                paint_app(painter, &app, kind, icon, 1.0, p);
+                let mark = motion::mark(ui);
+                paint_app(painter, &app, kind, place, 1.0);
                 // A little further in, clear of the signal above the first one.
-                let corner = icon.shrink(l.px(6.0));
+                let corner = place.shrink(l.px(6.0));
                 paint_badge(painter, corner, IconKind::Minus, l, p);
+                motion::shift(ui, mark, off, share);
                 continue;
             }
             let response = widgets::hit(ui, slot, ("dock-app", &app));
             let press = widgets::press(&response);
-            let icon = press.shrink(icon);
-            paint_app(painter, &app, kind, icon, 1.0, p);
-            press.paint_app(painter, &app, icon, radius);
+            let icon = press.shrink(place);
+            paint_app(painter, &app, kind, icon, 1.0);
+            press.paint_app(painter, &app, icon);
             if front.as_ref() == Some(&app) {
                 let across = vec2(l.px(bar::FRONT_CX - bar::CX), 0.0);
                 let size = vec2(l.px(bar::FRONT.x), l.px(bar::FRONT.y));

@@ -66,7 +66,7 @@ The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
 
 - **Background** (`background.rs`): a still picture of our own, drawn once for each size.
 - **Icons:** 5 x 2 on a picture 1700 px wide or wider, else 4 x 2. The order is one list for both.
-- **Open:** tap an app. When it comes to the front its opening picture stays for 250 ms, so
+- **Open:** tap an app. When it comes to the front, what is shown stays for 250 ms, so
   that no other window flashes. **Arrange:** hold an app, then drag it; the minus badge hides
   it, the side bar takes up to four apps, and Undo and Done are at the top.
 - **Side bar:** see [below](#side-bar). It is always on the left; a right-hand-drive layout is
@@ -81,7 +81,7 @@ To look at a screen without a window (a software-drawn PPM picture):
 cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
-Screens: `home`, `arrange`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
+Screens: `home`, `arrange`, `arrange-bar`, `arrange-order`, `arrange-off`, `side-bar`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
 pages `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
 (`call-active`, `call-map` and more, see the example) and the names of `--screen`.
 

@@ -7,7 +7,12 @@
 //! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
-//! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file.
+//! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
+//! folder with `Inter-Regular.otf` and `Inter-SemiBold.otf`.
+//!
+//! With `SNAPSHOT_FILM=8` it writes the first 8 pictures of the way to that screen,
+//! 33 ms apart, as `out-00.ppm` and so on. A name that `--screen` knows is there from
+//! the start and has no way.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,7 +88,7 @@ fn main() -> anyhow::Result<()> {
 
     let ctx = egui::Context::default();
     match std::env::var_os("SNAPSHOT_INTER") {
-        Some(file) => ctx.set_fonts(inter(std::fs::read(file).context("SNAPSHOT_INTER")?)),
+        Some(path) => ctx.set_fonts(inter(std::path::Path::new(&path)).context("SNAPSHOT_INTER")?),
         None => carlink_shell::theme::install_fonts(&ctx),
     }
     let mut frame = eframe::Frame::_new_kittest();
@@ -97,7 +102,18 @@ fn main() -> anyhow::Result<()> {
     };
     let holding = screen == "arrange";
     let carried = carry(screen, at, h as f32);
-    for i in 0..if carried.is_some() { 26 } else { 16 } {
+    let film: Option<u64> = match std::env::var("SNAPSHOT_FILM") {
+        Ok(pictures) => Some(pictures.parse().context("SNAPSHOT_FILM")?),
+        Err(_) => None,
+    };
+    // The screen is asked for in picture 2, and an icon is carried away in picture 18.
+    // The clock is ours: a slow PC draws the same pictures.
+    let start = if carried.is_some() { 18 } else { 2 };
+    let rest = if carried.is_some() { 26 } else { 16 };
+    let mut now = 10_000;
+    for i in 0..film.map_or(rest, |pictures| pictures + start) {
+        now += if film.is_some() && i >= start { 33 } else { 60 };
+        app.set_clock(now);
         let mut events = Vec::new();
         if let Some((from, to)) = carried {
             // A hold starts arranging; then the finger goes to where it carries from.
@@ -216,7 +232,7 @@ fn main() -> anyhow::Result<()> {
                 egui::Pos2::ZERO,
                 vec2(w as f32, h as f32),
             )),
-            time: Some(f64::from(i) * 0.06),
+            time: Some(now as f64 / 1_000.0),
             events,
             ..RawInput::default()
         };
@@ -244,11 +260,34 @@ fn main() -> anyhow::Result<()> {
         }
         full.textures_delta.clear();
         shapes = ctx.tessellate(full.shapes, 1.0);
+        if film.is_some() && i >= start {
+            let out = out.strip_suffix(".ppm").unwrap_or(out);
+            write_picture(
+                &format!("{out}-{:02}.ppm", i - start),
+                &shapes,
+                &textures,
+                w,
+                h,
+            )?;
+        }
+        // The covers are made beside.
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
+    if film.is_none() {
+        write_picture(out, &shapes, &textures, w, h)?;
+    }
+    Ok(())
+}
 
+fn write_picture(
+    out: &str,
+    shapes: &[egui::ClippedPrimitive],
+    textures: &HashMap<TextureId, Texture>,
+    w: usize,
+    h: usize,
+) -> anyhow::Result<()> {
     let mut picture = vec![[0.0_f32; 3]; w * h];
-    for clipped in &shapes {
+    for clipped in shapes {
         let Primitive::Mesh(mesh) = &clipped.primitive else {
             continue;
         };
@@ -281,8 +320,9 @@ fn carry(screen: &str, icon: Pos2, h: f32) -> Option<(Pos2, Pos2)> {
     })
 }
 
-/// The letters of the car from one variable font: medium, and bold.
-fn inter(file: Vec<u8>) -> egui::FontDefinitions {
+/// The letters of the car: medium and bold from one variable font, or the two of a
+/// folder that come nearest.
+fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
     let mut fonts = egui::FontDefinitions::default();
     let usual = fonts.families[&egui::FontFamily::Proportional].clone();
     let bold = egui::FontFamily::Name(carlink_shell::theme::BOLD.into());
@@ -290,13 +330,23 @@ fn inter(file: Vec<u8>) -> egui::FontDefinitions {
         (egui::FontFamily::Proportional, "medium", 500.0),
         (bold, "bold", 700.0),
     ] {
-        let mut data = egui::FontData::from_owned(file.clone());
-        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+        let data = if path.is_dir() {
+            let file = if name == "bold" {
+                "SemiBold"
+            } else {
+                "Regular"
+            };
+            egui::FontData::from_owned(std::fs::read(path.join(format!("Inter-{file}.otf")))?)
+        } else {
+            let mut data = egui::FontData::from_owned(std::fs::read(path)?);
+            data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+            data
+        };
         fonts.font_data.insert(name.to_owned(), Arc::new(data));
         let names = std::iter::once(name.to_owned()).chain(usual.iter().cloned());
         fonts.families.insert(family, names.collect());
     }
-    fonts
+    Ok(fonts)
 }
 
 /// The pages that `ShellApp::show_page` knows.
@@ -412,8 +462,13 @@ fn triangle(
                 ((b - a).x * (p - a).y - (b - a).y * (p - a).x) / area
             };
             let k = [side(b, c), side(c, a), side(a, b)];
-            // Points on a shared edge belong to one triangle only.
-            if k.iter().any(|k| *k < 0.0) || (k[0] == 0.0 && area < 0.0) {
+            // Points on a shared edge belong to the triangle to the right of it, or
+            // below it.
+            let has = |k: f32, from: egui::Pos2, to: egui::Pos2| {
+                let way = (to - from) * area.signum();
+                k > 0.0 || (k == 0.0 && (way.y < 0.0 || (way.y == 0.0 && way.x > 0.0)))
+            };
+            if !(has(k[0], b, c) && has(k[1], c, a) && has(k[2], a, b)) {
                 continue;
             }
             let mix = |f: fn(&Vertex) -> f32| k[0] * f(&v[0]) + k[1] * f(&v[1]) + k[2] * f(&v[2]);

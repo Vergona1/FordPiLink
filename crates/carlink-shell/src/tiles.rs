@@ -2,8 +2,11 @@
 
 use carlink_core::{AppId, AppInfo};
 
-use crate::icons::IconKind;
+use egui::Color32;
+
+use crate::icons::{IconKind, TileLook};
 use crate::screen::Screen;
+use crate::theme;
 
 /// What a tap on a tile does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,17 @@ pub fn icon_for(app: &AppId) -> IconKind {
         .iter()
         .find(|(id, ..)| id == app)
         .map_or(IconKind::App, |(_, _, icon)| *icon)
+}
+
+/// How the tile of an app looks. `own` is the colour at the edge of its own picture,
+/// which then goes on a plain tile instead of our glyph.
+pub fn look_for(app: &AppId, icon: IconKind, own: Option<Color32>) -> TileLook {
+    let (ground, ink) = theme::app_colours(app);
+    TileLook {
+        ground: own.unwrap_or(ground),
+        glyph: own.is_none().then_some((icon, ink)),
+        edge: *app == AppId::Assistant,
+    }
 }
 
 /// Builds the grid. With no daemon list yet (bench, reconnect) every tile is
@@ -140,6 +154,17 @@ fn fixed_tiles(apps: &[AppInfo]) -> Vec<Tile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_with_its_own_picture_gets_a_plain_tile() {
+        let ours = look_for(&AppId::Phone, IconKind::Phone, None);
+        assert_eq!(ours.ground, theme::CALL);
+        assert_eq!(ours.glyph, Some((IconKind::Phone, Color32::WHITE)));
+        assert!(!ours.edge);
+        assert!(look_for(&AppId::Assistant, IconKind::Assistant, None).edge);
+        let own = look_for(&AppId::Waze, IconKind::Waze, Some(Color32::RED));
+        assert_eq!((own.ground, own.glyph), (Color32::RED, None));
+    }
 
     #[test]
     fn bench_shows_everything_available() {

@@ -39,7 +39,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::geocode::{GeocoderChain, NominatimGeocoder, PlaceSearch};
-use crate::nav_control::{NavControl, read_notification, read_screen};
+use crate::nav_control::{NavControl, read_notification, read_screen, shows_gmaps_start};
 use crate::store::RecentStore;
 use crate::uri;
 use crate::waydroid::{AndroidHost, Fired};
@@ -1007,6 +1007,58 @@ impl NavigationService {
         if timeout(CHECK, look).await.is_ok() {
             unfinished.0 = None;
         }
+    }
+
+    /// A route may run in Waze or Google Maps, also one that the driver started by
+    /// hand there. `false` only when that is known: the app has not run since Android
+    /// started, or it is in front with its plain map, several looks in a row. That
+    /// also counts against a route of our own that the driver ended in the app.
+    /// Without the link to Android nobody can look, and only our own routes count.
+    pub async fn may_have_route(&self) -> bool {
+        let known = || {
+            let s = lock(&self.status);
+            (s.navigating, s.app, s.destination.as_ref().map(|d| d.id))
+        };
+        let before = known();
+        let (navigating, guide, _) = before;
+        let Some(control) = &self.control else {
+            return navigating || self.is_under_way();
+        };
+        for app in [NavApp::Waze, NavApp::GoogleMaps] {
+            let guides = navigating && guide.is_none_or(|guide| guide == app);
+            if (guides || self.host.may_have_run(app)) && !self.shows_plain_map(control, app).await
+            {
+                return true;
+            }
+        }
+        // The looks took some seconds.
+        self.is_under_way() || known() != before
+    }
+
+    /// The app is in front and shows its map without a route, for some seconds: a
+    /// trip bar can be hidden for a moment.
+    async fn shows_plain_map(&self, control: &NavControl, app: NavApp) -> bool {
+        for look in 0..NO_ROUTE_LOOKS {
+            if look > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // Not while the app is operated.
+            let Ok(_turn) = self.turn.try_lock() else {
+                return false;
+            };
+            let plain = match app {
+                NavApp::Waze => control.waze().shows().await == Some(Shows::Map),
+                NavApp::GoogleMaps => {
+                    let seen = control.screen().look(app).await;
+                    seen.is_ok_and(|seen| shows_gmaps_start(&seen))
+                }
+            };
+            if !plain {
+                return false;
+            }
+        }
+        let lines = control.screen().guidance(app).await;
+        lines.is_ok_and(|lines| read_notification(&lines).is_none())
     }
 
     /// Waze for something that needs a route in it.

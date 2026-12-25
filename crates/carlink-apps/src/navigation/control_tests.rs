@@ -42,6 +42,8 @@ struct State {
     typed: Vec<String>,
     lines: Vec<String>,
     maps: Vec<&'static str>,
+    /// Google Maps has run since Android started, and Waze has.
+    ran: [bool; 2],
     fired: Vec<String>,
     launched: Vec<String>,
     stopped: Vec<String>,
@@ -80,6 +82,7 @@ impl Car {
             typed: Vec::new(),
             lines: Vec::new(),
             maps: Vec::new(),
+            ran: [false, true],
             fired: Vec::new(),
             launched: Vec::new(),
             stopped: Vec::new(),
@@ -256,6 +259,9 @@ impl AppScreen for Car {
 
 #[async_trait]
 impl AndroidHost for Car {
+    fn may_have_run(&self, app: NavApp) -> bool {
+        self.state().ran[usize::from(app == NavApp::Waze)]
+    }
     async fn is_ready(&self) -> bool {
         !self.state().boots
     }
@@ -1031,4 +1037,71 @@ async fn a_new_destination_wins_over_the_last_route() {
     assert_eq!(b.car.state().fired.len(), 1);
     let status = b.nav.status().await.unwrap();
     assert_eq!(status.destination.unwrap().label, "Lake");
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_plain_map_in_front_says_that_no_route_runs() {
+    // Nothing has begun here: whatever Waze has, the driver started by hand.
+    let b = bench(None);
+    assert!(b.nav.may_have_route().await, "it is driven");
+    b.car.state().driving = false;
+    assert!(!b.nav.may_have_route().await);
+    // Behind another app, and silent.
+    b.car.state().page = Page::Away;
+    assert!(b.nav.may_have_route().await);
+    // In front, with something open over the map and no arrival time.
+    for page in [Page::ReportMenu, Page::Search, Page::Place] {
+        b.car.state().page = page;
+        assert!(b.nav.may_have_route().await, "{page:?}");
+    }
+    // The map comes back with its trip bar a moment later.
+    b.car.state().page = Page::Map;
+    let (nav, car) = (b.nav.clone(), b.car.clone());
+    let asked = tokio::spawn(async move { nav.may_have_route().await });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    car.state().driving = true;
+    assert!(asked.await.unwrap());
+    // A notification says it too.
+    b.car.state().driving = false;
+    b.car.state().lines = vec!["0.4 mi".into(), "Turn right".into()];
+    assert!(b.nav.may_have_route().await);
+    assert!(b.pressed().is_empty(), "a look presses nothing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_in_google_maps_counts_until_its_search_box_is_seen() {
+    let b = bench(None);
+    b.car.state().driving = false;
+    b.car.state().ran = [true, true];
+    b.car.state().maps = vec!["Directions"];
+    assert!(b.nav.may_have_route().await, "not known");
+    b.car.state().maps = vec!["Search here", "5:42 PM", "18 min"];
+    assert!(b.nav.may_have_route().await);
+    b.car.state().maps = vec!["Search here"];
+    assert!(!b.nav.may_have_route().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_an_answer_of_android_an_app_that_ran_may_have_a_route() {
+    let b = bench(None);
+    b.car.state().driving = false;
+    b.car.state().linked = false;
+    b.car.state().hangs = true;
+    assert!(b.nav.may_have_route().await);
+    // In a new Android no app has one.
+    b.car.state().ran = [false, false];
+    assert!(!b.nav.may_have_route().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_that_the_driver_ended_in_waze_is_over_for_the_colours_only() {
+    let b = Bench::in_waze(None).await;
+    assert!(b.nav.is_navigating());
+    assert!(b.nav.may_have_route().await);
+    b.car.state().driving = false;
+    assert!(!b.nav.may_have_route().await);
+    assert!(b.nav.is_navigating(), "the status stays");
+    // It is not known behind another app.
+    b.car.state().page = Page::Away;
+    assert!(b.nav.may_have_route().await);
 }

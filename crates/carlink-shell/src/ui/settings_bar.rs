@@ -36,7 +36,7 @@ fn row(pen: &Pen<'_>, r: Rect, app: Option<&AppId>, name: &str, chosen: bool, si
     let mut x = r.left() + INSET;
     if let Some(app) = app {
         let icon = pen.g.rect(around(x + ICON / 2.0, cy, ICON, ICON));
-        paint_app(&pen.painter, app, tiles::icon_for(app), icon, 1.0, &pen.p);
+        paint_app(&pen.painter, app, tiles::icon_for(app), icon, 1.0);
         x += ICON + INSET;
     }
     let mut right = r.right() - INSET;

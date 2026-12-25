@@ -45,6 +45,15 @@ impl OpenH264Encoder {
 }
 
 fn build(s: &EncoderSettings) -> Result<Encoder, MediaError> {
+    start(config(s))
+}
+
+fn start(config: EncoderConfig) -> Result<Encoder, MediaError> {
+    Encoder::with_api_config(OpenH264API::from_source(), config)
+        .map_err(|e| MediaError::NoEncoder(format!("OpenH264 start failed: {e:?}")))
+}
+
+fn config(s: &EncoderSettings) -> EncoderConfig {
     let level = if u64::from(s.width) * u64::from(s.height) <= 1280 * 720 && s.fps <= 30 {
         Level::Level_3_1
     } else {
@@ -55,7 +64,7 @@ fn build(s: &EncoderSettings) -> Result<Encoder, MediaError> {
     } else {
         u32::MAX
     };
-    let config = EncoderConfig::new()
+    EncoderConfig::new()
         .bitrate(BitRate::from_bps(s.bitrate_kbps.saturating_mul(1000)))
         .max_frame_rate(FrameRate::from_hz(s.fps as f32))
         .usage_type(UsageType::CameraVideoRealTime)
@@ -71,9 +80,7 @@ fn build(s: &EncoderSettings) -> Result<Encoder, MediaError> {
         // One thread: OpenH264 uses one slice per picture when it runs single-threaded.
         // More threads would split each picture into slices, which the car decoder is not
         // specified to accept (spec 03). `media.encoder_threads` therefore has no effect here.
-        .num_threads(1);
-    Encoder::with_api_config(OpenH264API::from_source(), config)
-        .map_err(|e| MediaError::NoEncoder(format!("OpenH264 start failed: {e:?}")))
+        .num_threads(1)
 }
 
 impl super::H264Encoder for OpenH264Encoder {
@@ -246,5 +253,134 @@ mod tests {
             out.iter()
                 .any(|u| matches!(u, EncodedVideo::Frame { keyframe: true, .. }))
         );
+    }
+
+    /// A made-up map: roads, blocks and small text, seen from a slowly turning car, with a
+    /// still side bar. Every `scene` but the first shows
+    /// another part in reversed brightness.
+    fn map_picture(w: usize, h: usize, frame: usize, scene: usize) -> Vec<u8> {
+        let noise = |x: i32, y: i32| {
+            let n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+            (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24
+        };
+        let world = |x: i32, y: i32| -> f32 {
+            let (in_x, in_y) = (x.rem_euclid(173), y.rem_euclid(131));
+            if in_x < 14 || in_y < 9 {
+                225.0
+            } else if in_x < 90 && (40..52).contains(&in_y) {
+                if noise(x / 2, y / 2) > 128 {
+                    40.0
+                } else {
+                    170.0
+                }
+            } else {
+                120.0 + (noise(x.div_euclid(173), y.div_euclid(131)) / 4) as f32
+            }
+        };
+        let (sin, cos) = (frame as f32 * 0.004 + scene as f32).sin_cos();
+        let ahead = frame as f32 * 5.3 + scene as f32 * 5000.0;
+        let mut data = vec![128u8; w * h * 3 / 2];
+        for y in 0..h {
+            for x in 0..w {
+                data[y * w + x] = if x < 148 {
+                    if (x / 20 + y / 20) % 5 == 0 { 200 } else { 24 }
+                } else {
+                    let (dx, dy) = (x as f32 - w as f32 / 2.0, y as f32 - h as f32);
+                    let u = dx * cos - dy * sin;
+                    let v = dx * sin + dy * cos - ahead;
+                    let (fu, fv) = (u - u.floor(), v - v.floor());
+                    let (iu, iv) = (u.floor() as i32, v.floor() as i32);
+                    let top = world(iu, iv) * (1.0 - fu) + world(iu + 1, iv) * fu;
+                    let bottom = world(iu, iv + 1) * (1.0 - fu) + world(iu + 1, iv + 1) * fu;
+                    let grey = (top * (1.0 - fv) + bottom * fv) as u8;
+                    if scene == 0 { grey } else { 255 - grey }
+                };
+            }
+        }
+        data
+    }
+
+    /// Prints time, size and quality for the encoder's optional tools. Run in release mode:
+    /// `cargo test -p carlink-media --release --features openh264 -- --ignored --nocapture
+    /// encoder_tools`.
+    #[test]
+    #[ignore = "bench, run in release mode"]
+    fn encoder_tools_bench() {
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource;
+
+        const FRAMES: usize = 90;
+        type Change = fn(EncoderConfig) -> EncoderConfig;
+        let variants: [(&str, Change); 5] = [
+            ("today", |c| c),
+            ("no adaptive quantisation", |c| {
+                c.adaptive_quantization(false)
+            }),
+            ("no background detection", |c| c.background_detection(false)),
+            ("no scene detection", |c| c.scene_change_detect(false)),
+            ("all three off", |c| {
+                c.adaptive_quantization(false)
+                    .background_detection(false)
+                    .scene_change_detect(false)
+            }),
+        ];
+        for (w, h) in [(1334usize, 882usize), (1920, 882)] {
+            let settings = EncoderSettings {
+                width: w as u32,
+                height: h as u32,
+                fps: 30,
+                bitrate_kbps: 4000,
+                keyframe_interval: 0,
+                threads: 1,
+            };
+            // Another app comes to the front half way.
+            let pictures: Vec<Vec<u8>> = (0..FRAMES)
+                .map(|n| map_picture(w, h, n, n / (FRAMES / 2)))
+                .collect();
+            let mut best = [f64::MAX; 5];
+            for round in 0..5 {
+                for (at, (name, change)) in variants.iter().enumerate() {
+                    let mut encoder = start(change(config(&settings))).unwrap();
+                    let mut decoder = Decoder::new().unwrap();
+                    let (mut spent, mut bytes, mut squares, mut idrs) =
+                        (std::time::Duration::ZERO, 0, 0f64, 0);
+                    for picture in &pictures {
+                        let (y, rest) = picture.split_at(w * h);
+                        let (u, v) = rest.split_at(w * h / 4);
+                        let source = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
+                        let begun = std::time::Instant::now();
+                        let stream = encoder.encode(&source).unwrap();
+                        spent += begun.elapsed();
+                        if round > 0 {
+                            continue;
+                        }
+                        idrs += usize::from(matches!(stream.frame_type(), FrameType::IDR));
+                        let annexb = stream.to_vec();
+                        bytes += annexb.len();
+                        let shown = decoder.decode(&annexb).unwrap().unwrap();
+                        let stride = shown.strides().0;
+                        for row in 0..h {
+                            squares += y[row * w..(row + 1) * w]
+                                .iter()
+                                .zip(&shown.y()[row * stride..])
+                                .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+                                .sum::<f64>();
+                        }
+                    }
+                    best[at] = best[at].min(spent.as_secs_f64() * 1000.0 / FRAMES as f64);
+                    if round == 0 {
+                        let error = squares / (w * h * FRAMES) as f64;
+                        println!(
+                            "{w}x{h} {name}: luma PSNR {:.2} dB, {} kbit/s, {idrs} IDR",
+                            10.0 * (255f64 * 255.0 / error).log10(),
+                            bytes * 8 * 30 / FRAMES / 1000,
+                        );
+                    }
+                }
+            }
+            for ((name, _), ms) in variants.iter().zip(best) {
+                println!("{w}x{h} {name}: {ms:.2} ms per picture");
+            }
+        }
     }
 }

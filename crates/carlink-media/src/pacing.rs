@@ -3,50 +3,51 @@
 
 use carlink_core::media::{DisplayInfo, VideoRequest};
 
-/// Fixed-grid frame pacer. Frames are due on multiples of the frame interval; when the
-/// caller falls more than one interval behind, the grid restarts at the current time
-/// instead of firing a burst.
+/// Decides when the next picture is asked for, so that the car gets about `fps` pictures
+/// per second from a compositor that draws more often.
+///
+/// The compositor only copies a picture when it draws one. The time to ask is therefore
+/// counted from the moment it drew the last one: three quarters of a frame interval later.
+/// That is well before the drawing we want and well after the one before it, so a request
+/// that is a little early or late still gets the same picture. A 60 Hz screen gives every
+/// second picture this way.
+///
+/// The average is limited to 5 % above `fps`: "60 Hz" of the headless output are 62.5 Hz,
+/// and leaving a picture out now and then would be seen.
 #[derive(Debug, Clone)]
-pub struct FramePacer {
+pub struct CapturePacer {
     interval_us: u64,
-    next_due_us: Option<u64>,
+    /// When the next picture would come at the highest average rate.
+    next_us: Option<u64>,
 }
 
-impl FramePacer {
-    /// A pacer for `fps` frames per second, clamped to 1..=60.
+impl CapturePacer {
+    /// A pacer for `fps` pictures per second, clamped to 1..=60.
     pub fn new(fps: u32) -> Self {
-        let fps = u64::from(fps.clamp(1, 60));
         Self {
-            interval_us: 1_000_000 / fps,
-            next_due_us: None,
+            interval_us: frame_interval_us(fps),
+            next_us: None,
         }
     }
 
-    /// The frame interval in microseconds.
-    pub const fn interval_us(&self) -> u64 {
-        self.interval_us
+    /// A picture was captured that the compositor drew at `drawn_us`.
+    pub fn captured(&mut self, drawn_us: u64) {
+        let from = self.next_us.map_or(drawn_us, |next| next.max(drawn_us));
+        self.next_us = Some(from + self.interval_us * 19 / 20);
     }
 
-    /// `true` when a frame should be produced at `now_us`. Calling it with `true`
-    /// advances the schedule.
-    pub fn due(&mut self, now_us: u64) -> bool {
-        let next = self.next_due_us.get_or_insert(now_us);
-        if now_us < *next {
-            return false;
-        }
-        let mut advanced = next.saturating_add(self.interval_us);
-        if now_us.saturating_sub(advanced) >= self.interval_us {
-            advanced = now_us.saturating_add(self.interval_us);
-        }
-        self.next_due_us = Some(advanced);
-        true
-    }
-
-    /// Microseconds until the next frame is due (0 when one is due now or the pacer
-    /// has not started).
+    /// Microseconds until the next picture may be asked for.
     pub fn wait_us(&self, now_us: u64) -> u64 {
-        self.next_due_us.map_or(0, |due| due.saturating_sub(now_us))
+        self.next_us.map_or(0, |next| {
+            next.saturating_sub(self.interval_us / 5)
+                .saturating_sub(now_us)
+        })
     }
+}
+
+/// Microseconds per frame at `fps`, clamped to 1..=60.
+pub fn frame_interval_us(fps: u32) -> u64 {
+    1_000_000 / u64::from(fps.clamp(1, 60))
 }
 
 /// Decides which frames are IDR frames: every `interval` frames when configured
@@ -107,6 +108,151 @@ impl KeyframeSchedule {
     /// honest when the encoder decides on its own).
     pub fn note_encoder_keyframe(&mut self) {
         self.since_last = 0;
+    }
+}
+
+/// Length of one [`VideoReport`] period, in microseconds.
+const REPORT_EVERY_US: u64 = 10_000_000;
+
+/// The median, 95th percentile and maximum of some durations, in microseconds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// Median.
+    pub p50: u64,
+    /// 95th percentile.
+    pub p95: u64,
+    /// Longest.
+    pub max: u64,
+}
+
+impl std::fmt::Display for Spread {
+    /// Milliseconds as `p50/p95/max`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |us: u64| us as f64 / 1000.0;
+        write!(
+            f,
+            "{:.1}/{:.1}/{:.1}",
+            ms(self.p50),
+            ms(self.p95),
+            ms(self.max)
+        )
+    }
+}
+
+/// Takes the spread of `samples` and empties them; zero when there are none.
+fn take_spread(samples: &mut Vec<u64>) -> Spread {
+    samples.sort_unstable();
+    // Nearest rank: the smallest sample that `percent` of all samples do not exceed.
+    let rank = |percent: usize| (samples.len() * percent).div_ceil(100).max(1) - 1;
+    let at = |i: usize| samples.get(i).copied().unwrap_or(0);
+    let spread = Spread {
+        p50: at(rank(50)),
+        p95: at(rank(95)),
+        max: samples.last().copied().unwrap_or(0),
+    };
+    samples.clear();
+    spread
+}
+
+/// What the pipeline did in one period.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct VideoReport {
+    /// Captured pictures per second.
+    pub captured_fps: f64,
+    /// Encoded pictures per second, repeated ones included.
+    pub encoded_fps: f64,
+    /// Pictures per second the session took.
+    pub sent_fps: f64,
+    /// From asking for a picture until it was there.
+    pub capture_wait: Spread,
+    /// Colour conversion.
+    pub convert: Spread,
+    /// Encoder call.
+    pub encode: Spread,
+    /// Time between two pictures the session took. A still screen makes it long.
+    pub interval: Spread,
+    /// IDR pictures the session took.
+    pub idr: u32,
+    /// Captured pictures that a newer one replaced before they were encoded.
+    pub replaced: u32,
+}
+
+/// Collects the durations and counts of a [`VideoReport`].
+#[derive(Debug, Default)]
+pub struct VideoTimers {
+    since_us: Option<u64>,
+    last_sent_us: Option<u64>,
+    captured: u32,
+    replaced: u32,
+    sent: u32,
+    idr: u32,
+    capture_wait: Vec<u64>,
+    convert: Vec<u64>,
+    encode: Vec<u64>,
+    interval: Vec<u64>,
+}
+
+impl VideoTimers {
+    /// A picture was captured `wait_us` after it was asked for.
+    pub fn captured(&mut self, wait_us: u64) {
+        self.captured += 1;
+        self.capture_wait.push(wait_us);
+    }
+
+    /// Captured pictures were given up for newer ones.
+    pub fn replaced(&mut self, count: u32) {
+        self.replaced += count;
+    }
+
+    /// A captured picture was converted.
+    pub fn converted(&mut self, took_us: u64) {
+        self.convert.push(took_us);
+    }
+
+    /// A picture went through the encoder.
+    pub fn encoded(&mut self, took_us: u64) {
+        self.encode.push(took_us);
+    }
+
+    /// The session took a picture at `now_us`.
+    pub fn sent(&mut self, now_us: u64, keyframe: bool) {
+        self.sent += 1;
+        self.idr += u32::from(keyframe);
+        if let Some(last) = self.last_sent_us.replace(now_us) {
+            self.interval.push(now_us.saturating_sub(last));
+        }
+    }
+
+    /// Output was held back on purpose: the gap is not a frame interval.
+    pub fn paused(&mut self) {
+        self.last_sent_us = None;
+    }
+
+    /// The report of the last period, once it is over. `None` as well for a period in
+    /// which nothing happened, so a still screen logs nothing.
+    pub fn report(&mut self, now_us: u64) -> Option<VideoReport> {
+        let since = *self.since_us.get_or_insert(now_us);
+        let period = now_us.saturating_sub(since);
+        if period < REPORT_EVERY_US {
+            return None;
+        }
+        self.since_us = Some(now_us);
+        if self.captured == 0 && self.encode.is_empty() {
+            return None;
+        }
+        let per_second = |count: u32| f64::from(count) * 1_000_000.0 / period as f64;
+        let encoded = u32::try_from(self.encode.len()).unwrap_or(u32::MAX);
+        Some(VideoReport {
+            captured_fps: per_second(std::mem::take(&mut self.captured)),
+            encoded_fps: per_second(encoded),
+            sent_fps: per_second(std::mem::take(&mut self.sent)),
+            capture_wait: take_spread(&mut self.capture_wait),
+            convert: take_spread(&mut self.convert),
+            encode: take_spread(&mut self.encode),
+            interval: take_spread(&mut self.interval),
+            idr: std::mem::take(&mut self.idr),
+            replaced: std::mem::take(&mut self.replaced),
+        })
     }
 }
 
@@ -198,33 +344,67 @@ mod tests {
 
     const DISPLAY: DisplayInfo = DisplayInfo::new(1920, 720, 30);
 
-    #[test]
-    fn pacer_fires_on_the_grid() {
-        let mut p = FramePacer::new(30);
-        assert_eq!(p.interval_us(), 33_333);
-        assert!(p.due(1_000_000));
-        assert!(!p.due(1_020_000));
-        assert_eq!(p.wait_us(1_020_000), 13_333);
-        assert!(p.due(1_033_333));
-        assert!(!p.due(1_050_000));
-        assert!(p.due(1_066_666));
+    /// When the pictures were drawn that a compositor with a drawing every `tick_us` gives,
+    /// when each is ready `copy_us` later.
+    fn drawn(fps: u32, tick_us: u64, copy_us: u64) -> Vec<u64> {
+        let mut pacer = CapturePacer::new(fps);
+        let mut now = 0;
+        let mut drawn = Vec::new();
+        for _ in 0..300 {
+            now += pacer.wait_us(now);
+            let tick = now.next_multiple_of(tick_us);
+            pacer.captured(tick);
+            drawn.push(tick);
+            now = tick + copy_us;
+        }
+        drawn
     }
 
     #[test]
-    fn pacer_does_not_burst_after_a_stall() {
-        let mut p = FramePacer::new(10);
-        assert!(p.due(0));
-        // Stalled for one second: one frame now, then the grid restarts from here.
-        assert!(p.due(1_000_000));
-        assert!(!p.due(1_000_001));
-        assert!(p.due(1_100_000));
-        assert!(!p.due(1_099_999));
+    fn a_faster_screen_gives_an_even_picture_rate() {
+        // 60 Hz, the 62.5 Hz of the headless output, 30 Hz and its real 33 ms.
+        for (tick_us, copy_us, every) in [
+            (16_667, 15_000, 33_334),
+            (16_667, 1_000, 33_334),
+            (16_000, 15_000, 32_000),
+            (33_334, 20_000, 33_334),
+            (33_000, 20_000, 33_000),
+        ] {
+            let times = drawn(30, tick_us, copy_us);
+            assert!(
+                times.windows(2).all(|t| t[1] - t[0] == every),
+                "a drawing every {tick_us} us, copied in {copy_us} us"
+            );
+        }
     }
 
     #[test]
-    fn pacer_clamps_fps() {
-        assert_eq!(FramePacer::new(0).interval_us(), 1_000_000);
-        assert_eq!(FramePacer::new(1000).interval_us(), 16_666);
+    fn the_average_rate_stays_near_the_limit() {
+        // A drawing every 8 ms could be taken every 25 ms.
+        let times = drawn(30, 8_000, 1_000);
+        let average = (times[299] - times[0]) / 299;
+        assert!((31_600..33_400).contains(&average), "{average} us");
+    }
+
+    #[test]
+    fn a_still_screen_saves_no_pictures_up() {
+        let mut pacer = CapturePacer::new(10);
+        assert_eq!(
+            pacer.wait_us(0),
+            0,
+            "the first picture is asked for at once"
+        );
+        pacer.captured(0);
+        assert_eq!(pacer.wait_us(5_000), 70_000);
+        pacer.captured(1_000_000);
+        assert_eq!(pacer.wait_us(1_000_000), 75_000);
+    }
+
+    #[test]
+    fn the_frame_interval_is_limited() {
+        assert_eq!(frame_interval_us(0), 1_000_000);
+        assert_eq!(frame_interval_us(30), 33_333);
+        assert_eq!(frame_interval_us(1000), 16_666);
     }
 
     #[test]
@@ -280,6 +460,39 @@ mod tests {
         assert!(!k.wants_key());
         k.advance(false);
         assert!(k.wants_key(), "third frame after the IDR is periodic");
+    }
+
+    #[test]
+    fn the_report_covers_one_period() {
+        let mut timers = VideoTimers::default();
+        assert_eq!(timers.report(5_000_000), None);
+        for n in 0..100u64 {
+            timers.captured(1_000 * (n + 1));
+            timers.converted(2_000);
+            timers.encoded(3_000);
+            timers.sent(5_000_000 + 33_000 * n, n == 0);
+        }
+        timers.replaced(4);
+        assert_eq!(timers.report(14_999_999), None, "the period is not over");
+        let report = timers.report(15_000_000).unwrap();
+        assert_eq!(
+            [report.captured_fps, report.encoded_fps, report.sent_fps],
+            [10.0; 3]
+        );
+        assert_eq!((report.idr, report.replaced), (1, 4));
+        assert_eq!(report.capture_wait.to_string(), "50.0/95.0/100.0");
+        assert_eq!(report.convert.to_string(), "2.0/2.0/2.0");
+        assert_eq!(report.interval.max, 33_000);
+
+        // The next period starts empty, and one without pictures is not reported.
+        assert_eq!(timers.report(25_000_000), None);
+        timers.paused();
+        timers.encoded(7_000);
+        timers.sent(26_000_000, true);
+        let report = timers.report(35_000_000).unwrap();
+        assert_eq!(report.capture_wait, Spread::default());
+        assert_eq!(report.interval, Spread::default(), "a pause is no interval");
+        assert_eq!((report.idr, report.replaced), (1, 0));
     }
 
     #[test]

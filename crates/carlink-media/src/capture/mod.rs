@@ -1,13 +1,15 @@
-//! Screen capture. A [`FrameSource`] hands out frames of the headless compositor's output
-//! through a callback, so the pixels stay in the capture buffer and are only borrowed.
+//! Screen capture. A [`FrameSource`] hands out frames of the headless compositor's output.
+//! The pixels stay in the capture buffer: a [`CapturedFrame`] keeps its buffer until it is
+//! dropped, and the source captures into another one meanwhile.
 //!
 //! Back ends: `wlr-screencopy-unstable-v1` and `ext-image-copy-capture-v1` (Linux, the
 //! `wayland` module) and a generated test pattern for the bench.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carlink_core::config::{CaptureBackend, MediaConfig};
-use carlink_core::media::{PixelFormat, VideoFrame};
+use carlink_core::media::{PixelFormat, Rect, VideoFrame};
 
 use crate::error::MediaError;
 
@@ -26,21 +28,148 @@ pub struct OutputMode {
     pub fps: u32,
 }
 
+/// The part of a picture that changed since the picture before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damage {
+    /// No change.
+    Nothing,
+    /// Changes inside this rectangle only.
+    Part(Rect),
+    /// Everything may have changed.
+    Whole,
+}
+
+impl Damage {
+    /// A rectangle as the Wayland protocols send it. What lies left of or above the
+    /// picture is cut off.
+    pub fn part(x: i32, y: i32, width: i32, height: i32) -> Self {
+        let span = |at: i32, len: i32| {
+            let end = u32::try_from(at.saturating_add(len)).unwrap_or(0);
+            let start = u32::try_from(at).unwrap_or(0);
+            (start, end.saturating_sub(start))
+        };
+        let ((x, width), (y, height)) = (span(x, width), span(y, height));
+        if width == 0 || height == 0 {
+            return Self::Nothing;
+        }
+        Self::Part(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Adds `other`: the result is the smallest rectangle around both.
+    pub fn merge(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Nothing, d) | (d, Self::Nothing) => d,
+            (Self::Whole, _) | (_, Self::Whole) => Self::Whole,
+            (Self::Part(a), Self::Part(b)) => {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                Self::Part(Rect {
+                    x,
+                    y,
+                    width: (a.x + a.width).max(b.x + b.width) - x,
+                    height: (a.y + a.height).max(b.y + b.height) - y,
+                })
+            }
+        };
+    }
+
+    /// The changed rectangle of a picture of `width` x `height`; `None` when there is none.
+    pub fn within(self, width: u32, height: u32) -> Option<Rect> {
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let rect = match self {
+            Self::Nothing => return None,
+            Self::Whole => whole,
+            Self::Part(r) => Rect {
+                x: r.x,
+                y: r.y,
+                width: r.width.min(width.saturating_sub(r.x)),
+                height: r.height.min(height.saturating_sub(r.y)),
+            },
+        };
+        (rect.width > 0 && rect.height > 0).then_some(rect)
+    }
+}
+
+/// The memory of a captured picture.
+pub trait Pixels: Send + Sync {
+    /// All bytes of the buffer.
+    fn bytes(&self) -> &[u8];
+}
+
+impl Pixels for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+/// One captured picture. Its buffer is not written to while this exists.
+pub struct CapturedFrame {
+    /// The buffer that holds the picture.
+    pub pixels: Arc<dyn Pixels>,
+    /// Pixel layout.
+    pub format: PixelFormat,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Bytes per row.
+    pub stride: usize,
+    /// The first row in memory is the bottom row of the picture.
+    pub flip: bool,
+    /// What changed since the picture this source gave before.
+    pub damage: Damage,
+    /// When the compositor drew the picture.
+    pub drawn_at: Instant,
+}
+
+impl std::fmt::Debug for CapturedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedFrame")
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("damage", &self.damage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CapturedFrame {
+    /// The picture with the time stamp `pts_us`.
+    pub fn view(&self, pts_us: u64) -> Result<VideoFrame<'_>, MediaError> {
+        VideoFrame::new(
+            self.format,
+            self.width,
+            self.height,
+            self.stride,
+            self.pixels.bytes(),
+            pts_us,
+        )
+        .map_err(|e| MediaError::InvalidFrame(e.to_string()))
+    }
+}
+
 /// A source of captured frames.
 pub trait FrameSource: Send {
     /// The back end name, for logs.
     fn name(&self) -> &'static str;
 
-    /// Waits up to `timeout` for the next frame. When one arrives, `f` is called with it
-    /// and with its y-invert flag (`true` when the first row in memory is the bottom row
-    /// of the picture); the borrow ends when `f` returns, and the result is `Ok(true)`.
-    /// `Ok(false)` means nothing changed in time, which is normal for a static screen.
-    fn next_frame(
-        &mut self,
-        timeout: Duration,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError>;
+    /// Waits up to `timeout` for the next frame. `None` means nothing changed in time,
+    /// which is normal for a static screen; the request then stays open for the next call.
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError>;
 }
+
+/// Capture buffers: one is being encoded, one waits with the newest picture, and the
+/// compositor writes into the third.
+const BUFFERS: usize = 3;
 
 /// Failed captures in a row before a warning, repeated every this many.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -86,6 +215,36 @@ impl FailureRun {
         }
         *self = Self::default();
     }
+}
+
+/// Books a frame that arrived in buffer `target` and differs by `damage` from the last one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mark_filled<'a>(stale: impl Iterator<Item = &'a mut Damage>, target: usize, damage: Damage) {
+    for (index, stale) in stale.enumerate() {
+        if index == target {
+            *stale = Damage::Nothing;
+        } else {
+            stale.merge(damage);
+        }
+    }
+}
+
+/// Converts the compositor's time stamp, given the same moment on both clocks. A missing or
+/// unlikely one becomes `now`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn drawn_at(stamp: Option<Duration>, monotonic: Duration, now: Instant) -> Instant {
+    stamp
+        .and_then(|stamp| monotonic.checked_sub(stamp))
+        .filter(|age| *age < Duration::from_secs(1))
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
+}
+
+/// A time stamp as the protocols send it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn wire_time(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> Duration {
+    let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+    Duration::from_secs(seconds).saturating_add(Duration::from_nanos(tv_nsec.into()))
 }
 
 /// Picks the output to capture: the one called `wanted`, else the first (also when no
@@ -136,9 +295,8 @@ fn wayland_source(
 pub struct TestPattern {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    buffers: Vec<Arc<Vec<u8>>>,
     counter: u64,
-    started: std::time::Instant,
 }
 
 impl TestPattern {
@@ -153,20 +311,18 @@ impl TestPattern {
         Ok(Self {
             width,
             height,
-            pixels: vec![0; len],
+            buffers: (0..BUFFERS).map(|_| Arc::new(vec![0; len])).collect(),
             counter: 0,
-            started: std::time::Instant::now(),
         })
     }
 
-    /// Renders the pattern for frame `counter` into the pixel buffer.
-    fn render(&mut self) {
+    /// Renders the pattern for frame `counter` into `pixels`.
+    fn render(&self, pixels: &mut [u8]) {
         let w = self.width as usize;
         let bar = (self.counter as usize * 8) % w.max(1);
         let rows = self.height as usize;
-        for y in 0..rows {
+        for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
             let shade = (y * 255 / rows.max(1)) as u8;
-            let row = &mut self.pixels[y * w * 4..(y + 1) * w * 4];
             for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let moving = x.abs_diff(bar) < 16;
                 let (b, g, r) = if moving {
@@ -185,25 +341,28 @@ impl FrameSource for TestPattern {
         "test-pattern"
     }
 
-    fn next_frame(
-        &mut self,
-        _timeout: Duration,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError> {
-        self.render();
+    fn next_frame(&mut self, _timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
+        let free = self
+            .buffers
+            .iter_mut()
+            .position(|b| Arc::get_mut(b).is_some());
+        let Some(free) = free else { return Ok(None) };
+        let mut buffer = self.buffers.swap_remove(free);
+        if let Some(pixels) = Arc::get_mut(&mut buffer) {
+            self.render(pixels);
+        }
+        self.buffers.push(buffer.clone());
         self.counter += 1;
-        let pts_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let frame = VideoFrame::new(
-            PixelFormat::Xrgb8888,
-            self.width,
-            self.height,
-            self.width as usize * 4,
-            &self.pixels,
-            pts_us,
-        )
-        .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
-        f(frame, false);
-        Ok(true)
+        Ok(Some(CapturedFrame {
+            pixels: buffer,
+            format: PixelFormat::Xrgb8888,
+            width: self.width,
+            height: self.height,
+            stride: self.width as usize * 4,
+            flip: false,
+            damage: Damage::Whole,
+            drawn_at: Instant::now(),
+        }))
     }
 }
 
@@ -214,33 +373,58 @@ mod tests {
     #[test]
     fn test_pattern_delivers_valid_frames() {
         let mut src = TestPattern::new(64, 32).unwrap();
-        let mut seen = 0;
-        for _ in 0..3 {
-            let got = src
-                .next_frame(Duration::from_millis(1), &mut |frame, flip| {
-                    assert_eq!(frame.width, 64);
-                    assert_eq!(frame.height, 32);
-                    assert_eq!(frame.format, PixelFormat::Xrgb8888);
-                    assert!(!flip);
-                    seen += 1;
-                })
-                .unwrap();
-            assert!(got);
+        for _ in 0..5 {
+            let frame = src.next_frame(Duration::from_millis(1)).unwrap().unwrap();
+            let view = frame.view(7).unwrap();
+            assert_eq!((view.width, view.height, view.pts_us), (64, 32, 7));
+            assert_eq!(view.format, PixelFormat::Xrgb8888);
+            assert!(!frame.flip);
         }
-        assert_eq!(seen, 3);
         assert_eq!(src.name(), "test-pattern");
     }
 
     #[test]
-    fn test_pattern_moves_between_frames() {
+    fn a_frame_keeps_its_pixels_while_later_ones_are_made() {
         let mut src = TestPattern::new(64, 2).unwrap();
-        let mut first = Vec::new();
-        src.next_frame(Duration::ZERO, &mut |f, _| first = f.data.to_vec())
-            .unwrap();
-        let mut second = Vec::new();
-        src.next_frame(Duration::ZERO, &mut |f, _| second = f.data.to_vec())
-            .unwrap();
-        assert_ne!(first, second);
+        let mut next = || src.next_frame(Duration::ZERO).unwrap();
+        let first = next().unwrap();
+        let before = first.pixels.bytes().to_vec();
+        let second = next().unwrap();
+        assert_ne!(first.pixels.bytes(), second.pixels.bytes());
+        let third = next().unwrap();
+        assert_eq!(first.pixels.bytes(), before);
+        assert!(next().is_none(), "every buffer is in use");
+        drop((second, third));
+        assert!(next().is_some());
+        assert_eq!(first.pixels.bytes(), before);
+    }
+
+    #[test]
+    fn damage_is_merged_and_cut_to_the_picture() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut damage = Damage::Nothing;
+        assert_eq!(damage.within(100, 50), None);
+        damage.merge(Damage::part(10, 20, 5, 5));
+        damage.merge(Damage::Nothing);
+        damage.merge(Damage::part(2, 30, 3, 40));
+        assert_eq!(damage, Damage::Part(rect(2, 20, 13, 50)));
+        assert_eq!(damage.within(100, 50), Some(rect(2, 20, 13, 30)));
+        assert_eq!(damage.within(2, 50), None);
+        assert_eq!(Damage::part(-4, -1, 6, 3), Damage::Part(rect(0, 0, 2, 2)));
+        assert_eq!(Damage::part(5, 5, 0, 3), Damage::Nothing);
+        assert_eq!(Damage::part(-5, 5, 5, 3), Damage::Nothing);
+        assert_eq!(
+            Damage::part(0, 0, i32::MAX, i32::MAX).within(100, 50),
+            Damage::Whole.within(100, 50)
+        );
+        damage.merge(Damage::Whole);
+        damage.merge(Damage::part(0, 0, 1, 1));
+        assert_eq!(damage.within(100, 50), Some(rect(0, 0, 100, 50)));
     }
 
     #[test]
@@ -281,6 +465,37 @@ mod tests {
         // A good frame starts the count again.
         run.worked();
         run.failed("copy failed", at(91_000)).unwrap();
+    }
+
+    #[test]
+    fn a_buffer_collects_what_it_missed() {
+        let mut stale = [Damage::Whole; 3];
+        mark_filled(stale.iter_mut(), 0, Damage::Whole);
+        assert_eq!(stale, [Damage::Nothing, Damage::Whole, Damage::Whole]);
+        mark_filled(stale.iter_mut(), 1, Damage::part(0, 0, 4, 4));
+        mark_filled(stale.iter_mut(), 2, Damage::part(8, 0, 4, 4));
+        // Buffer 0 missed both changes, buffer 1 the last one.
+        assert_eq!(
+            stale,
+            [
+                Damage::part(0, 0, 12, 4),
+                Damage::part(8, 0, 4, 4),
+                Damage::Nothing
+            ]
+        );
+    }
+
+    #[test]
+    fn the_time_stamp_of_the_compositor_is_used_when_it_makes_sense() {
+        let now = Instant::now();
+        let clock = Duration::from_secs(5_000);
+        let at = |stamp| drawn_at(stamp, clock, now);
+        let recent = clock - Duration::from_millis(12);
+        assert_eq!(now - at(Some(recent)), Duration::from_millis(12));
+        assert_eq!(at(None), now);
+        assert_eq!(at(Some(Duration::ZERO)), now);
+        assert_eq!(at(Some(clock + Duration::from_secs(1))), now);
+        assert_eq!(wire_time(1, 2, 3), Duration::new((1 << 32) + 2, 3));
     }
 
     #[test]

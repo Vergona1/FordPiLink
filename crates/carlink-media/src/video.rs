@@ -1,11 +1,17 @@
 //! The video pipeline: capture, convert to I420, encode, hand to the session.
 //!
 //! [`run_video`] is the async side. It applies the car's [`VideoRequest`]s through
-//! [`VideoControl`] and supervises one worker thread at a time. The worker thread does the
-//! CPU work (the Wayland dispatch, the colour conversion and the encoder run there, pinned
-//! to `media.encoder_core`). Output is sent with `try_send`: when the session cannot keep
-//! up, the frame is dropped, the following predicted frames are discarded and the next
-//! frame is forced to an IDR, so latency never builds up.
+//! [`VideoControl`] and supervises one worker at a time. A worker is two threads:
+//!
+//! * the capture thread asks the compositor for a picture and hands it over ([`Feed`]). The
+//!   next one is asked for in time for the next frame, whatever the encoder does;
+//! * the encode thread (pinned to `media.encoder_core` when that is set) always takes the
+//!   newest picture, converts what changed and encodes it. A picture that was not taken in
+//!   time is replaced by a newer one.
+//!
+//! Output is sent with `try_send`: when the session cannot keep up, the frame is dropped, the
+//! following predicted frames are discarded and the next frame is forced to an IDR, so
+//! latency never builds up.
 //!
 //! Keyframes are never lost to an idle screen: a pending IDR request is kept until a frame
 //! has really been encoded, and while the screen is still the last picture is encoded
@@ -13,13 +19,13 @@
 //! restarted with a backoff; a `Stop` from the car cancels the retry. The restarted worker
 //! is given the session's bitrate and pause state again.
 //!
-//! The capture wait is chosen per iteration: none while an IDR is pending (it is served at
-//! once, from a new frame or from the stored picture), one frame interval while the encoder
-//! still holds the newest frame, and `IDLE_CAPTURE_WAIT` otherwise.
+//! When the car shows our screen in another part of the same stream, the encoder goes on:
+//! only the capture is opened again, at the new size, and the stream continues with an IDR.
 
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,11 +35,14 @@ use carlink_core::shutdown::Shutdown;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 
-use crate::capture::{self, FrameSource, OutputMode};
-use crate::convert::{I420Buffer, to_i420, to_i420_padded};
+use crate::capture::{self, CapturedFrame, Damage, FrameSource, OutputMode};
+use crate::convert::Canvas;
 use crate::encoder::{EncoderSettings, H264Encoder, make_encoder};
 use crate::error::MediaError;
-use crate::pacing::{FramePacer, KeyframeSchedule, VideoControl, WorkerCommand};
+use crate::pacing::{
+    CapturePacer, KeyframeSchedule, VideoControl, VideoReport, VideoTimers, WorkerCommand,
+    frame_interval_us,
+};
 
 /// Delays before a failed worker is started again, in order; the last one repeats. Short at
 /// first: when the car starts the Pi, the compositor is ready a moment after the car.
@@ -57,6 +66,11 @@ const RETIRE_POLL: Duration = Duration::from_millis(5);
 /// Longest wait for a screen change on an idle screen. Commands from the car are polled
 /// between waits, so this bounds how late a keyframe request or a pause is seen.
 const IDLE_CAPTURE_WAIT: Duration = Duration::from_millis(20);
+/// How long a paused worker sleeps between two looks at its commands.
+const PAUSE_POLL: Duration = Duration::from_millis(20);
+/// Nice value of the encode thread: before the apps, which only make the next picture late.
+#[cfg(target_os = "linux")]
+const ENCODE_NICE: libc::c_int = -5;
 /// Interval of the "captured frame does not fit" warning, in microseconds.
 const MISMATCH_LOG_EVERY_US: u64 = 10_000_000;
 
@@ -195,9 +209,21 @@ impl Supervisor {
         self.retry_at
     }
 
-    /// A `Start` from the car: a new session, so earlier failures are forgotten.
+    /// A `Start` from the car: a new session, so earlier failures are forgotten. When only
+    /// the place of our screen in the running stream is new, the worker keeps its encoder,
+    /// and with it the bitrate.
     async fn start(&mut self, display: DisplayInfo) {
         self.policy.reset();
+        let same_stream = self.display.is_some_and(|old| {
+            EncoderSettings::for_display(&self.cfg, old)
+                == EncoderSettings::for_display(&self.cfg, display)
+        });
+        if same_stream && self.worker.as_ref().is_some_and(Worker::is_running) {
+            self.paused = false;
+            self.display = Some(display);
+            self.send(WorkerCommand::Start(display));
+            return;
+        }
         self.clear_session_state();
         self.display = Some(display);
         self.retry_at = None;
@@ -316,7 +342,7 @@ impl Worker {
                 let started = Instant::now();
                 // A panic must still be reported, or the supervisor would never restart
                 // the worker and the session would silently stop getting video.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = catch_unwind(AssertUnwindSafe(|| {
                     video_thread(&cfg, display, &rx, &out, &thread_stop)
                 }))
                 .unwrap_or_else(|_| {
@@ -340,6 +366,10 @@ impl Worker {
             stop,
             handle: Some(handle),
         })
+    }
+
+    fn is_running(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     fn send(&self, command: WorkerCommand) {
@@ -381,6 +411,8 @@ struct Delivery {
     /// Set after any drop: predicted frames are useless until the next keyframe.
     awaiting_idr: bool,
     dropped: u64,
+    /// The pictures the session took, `true` for an IDR, until the loop has counted them.
+    sent: Vec<bool>,
 }
 
 impl Delivery {
@@ -389,6 +421,251 @@ impl Delivery {
         self.dropped += 1;
         self.awaiting_idr = true;
         keys.request();
+    }
+
+    /// The stream goes on with an IDR, and the parameter sets before it: the car may have
+    /// a new decoder.
+    fn start_again(&mut self, keys: &mut KeyframeSchedule) {
+        self.config_lost = self.config.is_some();
+        self.awaiting_idr = true;
+        keys.request();
+    }
+}
+
+/// The newest captured picture, on its way from the capture thread to the encode thread.
+#[derive(Default)]
+struct Feed {
+    state: Mutex<FeedState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FeedState {
+    newest: Option<CapturedFrame>,
+    /// Nothing can be sent at the moment, so nothing is captured.
+    held: bool,
+    /// The capture is to be opened again with this output.
+    reopen: Option<OutputMode>,
+    /// Counts the reopenings. A picture asked for before the last one is not used.
+    round: u64,
+    /// The encode thread has ended.
+    stopped: bool,
+    /// The capture thread has ended.
+    ended: Option<MediaError>,
+    /// For the timers: how long each captured picture took, and how many were replaced.
+    waits_us: Vec<u64>,
+    replaced: u32,
+}
+
+/// What the capture thread does next.
+enum CaptureJob {
+    Capture { round: u64 },
+    Reopen(OutputMode),
+    Held,
+    Stop,
+}
+
+impl Feed {
+    fn lock(&self) -> MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets the capture thread work, or keeps it from asking for more pictures.
+    fn hold(&self, held: bool) {
+        let mut state = self.lock();
+        if state.held != held {
+            state.held = held;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Opens the capture again. Pictures of the old one are not used any more.
+    fn reopen(&self, mode: OutputMode) {
+        let mut state = self.lock();
+        state.newest = None;
+        state.round += 1;
+        state.reopen = Some(mode);
+        self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.changed.notify_all();
+    }
+
+    /// Takes the newest picture, waiting for one up to `timeout`. The error of the capture
+    /// thread when it has ended.
+    fn take(&self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
+        let nothing = |s: &mut FeedState| s.newest.is_none() && s.ended.is_none();
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), timeout, nothing)
+            .unwrap_or_else(PoisonError::into_inner);
+        match (state.newest.take(), state.ended.take()) {
+            (Some(frame), ended) => {
+                state.ended = ended;
+                Ok(Some(frame))
+            }
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Moves the counts since the last call to `timers`.
+    fn count_into(&self, timers: &mut VideoTimers) {
+        let mut state = self.lock();
+        state.waits_us.drain(..).for_each(|us| timers.captured(us));
+        timers.replaced(std::mem::take(&mut state.replaced));
+    }
+
+    fn next_job(&self) -> CaptureJob {
+        let mut state = self.lock();
+        if state.held && !state.stopped && state.reopen.is_none() {
+            state = self
+                .changed
+                .wait_timeout(state, PAUSE_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if state.stopped {
+            CaptureJob::Stop
+        } else if let Some(mode) = state.reopen.take() {
+            CaptureJob::Reopen(mode)
+        } else if state.held {
+            CaptureJob::Held
+        } else {
+            CaptureJob::Capture { round: state.round }
+        }
+    }
+
+    /// Hands over a picture that was asked for in `round`. One that is still waiting is
+    /// replaced; what had changed in it counts as changed in the new one.
+    fn publish(&self, mut frame: CapturedFrame, round: u64, wait: Duration) {
+        let mut state = self.lock();
+        if round != state.round {
+            return;
+        }
+        let wait = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+        state.waits_us.push(wait);
+        if let Some(old) = state.newest.take() {
+            frame.damage.merge(old.damage);
+            state.replaced += 1;
+        }
+        state.newest = Some(frame);
+        self.changed.notify_all();
+    }
+
+    fn end(&self, error: MediaError) {
+        self.lock().ended = Some(error);
+        self.changed.notify_all();
+    }
+}
+
+/// Stops the capture thread when the encode thread leaves, also by a panic.
+struct StopOnDrop<'a>(&'a Feed);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Opens a screen capture with the given output geometry.
+type OpenSource<'a> = dyn Fn(OutputMode) -> Result<Box<dyn FrameSource>, MediaError> + Sync + 'a;
+
+/// The capture thread: keeps the newest picture in `feed` until it is told to stop.
+fn capture_loop(
+    source: Box<dyn FrameSource>,
+    open: &OpenSource<'_>,
+    fps: u32,
+    feed: &Feed,
+) -> Result<(), MediaError> {
+    let epoch = Instant::now();
+    let mut source = source;
+    let mut pacer = CapturePacer::new(fps);
+    let mut asked: Option<Instant> = None;
+    loop {
+        let round = match feed.next_job() {
+            CaptureJob::Stop => return Ok(()),
+            CaptureJob::Held => {
+                asked = None;
+                continue;
+            }
+            CaptureJob::Reopen(mode) => {
+                tracing::info!(
+                    width = mode.width,
+                    height = mode.height,
+                    "our screen has a new place in the stream; opening the capture again"
+                );
+                source = open(mode)?;
+                asked = None;
+                continue;
+            }
+            CaptureJob::Capture { round } => round,
+        };
+        let early = Duration::from_micros(pacer.wait_us(micros_since(epoch)));
+        if asked.is_none() && !early.is_zero() {
+            // Slept, not waited for on the condition: only a sleep is exact on every system.
+            std::thread::sleep(early.min(IDLE_CAPTURE_WAIT));
+            continue;
+        }
+        let since = *asked.get_or_insert_with(Instant::now);
+        if let Some(frame) = source.next_frame(IDLE_CAPTURE_WAIT)? {
+            let drawn = frame.drawn_at.saturating_duration_since(epoch);
+            pacer.captured(u64::try_from(drawn.as_micros()).unwrap_or(u64::MAX));
+            asked = None;
+            feed.publish(frame, round, since.elapsed());
+        }
+    }
+}
+
+/// Runs `encode` on this thread and the capture on another one. Both have ended when this
+/// returns.
+fn with_capture<R>(
+    source: Box<dyn FrameSource>,
+    open: &OpenSource<'_>,
+    fps: u32,
+    encode: impl FnOnce(&Feed) -> Result<R, MediaError>,
+) -> Result<R, MediaError> {
+    let feed = Feed::default();
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&feed);
+        std::thread::Builder::new()
+            .name("carlink-capture".into())
+            .spawn_scoped(scope, || {
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| capture_loop(source, open, fps, &feed)));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => feed.end(e),
+                    Err(_) => feed.end(MediaError::Capture("capture thread panicked".into())),
+                }
+            })
+            .map_err(|source| MediaError::Io {
+                what: "starting the capture thread",
+                source,
+            })?;
+        encode(&feed)
+    })
+}
+
+/// The compositor output for our screen in the stream.
+fn output_mode(settings: &EncoderSettings, shown: DisplayInfo) -> OutputMode {
+    let (width, height) = if shown.stream.is_some() {
+        // With view areas our screen is smaller than the stream.
+        let (x, y) = shown.stream_corner();
+        let part = |own: u32, at: u32, whole: u32| (own.max(2) & !1).min(whole.saturating_sub(at));
+        (
+            part(shown.width_px, x, settings.width),
+            part(shown.height_px, y, settings.height),
+        )
+    } else {
+        (settings.width, settings.height)
+    };
+    OutputMode {
+        width,
+        height,
+        fps: settings.fps,
     }
 }
 
@@ -399,44 +676,35 @@ fn video_thread(
     out: &Sender<EncodedVideo>,
     stop: &AtomicBool,
 ) -> Result<(), MediaError> {
-    pin_to_core(cfg.media.encoder_core);
     let settings = EncoderSettings::for_display(cfg, display);
     log_stream_size(&cfg.carplay.video, display, &settings);
-    let mode = OutputMode {
-        // With view areas our screen is smaller than the stream.
-        width: settings.width.min(display.width_px.max(2) & !1),
-        height: settings.height.min(display.height_px.max(2) & !1),
-        fps: settings.fps,
-    };
-    let mode = if display.stream.is_some() {
-        mode
-    } else {
-        OutputMode {
-            width: settings.width,
-            height: settings.height,
-            ..mode
-        }
-    };
-    let mut source = capture::make_source(&cfg.media, mode)?;
-    let mut encoder = make_encoder(cfg, display)?;
-    tracing::info!(
-        capture = source.name(),
-        encoder = encoder.name(),
-        width = settings.width,
-        height = settings.height,
-        fps = settings.fps,
-        bitrate_kbps = settings.bitrate_kbps,
-        "video pipeline started"
-    );
-    run_loop(
-        &settings,
-        display,
-        source.as_mut(),
-        encoder.as_mut(),
-        commands,
-        out,
-        stop,
-    )
+    let open = |mode| capture::make_source(&cfg.media, mode);
+    let source = open(output_mode(&settings, display))?;
+    let capture = source.name();
+    with_capture(source, &open, settings.fps, |feed| {
+        // Only now: the capture thread would inherit both, and an encoder process should.
+        pin_to_core(cfg.media.encoder_core);
+        raise_priority();
+        let mut encoder = make_encoder(cfg, display)?;
+        tracing::info!(
+            capture,
+            encoder = encoder.name(),
+            width = settings.width,
+            height = settings.height,
+            fps = settings.fps,
+            bitrate_kbps = settings.bitrate_kbps,
+            "video pipeline started"
+        );
+        run_loop(
+            &settings,
+            display,
+            feed,
+            encoder.as_mut(),
+            commands,
+            out,
+            stop,
+        )
+    })
 }
 
 /// How the encoded size came about, when it is not simply the display size.
@@ -502,31 +770,57 @@ impl MismatchLog {
             }
         }
     }
+
+    fn warn(&mut self, now_us: u64, frame: &CapturedFrame, settings: &EncoderSettings) {
+        if self.should_log(now_us) {
+            tracing::warn!(
+                captured_width = frame.width,
+                captured_height = frame.height,
+                expected_width = settings.width,
+                expected_height = settings.height,
+                "captured frames are smaller than the encoder size; the rest is black"
+            );
+        }
+    }
 }
 
-/// The frame loop of one worker. Returns `Ok` when the worker is stopped or the session
+fn log_report(report: &VideoReport) {
+    tracing::info!(
+        captured_fps = %format_args!("{:.1}", report.captured_fps),
+        encoded_fps = %format_args!("{:.1}", report.encoded_fps),
+        sent_fps = %format_args!("{:.1}", report.sent_fps),
+        capture_wait_ms = %report.capture_wait,
+        convert_ms = %report.convert,
+        encode_ms = %report.encode,
+        interval_ms = %report.interval,
+        idr = report.idr,
+        replaced = report.replaced,
+        "video timing (p50/p95/max)"
+    );
+}
+
+/// The encode loop of one worker. Returns `Ok` when the worker is stopped or the session
 /// ends, and `Err` when capture or encoding fails (the supervisor then restarts it).
 fn run_loop(
     settings: &EncoderSettings,
-    shown: DisplayInfo,
-    source: &mut dyn FrameSource,
+    mut shown: DisplayInfo,
+    feed: &Feed,
     encoder: &mut dyn H264Encoder,
     commands: &Receiver<WorkerCommand>,
     out: &Sender<EncodedVideo>,
     stop: &AtomicBool,
 ) -> Result<(), MediaError> {
     let epoch = Instant::now();
-    let mut pacer = FramePacer::new(settings.fps);
-    let frame_wait = Duration::from_micros(pacer.interval_us());
+    let interval = Duration::from_micros(frame_interval_us(settings.fps));
     // Periodic IDRs come from the encoder's own GOP setting; this schedule carries only
     // explicit requests (car request, resume, dropped frame), so it has no interval.
     let mut keys = KeyframeSchedule::new(0);
     keys.request();
-    let mut i420 = I420Buffer::new();
-    let mut part = I420Buffer::new();
-    // The last picture handed to the encoder stays in `i420` and is re-encoded while the
+    // The last picture handed to the encoder stays in `canvas` and is re-encoded while the
     // screen is idle, so a pending IDR and the newest frame of a lagging encoder still go out.
-    let mut have_picture = false;
+    let mut canvas = Canvas::default();
+    // When the encoder was given the picture in `canvas`; `None` while there is none.
+    let mut last_encode: Option<Instant> = None;
     // The time stamp of the newest picture the car still has to see: a captured one, or a
     // repeated one that carries a requested IDR. Cleared when the encoder puts out that
     // picture or a later one, so a frame the encoder swallows is made up for once and
@@ -536,12 +830,30 @@ fn run_loop(
     let mut delivery = Delivery::default();
     let mut paused = false;
     let mut mismatch = MismatchLog::default();
+    let mut timers = VideoTimers::default();
 
     loop {
+        feed.count_into(&mut timers);
+        if let Some(report) = timers.report(micros_since(epoch)) {
+            log_report(&report);
+        }
         loop {
             match commands.try_recv() {
                 Ok(WorkerCommand::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                Ok(WorkerCommand::Start(_)) => {}
+                Ok(WorkerCommand::Start(display)) => {
+                    paused = false;
+                    delivery.start_again(&mut keys);
+                    let old = (shown.stream_corner(), output_mode(settings, shown));
+                    let new = (display.stream_corner(), output_mode(settings, display));
+                    shown = display;
+                    if new != old {
+                        // The stored picture is for the old place. A new capture gives the
+                        // whole screen at once, also when it is still.
+                        last_encode = None;
+                        unshown = None;
+                        feed.reopen(new.1);
+                    }
+                }
                 Ok(WorkerCommand::Bitrate(kbps)) => {
                     if let Err(e) = encoder.set_bitrate(kbps) {
                         tracing::warn!(error = %e, "bitrate change refused");
@@ -561,89 +873,64 @@ fn run_loop(
         if stop.load(Ordering::Acquire) || out.is_closed() {
             return Ok(());
         }
+        // While the session is not taking frames, capture and encoding wait. Nothing is lost,
+        // so the next frame may be a predicted one.
+        let full = out.capacity() == 0;
+        feed.hold(paused || full);
         if paused {
-            std::thread::sleep(Duration::from_millis(20));
+            timers.paused();
+            std::thread::sleep(PAUSE_POLL);
             continue;
         }
-        if out.capacity() == 0 {
-            // The session is not taking frames: capture and encoding wait. Nothing is lost,
-            // so the next frame may be a predicted one.
-            std::thread::sleep(frame_wait);
-            continue;
-        }
-        let now = micros_since(epoch);
-        if !pacer.due(now) {
-            let wait = pacer.wait_us(now).clamp(200, 20_000);
-            std::thread::sleep(Duration::from_micros(wait));
+        if full {
+            std::thread::sleep(interval);
             continue;
         }
 
         let force = keys.wants_key() && encoder.keyframe_available();
-        let capture_wait = capture_timeout(have_picture && force, unshown.is_some(), frame_wait);
-        let mut captured = false;
-        let mut failure: Option<MediaError> = None;
-        let mut mismatched: Option<(u32, u32)> = None;
+        let repeat = last_encode
+            .filter(|_| force || unshown.is_some())
+            .map(|at| repeat_wait(at.elapsed(), interval));
+        let frame = feed.take(repeat.map_or(IDLE_CAPTURE_WAIT, |w| w.min(IDLE_CAPTURE_WAIT)))?;
         units.clear();
-        source.next_frame(capture_wait, &mut |frame, flip| {
-            if failure.is_some() || captured {
-                return;
-            }
-            if frame.width < shown.width_px.min(settings.width)
-                || frame.height < shown.height_px.min(settings.height)
-            {
-                mismatched = Some((frame.width, frame.height));
-            }
-            let Some(fitted) = fit_frame(&frame, flip, settings) else {
-                return;
-            };
+        if let Some(frame) = frame {
             // Captured and repeated pictures share the loop's clock, so time stamps never
             // go backwards.
             let pts = micros_since(epoch);
-            let (width, height) = (settings.width, settings.height);
-            let corner = shown.stream_corner();
-            let converted = if corner == (0, 0) {
-                to_i420_padded(&fitted, flip, width, height, &mut i420)
-            } else {
-                to_i420(&fitted, flip, &mut part)
-                    .and_then(|()| i420.place(&part, corner, (width, height)))
-            };
-            let encoded =
-                converted.and_then(|()| encoder.encode(&i420.as_frame(pts)?, force, &mut units));
-            match encoded {
-                Ok(()) => {
-                    have_picture = true;
-                    keys.advance(force);
-                    unshown = Some(pts);
-                    captured = true;
-                }
-                Err(e) => failure = Some(e),
+            if frame.width < shown.width_px.min(settings.width)
+                || frame.height < shown.height_px.min(settings.height)
+            {
+                mismatch.warn(pts, &frame, settings);
             }
-        })?;
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        if let Some((width, height)) = mismatched
-            && mismatch.should_log(now)
-        {
-            tracing::warn!(
-                captured_width = width,
-                captured_height = height,
-                expected_width = settings.width,
-                expected_height = settings.height,
-                "captured frames are smaller than the encoder size; the rest is black"
-            );
-        }
-        if !captured && have_picture {
+            let view = frame.view(pts)?;
+            // The output may still have its old size; what does not belong to our part of the
+            // stream is cut off.
+            let place = output_mode(settings, shown);
+            let Some(fitted) = fit_frame(&view, frame.flip, (place.width, place.height)) else {
+                continue;
+            };
+            // An IDR also repairs whatever the damage of the compositor may have left out.
+            let damage = if force { Damage::Whole } else { frame.damage };
+            let size = (settings.width, settings.height);
+            canvas.draw(&fitted, frame.flip, shown.stream_corner(), size, damage)?;
+            drop(frame);
+            let converted = micros_since(epoch);
+            timers.converted(converted - pts);
+            last_encode = Some(Instant::now());
+            encoder.encode(&canvas.picture().as_frame(pts)?, force, &mut units)?;
+            timers.encoded(micros_since(epoch) - converted);
+            keys.advance(force);
+            unshown = Some(pts);
+        } else if repeat.is_some_and(|wait| wait <= IDLE_CAPTURE_WAIT) {
             // Idle: repeat the last picture to carry a pending IDR, or to push out a frame
             // the encoder still holds (ffmpeg emits a frame when the next one arrives).
-            let want_key = keys.wants_key() && encoder.keyframe_available();
-            if want_key || unshown.is_some() {
-                let pts = micros_since(epoch);
-                encoder.encode(&i420.as_frame(pts)?, want_key, &mut units)?;
-                keys.advance(want_key);
-                if want_key {
-                    unshown = Some(pts);
-                }
+            let pts = micros_since(epoch);
+            last_encode = Some(Instant::now());
+            encoder.encode(&canvas.picture().as_frame(pts)?, force, &mut units)?;
+            timers.encoded(micros_since(epoch) - pts);
+            keys.advance(force);
+            if force {
+                unshown = Some(pts);
             }
         }
         if let Some(owed) = unshown
@@ -662,44 +949,34 @@ fn run_loop(
         if !deliver(units.drain(..), out, &mut delivery, &mut keys) {
             return Ok(());
         }
+        let now = micros_since(epoch);
+        for keyframe in delivery.sent.drain(..) {
+            timers.sent(now, keyframe);
+        }
         if delivery.dropped > 0 && delivery.dropped % 300 == 1 {
             tracing::debug!(dropped = delivery.dropped, "session is not keeping up");
         }
     }
 }
 
-/// How long to wait for a new captured frame in one iteration of the frame loop.
-///
-/// * `idr_ready`: an IDR is pending, the encoder can make one and a picture is stored. No
-///   wait: the IDR is made from a new frame if one is ready, else from the stored picture
-///   (spec 03 section 8.5: at once).
-/// * `encoder_lagging`: the encoder still owes the newest picture. One frame
-///   interval, after which a duplicate pushes it out.
-/// * otherwise [`IDLE_CAPTURE_WAIT`], so commands are polled at least that often.
-fn capture_timeout(idr_ready: bool, encoder_lagging: bool, frame_wait: Duration) -> Duration {
-    if idr_ready {
-        Duration::ZERO
-    } else if encoder_lagging {
-        frame_wait
-    } else {
-        IDLE_CAPTURE_WAIT
-    }
+/// How long to wait for a new picture before the last one is encoded again, `since` the
+/// encoder got it. One and a half frame intervals: while the screen moves, the next picture
+/// is there by then and no repetition is needed. On a still screen the time has long passed,
+/// and a requested IDR is made at once (spec 03 section 8.5).
+fn repeat_wait(since: Duration, interval: Duration) -> Duration {
+    (interval * 3 / 2).saturating_sub(since)
 }
 
-/// The part of a captured frame that the encoder uses: at most the top-left `width` x
-/// `height` region of the picture, with even sides. A smaller capture is returned whole
+/// The part of a captured frame that the encoder uses: at most the top-left region of
+/// `size` (width, height), with even sides. A smaller capture is returned whole
 /// (the conversion pads it). `None` when fewer than 2x2 pixels are left.
 ///
 /// `flip` says the frame is y-inverted (the first row in memory is the bottom row of the
 /// picture). The top rows of the picture are then the last rows in memory, so the crop
 /// starts as many rows into the buffer as are cut off.
-fn fit_frame<'a>(
-    frame: &VideoFrame<'a>,
-    flip: bool,
-    settings: &EncoderSettings,
-) -> Option<VideoFrame<'a>> {
-    let width = frame.width.min(settings.width) & !1;
-    let height = frame.height.min(settings.height) & !1;
+fn fit_frame<'a>(frame: &VideoFrame<'a>, flip: bool, size: (u32, u32)) -> Option<VideoFrame<'a>> {
+    let width = frame.width.min(size.0) & !1;
+    let height = frame.height.min(size.1) & !1;
     if width == 0 || height == 0 {
         return None;
     }
@@ -770,6 +1047,7 @@ fn deliver(
                 }
                 match out.try_send(unit) {
                     Ok(()) => {
+                        delivery.sent.push(keyframe);
                         if keyframe {
                             delivery.awaiting_idr = false;
                         }
@@ -810,6 +1088,24 @@ fn pin_to_core(core: Option<usize>) {
 #[cfg(not(target_os = "linux"))]
 fn pin_to_core(_core: Option<usize>) {}
 
+/// Puts the calling thread before the apps (Linux only; a no-op elsewhere). The service unit
+/// must allow it.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn raise_priority() {
+    // SAFETY: setpriority has no memory preconditions. On Linux 0 means the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, ENCODE_NICE) } != 0 {
+        tracing::info!(
+            error = %std::io::Error::last_os_error(),
+            nice = ENCODE_NICE,
+            "the encode thread keeps its normal priority"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_priority() {}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -820,7 +1116,7 @@ mod tests {
     use carlink_core::media::PixelFormat;
 
     use super::*;
-    use crate::convert::to_i420;
+    use crate::convert::{I420Buffer, to_i420};
 
     const W: u32 = 4;
     const H: u32 = 4;
@@ -952,37 +1248,28 @@ mod tests {
 
     #[test]
     fn oversized_captures_are_cropped_to_the_encoder_size() {
-        let settings = EncoderSettings {
-            width: 2,
-            height: 2,
-            fps: 30,
-            bitrate_kbps: 1000,
-            keyframe_interval: 0,
-            threads: 1,
-        };
         let data = vec![0u8; 4 * 4 * 4];
         let big = VideoFrame::new(PixelFormat::Xrgb8888, 4, 4, 16, &data, 9).unwrap();
-        let cropped = fit_frame(&big, false, &settings).unwrap();
+        let cropped = fit_frame(&big, false, (2, 2)).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 2));
         assert_eq!(cropped.stride, 16);
         let tiny = VideoFrame::new(PixelFormat::Xrgb8888, 1, 1, 4, &data[..4], 0).unwrap();
-        assert!(fit_frame(&tiny, false, &settings).is_none());
-        assert!(fit_frame(&tiny, true, &settings).is_none());
+        assert!(fit_frame(&tiny, false, (2, 2)).is_none());
+        assert!(fit_frame(&tiny, true, (2, 2)).is_none());
     }
 
     #[test]
     fn a_capture_smaller_than_the_stream_keeps_its_even_part() {
-        let settings = loop_settings();
         // 3x5: too narrow and too tall for 4x4. Memory row `r` has the grey value 40 * r.
         let mut data = vec![0u8; 3 * 4 * 5];
         for (row, bytes) in data.chunks_mut(12).enumerate() {
             bytes.fill(40 * row as u8);
         }
         let odd = VideoFrame::new(PixelFormat::Xrgb8888, 3, 5, 12, &data, 0).unwrap();
-        let upright = fit_frame(&odd, false, &settings).unwrap();
+        let upright = fit_frame(&odd, false, (W, H)).unwrap();
         assert_eq!((upright.width, upright.height), (2, 4));
         assert_eq!(upright.data[0], 0);
-        let flipped = fit_frame(&odd, true, &settings).unwrap();
+        let flipped = fit_frame(&odd, true, (W, H)).unwrap();
         assert_eq!((flipped.width, flipped.height), (2, 4));
         assert_eq!(flipped.data[0], 40, "the bottom picture row is cut off");
     }
@@ -1013,14 +1300,6 @@ mod tests {
 
     #[test]
     fn a_y_inverted_capture_is_cropped_from_the_top_of_the_picture() {
-        let settings = EncoderSettings {
-            width: 2,
-            height: 2,
-            fps: 30,
-            bitrate_kbps: 1000,
-            keyframe_interval: 0,
-            threads: 1,
-        };
         // 4x4, every pixel of memory row `r` has the grey value 40 * (r + 1). The frame is
         // y-inverted: memory row 3 is the top row of the picture.
         let mut data = vec![0u8; 4 * 4 * 4];
@@ -1029,13 +1308,13 @@ mod tests {
         }
         let big = VideoFrame::new(PixelFormat::Xrgb8888, 4, 4, 16, &data, 9).unwrap();
 
-        let upright = fit_frame(&big, false, &settings).unwrap();
+        let upright = fit_frame(&big, false, (2, 2)).unwrap();
         assert_eq!(
             upright.data[0], 40,
             "upright: the crop starts at memory row 0"
         );
 
-        let cropped = fit_frame(&big, true, &settings).unwrap();
+        let cropped = fit_frame(&big, true, (2, 2)).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 2));
         assert_eq!(cropped.data.len(), 2 * 16, "memory rows 2 and 3 remain");
         assert_eq!(cropped.data[0], 120);
@@ -1059,13 +1338,11 @@ mod tests {
     }
 
     #[test]
-    fn capture_wait_depends_on_what_is_pending() {
-        let interval = Duration::from_millis(33);
-        assert_eq!(capture_timeout(true, false, interval), Duration::ZERO);
-        assert_eq!(capture_timeout(true, true, interval), Duration::ZERO);
-        assert_eq!(capture_timeout(false, true, interval), interval);
-        assert_eq!(capture_timeout(false, false, interval), IDLE_CAPTURE_WAIT);
-        assert!(IDLE_CAPTURE_WAIT <= Duration::from_millis(20));
+    fn the_last_picture_is_repeated_when_no_new_one_comes() {
+        let ms = Duration::from_millis;
+        assert_eq!(repeat_wait(ms(0), ms(20)), ms(30));
+        assert_eq!(repeat_wait(ms(12), ms(20)), ms(18));
+        assert_eq!(repeat_wait(ms(500), ms(20)), Duration::ZERO);
     }
 
     fn idle_supervisor() -> Supervisor {
@@ -1139,34 +1416,36 @@ mod tests {
             "fake"
         }
 
-        fn next_frame(
-            &mut self,
-            timeout: Duration,
-            f: &mut dyn FnMut(VideoFrame<'_>, bool),
-        ) -> Result<bool, MediaError> {
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
             if self.budget == 0 {
                 // Like a real source on a static screen: the whole timeout passes.
                 if !timeout.is_zero() {
                     std::thread::sleep(timeout);
                 }
-                return Ok(false);
+                return Ok(None);
             }
             self.budget -= 1;
             self.taken.fetch_add(1, Ordering::SeqCst);
             *self.taken_at.lock().unwrap() = Some(Instant::now());
-            let frame = VideoFrame::new(
-                PixelFormat::Xrgb8888,
-                self.size.0,
-                self.size.1,
-                self.size.0 as usize * 4,
-                &self.data,
-                // A time stamp from the source's own clock, far ahead of the loop's.
-                u64::MAX / 2,
-            )
-            .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
-            f(frame, false);
-            Ok(true)
+            Ok(Some(picture(self.size, self.data.clone())))
         }
+    }
+
+    fn picture((width, height): (u32, u32), pixels: Vec<u8>) -> CapturedFrame {
+        CapturedFrame {
+            pixels: Arc::new(pixels),
+            format: PixelFormat::Xrgb8888,
+            width,
+            height,
+            stride: width as usize * 4,
+            flip: false,
+            damage: Damage::Whole,
+            drawn_at: Instant::now(),
+        }
+    }
+
+    fn no_other_source(_: OutputMode) -> Result<Box<dyn FrameSource>, MediaError> {
+        Err(MediaError::Unsupported("another capture"))
     }
 
     /// Encoder that emits a configuration and an IDR on the first picture or when forced,
@@ -1294,7 +1573,7 @@ mod tests {
         let taken = Arc::new(AtomicUsize::new(0));
         let taken_at = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut source = FakeSource {
+        let source = FakeSource {
             budget,
             size,
             taken: taken.clone(),
@@ -1302,15 +1581,19 @@ mod tests {
             data: vec![255u8; (size.0 * size.1 * 4) as usize],
         };
         let thread = std::thread::spawn(move || {
-            run_loop(
-                &loop_settings(),
-                DisplayInfo::new(loop_settings().width, loop_settings().height, 30),
-                &mut source,
-                &mut encoder,
-                &cmd_rx,
-                &out_tx,
-                &stop,
-            )
+            let settings = loop_settings();
+            let shown = DisplayInfo::new(settings.width, settings.height, 30);
+            with_capture(Box::new(source), &no_other_source, settings.fps, |feed| {
+                run_loop(
+                    &settings,
+                    shown,
+                    feed,
+                    &mut encoder,
+                    &cmd_rx,
+                    &out_tx,
+                    &stop,
+                )
+            })
         });
         Harness {
             commands,
@@ -1388,7 +1671,7 @@ mod tests {
 
     #[test]
     fn a_lagging_encoder_is_flushed_within_three_frame_intervals() {
-        let interval = Duration::from_micros(FramePacer::new(loop_settings().fps).interval_us());
+        let interval = Duration::from_micros(frame_interval_us(loop_settings().fps));
         // The best of a few runs: a busy machine can delay one of them, while a loop that
         // waits too long is late every time.
         let best = (0..5).map(|_| lagging_flush_time()).min().unwrap();
@@ -1443,9 +1726,9 @@ mod tests {
         // One slot: the configuration fills it, the IDR that follows is dropped.
         let mut h = run_fake(u32::MAX, 1);
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            h.taken.load(Ordering::SeqCst),
-            1,
+        // The second one may have been asked for before the queue was full.
+        assert!(
+            h.taken.load(Ordering::SeqCst) <= 2,
             "no capture while the queue is full"
         );
         assert_eq!(h.calls.lock().unwrap().len(), 1);
@@ -1667,6 +1950,401 @@ mod tests {
         assert!(took >= RETIRE_WAIT, "the thread gets its time: {took:?}");
         assert!(took < Duration::from_secs(10), "shutdown took {took:?}");
         drop(release);
+    }
+
+    /// A compositor with a steady refresh. It copies a picture at the first refresh after it
+    /// was asked for one, and hands it over `copy` later. Its pictures are numbered: one grey
+    /// value per refresh.
+    struct TickingSource {
+        started: Instant,
+        tick: Duration,
+        copy: Duration,
+        /// The open request: the refresh that serves it.
+        serving: Option<u32>,
+        size: (u32, u32),
+    }
+
+    impl FrameSource for TickingSource {
+        fn name(&self) -> &'static str {
+            "ticking"
+        }
+
+        fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
+            let now = self.started.elapsed();
+            let tick = *self
+                .serving
+                .get_or_insert_with(|| now.div_duration_f64(self.tick) as u32 + 1);
+            let left = (self.tick * tick + self.copy).saturating_sub(now);
+            std::thread::sleep(left.min(timeout));
+            if left > timeout {
+                return Ok(None);
+            }
+            self.serving = None;
+            let pixels = vec![(tick % 200) as u8; (self.size.0 * self.size.1 * 4) as usize];
+            Ok(Some(CapturedFrame {
+                drawn_at: self.started + self.tick * tick,
+                ..picture(self.size, pixels)
+            }))
+        }
+    }
+
+    /// An encoder that takes its time.
+    struct SlowEncoder {
+        takes: Duration,
+        pictures: Pictures,
+    }
+
+    impl H264Encoder for SlowEncoder {
+        fn encode(
+            &mut self,
+            frame: &VideoFrame<'_>,
+            force_keyframe: bool,
+            out: &mut Vec<EncodedVideo>,
+        ) -> Result<(), MediaError> {
+            std::thread::sleep(self.takes);
+            let mut pictures = self.pictures.lock().unwrap();
+            pictures.push((frame.pts_us, frame.data.to_vec()));
+            out.push(if force_keyframe {
+                key_unit(frame.pts_us)
+            } else {
+                p_unit(frame.pts_us)
+            });
+            Ok(())
+        }
+
+        fn set_bitrate(&mut self, _kbps: u32) -> Result<(), MediaError> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+    }
+
+    /// What the car got from a moving screen: pictures per second and the 95th percentile of
+    /// the time between two of them.
+    fn moving_screen() -> (f64, Duration) {
+        let settings = EncoderSettings {
+            fps: 30,
+            ..loop_settings()
+        };
+        let source = TickingSource {
+            started: Instant::now(),
+            tick: Duration::from_micros(16_667),
+            copy: Duration::from_millis(15),
+            serving: None,
+            size: (W, H),
+        };
+        let pictures = Pictures::default();
+        let mut encoder = SlowEncoder {
+            takes: Duration::from_millis(20),
+            pictures: pictures.clone(),
+        };
+        let (commands, cmd_rx) = std_mpsc::channel();
+        let (out_tx, mut out) = tokio::sync::mpsc::channel(256);
+        let thread = std::thread::spawn(move || {
+            with_capture(Box::new(source), &no_other_source, 30, |feed| {
+                let stop = AtomicBool::new(false);
+                let shown = DisplayInfo::new(W, H, 30);
+                run_loop(
+                    &settings,
+                    shown,
+                    feed,
+                    &mut encoder,
+                    &cmd_rx,
+                    &out_tx,
+                    &stop,
+                )
+            })
+        });
+        let mut arrived = Vec::new();
+        while arrived.len() < 91 {
+            next_unit(&mut out, Duration::from_secs(3)).expect("the screen moves");
+            arrived.push(Instant::now());
+        }
+        commands.send(WorkerCommand::Stop).unwrap();
+        assert!(thread.join().unwrap().is_ok());
+
+        // The grey value of a picture is the number of its refresh.
+        let numbers: Vec<u8> = pictures.lock().unwrap().iter().map(|p| p.1[0]).collect();
+        assert!(
+            numbers.windows(2).all(|n| n[0] <= n[1]),
+            "an older picture after a newer one: {numbers:?}"
+        );
+        let fps = 90.0 / (arrived[90] - arrived[0]).as_secs_f64();
+        let mut gaps: Vec<Duration> = arrived.windows(2).map(|a| a[1] - a[0]).collect();
+        gaps.sort();
+        (fps, gaps[85])
+    }
+
+    #[test]
+    fn a_moving_screen_reaches_the_car_at_full_rate() {
+        // A busy machine can spoil a run, a pipeline that works step by step spoils all.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (fps, p95) = moving_screen();
+            if fps >= 29.0 && p95 < Duration::from_millis(40) {
+                assert!(fps < 32.0, "more than the car asked for: {fps}");
+                return;
+            }
+            seen.push((fps, p95));
+        }
+        panic!("too slow in every run: {seen:?}");
+    }
+
+    #[test]
+    fn a_replaced_picture_leaves_its_damage_to_the_newer_one() {
+        let feed = Feed::default();
+        let with = |x| CapturedFrame {
+            damage: Damage::part(x, 0, 2, 2),
+            ..picture((8, 8), vec![x as u8; 256])
+        };
+        feed.publish(with(0), 0, Duration::ZERO);
+        feed.publish(with(4), 0, Duration::ZERO);
+        let frame = feed.take(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(frame.pixels.bytes()[0], 4, "the newest one");
+        assert_eq!(frame.damage, Damage::part(0, 0, 6, 2));
+        assert!(feed.take(Duration::ZERO).unwrap().is_none());
+
+        // A picture that was asked for before the capture was opened again is not used.
+        let mode = OutputMode {
+            width: 8,
+            height: 8,
+            fps: 30,
+        };
+        feed.publish(with(1), 0, Duration::ZERO);
+        feed.reopen(mode);
+        feed.publish(with(2), 0, Duration::ZERO);
+        assert!(feed.take(Duration::ZERO).unwrap().is_none());
+        assert!(matches!(feed.next_job(), CaptureJob::Reopen(m) if m == mode));
+        assert!(matches!(feed.next_job(), CaptureJob::Capture { round: 1 }));
+        feed.publish(with(3), 1, Duration::ZERO);
+        assert!(feed.take(Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_capture_that_fails_or_panics_ends_the_worker() {
+        struct Failing(bool);
+        impl FrameSource for Failing {
+            fn name(&self) -> &'static str {
+                "failing"
+            }
+            fn next_frame(&mut self, _: Duration) -> Result<Option<CapturedFrame>, MediaError> {
+                assert!(!self.0, "the capture panics in this test");
+                Err(MediaError::Capture("gone".into()))
+            }
+        }
+        for panics in [false, true] {
+            let (_commands, cmd_rx) = std_mpsc::channel();
+            let (out, _rx) = tokio::sync::mpsc::channel(4);
+            let mut encoder = FakeEncoder {
+                calls: Arc::default(),
+                first: true,
+            };
+            let source = Box::new(Failing(panics));
+            let result = with_capture(source, &no_other_source, 30, |feed| {
+                let stop = AtomicBool::new(false);
+                let shown = DisplayInfo::new(W, H, 30);
+                run_loop(
+                    &loop_settings(),
+                    shown,
+                    feed,
+                    &mut encoder,
+                    &cmd_rx,
+                    &out,
+                    &stop,
+                )
+            });
+            let error = result.unwrap_err().to_string();
+            let expected = if panics { "panicked" } else { "gone" };
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// Our screen of `size` at `corner` of the 4x4 test stream.
+    fn part_of_stream(corner: (u32, u32), size: (u32, u32)) -> DisplayInfo {
+        DisplayInfo {
+            stream: Some(carlink_core::media::Rect {
+                x: corner.0,
+                y: corner.1,
+                width: W,
+                height: H,
+            }),
+            ..DisplayInfo::new(size.0, size.1, 30)
+        }
+    }
+
+    #[test]
+    fn another_place_in_the_stream_keeps_the_encoder() {
+        let pictures = Pictures::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut encoder = ScriptedEncoder {
+            calls: calls.clone(),
+            pictures: pictures.clone(),
+            swallow: |_| false,
+            idr_after: 0,
+        };
+        let (commands, cmd_rx) = std_mpsc::channel();
+        let (out_tx, mut out) = tokio::sync::mpsc::channel(64);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let modes = opened.clone();
+        // Every capture shows a still screen: one picture, then nothing.
+        let still = |mode: OutputMode| -> Result<Box<dyn FrameSource>, MediaError> {
+            let size = (mode.width, mode.height);
+            Ok(Box::new(FakeSource {
+                budget: 1,
+                size,
+                taken: Arc::default(),
+                taken_at: Arc::default(),
+                data: vec![255u8; (size.0 * size.1 * 4) as usize],
+            }))
+        };
+        let settings = loop_settings();
+        let first = part_of_stream((0, 0), (2, 4));
+        let thread = std::thread::spawn(move || {
+            let open = |mode: OutputMode| {
+                modes.lock().unwrap().push((mode.width, mode.height));
+                still(mode)
+            };
+            let source = still(output_mode(&settings, first)).unwrap();
+            with_capture(source, &open, settings.fps, |feed| {
+                let stop = AtomicBool::new(false);
+                run_loop(
+                    &settings,
+                    first,
+                    feed,
+                    &mut encoder,
+                    &cmd_rx,
+                    &out_tx,
+                    &stop,
+                )
+            })
+        });
+        let mut only_an_idr = |what: &str| {
+            assert!(
+                is_key(&next_unit(&mut out, Duration::from_secs(3)).unwrap()),
+                "{what}"
+            );
+            let more = next_unit(&mut out, Duration::from_millis(150));
+            assert!(more.is_none(), "{what}: a still screen sends nothing more");
+        };
+        only_an_idr("start");
+        let place = |display| commands.send(WorkerCommand::Start(display)).unwrap();
+        place(part_of_stream((2, 2), (2, 2)));
+        only_an_idr("another place");
+        // The same place again: the car wants a fresh picture, the capture goes on.
+        place(part_of_stream((2, 2), (2, 2)));
+        only_an_idr("the same place");
+        commands.send(WorkerCommand::Stop).unwrap();
+        assert!(thread.join().unwrap().is_ok());
+
+        assert_eq!(*opened.lock().unwrap(), [(2, 2)], "one new capture");
+        let pictures = pictures.lock().unwrap();
+        let luma: Vec<&[u8]> = pictures.iter().map(|p| &p.1[..16]).collect();
+        assert_eq!(luma[0], [235, 235, 16, 16].repeat(4));
+        let moved = [[16; 8], [16, 16, 235, 235, 16, 16, 235, 235]].concat();
+        assert_eq!(luma[1], moved, "the area outside is black");
+        assert_eq!(luma[2], moved);
+        assert_eq!(luma.len(), 3);
+    }
+
+    #[test]
+    fn an_output_that_keeps_its_old_size_is_cut_to_our_part() {
+        // The capture gives 4x4 pictures, our part of the stream is 2x2 at its far corner.
+        let (commands, cmd_rx) = std_mpsc::channel();
+        let (out, mut units) = tokio::sync::mpsc::channel(16);
+        let pictures = Pictures::default();
+        let mut encoder = SlowEncoder {
+            takes: Duration::ZERO,
+            pictures: pictures.clone(),
+        };
+        let source = FakeSource {
+            budget: 1,
+            size: (W, H),
+            taken: Arc::default(),
+            taken_at: Arc::default(),
+            data: vec![255u8; (W * H * 4) as usize],
+        };
+        let thread = std::thread::spawn(move || {
+            with_capture(Box::new(source), &no_other_source, 30, |feed| {
+                run_loop(
+                    &loop_settings(),
+                    part_of_stream((2, 2), (2, 2)),
+                    feed,
+                    &mut encoder,
+                    &cmd_rx,
+                    &out,
+                    &AtomicBool::new(false),
+                )
+            })
+        });
+        assert!(next_unit(&mut units, Duration::from_secs(3)).is_some_and(|u| is_key(&u)));
+        commands.send(WorkerCommand::Stop).unwrap();
+        assert!(thread.join().unwrap().is_ok());
+        let expected = [[16; 8], [16, 16, 235, 235, 16, 16, 235, 235]].concat();
+        assert_eq!(pictures.lock().unwrap()[0].1[..16], expected);
+    }
+
+    #[test]
+    fn a_new_place_repeats_the_same_parameter_sets_before_the_idr() {
+        let mut h = run_fake(1, 16);
+        let config = next_unit(&mut h.out, Duration::from_secs(3)).unwrap();
+        assert!(matches!(config, EncodedVideo::Config { .. }));
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        h.commands.send(WorkerCommand::Pause).unwrap();
+        let same = DisplayInfo::new(W, H, 30);
+        h.commands.send(WorkerCommand::Start(same)).unwrap();
+        assert_eq!(next_unit(&mut h.out, Duration::from_secs(3)), Some(config));
+        assert!(is_key(
+            &next_unit(&mut h.out, Duration::from_secs(3)).unwrap()
+        ));
+        h.commands.send(WorkerCommand::Stop).unwrap();
+        assert!(h.thread.join().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_start_in_the_same_stream_keeps_the_worker() {
+        let mut sup = idle_supervisor();
+        let (release, hang) = std_mpsc::channel::<()>();
+        let (commands, received) = std_mpsc::channel();
+        sup.worker = Some(Worker {
+            id: 41,
+            commands,
+            stop: Arc::default(),
+            handle: Some(std::thread::spawn(move || {
+                let _ = hang.recv_timeout(Duration::from_secs(20));
+            })),
+        });
+        let place = |x, width, height| DisplayInfo {
+            stream: Some(carlink_core::media::Rect {
+                x,
+                y: 2,
+                width: 64,
+                height: 32,
+            }),
+            ..DisplayInfo::new(width, height, 30)
+        };
+        sup.display = Some(place(0, 40, 28));
+        sup.note(WorkerCommand::Pause);
+        sup.note(WorkerCommand::Bitrate(2500));
+        let next = place(4, 60, 28);
+        sup.start(next).await;
+        assert_eq!(sup.worker.as_ref().map(|w| w.id), Some(41));
+        assert_eq!(received.try_recv(), Ok(WorkerCommand::Start(next)));
+        // A restart after a failure comes back at the new place, with the same bitrate.
+        assert_eq!(sup.display, Some(next));
+        assert_eq!(
+            sup.replay_commands().collect::<Vec<_>>(),
+            vec![WorkerCommand::Bitrate(2500)]
+        );
+        // Another stream size needs another encoder.
+        release.send(()).unwrap();
+        sup.start(DisplayInfo::new(32, 32, 30)).await;
+        assert_ne!(sup.worker.as_ref().map(|w| w.id), Some(41));
+        assert_eq!(sup.bitrate_kbps, None);
+        sup.shutdown().await;
     }
 
     #[tokio::test]

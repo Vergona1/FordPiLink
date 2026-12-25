@@ -4,14 +4,16 @@
 //!   persistent session, one frame object per capture.
 //! * `wlr-screencopy-unstable-v1` otherwise: one frame object per capture.
 //!
-//! Both copy into one `wl_shm` buffer that is reused for the life of the source. The
-//! buffer is a memfd mapped into this process; frames are handed out as borrowed slices
-//! and never copied here. Capture is demand driven: [`FrameSource::next_frame`] requests
-//! one frame and waits for it, so a static screen costs nothing (the whole picture is asked
-//! for only on the first capture into a new buffer). A request that is not answered within
-//! the timeout stays in flight and is picked up by the next call, so an update the
-//! compositor has already copied is never thrown away and an idle screen does not create a
-//! frame object per poll.
+//! Both copy into a `wl_shm` buffer, a memfd mapped into this process; the pixels are never
+//! copied here. There are three buffers, so the next picture can be asked for while the
+//! last one is still encoded. A buffer is written to again only when its frame is dropped.
+//! For each buffer the source knows which part is out of date and asks for that part too.
+//!
+//! Capture is demand driven: [`FrameSource::next_frame`] requests one frame and waits for
+//! it, so a static screen costs nothing. A request that is not answered within the timeout
+//! stays in flight and is picked up by the next call, so an update the compositor has
+//! already copied is never thrown away and an idle screen does not create a frame object
+//! per poll.
 //!
 //! Tolerance for protocol sets that are unconfirmed on the Pi (spec 05 section 4.1):
 //! `zwlr_screencopy_manager_v1` version 1 has no `copy_with_damage`, so `copy` is used;
@@ -30,10 +32,11 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carlink_core::config::{CaptureBackend, MediaConfig};
-use carlink_core::media::{PixelFormat, VideoFrame};
+use carlink_core::media::PixelFormat;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -70,7 +73,10 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
-use super::{FailureRun, FrameSource, OutputMode};
+use super::{
+    BUFFERS, CapturedFrame, Damage, FailureRun, FrameSource, OutputMode, Pixels, drawn_at,
+    mark_filled, wire_time,
+};
 use crate::error::MediaError;
 
 /// How long a mode change may take to be acknowledged.
@@ -125,6 +131,8 @@ struct Events {
     /// Serial of the frame object in flight. Frame objects carry the serial they were
     /// created with, and events of any other (already destroyed) frame are ignored.
     frame_serial: u64,
+    /// When the compositor drew the frame, on the monotonic clock.
+    drawn: Option<Duration>,
     // wlr-screencopy, per frame.
     wlr_buffer: Option<(WEnum<wl_shm::Format>, u32, u32, u32)>,
     wlr_buffer_done: bool,
@@ -142,6 +150,8 @@ struct Events {
     ext_stopped: bool,
     // ext-image-copy-capture, per frame.
     ext_frame_result: Option<bool>,
+    /// What changed since the last frame; `None` when the compositor did not say.
+    ext_damage: Option<Damage>,
     ext_failure: Option<WEnum<ext_image_copy_capture_frame_v1::FailureReason>>,
 }
 
@@ -149,11 +159,13 @@ impl Events {
     /// Resets the per-frame results for a new frame object and returns its serial.
     fn begin_frame(&mut self) -> u64 {
         self.frame_serial = self.frame_serial.wrapping_add(1);
+        self.drawn = None;
         self.wlr_buffer = None;
         self.wlr_buffer_done = false;
         self.wlr_result = None;
         self.wlr_y_invert = false;
         self.ext_frame_result = None;
+        self.ext_damage = None;
         self.ext_failure = None;
         self.frame_serial
     }
@@ -270,18 +282,24 @@ impl ShmBuffer {
             && self.stride == stride
             && self.format == format
     }
+}
 
+impl Pixels for ShmBuffer {
     fn bytes(&self) -> &[u8] {
         // SAFETY: `ptr` maps `len` readable bytes for as long as `self` lives (unmapped
-        // only in `Drop`). The compositor writes into the buffer only while a copy is in
-        // flight, and the caller reads it only after `ready`.
+        // only in `Drop`). The compositor writes into the buffer only while a copy into it is
+        // in flight. A copy is requested only for a buffer that no frame refers to, and a
+        // frame is made only after `ready`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-// SAFETY: the mapping is plain shared memory with no thread affinity. A `ShmBuffer` is only
-// used through its owning `WaylandCapture`, which the video thread drives alone.
+// SAFETY: the mapping is plain shared memory with no thread affinity, and the Wayland
+// proxies may be used from any thread.
 unsafe impl Send for ShmBuffer {}
+// SAFETY: a shared `ShmBuffer` only gives read access to its memory; see `bytes` for the
+// writes of the compositor.
+unsafe impl Sync for ShmBuffer {}
 
 impl Drop for ShmBuffer {
     fn drop(&mut self) {
@@ -291,6 +309,33 @@ impl Drop for ShmBuffer {
         }
         self.buffer.destroy();
         self.pool.destroy();
+    }
+}
+
+/// A buffer of the capture and what it lacks.
+#[derive(Debug)]
+struct PoolBuffer {
+    shm: Arc<ShmBuffer>,
+    /// The part that changed on the screen since this buffer was filled.
+    stale: Damage,
+}
+
+/// The capture buffers, all of one size.
+#[derive(Debug, Default)]
+struct BufferPool {
+    buffers: Vec<PoolBuffer>,
+    /// The buffer of the request in flight, or of the last frame.
+    target: usize,
+}
+
+impl BufferPool {
+    /// A frame arrived in the target buffer; the others now lack what it brought.
+    fn filled(&mut self, damage: Damage) {
+        mark_filled(
+            self.buffers.iter_mut().map(|b| &mut b.stale),
+            self.target,
+            damage,
+        );
     }
 }
 
@@ -365,14 +410,13 @@ pub struct WaylandCapture {
     wlr_manager: Option<ZwlrScreencopyManagerV1>,
     ext_manager: Option<ExtImageCopyCaptureManagerV1>,
     ext_session: Option<ExtImageCopyCaptureSessionV1>,
-    buffer: Option<ShmBuffer>,
-    /// The buffer was created since its last successful capture, so the next capture
-    /// into it must damage the whole picture.
-    buffer_fresh: bool,
+    pool: BufferPool,
+    /// The next frame must bring the whole picture: there is none yet, or changes may have
+    /// been lost with a request that was given up.
+    want_whole: bool,
     /// The capture request in flight, if any.
     pending: Option<Pending>,
     failures: FailureRun,
-    epoch: Instant,
 }
 
 impl WaylandCapture {
@@ -511,11 +555,10 @@ impl WaylandCapture {
             wlr_manager,
             ext_manager,
             ext_session: None,
-            buffer: None,
-            buffer_fresh: true,
+            pool: BufferPool::default(),
+            want_whole: true,
             pending: None,
             failures: FailureRun::default(),
-            epoch: Instant::now(),
         };
         if protocol == Protocol::ExtImageCopy {
             let source = ext_source_manager
@@ -581,25 +624,38 @@ impl WaylandCapture {
         Ok(())
     }
 
-    fn ensure_buffer(
+    /// Picks the buffer for the next capture: one of this layout that no frame uses, or a
+    /// new one. Buffers of another layout are given up.
+    fn choose_buffer(
         &mut self,
         width: u32,
         height: u32,
         stride: u32,
         format: wl_shm::Format,
-    ) -> Result<(), MediaError> {
-        let fits = self
-            .buffer
-            .as_ref()
-            .is_some_and(|b| b.matches(width, height, stride, format));
-        if !fits {
-            self.buffer = Some(ShmBuffer::create(
-                &self.shm, &self.qh, width, height, stride, format,
-            )?);
-            self.buffer_fresh = true;
-            tracing::info!(width, height, stride, ?format, "capture buffer created");
+    ) -> Result<WlBuffer, MediaError> {
+        let buffers = &mut self.pool.buffers;
+        buffers.retain(|b| b.shm.matches(width, height, stride, format));
+        if buffers.is_empty() {
+            self.want_whole = true;
+            tracing::info!(width, height, stride, ?format, "new capture buffers");
         }
-        Ok(())
+        let free = buffers
+            .iter_mut()
+            .position(|b| Arc::get_mut(&mut b.shm).is_some());
+        self.pool.target = match free {
+            Some(free) => free,
+            None => {
+                // The pipeline holds two frames at most, so this stays at `BUFFERS`.
+                debug_assert!(buffers.len() < BUFFERS, "a captured frame was kept");
+                let shm = ShmBuffer::create(&self.shm, &self.qh, width, height, stride, format)?;
+                buffers.push(PoolBuffer {
+                    shm: Arc::new(shm),
+                    stale: Damage::Whole,
+                });
+                buffers.len() - 1
+            }
+        };
+        Ok(buffers[self.pool.target].shm.buffer.clone())
     }
 
     /// Destroys the request in flight, if any.
@@ -609,11 +665,7 @@ impl WaylandCapture {
         }
     }
 
-    fn next_wlr(
-        &mut self,
-        timeout: Duration,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError> {
+    fn next_wlr(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
         let manager = self
             .wlr_manager
             .clone()
@@ -638,10 +690,12 @@ impl WaylandCapture {
                 if !ok {
                     self.failures
                         .failed("wlr-screencopy frame failed", Instant::now())?;
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let flip = self.events.wlr_y_invert;
-                return self.deliver(flip, f);
+                // This protocol always copies the whole picture.
+                return self
+                    .finish(self.events.wlr_y_invert, Damage::Whole)
+                    .map(Some);
             }
             if matches!(self.pending, Some(Pending::Wlr { copying: false, .. })) {
                 let described = if needs_done {
@@ -656,7 +710,7 @@ impl WaylandCapture {
             }
             if pumped && Instant::now() >= deadline {
                 // Nothing changed in time. The request stays in flight for the next call.
-                return Ok(false);
+                return Ok(None);
             }
             self.pump(remaining(deadline))?;
             pumped = true;
@@ -678,18 +732,17 @@ impl WaylandCapture {
                 "wlr-screencopy asks for an unknown shm format: {fmt:?}"
             )));
         };
-        if let Err(e) = self.ensure_buffer(w, h, stride, format) {
-            self.drop_pending();
-            return Err(e);
-        }
-        let Some(buffer) = self.buffer.as_ref().map(|b| b.buffer.clone()) else {
-            self.drop_pending();
-            return Err(MediaError::Capture("no capture buffer".into()));
+        let buffer = match self.choose_buffer(w, h, stride, format) {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                self.drop_pending();
+                return Err(e);
+            }
         };
         if let Some(Pending::Wlr { frame, copying }) = self.pending.as_mut() {
-            // `copy_with_damage` exists from version 2 and waits for the next change, so a
-            // buffer that has never been filled is copied at once instead.
-            if manager_version < 2 || self.buffer_fresh {
+            // `copy_with_damage` exists from version 2 and waits for the next change, so the
+            // first picture is copied at once instead.
+            if manager_version < 2 || self.want_whole {
                 frame.copy(&buffer);
             } else {
                 frame.copy_with_damage(&buffer);
@@ -699,11 +752,7 @@ impl WaylandCapture {
         Ok(())
     }
 
-    fn next_ext(
-        &mut self,
-        timeout: Duration,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError> {
+    fn next_ext(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
         let session = self
             .ext_session
             .clone()
@@ -722,8 +771,9 @@ impl WaylandCapture {
             {
                 self.drop_pending();
                 if ok {
+                    let damage = self.events.ext_damage.unwrap_or(Damage::Whole);
                     // The compositor has no y-inverted output in this path.
-                    return self.deliver(false, f);
+                    return self.finish(false, damage).map(Some);
                 }
                 let reason = self.events.ext_failure;
                 if reason
@@ -734,13 +784,13 @@ impl WaylandCapture {
                     // Expected when the output changes: the new constraints follow, and
                     // the next call captures into a buffer that fits them.
                     tracing::info!("capture buffer no longer fits the output");
-                    self.buffer_fresh = true;
+                    self.want_whole = true;
                 } else {
                     tracing::debug!(?reason, "ext capture frame failed");
                     self.failures
                         .failed("ext-image-copy-capture frame failed", Instant::now())?;
                 }
-                return Ok(false);
+                return Ok(None);
             }
             // A frame created under older buffer constraints cannot be used any more.
             let stale = match self.pending.as_ref() {
@@ -754,7 +804,7 @@ impl WaylandCapture {
                 tracing::info!("capture buffer constraints changed; requesting a new frame");
                 self.drop_pending();
                 // Whatever the dropped request had accumulated is asked for again in full.
-                self.buffer_fresh = true;
+                self.want_whole = true;
             }
             if self.pending.is_none() && self.events.ext_session_done {
                 self.request_ext_frame(&session)?;
@@ -762,7 +812,7 @@ impl WaylandCapture {
             }
             if pumped && Instant::now() >= deadline {
                 // Nothing changed in time. The request stays in flight for the next call.
-                return Ok(false);
+                return Ok(None);
             }
             self.pump(remaining(deadline))?;
             pumped = true;
@@ -783,18 +833,18 @@ impl WaylandCapture {
         let stride = w
             .checked_mul(4)
             .ok_or_else(|| MediaError::Capture("ext capture stride overflow".into()))?;
-        self.ensure_buffer(w, h, stride, format)?;
-        let buffer = self
-            .buffer
-            .as_ref()
-            .map(|b| b.buffer.clone())
-            .ok_or_else(|| MediaError::Capture("no capture buffer".into()))?;
+        let buffer = self.choose_buffer(w, h, stride, format)?;
         let serial = self.events.begin_frame();
         let frame: ExtImageCopyCaptureFrameV1 = session.create_frame(&self.qh, serial);
         frame.attach_buffer(&buffer);
-        if self.buffer_fresh {
-            // A buffer that has never been filled needs the whole picture.
-            frame.damage_buffer(0, 0, w as i32, h as i32);
+        // The compositor adds what changes from here on; the buffer may lack more.
+        let stale = if self.want_whole {
+            Damage::Whole
+        } else {
+            self.pool.buffers[self.pool.target].stale
+        };
+        if let Some(r) = stale.within(w, h) {
+            frame.damage_buffer(r.x as i32, r.y as i32, r.width as i32, r.height as i32);
         }
         frame.capture();
         self.pending = Some(Pending::Ext {
@@ -804,33 +854,47 @@ impl WaylandCapture {
         Ok(())
     }
 
-    /// Hands the buffer of a frame that reported `ready` to the caller.
-    fn deliver(
-        &mut self,
-        flip: bool,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError> {
-        let Some(buf) = self.buffer.as_ref() else {
-            return Ok(false);
+    /// The frame that reported `ready`, which differs by `damage` from the one before.
+    fn finish(&mut self, flip: bool, damage: Damage) -> Result<CapturedFrame, MediaError> {
+        let damage = if self.want_whole {
+            Damage::Whole
+        } else {
+            damage
         };
-        let format = pixel_format(buf.format).ok_or_else(|| {
-            MediaError::Capture(format!("unsupported shm format {:?}", buf.format))
+        let shm = self
+            .pool
+            .buffers
+            .get(self.pool.target)
+            .map(|b| b.shm.clone())
+            .ok_or_else(|| MediaError::Capture("no capture buffer".into()))?;
+        let format = pixel_format(shm.format).ok_or_else(|| {
+            MediaError::Capture(format!("unsupported shm format {:?}", shm.format))
         })?;
-        let pts_us = u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let frame = VideoFrame::new(
-            format,
-            buf.width,
-            buf.height,
-            buf.stride as usize,
-            buf.bytes(),
-            pts_us,
-        )
-        .map_err(|e| MediaError::InvalidFrame(e.to_string()))?;
         self.failures.worked();
-        self.buffer_fresh = false;
-        f(frame, flip);
-        Ok(true)
+        self.want_whole = false;
+        self.pool.filled(damage);
+        Ok(CapturedFrame {
+            format,
+            width: shm.width,
+            height: shm.height,
+            stride: shm.stride as usize,
+            pixels: shm,
+            flip,
+            damage,
+            drawn_at: drawn_at(self.events.drawn, monotonic(), Instant::now()),
+        })
     }
+}
+
+/// The time of the monotonic clock, which the compositor's time stamps are on.
+fn monotonic() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec to write to; the clock always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// Dispatches events until `done` holds or `timeout` passes.
@@ -981,14 +1045,10 @@ impl FrameSource for WaylandCapture {
         }
     }
 
-    fn next_frame(
-        &mut self,
-        timeout: Duration,
-        f: &mut dyn FnMut(VideoFrame<'_>, bool),
-    ) -> Result<bool, MediaError> {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, MediaError> {
         match self.protocol {
-            Protocol::WlrScreencopy => self.next_wlr(timeout, f),
-            Protocol::ExtImageCopy => self.next_ext(timeout, f),
+            Protocol::WlrScreencopy => self.next_wlr(timeout),
+            Protocol::ExtImageCopy => self.next_ext(timeout),
         }
     }
 }
@@ -999,7 +1059,7 @@ impl Drop for WaylandCapture {
         if let Some(session) = self.ext_session.take() {
             session.destroy();
         }
-        self.buffer = None;
+        self.pool.buffers.clear();
         let _ = self.conn.flush();
     }
 }
@@ -1178,7 +1238,14 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for Events {
                     WEnum::Unknown(bits) => bits & 1 != 0,
                 };
             }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => state.wlr_result = Some(true),
+            zwlr_screencopy_frame_v1::Event::Ready {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                state.drawn = Some(wire_time(tv_sec_hi, tv_sec_lo, tv_nsec));
+                state.wlr_result = Some(true);
+            }
             zwlr_screencopy_frame_v1::Event::Failed => state.wlr_result = Some(false),
             _ => {}
         }
@@ -1229,6 +1296,20 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for Events {
             return;
         }
         match event {
+            ext_image_copy_capture_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => state
+                .ext_damage
+                .get_or_insert(Damage::Nothing)
+                .merge(Damage::part(x, y, width, height)),
+            ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => state.drawn = Some(wire_time(tv_sec_hi, tv_sec_lo, tv_nsec)),
             ext_image_copy_capture_frame_v1::Event::Ready => state.ext_frame_result = Some(true),
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
                 state.ext_failure = Some(reason);
@@ -1337,12 +1418,16 @@ mod tests {
             wlr_buffer_done: true,
             wlr_y_invert: true,
             ext_frame_result: Some(false),
+            ext_damage: Some(Damage::Whole),
+            drawn: Some(Duration::ZERO),
             ..Events::default()
         };
         let first = events.begin_frame();
         assert_eq!(events.wlr_result, None);
         assert!(!events.wlr_buffer_done && !events.wlr_y_invert);
         assert_eq!(events.ext_frame_result, None);
+        assert_eq!(events.ext_damage, None);
+        assert_eq!(events.drawn, None);
         assert_ne!(events.begin_frame(), first);
     }
 

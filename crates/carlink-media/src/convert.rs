@@ -6,8 +6,9 @@
 
 use std::borrow::Cow;
 
-use carlink_core::media::{PixelFormat, VideoFrame};
+use carlink_core::media::{PixelFormat, Rect, VideoFrame};
 
+use crate::capture::Damage;
 use crate::error::MediaError;
 
 /// One reusable I420 picture: Y plane, then U, then V, tightly packed.
@@ -62,37 +63,6 @@ impl I420Buffer {
         .map_err(|e| MediaError::InvalidFrame(e.to_string()))
     }
 
-    /// Copies `part` into this picture with its corner at `x`, `y` (even), the rest black.
-    pub fn place(
-        &mut self,
-        part: &Self,
-        (x, y): (u32, u32),
-        (width, height): (u32, u32),
-    ) -> Result<(), MediaError> {
-        check_even(x + part.width, y + part.height)?;
-        if x + part.width > width || y + part.height > height {
-            return Err(MediaError::InvalidFrame(format!(
-                "a {}x{} part at {x},{y} does not fit a {width}x{height} picture",
-                part.width, part.height
-            )));
-        }
-        self.resize(width, height)?;
-        self.fill_black();
-        let (mut from, mut to) = (0, 0);
-        for half in [1, 2, 2] {
-            let size = |v: u32| (v / half) as usize;
-            for row in 0..size(part.height) {
-                let source = from + row * size(part.width);
-                let target = to + (size(y) + row) * size(width) + size(x);
-                self.data[target..target + size(part.width)]
-                    .copy_from_slice(&part.data[source..source + size(part.width)]);
-            }
-            from += size(part.width) * size(part.height);
-            to += size(width) * size(height);
-        }
-        Ok(())
-    }
-
     /// The raw bytes (Y, U, V planes).
     pub fn bytes(&self) -> &[u8] {
         &self.data
@@ -112,6 +82,68 @@ impl I420Buffer {
         let (y, rest) = self.data.split_at_mut(w * h);
         let (u, v) = rest.split_at_mut(w / 2 * (h / 2));
         (y, u, v)
+    }
+}
+
+/// The stream picture, kept from frame to frame: our screen somewhere in it, the rest
+/// black. Only the changed part of a frame is converted again.
+#[derive(Debug, Default)]
+pub struct Canvas {
+    picture: I420Buffer,
+    /// Where our screen is in the picture. Everything outside is black.
+    drawn: Option<Rect>,
+}
+
+impl Canvas {
+    /// The picture as it was drawn last.
+    pub const fn picture(&self) -> &I420Buffer {
+        &self.picture
+    }
+
+    /// Draws `frame` with its corner at `corner` (even) into a picture of `size`.
+    ///
+    /// `changed` is the part of the frame, in its own rows and columns from the top left,
+    /// that differs from the frame drawn before. A frame of another size or at another
+    /// corner is always drawn whole, on black. `flip` is as in [`to_i420`].
+    pub fn draw(
+        &mut self,
+        frame: &VideoFrame<'_>,
+        flip: bool,
+        corner: (u32, u32),
+        size: (u32, u32),
+        changed: Damage,
+    ) -> Result<(), MediaError> {
+        check_even(frame.width, frame.height)?;
+        check_even(size.0, size.1)?;
+        let place = Rect {
+            x: corner.0,
+            y: corner.1,
+            width: frame.width,
+            height: frame.height,
+        };
+        let fits = |at: u32, len: u32, whole: u32| {
+            at.is_multiple_of(2) && at.checked_add(len).is_some_and(|end| end <= whole)
+        };
+        if !fits(place.x, place.width, size.0) || !fits(place.y, place.height, size.1) {
+            return Err(MediaError::InvalidFrame(format!(
+                "a {}x{} frame at {},{} does not fit a {}x{} picture",
+                place.width, place.height, place.x, place.y, size.0, size.1
+            )));
+        }
+        let kept = self.drawn == Some(place) && (self.picture.width, self.picture.height) == size;
+        let region = if kept {
+            changed.within(frame.width, frame.height)
+        } else {
+            self.drawn = None;
+            self.picture.resize(size.0, size.1)?;
+            self.picture.fill_black();
+            Damage::Whole.within(frame.width, frame.height)
+        };
+        if let Some(region) = region {
+            paint(frame, flip, corner, region, &mut self.picture)?;
+        }
+        self.drawn = Some(place);
+        Ok(())
     }
 }
 
@@ -193,22 +225,41 @@ pub fn to_i420_padded(
     if (frame.width, frame.height) != (width, height) {
         out.fill_black();
     }
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: frame.width,
+        height: frame.height,
+    };
+    paint(frame, flip, (0, 0), whole, out)
+}
+
+/// Converts `region` of `frame` into `out`, where the corner of the frame is at `corner`.
+/// The region is widened to even columns and rows; planar frames are always copied whole.
+/// The caller has checked that the frame has even sides and fits.
+fn paint(
+    frame: &VideoFrame<'_>,
+    flip: bool,
+    corner: (u32, u32),
+    region: Rect,
+    out: &mut I420Buffer,
+) -> Result<(), MediaError> {
     match frame.format {
         PixelFormat::I420 if flip => Err(flip_unsupported("I420")),
         PixelFormat::Nv12 if flip => Err(flip_unsupported("NV12")),
         PixelFormat::I420 => {
-            copy_i420(frame, out);
+            copy_i420(frame, corner, out);
             Ok(())
         }
         PixelFormat::Nv12 => {
-            convert_nv12(frame, out);
+            convert_nv12(frame, corner, out);
             Ok(())
         }
         packed => {
             let order = packed_order(packed).ok_or_else(|| {
                 MediaError::InvalidFrame("no converter for this pixel format".into())
             })?;
-            convert_packed(frame, order, flip, out);
+            convert_packed(frame, order, flip, corner, region, out);
             Ok(())
         }
     }
@@ -241,28 +292,43 @@ fn rgb_of(px: &[u8], order: RgbOrder) -> (i32, i32, i32) {
 
 /// Converts packed RGB. Each 2x2 block becomes four luma samples and one chroma pair; the
 /// slices are taken once per row pair so the inner loop has no bounds checks.
-fn convert_packed(frame: &VideoFrame<'_>, order: RgbOrder, flip: bool, out: &mut I420Buffer) {
-    let w = frame.width as usize;
+fn convert_packed(
+    frame: &VideoFrame<'_>,
+    order: RgbOrder,
+    flip: bool,
+    corner: (u32, u32),
+    region: Rect,
+    out: &mut I420Buffer,
+) {
     let h = frame.height as usize;
+    let left = region.x as usize / 2 * 2;
+    let right = (region.x + region.width) as usize;
+    let w = right.next_multiple_of(2) - left;
+    let row_pairs = region.y as usize / 2..((region.y + region.height) as usize).div_ceil(2);
     let cw = w / 2;
-    let row_bytes = w * 4;
+    let source = left * 4..(left + w) * 4;
     let out_w = out.width as usize;
     let out_cw = out_w / 2;
+    let (out_x, out_y) = (corner.0 as usize + left, corner.1 as usize);
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     let source_row = |y: usize| if flip { h - 1 - y } else { y };
-    for row_pair in 0..h / 2 {
+    for row_pair in row_pairs {
         let (Some(top), Some(bottom)) = (
             frame.row(source_row(row_pair * 2) as u32),
             frame.row(source_row(row_pair * 2 + 1) as u32),
         ) else {
             continue;
         };
-        let (Some(top), Some(bottom)) = (top.get(..row_bytes), bottom.get(..row_bytes)) else {
+        let (Some(top), Some(bottom)) = (top.get(source.clone()), bottom.get(source.clone()))
+        else {
             continue;
         };
-        let luma_pair = &mut y_plane[row_pair * 2 * out_w..(row_pair * 2 + 2) * out_w];
+        let luma_start = (out_y + row_pair * 2) * out_w;
+        let luma_pair = &mut y_plane[luma_start..luma_start + 2 * out_w];
         let (luma_top, luma_bottom) = luma_pair.split_at_mut(out_w);
-        let chroma_start = row_pair * out_cw;
+        let luma_top = &mut luma_top[out_x..out_x + w];
+        let luma_bottom = &mut luma_bottom[out_x..out_x + w];
+        let chroma_start = (out_y / 2 + row_pair) * out_cw + out_x / 2;
         let u_row = &mut u_plane[chroma_start..chroma_start + cw];
         let v_row = &mut v_plane[chroma_start..chroma_start + cw];
 
@@ -299,7 +365,7 @@ fn convert_packed(frame: &VideoFrame<'_>, order: RgbOrder, flip: bool, out: &mut
     }
 }
 
-fn copy_i420(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
+fn copy_i420(frame: &VideoFrame<'_>, corner: (u32, u32), out: &mut I420Buffer) {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let cw = w / 2;
@@ -307,9 +373,10 @@ fn copy_i420(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
     let cs = frame.stride.div_ceil(2);
     let out_w = out.width as usize;
     let out_cw = out_w / 2;
+    let (left, top) = (corner.0 as usize, corner.1 as usize);
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     for y in 0..h {
-        let at = y * out_w;
+        let at = (top + y) * out_w + left;
         if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(at..at + w)) {
             dst.copy_from_slice(src);
         }
@@ -317,31 +384,23 @@ fn copy_i420(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
     let u_base = frame.stride * h;
     let v_base = u_base + cs * ch;
     for y in 0..ch {
-        copy_chroma_row(
-            frame.data,
-            u_base + y * cs,
-            cw,
-            &mut u_plane[y * out_cw..y * out_cw + cw],
-        );
-        copy_chroma_row(
-            frame.data,
-            v_base + y * cs,
-            cw,
-            &mut v_plane[y * out_cw..y * out_cw + cw],
-        );
+        let at = (top / 2 + y) * out_cw + left / 2;
+        copy_chroma_row(frame.data, u_base + y * cs, cw, &mut u_plane[at..at + cw]);
+        copy_chroma_row(frame.data, v_base + y * cs, cw, &mut v_plane[at..at + cw]);
     }
 }
 
-fn convert_nv12(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
+fn convert_nv12(frame: &VideoFrame<'_>, corner: (u32, u32), out: &mut I420Buffer) {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let cw = w / 2;
     let ch = h / 2;
     let out_w = out.width as usize;
     let out_cw = out_w / 2;
+    let (left, top) = (corner.0 as usize, corner.1 as usize);
     let (y_plane, u_plane, v_plane) = out.planes_mut();
     for y in 0..h {
-        let at = y * out_w;
+        let at = (top + y) * out_w + left;
         if let (Some(src), Some(dst)) = (frame.row(y as u32), y_plane.get_mut(at..at + w)) {
             dst.copy_from_slice(src);
         }
@@ -352,9 +411,10 @@ fn convert_nv12(frame: &VideoFrame<'_>, out: &mut I420Buffer) {
         let Some(row) = frame.data.get(row_start..row_start + 2 * cw) else {
             continue;
         };
+        let at = (top / 2 + y) * out_cw + left / 2;
         for x in 0..cw {
-            u_plane[y * out_cw + x] = row[2 * x];
-            v_plane[y * out_cw + x] = row[2 * x + 1];
+            u_plane[at + x] = row[2 * x];
+            v_plane[at + x] = row[2 * x + 1];
         }
     }
 }
@@ -402,18 +462,94 @@ mod tests {
     }
 
     #[test]
-    fn a_part_lands_at_its_corner_and_the_rest_is_black() {
-        let mut part = I420Buffer::new();
-        part.resize(2, 2).unwrap();
-        part.data.copy_from_slice(&[200, 201, 202, 203, 90, 91]);
-        let mut whole = I420Buffer::new();
-        whole.place(&part, (2, 0), (4, 4)).unwrap();
+    fn a_frame_lands_at_its_corner_and_the_rest_is_black() {
+        let pixels = [200, 201, 202, 203, 90, 91];
+        let part = frame(PixelFormat::I420, 2, 2, 2, &pixels);
+        let mut canvas = Canvas::default();
+        let whole = Damage::Whole;
+        canvas.draw(&part, false, (0, 2), (4, 4), whole).unwrap();
+        // At its new corner, with nothing left at the old one.
+        canvas.draw(&part, false, (2, 0), (4, 4), whole).unwrap();
         let luma = [
             16, 16, 200, 201, 16, 16, 202, 203, 16, 16, 16, 16, 16, 16, 16, 16,
         ];
-        assert_eq!(whole.data[..16], luma);
-        assert_eq!(whole.data[16..], [128, 90, 128, 128, 128, 91, 128, 128]);
-        assert!(whole.place(&part, (4, 0), (4, 4)).is_err());
+        let picture = canvas.picture().bytes();
+        assert_eq!(picture[..16], luma);
+        assert_eq!(picture[16..], [128, 90, 128, 128, 128, 91, 128, 128]);
+        for corner in [(4, 0), (1, 0), (u32::MAX - 1, 0)] {
+            assert!(canvas.draw(&part, false, corner, (4, 4), whole).is_err());
+        }
+    }
+
+    /// Repeatable noise.
+    struct Noise(u32);
+
+    impl Noise {
+        fn below(&mut self, limit: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) % limit
+        }
+    }
+
+    #[test]
+    fn converting_only_the_changed_part_gives_the_same_bytes() {
+        const W: u32 = 38;
+        const H: u32 = 26;
+        const STRIDE: usize = W as usize * 4 + 12;
+        let mut noise = Noise(7);
+        for flip in [false, true] {
+            let mut pixels = vec![0u8; STRIDE * H as usize];
+            pixels.fill_with(|| noise.below(256) as u8);
+            let mut canvas = Canvas::default();
+            for step in 0..200 {
+                let mut changed = Damage::Nothing;
+                for _ in 0..noise.below(3) {
+                    let (x, y) = (noise.below(W), noise.below(H));
+                    let (w, h) = (1 + noise.below(W - x), 1 + noise.below(H - y));
+                    for row in y..y + h {
+                        let row = if flip { H - 1 - row } else { row } as usize;
+                        let from = row * STRIDE + x as usize * 4;
+                        pixels[from..from + w as usize * 4].fill_with(|| noise.below(256) as u8);
+                    }
+                    changed.merge(Damage::part(x as i32, y as i32, w as i32, h as i32));
+                }
+                let shown = frame(PixelFormat::Xbgr8888, W, H, STRIDE, &pixels);
+                // Our screen moves now and then.
+                let corner = if step % 50 < 25 { (0, 2) } else { (10, 4) };
+                canvas
+                    .draw(&shown, flip, corner, (64, 32), changed)
+                    .unwrap();
+                let mut whole = Canvas::default();
+                whole
+                    .draw(&shown, flip, corner, (64, 32), Damage::Whole)
+                    .unwrap();
+                assert!(
+                    canvas.picture().bytes() == whole.picture().bytes(),
+                    "step {step}, flip {flip}, {changed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_changed_part_is_converted() {
+        let mut pixels = vec![0u8; 8 * 8 * 4];
+        let mut canvas = Canvas::default();
+        let black = frame(PixelFormat::Xrgb8888, 8, 8, 32, &pixels);
+        canvas
+            .draw(&black, false, (0, 0), (8, 8), Damage::Whole)
+            .unwrap();
+        pixels.fill(255);
+        let white = frame(PixelFormat::Xrgb8888, 8, 8, 32, &pixels);
+        // One pixel: its 2x2 block is converted, nothing else.
+        canvas
+            .draw(&white, false, (0, 0), (8, 8), Damage::part(3, 5, 1, 1))
+            .unwrap();
+        let luma = &canvas.picture().bytes()[..64];
+        for (at, y) in luma.iter().enumerate() {
+            let in_block = (2..4).contains(&(at % 8)) && (4..6).contains(&(at / 8));
+            assert_eq!(*y, if in_block { 235 } else { 16 }, "sample {at}");
+        }
     }
 
     #[test]

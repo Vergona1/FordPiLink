@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use carlink_core::ServiceError;
-use carlink_core::config::WaydroidConfig;
+use carlink_core::config::{ThemeMode, WaydroidConfig};
 use carlink_core::nav::{GeoPoint, NavApp};
 use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -320,6 +320,14 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn set_zoom(&self, _percent: u16) -> Result<(), ServiceError> {
         Ok(())
     }
+    /// The colours the owner chose for the car screen. Android gets the same a
+    /// little later, see [`Waydroid::night`].
+    fn set_theme(&self, _theme: ThemeMode) {}
+    /// The app may have run since Android started, also when that was before this
+    /// daemon.
+    fn may_have_run(&self, _app: NavApp) -> bool {
+        true
+    }
     /// Presses a key in the focused field.
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
     /// What the Spotify app does. Android tells no position in the song.
@@ -400,6 +408,15 @@ struct State {
     fitted: bool,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
+    /// The colours the owner chose; `None` counts as [`ThemeMode::Auto`].
+    theme: Option<ThemeMode>,
+    /// What the car said last. The car screen is dark until then; Android keeps what
+    /// it has.
+    car_night: Option<bool>,
+    /// What this session of Android was told.
+    night_told: Option<bool>,
+    /// The navigation apps that are known not to run in this session of Android.
+    unused: Vec<NavApp>,
     /// The apps with a tile, also while Android is off.
     tiles: Vec<(String, String)>,
     /// Where they are kept.
@@ -423,6 +440,8 @@ pub struct Waydroid {
     fitting: AsyncMutex<()>,
     /// Where Android's window belongs; sent after each change of its size.
     place: watch::Sender<Option<AndroidPlace>>,
+    /// The car screen is dark; `None` until that is known.
+    night: watch::Sender<Option<bool>>,
 }
 
 impl Waydroid {
@@ -440,6 +459,7 @@ impl Waydroid {
             starting: AsyncMutex::new(()),
             fitting: AsyncMutex::new(()),
             place: watch::Sender::new(None),
+            night: watch::Sender::new(None),
         })
     }
 
@@ -726,6 +746,75 @@ impl Waydroid {
         }
     }
 
+    /// Whether Android should be dark: what the car screen shows. `None` until the
+    /// car has said it. This changes at once; `follow_night` in `lib.rs` decides when
+    /// Android is told.
+    pub fn night(&self) -> watch::Receiver<Option<bool>> {
+        self.night.subscribe()
+    }
+
+    /// The colours the owner chose for the car screen.
+    pub fn set_theme(&self, theme: ThemeMode) {
+        let mut st = self.lock();
+        st.theme = Some(theme);
+        self.note_night(&st);
+    }
+
+    /// Day or night, as the car says.
+    pub fn set_car_night(&self, night: bool) {
+        let mut st = self.lock();
+        st.car_night = Some(night);
+        self.note_night(&st);
+    }
+
+    fn note_night(&self, st: &State) {
+        let night = match st.theme.unwrap_or(ThemeMode::Auto) {
+            ThemeMode::Auto => st.car_night,
+            ThemeMode::Light => Some(false),
+            ThemeMode::Dark => Some(true),
+        };
+        self.night
+            .send_if_modified(|now| std::mem::replace(now, night) != night);
+    }
+
+    /// Android runs and has not been told this yet.
+    pub fn needs_night(&self, night: bool) -> bool {
+        self.recently_ready() && self.lock().night_told != Some(night)
+    }
+
+    /// See [`AndroidHost::may_have_run`].
+    pub fn may_have_run(&self, app: NavApp) -> bool {
+        !self.lock().unused.contains(&app)
+    }
+
+    /// An app is about to be opened.
+    fn note_opened(&self, package: &str) {
+        let mut st = self.lock();
+        st.opened = true;
+        st.unused.retain(|app| app.package() != package);
+    }
+
+    /// Dark or light colours for the apps that follow Android. Apps may build
+    /// their screen anew for it. `false` when Android did not take it.
+    pub async fn tell_night(&self, night: bool) -> bool {
+        match self
+            .help(&["night", if night { "yes" } else { "no" }])
+            .await
+        {
+            Ok(out) if out.success => {
+                self.lock().night_told = Some(night);
+                tracing::info!(night, "Android has the colours of the screen");
+                return true;
+            }
+            Ok(out) => {
+                let detail = helper_detail(&out.stderr);
+                tracing::debug!(%detail, "Android kept its colours");
+            }
+            Err(e) => tracing::debug!(error = %e, "Android kept its colours"),
+        }
+        false
+    }
+
     /// Logs which process Waze has, from the answer of the helper, and how the
     /// one before ended when it is another one.
     fn note_waze(&self, answer: &str) {
@@ -756,7 +845,7 @@ impl Waydroid {
             Err(_) => {}
         }
         self.mark_not_ready();
-        self.start_session()?;
+        self.start_session(told)?;
         let mut started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
@@ -778,7 +867,7 @@ impl Waydroid {
                 return Err(ServiceError::timeout("Android did not start. Try again"));
             }
             if started.elapsed() >= SESSION_RETRY {
-                self.start_session()?;
+                self.start_session(told)?;
                 started = Instant::now();
             }
         }
@@ -801,8 +890,9 @@ impl Waydroid {
         }
     }
 
-    /// Starts the session process unless the one started before still runs.
-    fn start_session(&self) -> Result<(), ServiceError> {
+    /// Starts the session process unless the one started before still runs. `down`
+    /// says that Android is known not to run; else it may run with apps in it.
+    fn start_session(&self, down: bool) -> Result<(), ServiceError> {
         let command = self.command();
         let mut st = self.lock();
         let gone = match st.session.as_mut() {
@@ -817,6 +907,12 @@ impl Waydroid {
             st.ui = None;
             (st.fitted, st.applied) = (false, None);
             (st.was_ready, st.opened, st.kept) = (false, false, false);
+            st.night_told = None;
+            st.unused = if down {
+                vec![NavApp::Waze, NavApp::GoogleMaps]
+            } else {
+                Vec::new()
+            };
             st.waze_pid = None;
         }
         Ok(())
@@ -995,7 +1091,7 @@ impl Waydroid {
             return Err(ServiceError::invalid("bad Android package name"));
         }
         self.ensure_ready().await?;
-        self.lock().opened = true;
+        self.note_opened(package);
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
@@ -1084,7 +1180,7 @@ impl Waydroid {
                 NavApp::Waze => "waze",
                 NavApp::GoogleMaps => "gmaps",
             };
-            self.lock().opened = true;
+            self.note_opened(app.package());
             let out = match self.help(&["fire", tag, uri_text]).await {
                 // The link may be there all the same.
                 Err(ServiceError::Timeout(_)) => {
@@ -1112,7 +1208,7 @@ impl Waydroid {
             }
         } else {
             let uri = transport_b_uri(app, uri_text)?;
-            self.lock().opened = true;
+            self.note_opened(app.package());
             let out = process::run(
                 &self.command(),
                 &["app", "intent", "android.intent.action.VIEW", &uri],
@@ -1254,6 +1350,14 @@ impl AndroidHost for Waydroid {
 
     async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
         Waydroid::set_zoom(self, percent).await
+    }
+
+    fn set_theme(&self, theme: ThemeMode) {
+        Waydroid::set_theme(self, theme);
+    }
+
+    fn may_have_run(&self, app: NavApp) -> bool {
+        Waydroid::may_have_run(self, app)
     }
 
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
@@ -1893,6 +1997,72 @@ mod tests {
         f.android.keep_apps().await;
         f.android.keep_apps().await;
         assert_eq!(f.calls("keep").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn android_is_told_the_colours_once_for_each_start() {
+        let f = Fakes::new();
+        assert!(!f.android.needs_night(true), "it does not run");
+        f.flag("down");
+        f.android.ensure_ready().await.unwrap();
+        assert!(f.android.needs_night(true));
+        f.flag("refuse");
+        assert!(!f.android.tell_night(true).await);
+        assert!(f.android.needs_night(true));
+        f.unflag("refuse");
+        assert!(f.android.tell_night(true).await);
+        assert!(!f.android.needs_night(true) && f.android.needs_night(false));
+        assert!(f.android.tell_night(false).await);
+        assert_eq!(f.calls("night"), ["night yes", "night yes", "night no"]);
+        // A new Android knows nothing of it.
+        f.android.end_session().await;
+        f.android.ensure_ready().await.unwrap();
+        assert!(f.android.needs_night(false));
+    }
+
+    #[test]
+    fn android_has_the_colours_of_the_screen() {
+        let android = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
+        let mut night = android.night();
+        android.set_theme(ThemeMode::Auto);
+        assert_eq!(*night.borrow(), None, "the car has not said it yet");
+        android.set_car_night(true);
+        assert_eq!(*night.borrow_and_update(), Some(true));
+        android.set_car_night(true);
+        assert!(!night.has_changed().unwrap());
+        android.set_car_night(false);
+        assert_eq!(*night.borrow_and_update(), Some(false));
+        android.set_theme(ThemeMode::Dark);
+        assert_eq!(*night.borrow_and_update(), Some(true));
+        // The owner's choice stands, whatever the car says.
+        android.set_car_night(true);
+        android.set_car_night(false);
+        assert!(!night.has_changed().unwrap());
+        android.set_theme(ThemeMode::Auto);
+        assert_eq!(*night.borrow(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn an_app_may_have_run_unless_android_is_new() {
+        let ran = |f: &Fakes| [NavApp::Waze, NavApp::GoogleMaps].map(|a| f.android.may_have_run(a));
+        // It ran before the daemon did, with whatever is in it.
+        let f = Fakes::new();
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(ran(&f), [true, true]);
+        // Started because its state could not be read: it may run all the same.
+        let f = Fakes::new();
+        f.flag("broken");
+        f.android.ensure_ready().await.unwrap_err();
+        assert_eq!(ran(&f), [true, true]);
+        let f = Fakes::new();
+        f.flag("down");
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(ran(&f), [false, false]);
+        f.android.launch("com.waze").await.unwrap();
+        assert_eq!(ran(&f), [true, false]);
+        f.android.end_session().await;
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(ran(&f), [false, false]);
     }
 
     #[tokio::test]

@@ -130,8 +130,6 @@ pub mod bar {
     pub const RECENT_CY: [f32; 3] = [342.0, 446.0, 549.0];
     /// Edge of their icons.
     pub const RECENT_ICON: f32 = 87.0;
-    /// Corners of their icons.
-    pub const RECENT_RADIUS: f32 = 20.0;
     /// Height of their hit areas, around the centre.
     pub const RECENT_HIT_HEIGHT: f32 = 103.0;
     /// The red dot for news, at the top right of an icon.
@@ -158,8 +156,6 @@ pub mod home {
     pub const ROWS: usize = 2;
     /// Edge of an icon.
     pub const ICON: f32 = 170.0;
-    /// Its corners.
-    pub const ICON_RADIUS: f32 = 40.0;
     /// From the centre of an icon down to the centre of its name.
     pub const NAME_BELOW: f32 = 129.0;
     /// Height of the pill around the name.
@@ -176,6 +172,8 @@ pub mod home {
     pub const BADGE_MAX: u32 = 99;
     /// Diameter of a page dot.
     pub const DOT: f32 = 20.0;
+    /// From the edge of the bar for arranging to its buttons, above and below.
+    pub const ARRANGE_INSET: f32 = 8.0;
     /// From one page dot to the next.
     pub const DOT_PITCH: f32 = 39.0;
 }

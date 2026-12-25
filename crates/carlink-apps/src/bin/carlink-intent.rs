@@ -26,6 +26,7 @@
 //!   the window
 //! - `keep`: lets Waze and Spotify (and no other app) run on while another app is
 //!   in front; prints `kept`
+//! - `night <yes|no>`: dark or light colours for the apps that follow Android
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
@@ -168,12 +169,13 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["music-pause"] => music_pause().map(|m| Some(format!("{m}\n"))),
         ["area", width, height, percent] => area(width, height, percent).map(Some),
         ["keep"] => keep().map(Some),
+        ["night", dark] => night(dark).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
         ["companion-off"] => companion_off().map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> | keep | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> | keep | night <yes|no> | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
         ),
     }
 }
@@ -622,6 +624,33 @@ fn keep_script() -> String {
          am set-standby-bucket $p active\n\
          done\necho kept\nexit\n"
     )
+}
+
+/// The two commands there are; the word of the caller is not used.
+fn night_script(dark: &str) -> Result<&'static str> {
+    match dark {
+        "yes" => Ok("cmd uimode night yes\nexit\n"),
+        "no" => Ok("cmd uimode night no\nexit\n"),
+        _ => bail!("night is yes or no"),
+    }
+}
+
+fn night(dark: &str) -> Result<()> {
+    let out = shell(night_script(dark)?, one_call())?;
+    if night_taken(&out.stdout, dark) {
+        return Ok(());
+    }
+    bail!(
+        "Android did not take the colours: {}",
+        reply_detail(&out.stdout, &out.stderr)
+    )
+}
+
+/// Android answers with what it has now: `Night mode: yes`. While it starts it
+/// says something else.
+fn night_taken(stdout: &str, dark: &str) -> bool {
+    let mut lines = stdout.lines();
+    lines.any(|l| l.trim().strip_prefix("Night mode: ") == Some(dark))
 }
 
 fn key(name: &str) -> Result<()> {
@@ -1265,6 +1294,25 @@ mod tests {
         // Android still starts, or kept the size it had.
         for text in ["session=\narea=\n", "session=1920x882\narea=1920x882\n", ""] {
             assert_eq!(answer(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_two_fixed_texts_change_the_colours() {
+        assert_eq!(night_script("yes").unwrap(), "cmd uimode night yes\nexit\n");
+        assert_eq!(night_script("no").unwrap(), "cmd uimode night no\nexit\n");
+        for bad in ["", "auto", "YES", "yes ", "no;reboot", "yes\nid"] {
+            assert!(night_script(bad).is_err(), "{bad}");
+            assert!(run(&["night".into(), bad.into()]).is_err(), "{bad}");
+        }
+        assert!(run(&["night".into()]).is_err());
+        assert!(night_taken("Night mode: yes\n", "yes"));
+        for (answer, dark) in [
+            ("Night mode: no\n", "yes"),
+            ("cmd: Can't find service: uimode\n", "no"),
+            ("", "no"),
+        ] {
+            assert!(!night_taken(answer, dark), "{answer}");
         }
     }
 

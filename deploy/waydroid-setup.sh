@@ -172,6 +172,7 @@ EOF
         run waydroid shell -- settings put global stay_on_while_plugged_in 7
         # The thin line and the swipes of a phone instead of three buttons.
         run waydroid shell -- cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
+        # Dark to begin with; carlinkd changes it with day and night.
         run waydroid shell -- cmd uimode night yes
         # Apps come and go without a zoom. animator_duration_scale stays as it is:
         # the apps move their own content with it.

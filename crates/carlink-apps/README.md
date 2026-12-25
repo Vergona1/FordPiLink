@@ -146,6 +146,15 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 - `area <width> <height> <percent>` sets what Android draws on and its density, and
   fails when Android did not take it. Android is not ended for another size once an app
   is open. `keep` lets Waze and Spotify run on behind other apps.
+- `night <yes|no>` sends one of two fixed texts, `cmd uimode night yes` or `no`. The
+  daemon does that when day or night has lasted 5 s, once after each start of Android,
+  and never while a route may run, because the apps may build their screen anew for it.
+  Before the car has said day or night it sends nothing. An app has no route when it has
+  not run since Android started, or when it is in front with its plain map in four looks
+  in a row, a second apart. Everything else counts as a route: an app behind another one,
+  a page over the map, a link that does not answer. So a change can wait until Waze is
+  opened again. With the link switched off the daemon knows its own routes only.
+  UNCONFIRMED on the Pi: whether Waze keeps its route through the change.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.

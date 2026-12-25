@@ -337,11 +337,10 @@ impl<'a> Pen<'a> {
         self.bold(x, y, align, text, sizes::TITLE, self.p.text, right - x);
     }
 
-    /// The tabs at the top left in `width`. Returns the one that was tapped.
-    pub(crate) fn tabs(&self, names: &[&str], chosen: Option<usize>, width: f32) -> Option<usize> {
+    /// The words of the tabs at the top left in `width`, with the finger on them. Their
+    /// ground and the pill are drawn before. Returns the one that was tapped.
+    pub(crate) fn tab_words(&self, names: &[&str], width: f32) -> Option<usize> {
         let min = lists::TABS_MIN;
-        let all = area(min.x, min.y, width, lists::TABS_HEIGHT);
-        self.glass(all, lists::TABS_HEIGHT / 2.0);
         let mut tapped = None;
         let each = width / names.len().max(1) as f32;
         for (i, name) in names.iter().enumerate() {
@@ -350,9 +349,6 @@ impl<'a> Pen<'a> {
             let c = place.center();
             let pill = around(c.x, c.y, each - 12.0, lists::TAB.y);
             let radius = lists::TAB.y / 2.0;
-            if chosen == Some(i) {
-                self.fill(pill, radius, self.p.surface_hi);
-            }
             self.press(pill, radius, &response);
             let (align, colour) = (Align2::CENTER_CENTER, self.p.text);
             self.bold(c.x, c.y, align, name, sizes::CONTROL, colour, each - 16.0);

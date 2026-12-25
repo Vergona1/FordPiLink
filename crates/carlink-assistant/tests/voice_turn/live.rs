@@ -1291,13 +1291,17 @@ async fn a_late_packet_makes_no_gap_and_a_short_reply_is_not_kept() {
         service.until_voice(440).await;
         service.hears("Hello.");
         tokio::time::sleep(TAKEN).await;
-        let talker = tokio::spawn({
+        // By the clock and on a thread of its own: pauses one after the other each end a
+        // little late, and that adds up to more than the cushion has left.
+        let talker = tokio::task::spawn_blocking({
             let service = Arc::clone(&service);
-            async move {
+            move || {
+                let start = Instant::now();
                 // At the speed of speech, but the second and the sixth packet are late.
-                for pause in [250, 50, 100, 100, 250, 50, 100, 0] {
+                for at in [0, 250, 300, 400, 500, 750, 800, 900] {
+                    let at = start + Duration::from_millis(at);
+                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
                     service.say("la", 100);
-                    tokio::time::sleep(Duration::from_millis(pause)).await;
                 }
             }
         });

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use carlink_airplay::CarPlayHandle;
+use carlink_apps::waydroid::AndroidHost;
 use carlink_apps::{DestinationRouter, PairingManager, SpotifyAccounts};
 use carlink_core::ipc::{
     CallCommand, DestinationInput, DictationCommand, IPC_VERSION, LineBuffer, MusicCommand,
@@ -60,6 +61,8 @@ pub struct Services {
     pub pairing: PairingManager,
     pub bluetooth: BluetoothPairing,
     pub spotify: SpotifyAccounts,
+    /// Hears of the colours the owner chose.
+    pub android: Arc<dyn AndroidHost>,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -694,6 +697,10 @@ async fn perform(
         ShellCommand::Pairing(command) => return pairing(to, command).await,
         ShellCommand::SetSetting { key, value } => {
             let result = to.settings.set(&key, value).await;
+            // Also when it could not be saved: the screen has it already.
+            if key == "shell.theme" {
+                to.android.set_theme(to.settings.current().shell.theme);
+            }
             to.refresh.notify_one();
             return result;
         }
@@ -1119,6 +1126,7 @@ pub(crate) mod tests {
             pairing: apps.pairing,
             bluetooth: phone.bluetooth,
             spotify: apps.spotify,
+            android: apps.android,
         };
         (Arc::new(services), stop)
     }
@@ -1160,6 +1168,34 @@ pub(crate) mod tests {
             run(&to, command, &AppId::Browser, &reply).await;
             assert_eq!(to.hub.read(|s| s.sign_in_field.clone()), None, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_colours_chosen_on_the_screen_reach_android_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let cfg = to.settings.current();
+        let android = carlink_apps::waydroid::Waydroid::new(
+            cfg.apps.waydroid.clone(),
+            carlink_apps::process::ChildEnv::session(&cfg.media),
+        );
+        let night = android.night();
+        let mut to = Arc::into_inner(to).unwrap();
+        to.android = android;
+        let to = Arc::new(to);
+        let (reply, _replies) = mpsc::channel(8);
+        let choose = async |key: &str, value: &str| {
+            let (key, value) = (key.to_owned(), serde_json::json!(value));
+            let command = ShellCommand::SetSetting { key, value };
+            run(&to, command, &AppId::Home, &reply).await;
+            *night.borrow()
+        };
+        assert_eq!(*night.borrow(), None);
+        assert_eq!(choose("shell.theme", "light").await, Some(false));
+        // Not a choice, and another setting: nothing changes.
+        assert_eq!(choose("shell.theme", "purple").await, Some(false));
+        assert_eq!(choose("nav.default_app", "google_maps").await, Some(false));
+        assert_eq!(choose("shell.theme", "dark").await, Some(true));
     }
 
     /// Waze waits for Android for ever; everything else opens at once.

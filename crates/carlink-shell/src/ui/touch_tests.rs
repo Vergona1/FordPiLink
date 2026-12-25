@@ -1065,7 +1065,12 @@ fn an_icon_shows_even_the_shortest_tap_and_then_nothing_is_left() {
     // Black, which is seen on its white tile.
     let wash = pressed_tile(&app, app_colours(&app).0);
     let washed = |shapes: &[Shape]| {
-        let is = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == wash && r.rect == icon);
+        // It lies on whole pixels.
+        let near = |r: Rect| r.min.distance(icon.min).max(r.max.distance(icon.max)) <= 1.0;
+        let is = |s: &Shape| match s {
+            Shape::Mesh(m) => m.vertices.iter().all(|v| v.color == wash) && near(m.calc_bounds()),
+            _ => false,
+        };
         shapes.iter().any(is)
     };
     assert!(!washed(&b.shapes()));

@@ -15,7 +15,7 @@ Apple's icons, fonts and wallpapers are not used.
 2. **Read it in a glance.** One main thing per screen. Labels are one or two words.
 3. **Every touch answers at once**, in the next frame, even when the app is slow.
 4. **Small movement, short, then still.** What moves by itself moves 48 px at most, with a fade; only
-   the finger moves a whole page. Nothing is drawn again while nothing changes.
+   the finger moves a whole page. Nothing is drawn again while nothing changes. See section 13.
 5. **Nothing jumps.** The side bar, Home and the clock stay in the same place on every screen.
 6. **The app stays.** Home, another app or the assistant never close an app or change its size.
 
@@ -65,7 +65,8 @@ Apple's icons, fonts and wallpapers are not used.
 - Red only for ending, missed calls and faults. Green only for answering. Amber only for the assistant
   and warnings. No coloured text on a chosen tile: plain text and a sign.
 - Glass is a flat, see-through fill with a thin light edge. There is no live blur.
-- Status is never colour alone. Day and night cross over once, in 400 ms.
+- Status is never colour alone. Day and night cross over once, in 400 ms: the grounds fade, and words and
+  signs change in one picture, when the new colour is the clearer one.
 - `shell.theme = auto` follows the car's night signal.
 
 ### Under the finger
@@ -90,18 +91,26 @@ Apple's icons, fonts and wallpapers are not used.
 | App | Tile | Glyph |
 |---|---|---|
 | Destination | orange `#B8430C` | white flag |
-| Waze | `#33CCFF` | dark |
-| Google Maps | white | its four colours |
-| Spotify | `#1ED760` | near-black |
-| YouTube | `#FF0033` | white |
-| Phone | `#1F9D46` | white |
-| Assistant | `#6A50E8`, edge of 1 px white 22 % | white |
-| Settings | `#5B6B73` | white |
+| Waze | `#33CCFF` | dark arrow that points the way |
+| Google Maps | white | folded map in four colours |
+| Spotify | `#1ED760` | near-black note |
+| YouTube | `#FF0033` | white television |
+| Phone | `#1F9D46` | white handset over a light disc |
+| Assistant | `#6A50E8`, edge of 1 px white 22 % | two white stars |
+| Settings | `#5B6B73` | white gear |
 
 - App colours are the same day and night.
 - Icon source, in order: a PNG the owner put in the icon folder; the icon of the app installed in
   Waydroid; our own drawn glyph on the app's colour. Never download icons.
-- 170 px with corners of 40 on the home screen, 87 px with corners of 20 in the side bar.
+- 170 px on the home screen, 87 px in the side bar. The form is a superellipse with exponent 5, and what
+  lies on it under the finger or around it has the same form.
+- The tile is 8 % lighter at the top and 8 % darker at the bottom, with a light of 1 px along the top (white
+  22 %) and a soft shadow. The glyph has 54 % of its width. An app with its own picture gets a plain tile
+  in the colour of the picture's edge.
+- Every sign is our own drawing on a grid of 24: stroke 2, round ends, round corners. It is made once per
+  size and kept as a texture. No mark of a brand or a standard: Bluetooth is a phone with waves.
+- The contact sheets are in `crates/carlink-shell/assets/icons`. After a change draw them again with
+  `cargo test -p carlink-shell --lib contact_sheets -- --ignored` and look at them.
 - An app that is not there says so when it is tapped ("Waze isn't available yet").
 
 ## 5. Side bar
@@ -129,7 +138,7 @@ used last, End or Back, Home.
 
 | Gesture | Result |
 |---|---|
-| Tap an icon | The app opens; its picture stays until its window is there |
+| Tap an icon | The app opens, see below |
 | Hold an icon 550 ms | Arrange mode; the held icon is already picked up |
 | Drag in the grid | Other icons move aside; drop to place |
 | Hold at a side edge 600 ms while dragging | Goes to the next page |
@@ -139,6 +148,12 @@ used last, End or Back, Home.
 
 - A top bar shows Undo and Done. 20 s without a touch end the mode and save, a call as well.
 - Settings and Phone can be moved but not hidden. Settings has "Reset app layout".
+
+**While an app opens** our screen stays at first and takes no more taps. If the app is not in front after
+150 ms, a picture fades in: its icon, 170 px, in the middle, on the colour of the app, 85 % of the way to
+`#0B0B14`. It is dark by day too, like the strip beside it. After 2 s it says "Opening Waze", after 8 s
+"Waze is taking longer than usual", with Try again and Home. Once the app is in front, what is shown stays
+for another 250 ms, until the compositor has changed the windows.
 
 ## 7. Our screens
 
@@ -197,6 +212,10 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 Waze, Google Maps and Spotify draw themselves. We only give them the room beside the side bar and a
 density of 270 dpi at a height of 882, times the size chosen in Settings.
 
+Android is told to be dark or light like our screen: once at its start, and when day or night has lasted 5 s.
+While a route may run it waits, because an app may build its screen anew: Waze then changes when it is in
+front with its plain map.
+
 ## 11. Microphone for typing
 
 - One microphone button, next to the keyboard wherever text can be typed: YouTube, Destination, contacts,
@@ -218,7 +237,33 @@ starting." Never show codes; put them in Settings, under Details. Buttons keep o
 Go, Search, Done, Not now, Undo, Close, End call. The key that confirms says what it does: Go for a
 destination and for text typed into an app, Search for music and videos, Done for a name.
 
-## 13. Check in the truck
+## 13. Motion
+
+| Event | What moves | Time |
+|---|---|---|
+| One level deeper / back | The new content comes 40 px and fades in; the old one is cut. The bar and the ground stay | 200 / 133 ms |
+| Tab | The content is cut; the pill of the chosen tab comes from 48 px away at most | 167 ms |
+| Card in / out | 32 px from its edge, and a fade | 233 / 133 ms |
+| Page swipe | 1:1 with the finger, then a spring (response 0.30 s, no bounce) that takes over its speed | about 280 ms |
+| Page turned by its dot | A fade | 167 ms |
+| Icons that make room | 48 px at most, and a fade | 167 ms |
+| List let go | One decay for all, 3.2 per second | to rest |
+| New song | The words change at once; cover and ground cross over | 233 ms |
+| Clock's pill, when the assistant begins or ends | Colour only | 167 ms |
+| Picture of an app that opens | A fade | 133 ms |
+| Day / night | Colours cross over; they wait while a finger is down | 400 ms |
+
+- The values are in `motion.rs`. A place is worked out from the time that has passed, never from counted
+  pictures, so a late picture is right too. Something that moves gets a picture every 33.3 ms.
+- What is drawn takes its taps at its final place at once. A new touch or change goes on from where things are.
+- Over a map nothing moves: cards are there at once, and only the colour of the clock's pill changes. The
+  phone screen of a call is always there at once.
+- `reduce_motion` leaves the fades only.
+- Never: bounce, live blur, an endless pulse, running text.
+- To look at it: with `SNAPSHOT_FILM=8` the example `snapshot` writes the pictures of the way to a card, a
+  page or an app that opens.
+
+## 14. Check in the truck
 
 Colours in direct sun and at night, sizes at arm's length, the 550 ms hold on a rough road, and whether
 250 ms of the opening picture hide the change of windows.

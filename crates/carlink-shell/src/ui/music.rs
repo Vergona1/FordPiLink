@@ -3,7 +3,7 @@
 //!
 //! It is laid out as in CarPlay: the player on one dark colour of the cover, the
 //! lists with tabs above them in the colours of day and night. Pages move under the
-//! finger and roll on when it is lifted; nothing else moves.
+//! finger and roll on when it is lifted.
 
 #[cfg(test)]
 pub(crate) mod frame_tests;
@@ -24,6 +24,7 @@ use crate::dictation::Target;
 use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::{Layout, TAP_SLOP_FACTOR};
+use crate::motion::{self, Cross, Roll, Trail};
 use crate::screen::grid::{EDGE, Grid, Pen, area, around, letters};
 use crate::sizes::search::FIELD_HEIGHT;
 use crate::sizes::{
@@ -75,10 +76,9 @@ const PLAY_SIDE: f32 = playing::PAUSE.y * 1.55;
 const KNOB: Vec2 = vec2(18.0, 42.0);
 /// Between the bar and the times at its ends.
 const TIME_GAP: f32 = 18.0;
-/// A roll slower than this has ended, design px/s.
-const REST: f32 = 20.0;
-/// How fast a roll slows down, per second.
-const FRICTION: f32 = 3.2;
+/// How long the last cover stays while the next one is on its way, ms. Longer it
+/// would be the wrong picture beside the words.
+const COVER_KEPT_MS: u64 = 1_000;
 
 /// What the music screen shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,14 +116,54 @@ impl Scroll {
     }
 }
 
-/// A finger that moves something, or the roll after it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Motion {
+/// A list that moves.
+#[derive(Debug, Clone, PartialEq)]
+struct Moving {
     shelf: Option<usize>,
-    /// Where the finger was last; `None` once it is lifted.
-    finger: Option<Pos2>,
-    /// Design px/s.
-    speed: f32,
+    by: By,
+}
+
+/// What moves it, in design pixels.
+#[derive(Debug, Clone, PartialEq)]
+enum By {
+    /// The finger, and where it was last.
+    Finger(Pos2, Trail),
+    /// The roll after it.
+    Itself(Roll),
+}
+
+/// What stands for a song: its cover and the ground behind the player.
+#[derive(Debug, Clone, PartialEq)]
+struct Face {
+    picture: Picture,
+    ground: Color32,
+}
+
+#[derive(Clone, PartialEq)]
+enum Picture {
+    Cover(egui::TextureHandle),
+    Sign(IconKind),
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cover(cover) => write!(f, "Cover({:?})", cover.id()),
+            Self::Sign(icon) => write!(f, "Sign({icon:?})"),
+        }
+    }
+}
+
+impl Face {
+    fn paint(&self, pen: &Pen<'_>, r: Rect) {
+        let radius = playing::COVER_RADIUS;
+        match &self.picture {
+            Picture::Sign(icon) => paint_mark(pen, r, *icon, radius),
+            Picture::Cover(cover) => {
+                covers::paint(&pen.painter, cover, pen.g.rect(r), pen.g.px(radius));
+            }
+        }
+    }
 }
 
 /// Something was asked to play and does not play yet.
@@ -141,13 +181,14 @@ struct Starting {
 #[derive(Debug, Default)]
 pub(crate) struct MusicView {
     spots: Vec<Spot>,
-    motion: Option<Motion>,
+    moving: Option<Moving>,
     /// The finger that is down stopped a roll: it taps nothing.
     caught: bool,
-    last_ms: u64,
-    /// The colour behind the player. It stays until the cover of the next song is
-    /// there, so that the screen does not go black in between.
-    backdrop: Option<Color32>,
+    /// The cover of the player and its ground. The ground stays until the cover of
+    /// the next song is there, so that the screen does not go black in between.
+    face: Cross<Face>,
+    /// The picture that is wanted there, and since when, ms.
+    wanted: (String, u64),
     /// Since when nothing is loaded.
     empty_since: Option<u64>,
     /// What was asked to play last, until it does.
@@ -172,12 +213,23 @@ impl MusicView {
 
     /// Something rolls on by itself.
     pub(crate) fn rolling(&self) -> bool {
-        self.motion.is_some_and(|m| m.finger.is_none())
+        let moving = self.moving.as_ref();
+        moving.is_some_and(|m| matches!(m.by, By::Itself(_)))
+    }
+
+    /// How deep the page is that is shown, which one it is, and whether it has tabs.
+    pub(crate) fn place(&self) -> (usize, String, bool) {
+        let (part, tabs) = match self.spot() {
+            Spot::Player => (String::new(), false),
+            Spot::Page { uri, .. } => (uri.clone(), is_tab(uri)),
+            Spot::Search { .. } => ("search".to_owned(), true),
+        };
+        (self.spots.len(), part, tabs)
     }
 
     /// Goes one step back; `false` at the first one.
     pub(crate) fn back(&mut self) -> bool {
-        self.motion = None;
+        self.moving = None;
         if self.spots.len() > 1 {
             self.spots.pop();
             return true;
@@ -186,11 +238,17 @@ impl MusicView {
     }
 
     fn push(&mut self, spot: Spot) {
-        self.motion = None;
+        self.moving = None;
         if self.spots.len() >= DEPTH {
             self.spots.remove(1);
         }
         self.spots.push(spot);
+    }
+
+    /// How far the page is moved down.
+    #[cfg(test)]
+    pub(crate) fn rolled(&mut self) -> f32 {
+        self.scroll().map_or(0.0, |scroll| *scroll.of(None))
     }
 
     fn scroll(&mut self) -> Option<&mut Scroll> {
@@ -319,6 +377,31 @@ fn uri_target(uri: &str) -> MusicTarget {
 }
 
 impl ShellApp {
+    /// Looks at what changed since the last picture, before it is drawn: where it
+    /// starts, and what has begun or ended to play.
+    pub(crate) fn begin_music(&mut self, now_ms: u64) {
+        if self.music.spots.is_empty() {
+            self.start_music();
+        }
+        let starting = self.music.starting.as_ref();
+        if starting.is_some_and(|starting| self.has_started(starting, now_ms)) {
+            self.music.starting = None;
+        }
+        let idle = self.song().is_none() && self.music.starting.is_none();
+        if !idle || *self.music.spot() != Spot::Player {
+            self.music.empty_since = None;
+            return;
+        }
+        let since = *self.music.empty_since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) > EMPTY_MS {
+            self.music.empty_since = None;
+            if !self.music.back() {
+                self.music.spots.clear();
+                self.open_music_page(MusicPage::HOME);
+            }
+        }
+    }
+
     /// Starts with what plays, or else with the start page.
     fn start_music(&mut self) {
         if self.song().is_some() {
@@ -450,62 +533,77 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
-        if self.music.spots.is_empty() {
-            self.start_music();
-        }
-        let dt = now_ms.saturating_sub(self.music.last_ms).min(250) as f32 / 1000.0;
-        self.music.last_ms = now_ms;
-        let starting = self.music.starting.as_ref();
-        if starting.is_some_and(|starting| self.has_started(starting, now_ms)) {
-            self.music.starting = None;
-        }
-        let idle = self.song().is_none() && self.music.starting.is_none();
-        if idle && *self.music.spot() == Spot::Player {
-            let since = *self.music.empty_since.get_or_insert(now_ms);
-            if now_ms.saturating_sub(since) > EMPTY_MS {
-                self.music.empty_since = None;
-                if !self.music.back() {
-                    self.music.spots.clear();
-                    self.open_music_page(MusicPage::HOME);
-                }
-                // `p` was chosen for the player.
-                ui.ctx().request_repaint();
-            }
-        } else {
-            self.music.empty_since = None;
-        }
-        self.draw_backdrop(ui.painter(), l, p, now_ms);
+        self.begin_music(now_ms);
+        self.draw_backdrop(ui.painter(), l, p);
+        let mark = motion::mark(ui);
         let palette = if self.player_shown() { PLAYER } else { *p };
         let pen = &Pen::new(ui, l, &palette);
         match self.music.spot().clone() {
             Spot::Player => self.draw_player(pen, a, now_ms),
-            Spot::Page { uri, .. } => self.draw_page(pen, l, a, &uri, now_ms, dt),
-            Spot::Search { typing, .. } => self.draw_music_search(pen, l, a, typing, now_ms, dt),
+            Spot::Page { uri, .. } => self.draw_page(pen, l, a, &uri, now_ms),
+            Spot::Search { typing, .. } => self.draw_music_search(pen, l, a, typing, now_ms),
         }
+        self.motion.enter(ui, mark);
     }
 
     /// Behind the player a dark colour of the cover, behind a list the plain ground.
     /// The side bar can stand on it too.
-    pub(crate) fn draw_backdrop(
-        &mut self,
-        painter: &Painter,
-        l: &Layout,
-        p: &Palette,
-        now_ms: u64,
-    ) {
+    pub(crate) fn draw_backdrop(&mut self, painter: &Painter, l: &Layout, p: &Palette) {
         let area = l.screen();
         if !self.player_shown() {
             painter.rect_filled(area, 0.0, p.background);
             return;
         }
-        let url = self.song().and_then(|t| t.image_url.clone());
-        let url = url.unwrap_or_default();
-        let cover = self.covers.get(&url, now_ms);
-        if cover.is_some() || !self.covers.waiting(&url) {
-            self.music.backdrop = cover.map(|c| c.ground);
-        }
-        let ground = self.music.backdrop.unwrap_or(PLAYER.background);
+        let (before, now, share) = self.song_face();
+        let ground = before.ground.lerp_to_gamma(now.ground, share);
         painter.rect_filled(area, 0.0, ground);
+    }
+
+    /// The face of the song: the one before, the one now, and how much of it.
+    fn song_face(&mut self) -> (Face, Face, f32) {
+        let now_ms = self.motion.now();
+        let song = self.song();
+        let phone = song.is_some_and(|t| t.source == MediaSource::Phone);
+        let url = song.and_then(|t| t.image_url.clone()).unwrap_or_default();
+        let sign = if phone {
+            IconKind::Smartphone
+        } else {
+            IconKind::Music
+        };
+        if self.music.wanted.0 != url {
+            self.music.wanted = (url.clone(), now_ms);
+        }
+        let shown = self.music.face.shown();
+        let kept = shown.map_or(PLAYER.background, |face| face.ground);
+        let mut next = match self.covers.get(&url, now_ms) {
+            Some(cover) => Face {
+                picture: Picture::Cover(cover.sharp),
+                ground: cover.ground,
+            },
+            None if self.covers.waiting(&url) => {
+                let waited = now_ms.saturating_sub(self.music.wanted.1);
+                match shown {
+                    Some(face) if waited < COVER_KEPT_MS => {
+                        self.motion.wake_in(COVER_KEPT_MS - waited);
+                        face.clone()
+                    }
+                    _ => Face {
+                        picture: Picture::Sign(sign),
+                        ground: kept,
+                    },
+                }
+            }
+            None => Face {
+                picture: Picture::Sign(sign),
+                ground: PLAYER.background,
+            },
+        };
+        if self.music.starting.is_some() {
+            // The place of the cover is grey then.
+            next.picture = Picture::Sign(sign);
+        }
+        let face = &mut self.music.face;
+        face.show(next, motion::COVER_MS, &mut self.motion)
     }
 
     /// What plays now, laid out as in CarPlay: the cover on the right, the words,
@@ -542,14 +640,13 @@ impl ShellApp {
         };
         // The phone offers fewer buttons, and no pictures.
         let phone = track.source == MediaSource::Phone;
-        let radius = playing::COVER_RADIUS;
-        if phone {
-            paint_mark(pen, s.cover, IconKind::Smartphone, radius);
-        } else {
-            let url = track.image_url.clone().unwrap_or_default();
-            let cover = self.covers.get(&url, now_ms);
-            paint_cover(pen, cover.as_ref(), MusicKind::Track, "", s.cover, radius);
+        let (before, now, share) = self.song_face();
+        if share < 1.0 {
+            before.paint(pen, s.cover);
         }
+        let mark = motion::mark(pen.ui);
+        now.paint(pen, s.cover);
+        motion::shift(pen.ui, mark, Vec2::ZERO, share);
 
         // The list it plays from is what comes next; else its album.
         let list = track
@@ -808,7 +905,9 @@ impl ShellApp {
                 _ => "Home",
             };
             let chosen = places.iter().position(|place| *place == here);
-            if let Some(tapped) = pen.tabs(&places, chosen, s.tabs_width) {
+            let motion = &mut self.motion;
+            if let Some(tapped) = widgets::tabs(pen, motion, "music", &places, chosen, s.tabs_width)
+            {
                 match places[tapped] {
                     "Search" => self.open_music_search(),
                     // Tapped where it is already: back to the top.
@@ -914,13 +1013,10 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
         uri: &str,
         now_ms: u64,
-        dt: f32,
     ) {
         let s = pen.g.sizes;
         let page = self.page_at(uri);
-        let tab = uri == MusicPage::HOME
-            || uri == MusicPage::LIBRARY
-            || part_of(uri) == Some((RECENTS, MusicPage::HOME));
+        let tab = is_tab(uri);
         let title = match &page {
             _ if tab => None,
             Some(Ok(page)) => Some(page.title.clone()),
@@ -960,7 +1056,7 @@ impl ShellApp {
                 false
             }
             Some(Ok(page)) => {
-                self.draw_sections(pen, l, a, &page, list, now_ms, dt);
+                self.draw_sections(pen, l, a, &page, list, now_ms);
                 false
             }
             Some(Err(why)) => say(&sentence(&why), Some("Try again")),
@@ -1100,80 +1196,100 @@ impl ShellApp {
         list: Rect,
         shelves: &[(usize, Rect, f32)],
         most_y: f32,
-        dt: f32,
     ) {
+        let now = self.motion.now();
         let covered = self.assistant_open || self.type_sheet.is_some() || self.setup.is_some();
         let (pressed, down, origin, at) = pen.ui.input(|i| {
             let p = &i.pointer;
             let pressed = p.primary_pressed();
             (pressed, p.primary_down(), p.press_origin(), p.latest_pos())
         });
+        let list = pen.g.rect(list);
+        // A finger beside the list does not stop it.
+        let on_list = origin.is_some_and(|origin| list.contains(origin));
         if pressed {
-            self.music.caught = self.music.rolling();
+            self.music.caught = on_list && self.music.rolling();
         } else if self.music.caught && !down {
             // The targets are back in the picture after the one it is lifted in.
             self.music.caught = pen.ui.input(|i| i.pointer.primary_released());
             pen.ui.ctx().request_repaint();
         }
         let slop = self.tap_slop(l);
-        let list = pen.g.rect(list);
-        let mut motion = self.music.motion;
-        if let (true, false, Some(origin), Some(at)) = (down, covered, origin, at) {
+        let held = down && !covered && (on_list || !self.music.rolling());
+        let mut moving = self.music.moving.take();
+        if let (true, Some(origin), Some(at)) = (held, origin, at) {
             let moved = at - origin;
-            match motion {
-                Some(m) if m.finger.is_some() => {
-                    let by = m.finger.map_or(egui::Vec2::ZERO, |f| f - at) / pen.g.px(1.0);
-                    let along = if m.shelf.is_some() { by.x } else { by.y };
+            match &mut moving {
+                Some(Moving {
+                    shelf,
+                    by: By::Finger(last, trail),
+                }) => {
+                    let by = (*last - at) / pen.g.px(1.0);
+                    let along = if shelf.is_some() { by.x } else { by.y };
                     if let Some(scroll) = self.music.scroll() {
-                        *scroll.of(m.shelf) += along;
+                        let place = scroll.of(*shelf);
+                        *place += along;
+                        trail.add(now, *place);
                     }
-                    let now = along / dt.max(0.004);
-                    motion = Some(Motion {
-                        finger: Some(at),
-                        speed: m.speed * 0.6 + now * 0.4,
-                        ..m
-                    });
+                    *last = at;
                 }
-                _ if list.contains(origin) => {
+                _ if on_list => {
                     // A finger that comes down stops the roll.
-                    motion = None;
+                    moving = None;
                     let shelf = shelves
                         .iter()
                         .find(|s| pen.g.rect(s.1).contains(origin))
                         .map(|s| s.0);
                     let sideways = shelf.is_some() && moved.x.abs() > moved.y.abs();
                     if moved.length() > slop {
-                        motion = Some(Motion {
-                            shelf: shelf.filter(|_| sideways),
-                            finger: Some(at),
-                            speed: 0.0,
+                        let shelf = shelf.filter(|_| sideways);
+                        let place = self.music.scroll().map(|scroll| *scroll.of(shelf));
+                        let mut trail = Trail::default();
+                        trail.add(now, place.unwrap_or_default());
+                        moving = Some(Moving {
+                            shelf,
+                            by: By::Finger(at, trail),
                         });
                     }
                 }
                 _ => {}
             }
-        } else if let Some(m) = &mut motion {
-            m.finger = None;
-            let (shelf, by) = (m.shelf, m.speed * dt);
-            m.speed *= (-FRICTION * dt).exp();
-            if let Some(scroll) = self.music.scroll() {
-                *scroll.of(shelf) += by;
+        } else if let Some(Moving { shelf, by }) = &mut moving {
+            if let By::Finger(_, trail) = by {
+                let place = self.music.scroll().map(|scroll| *scroll.of(*shelf));
+                let since = trail.last().unwrap_or(now);
+                let speed = trail.speed(now);
+                *by = By::Itself(Roll::new(place.unwrap_or_default(), speed, since));
             }
-            if m.speed.abs() < REST {
-                motion = None;
+            if let By::Itself(roll) = by {
+                if let Some(scroll) = self.music.scroll() {
+                    *scroll.of(*shelf) = roll.at(now);
+                }
+                if roll.rests(now) {
+                    moving = None;
+                } else {
+                    self.motion.moves();
+                }
             }
         }
-        self.music.motion = motion;
         if let Some(scroll) = self.music.scroll() {
-            scroll.y = scroll.y.clamp(0.0, most_y.max(0.0));
-            for (section, _, most) in shelves {
-                let x = scroll.shelf(*section);
-                *x = x.clamp(0.0, most.max(0.0));
+            let mut most = |place: Option<usize>, most: f32| {
+                let at = scroll.of(place);
+                let end = at.clamp(0.0, most.max(0.0));
+                let ended = *at != end;
+                *at = end;
+                // At its end a list stands still.
+                let rolls = |m: &Moving| m.shelf == place && matches!(m.by, By::Itself(_));
+                if ended && moving.as_ref().is_some_and(rolls) {
+                    moving = None;
+                }
+            };
+            most(None, most_y);
+            for (section, _, most_x) in shelves {
+                most(Some(*section), *most_x);
             }
         }
-        if motion.is_some() {
-            pen.ui.ctx().request_repaint();
-        }
+        self.music.moving = moving;
     }
 
     /// The songs and shelves of a page.
@@ -1186,7 +1302,6 @@ impl ShellApp {
         page: &MusicPage,
         list: Rect,
         now_ms: u64,
-        dt: f32,
     ) {
         // Two columns of tiles where the list has the whole width.
         let s = pen.g.sizes;
@@ -1247,12 +1362,12 @@ impl ShellApp {
                 (i, r, most)
             })
             .collect();
-        self.move_page(pen, l, list, &shelves, most_y, dt);
+        self.move_page(pen, l, list, &shelves, most_y);
         let y = self.music.scroll().map_or(0.0, |s| s.y);
         match pen.arrows(y > 0.5, y < most_y - 0.5) {
             0 => {}
             by => {
-                self.music.motion = None;
+                self.music.moving = None;
                 if let Some(scroll) = self.music.scroll() {
                     let step = lists::TILE_PITCH * 4.0 * by as f32;
                     scroll.y = (scroll.y + step).clamp(0.0, most_y.max(0.0));
@@ -1505,7 +1620,6 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
         typing: bool,
         now_ms: u64,
-        dt: f32,
     ) {
         let (p, s) = (&pen.p, pen.g.sizes);
         self.draw_page_bar(pen, None, a, now_ms);
@@ -1533,7 +1647,7 @@ impl ShellApp {
         let results = self.state.music_results.clone();
         if !typing && !results.is_empty() {
             let page = results_page(results);
-            self.draw_sections(pen, l, a, &page, list, now_ms, dt);
+            self.draw_sections(pen, l, a, &page, list, now_ms);
         } else if !typing {
             self.draw_no_results(pen, a, list, now_ms);
         }
@@ -1603,7 +1717,7 @@ impl ShellApp {
 
     fn set_typing(&mut self, on: bool) {
         self.repeat.release();
-        self.music.motion = None;
+        self.music.moving = None;
         if let Some(Spot::Search { typing, at }) = self.music.spots.last_mut() {
             *typing = on;
             *at = Scroll::default();
@@ -1612,11 +1726,6 @@ impl ShellApp {
 
     fn tap_slop(&self, l: &Layout) -> f32 {
         self.tap_slop_px.unwrap_or(l.touch_px * TAP_SLOP_FACTOR)
-    }
-
-    /// Whether the music screen needs the next picture soon, and how soon, ms.
-    pub(crate) fn music_repaint_ms(&self) -> Option<u64> {
-        self.music.rolling().then_some(16)
     }
 }
 
@@ -1804,6 +1913,13 @@ fn sentence(why: &str) -> String {
 
 fn song_of(app: &ShellApp) -> Option<String> {
     app.song().and_then(|t| t.uri.clone())
+}
+
+/// A page that has a tab.
+fn is_tab(uri: &str) -> bool {
+    uri == MusicPage::HOME
+        || uri == MusicPage::LIBRARY
+        || part_of(uri) == Some((RECENTS, MusicPage::HOME))
 }
 
 /// The name of a section and the URI of its page, if `uri` stands for one.

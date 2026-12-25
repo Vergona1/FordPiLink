@@ -157,8 +157,6 @@ pub struct ShellState {
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
     pub arrival: Option<Arrival>,
-    /// The apps of the last drive, the one used last first.
-    pub recent_apps: Vec<AppId>,
     /// Now playing.
     pub now_playing: Option<NowPlaying>,
     /// Latest Spotify search results.
@@ -231,7 +229,6 @@ impl Default for ShellState {
             nav: NavStatus::default(),
             recents: Vec::new(),
             arrival: None,
-            recent_apps: Vec::new(),
             now_playing: None,
             music_results: Vec::new(),
             music_pages: Vec::new(),
@@ -344,7 +341,8 @@ impl ShellState {
                 }
                 self.nav = status;
             }
-            ShellEvent::RecentApps { apps } => self.recent_apps = apps,
+            // The apps in the side bar have fixed places.
+            ShellEvent::RecentApps { .. } => {}
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {
                 destination,

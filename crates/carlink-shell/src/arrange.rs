@@ -257,18 +257,6 @@ impl Arranging {
     }
 }
 
-/// Puts `app` in dock place `slot`. An app that is pinned already moves there.
-pub fn pin(layout: &mut HomeLayout, app: &AppId, slot: usize) {
-    if let Some(from) = layout.pins.iter().position(|p| p == app) {
-        let to = slot.min(layout.pins.len() - 1);
-        layout.pins.swap(from, to);
-    } else if slot < layout.pins.len() {
-        layout.pins[slot] = app.clone();
-    } else {
-        layout.pins.push(app.clone());
-    }
-}
-
 /// The badge of `app` was tapped: hide it, or bring it back at the end.
 pub fn toggle(layout: &mut HomeLayout, apps: &[AppId], app: &AppId) {
     if layout.hidden.contains(app) {
@@ -424,17 +412,5 @@ mod tests {
         a.undo();
         assert_eq!(a.layout, saved);
         assert_eq!(a.finish(), None);
-    }
-
-    #[test]
-    fn a_pin_is_replaced_moved_or_added() {
-        let mut l = HomeLayout::default();
-        pin(&mut l, &AppId::Waze, 1);
-        assert_eq!(l.pins, [AppId::Assistant, AppId::Waze, AppId::Search]);
-        pin(&mut l, &AppId::Waze, 0);
-        assert_eq!(l.pins, [AppId::Waze, AppId::Assistant, AppId::Search]);
-        l.pins.truncate(1);
-        pin(&mut l, &AppId::Phone, 2);
-        assert_eq!(l.pins, [AppId::Waze, AppId::Phone]);
     }
 }

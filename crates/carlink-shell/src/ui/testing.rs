@@ -189,6 +189,7 @@ mod screens {
             ("iphone", |app| app.open(Screen::Bluetooth)),
             ("bluetooth", |app| app.open(Screen::BluetoothSwitches)),
             ("display", |app| app.open(Screen::Display)),
+            ("side bar", |app| app.open(Screen::SideBar)),
             ("pairing", |app| app.open(Screen::Pairing)),
             ("pairing with codes", |app| {
                 app.open(Screen::Pairing);

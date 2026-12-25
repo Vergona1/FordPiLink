@@ -107,14 +107,21 @@ Apple's icons, fonts and wallpapers are not used.
 ## 5. Side bar
 
 148 px wide, a glass panel with everything centred at x 74. From top to bottom: the arrows for the
-other size of the picture (only when the car offers one), the clock, signal and Wi-Fi, the three apps
-used last, End or Back, Home.
+other size of the picture (only when the car offers one), the clock, signal and Wi-Fi, four fixed apps,
+End or Back, Home.
 
 - The clock is the assistant's button. While the assistant works it is an amber pill with a microphone.
 - Only what is known is shown. A signal that is not told has no bars, and Wi-Fi moves to the middle; one
   that drops out stays for 30 s. Without a phone there is a small crossed-out phone. Without internet
   Wi-Fi is crossed out.
-- Pinned apps take the places of the apps used last. An app that is shown already keeps its place.
+- The four apps are Waze, Spotify, Phone and Assistant until the owner chooses others. They never move by
+  themselves. Icons of 87 px, centres at y 244, 348, 452 and 556, hit areas of 148 x 104.
+- The app in front has a mark of 6 x 40 px in the colour of `text` at its left. One without a place in the
+  bar shows small (28 px) inside the sign of Home, because it was opened from there; nothing else changes.
+- Spotify is the built-in player, as on the home screen. The Android app is an entry of its own and can have
+  a place too.
+- An app that is not installed leaves its place empty. It is back there when it returns.
+- The slot for End or Back is at y 660. From y 608 to 750 there is room for a block of 110 px.
 - Back is there only over an external app. Our own deeper pages have a round Back at the top left.
 - Holding Home over an app opens the sheet to type into it.
 - The bar stands on the picture of the home screen or of the song, else on the plain ground.
@@ -133,10 +140,16 @@ used last, End or Back, Home.
 | Hold an icon 550 ms | Arrange mode; the held icon is already picked up |
 | Drag in the grid | Other icons move aside; drop to place |
 | Hold at a side edge 600 ms while dragging | Goes to the next page |
-| Drop on the side bar | Pins the app there. It also stays in the grid |
-| Tap the minus badge | Hides the app from the grid, or unpins it |
+| Drag to the side bar | A copy goes there; the grid keeps its icon. In a full bar it replaces the app under the finger |
+| Drag inside the side bar | The others make room |
+| Drag off the side bar | Takes the app off the bar |
+| Tap the minus badge | Hides the app from the grid. In the side bar the whole icon takes it off; another tap within half a second takes nothing off |
 | Tap a hidden app | Puts it back at the end |
 
+- While an icon is in the hand the side bar looks as it will when it is let go: a pale icon in a line of
+  4 px in the accent colour is where it lands, and the words in the top bar say what happens.
+- Outside arrange mode a drag on the side bar does nothing, and a tap opens at once.
+- A call drops nothing: what was done until then is saved. The assistant leaves the icon in the hand.
 - A top bar shows Undo and Done. 20 s without a touch end the mode and save, a call as well.
 - Settings and Phone can be moved but not hidden. Settings has "Reset app layout".
 
@@ -158,7 +171,9 @@ used last, End or Back, Home.
 - Two columns run to the right margin when the list has no arrows.
 - **Fuel stops**: the distance, and "Closed" in the colour of a warning when that is known. Closed ones come
   last. An open page asks again when its list is five minutes old.
-- **Settings**: one column, one level per page. The page of the iPhone tells how the last read of the
+- **Settings**: one column, one level per page. Display > Side bar is the way without dragging: the four
+  places on the left as in the bar, the apps beside them; tap a place, then an app. "Empty" takes
+  the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
   contacts ended.
 - **Search**: a field of 100, three suggestions at most, keys at least 87 high. Chips are Fuel, Home and
   Work; recent destinations are rows with a clock.

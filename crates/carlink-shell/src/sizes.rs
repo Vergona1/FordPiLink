@@ -126,14 +126,23 @@ pub mod bar {
     /// How long a signal that drops out is still shown, ms.
     pub const SIGNAL_KEPT_MS: u64 = 30_000;
 
-    /// The apps used last.
-    pub const RECENT_CY: [f32; 3] = [342.0, 446.0, 549.0];
+    /// The four places for apps. The last one ends at 608, so that a block of
+    /// 110 px has room in the slot below.
+    pub const APP_CY: [f32; 4] = [244.0, 348.0, 452.0, 556.0];
     /// Edge of their icons.
-    pub const RECENT_ICON: f32 = 87.0;
+    pub const APP_ICON: f32 = 87.0;
     /// Corners of their icons.
-    pub const RECENT_RADIUS: f32 = 20.0;
+    pub const APP_RADIUS: f32 = 20.0;
     /// Height of their hit areas, around the centre.
-    pub const RECENT_HIT_HEIGHT: f32 = 103.0;
+    pub const APP_HIT_HEIGHT: f32 = 104.0;
+    /// The mark beside the app in front.
+    pub const FRONT: Vec2 = vec2(6.0, 40.0);
+    /// Centre of the mark, across.
+    pub const FRONT_CX: f32 = 18.0;
+    /// The line around the place where an app will land.
+    pub const LANDING: f32 = 4.0;
+    /// Edge of the icon inside Home: an app in front that has no place in the bar.
+    pub const HOME_APP: f32 = 28.0;
     /// The red dot for news, at the top right of an icon.
     pub const NEWS_DOT: f32 = 24.0;
 
@@ -510,7 +519,7 @@ mod tests {
             (bar::RESIZE_HIT.top(), bar::RESIZE_HIT.bottom()),
             (bar::CLOCK_HIT.top(), bar::CLOCK_HIT.bottom()),
         ];
-        hits.extend(bar::RECENT_CY.map(|cy| around(cy, bar::RECENT_HIT_HEIGHT)));
+        hits.extend(bar::APP_CY.map(|cy| around(cy, bar::APP_HIT_HEIGHT)));
         hits.push(around(bar::SLOT_CY, bar::SLOT.y));
         hits.push((bar::HOME_HIT.top(), bar::HOME_HIT.bottom()));
         for pair in hits.windows(2) {
@@ -519,5 +528,12 @@ mod tests {
         for (top, bottom) in hits {
             assert!(bottom - top >= MIN_TOUCH);
         }
+        // Signal and Wi-Fi end above the apps, and an arrow of 72 with a line of
+        // text fits between the apps and Home.
+        let apps = around(bar::APP_CY[0], bar::APP_HIT_HEIGHT).0;
+        assert!(bar::SIGNAL_CY + 17.0 <= apps);
+        let below = around(bar::APP_CY[3], bar::APP_HIT_HEIGHT).1;
+        assert!(bar::HOME_HIT.top() - below >= 72.0 + 38.0);
+        assert!(bar::SLOT_CY - 72.0 / 2.0 >= below);
     }
 }

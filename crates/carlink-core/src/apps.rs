@@ -119,26 +119,67 @@ pub struct AppInfo {
 #[serde(default)]
 pub struct HomeLayout {
     /// Apps in the order of the grid. Apps that are missing here come last.
+    #[serde(deserialize_with = "known_apps")]
     pub order: Vec<AppId>,
-    /// Apps in the dock, the lowest first; at most [`HomeLayout::MAX_PINS`].
+    /// Apps in the side bar, from top to bottom; at most [`HomeLayout::MAX_PINS`].
+    /// Saved as `bar`: `pins` of older files only filled up a bar of the apps used
+    /// last, so it says nothing about the four fixed places.
+    #[serde(rename = "bar", deserialize_with = "bar_apps")]
     pub pins: Vec<AppId>,
     /// Apps that are not in the grid.
+    #[serde(deserialize_with = "known_apps")]
     pub hidden: Vec<AppId>,
+}
+
+/// Reads a list of apps and leaves out what this version does not know. `None` when
+/// it is no list, or when nothing in it is known.
+fn read_apps<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Vec<AppId>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Known(AppId),
+        Unknown(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        Apps(Vec<Entry>),
+        Other(serde::de::IgnoredAny),
+    }
+    let List::Apps(entries) = List::deserialize(from)? else {
+        return Ok(None);
+    };
+    let emptied = entries.is_empty();
+    let known = entries.into_iter().filter_map(|entry| match entry {
+        Entry::Known(app) => Some(app),
+        Entry::Unknown(_) => None,
+    });
+    let known: Vec<AppId> = known.collect();
+    Ok((emptied || !known.is_empty()).then_some(known))
+}
+
+fn known_apps<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<AppId>, D::Error> {
+    Ok(read_apps(from)?.unwrap_or_default())
+}
+
+/// A bar that cannot be read is the usual one; one that was emptied stays empty.
+fn bar_apps<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<AppId>, D::Error> {
+    Ok(read_apps(from)?.unwrap_or_else(|| HomeLayout::default().pins))
 }
 
 impl Default for HomeLayout {
     fn default() -> Self {
         Self {
             order: Vec::new(),
-            pins: vec![AppId::Assistant, AppId::Phone, AppId::Search],
+            pins: vec![AppId::Waze, AppId::Spotify, AppId::Phone, AppId::Assistant],
             hidden: Vec::new(),
         }
     }
 }
 
 impl HomeLayout {
-    /// Most apps in the dock.
-    pub const MAX_PINS: usize = 3;
+    /// Places in the side bar.
+    pub const MAX_PINS: usize = 4;
     /// Most entries kept in a list.
     const MAX_ENTRIES: usize = 64;
 
@@ -879,5 +920,41 @@ mod tests {
         assert_eq!(wild.order, [AppId::Waze]);
         assert_eq!(wild.pins, [AppId::Waze]);
         assert_eq!(wild.hidden, [AppId::Waze]);
+    }
+
+    #[test]
+    fn the_side_bar_is_read_from_old_new_and_damaged_settings() {
+        let usual = HomeLayout::default().pins;
+        let four = [AppId::Waze, AppId::Spotify, AppId::Phone, AppId::Assistant];
+        assert_eq!(usual, four, "from top to bottom");
+        let read = |text: &str| serde_json::from_str::<HomeLayout>(text).unwrap().tidy();
+        // Before the places were fixed.
+        let old = read(
+            r#"{"order":[{"app":"waze"}],"hidden":[{"app":"youtube"}],
+                "pins":[{"app":"assistant"},{"app":"phone"},{"app":"search"}]}"#,
+        );
+        assert_eq!(old.pins, usual);
+        assert_eq!((old.order.len(), old.hidden.len()), (1, 1));
+        assert_eq!(read("{}"), HomeLayout::default());
+        for damaged in ["7", "null", r#""waze""#, r#"[{"app":"tetris"},3]"#] {
+            let layout = read(&format!(
+                r#"{{"order":[{{"app":"waze"}}],"bar":{damaged}}}"#
+            ));
+            assert_eq!(layout.pins, usual, "{damaged}");
+            assert_eq!(layout.order, [AppId::Waze], "the rest stays");
+            let layout = read(&format!(r#"{{"order":{damaged},"hidden":{damaged}}}"#));
+            assert_eq!(layout, HomeLayout::default());
+        }
+        let part = read(r#"{"bar":[{"app":"tetris"},{"app":"phone"},{"app":"home"}]}"#);
+        assert_eq!(part.pins, [AppId::Phone]);
+        assert!(read(r#"{"bar":[]}"#).pins.is_empty(), "emptied on purpose");
+
+        let player = AppId::Android("com.spotify.music".into());
+        let both = HomeLayout {
+            pins: vec![player, AppId::Spotify],
+            ..HomeLayout::default()
+        };
+        let text = serde_json::to_string(&both).unwrap();
+        assert_eq!(read(&text), both, "the built-in player is another entry");
     }
 }

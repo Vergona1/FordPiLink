@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
-//! The screen is `app` (Waze, which draws the rest itself), `home`, `arrange`, `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
+//! The screen is `app` (Waze, which draws the rest itself), `app-maps` (one without a place in the side bar), `home`, `arrange`,
+//! `arrange-bar` (an app carried to the side bar), `arrange-order` (one moved inside it), `arrange-off` (one taken off it), `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
 //! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
@@ -21,9 +22,10 @@ use carlink_core::{
 };
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
+use carlink_shell::sizes;
 use eframe::App as _;
 use egui::epaint::{ImageData, Primitive, Vertex};
-use egui::{Event, PointerButton, RawInput, Rect, TextureId, pos2, vec2};
+use egui::{Event, PointerButton, Pos2, RawInput, Rect, TextureId, pos2, vec2};
 
 /// A texture: width and premultiplied RGBA.
 type Texture = (usize, usize, Vec<[f32; 4]>);
@@ -49,6 +51,10 @@ fn main() -> anyhow::Result<()> {
     } else if !matches!(
         screen.as_str(),
         "app"
+            | "app-maps"
+            | "arrange-bar"
+            | "arrange-order"
+            | "arrange-off"
             | "home"
             | "home-phone"
             | "arrange"
@@ -90,8 +96,25 @@ fn main() -> anyhow::Result<()> {
         pos2(w as f32 * 0.36, h as f32 * 0.25)
     };
     let holding = screen == "arrange";
-    for i in 0..16 {
+    let carried = carry(screen, at, h as f32);
+    for i in 0..if carried.is_some() { 26 } else { 16 } {
         let mut events = Vec::new();
+        if let Some((from, to)) = carried {
+            // A hold starts arranging; then the finger goes to where it carries from.
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events.extend(match i {
+                1 => vec![Event::PointerMoved(at), button(at, true)],
+                14 if from != at => vec![button(at, false)],
+                16 if from != at => vec![Event::PointerMoved(from), button(from, true)],
+                18.. => vec![Event::PointerMoved(to)],
+                _ => vec![],
+            });
+        }
         if holding && i >= 1 {
             let along = vec2(i as f32 * w as f32 * 0.012, h as f32 * 0.02 * i as f32);
             events.push(Event::PointerMoved(if i > 12 { at + along } else { at }));
@@ -110,6 +133,10 @@ fn main() -> anyhow::Result<()> {
         }
         if screen == "app" && i == 2 {
             app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+        }
+        if screen == "app-maps" && i == 2 {
+            let app_id = AppId::GoogleMaps;
+            app.show_event(ShellEvent::Foreground { app: app_id });
         }
         if i == 2 {
             app.show_page(screen);
@@ -240,6 +267,20 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// From where to where an icon is carried on an `arrange-` screen.
+fn carry(screen: &str, icon: Pos2, h: f32) -> Option<(Pos2, Pos2)> {
+    let place = |slot: usize| {
+        let scale = h / sizes::DESIGN_HEIGHT;
+        pos2(sizes::bar::CX, sizes::bar::APP_CY[slot]) * scale
+    };
+    Some(match screen {
+        "arrange-bar" => (icon, place(2)),
+        "arrange-order" => (place(3), place(1) + vec2(12.0, 20.0)),
+        "arrange-off" => (place(1), icon + vec2(0.0, 160.0)),
+        _ => return None,
+    })
+}
+
 /// The letters of the car from one variable font: medium, and bold.
 fn inter(file: Vec<u8>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
@@ -259,7 +300,8 @@ fn inter(file: Vec<u8>) -> egui::FontDefinitions {
 }
 
 /// The pages that `ShellApp::show_page` knows.
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 11] = [
+    "side-bar",
     "iphone",
     "iphone-no-contacts",
     "bluetooth-switches",

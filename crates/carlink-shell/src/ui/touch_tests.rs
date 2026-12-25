@@ -17,6 +17,8 @@ use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::ui::testing::{demo_sized, take_targets};
 
+mod bar;
+
 /// The car's two sizes, and others.
 const SIZES: [(u32, u32); 5] = [
     (1334, 882),
@@ -446,6 +448,7 @@ fn situations() -> Vec<Situation> {
         }),
         ("settings", |b| b.app.open(Screen::Settings)),
         ("display", |b| b.app.open(Screen::Display)),
+        ("side bar", |b| b.app.open(Screen::SideBar)),
         ("iphone", |b| b.app.open(Screen::Bluetooth)),
         ("bluetooth", |b| b.app.open(Screen::BluetoothSwitches)),
         ("pairing", |b| b.app.open(Screen::Pairing)),
@@ -770,8 +773,8 @@ fn hit_areas_of_the_bar_and_the_launcher_are_large_and_apart() {
             take_targets();
             b.draw();
             let mut hits: Vec<(Rect, String)> = take_targets();
-            // The arrows, the clock, three apps, Home, both halves of the dots.
-            assert_eq!(hits.len(), if call { 9 } else { 8 }, "{hits:?}");
+            // The arrows, the clock, four apps, Home, both halves of the dots.
+            assert_eq!(hits.len(), if call { 10 } else { 9 }, "{hits:?}");
             for (i, cell) in b.layout().home().cells.iter().enumerate() {
                 hits.push((*cell, format!("cell {i}")));
             }

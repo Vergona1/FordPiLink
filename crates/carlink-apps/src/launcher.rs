@@ -127,6 +127,12 @@ impl Launcher {
         Self::package_of(&front).is_some().then_some(front)
     }
 
+    /// An app with a window of its own is in front, not the shell.
+    fn other_app_in_front(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !state.foreground.is_shell_screen()
+    }
+
     fn set_foreground(&self, app: AppId) {
         self.note_foreground(&app);
         self.events.publish(CoreEvent::Foreground(app));
@@ -156,7 +162,11 @@ impl Launcher {
     }
 
     async fn open_android(&self, package: &str) -> ServiceResult<String> {
-        if self.cfg.apps.waydroid.enabled && !self.waydroid.is_ready().await {
+        // Over a screen of ours the opening picture says it.
+        if self.cfg.apps.waydroid.enabled
+            && self.other_app_in_front()
+            && !self.waydroid.is_ready().await
+        {
             self.events.toast(
                 ToastLevel::Info,
                 "Android is starting. The app opens by itself",

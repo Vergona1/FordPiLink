@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::apps::{
     AppId, AppInfo, AssistantSpend, AssistantUiState, CallState, Contact, DictationState,
-    MusicItem, MusicTarget, NowPlaying, SeekTo, SpotifyAccount, SpotifyStatus, TextField,
-    VideoItem, VideoStatus, VideoTarget,
+    MusicItem, MusicTarget, NowPlaying, PhoneLists, SeekTo, SpotifyAccount, SpotifyStatus,
+    TextField, VideoItem, VideoStatus, VideoTarget,
 };
 use crate::config::ShellLook;
 use crate::error::{CoreError, ServiceError};
@@ -212,7 +212,10 @@ pub enum CallCommand {
         /// To the car.
         in_car: bool,
     },
-    /// Search contacts; answered by [`ShellEvent::Contacts`].
+    /// Read the contacts, favourites and calls of the phone again now.
+    ReadLists,
+    /// Search contacts, or all of them without a query; answered by
+    /// [`ShellEvent::Contacts`].
     FindContacts {
         /// Echoed in the answer.
         request_id: u64,
@@ -581,6 +584,8 @@ pub enum ShellEvent {
         /// The app that was in front.
         app: AppId,
     },
+    /// How far Android is, and which of its apps is being opened.
+    Android(crate::android::AndroidStatus),
     /// Now playing; `None` when nothing is loaded.
     NowPlaying {
         /// The record.
@@ -623,6 +628,8 @@ pub enum ShellEvent {
     },
     /// Phone and call state.
     Call(CallState),
+    /// Favourites and call history of the phone.
+    PhoneLists(PhoneLists),
     /// Answer to [`CallCommand::FindContacts`].
     Contacts {
         /// Echo.
@@ -847,6 +854,7 @@ mod tests {
             ShellCommand::Call(CallCommand::Swap),
             ShellCommand::Call(CallCommand::SetAudio { in_car: true }),
             ShellCommand::Call(CallCommand::HangUpAll),
+            ShellCommand::Call(CallCommand::ReadLists),
             ShellCommand::Spotify(SpotifyCommand::SignIn {
                 account: SpotifyAccount::WebApi,
             }),
@@ -921,8 +929,22 @@ mod tests {
                 timeout_s: 60,
             },
             ShellEvent::OpenAgain { app: AppId::Waze },
+            ShellEvent::Android(crate::android::AndroidStatus {
+                phase: crate::android::AndroidPhase::Restarting,
+                opening: Some(AppId::Waze),
+                drawing: Some(AppId::Android("com.spotify.music".into())),
+            }),
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),
+            ShellEvent::PhoneLists(PhoneLists {
+                calls: vec![crate::apps::CallRecord {
+                    number: Some("+15125550100".into()),
+                    kind: crate::apps::CallKind::Missed,
+                    at_clock_ms: Some(1),
+                    ..crate::apps::CallRecord::default()
+                }],
+                ..PhoneLists::default()
+            }),
             ShellEvent::Call(CallState {
                 waiting: Some(WaitingCall {
                     number: Some("+15125550101".into()),

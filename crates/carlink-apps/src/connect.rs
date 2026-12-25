@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use carlink_core::apps::{MediaSource, NowPlaying, RepeatMode};
 use carlink_core::config::Config;
 use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::patience::{Patience, Say};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::{ServiceError, ServiceResult, ToastLevel, fsutil};
 use futures_util::StreamExt;
@@ -266,6 +267,9 @@ struct Fresh {
     refresh: Option<String>,
 }
 
+/// Without Spotify for longer than this it is worth a warning.
+const NETWORK_PATIENCE: Duration = Duration::from_secs(120);
+
 /// The Connect device. Cheap to share.
 pub(crate) struct ConnectDevice {
     cfg: Arc<Config>,
@@ -276,6 +280,8 @@ pub(crate) struct ConnectDevice {
     fresh: Mutex<Option<Fresh>>,
     /// Whether a sign-in is stored. Sent for every sign-in and refusal.
     stored: watch::Sender<bool>,
+    /// The network may come long after the daemon.
+    patience: Mutex<Patience>,
     /// The running Connect session.
     spirc: Mutex<Option<Spirc>>,
     /// Looks things up through the running session.
@@ -311,6 +317,7 @@ impl ConnectDevice {
             plan::credentials_file(&dir).is_file() || plan::refresh_token_file(&dir).is_file();
         let device = Arc::new(Self {
             stored: watch::channel(stored).0,
+            patience: Mutex::new(Patience::new(NETWORK_PATIENCE)),
             spirc: Mutex::new(None),
             catalog: Mutex::new(None),
             playback: Mutex::default(),
@@ -594,7 +601,15 @@ impl ConnectDevice {
                 Refreshed::SignedOut
             }
             Ok(Err(_)) | Err(_) => {
-                tracing::warn!("Spotify could not be asked about the stored device sign-in");
+                match lock(&self.patience).failed(false) {
+                    Say::Info => tracing::info!("Spotify cannot be asked about the sign-in yet"),
+                    Say::Warn => {
+                        tracing::warn!(
+                            "Spotify could not be asked about the stored device sign-in"
+                        );
+                    }
+                    Say::Quiet => tracing::debug!("Spotify still cannot be asked"),
+                }
                 Refreshed::TryAgain
             }
         }
@@ -782,7 +797,18 @@ impl ConnectDevice {
                 Ok(pair) => pair,
                 Err(e) => {
                     // Only the kind: the message can carry account details.
-                    tracing::warn!(kind = ?e.kind, "Spotify device could not connect");
+                    let kind = e.kind;
+                    let refused = matches!(
+                        kind,
+                        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated
+                    );
+                    let say = lock(&self.patience).failed(false);
+                    match say {
+                        _ if refused => tracing::warn!(?kind, "Spotify device could not connect"),
+                        Say::Info => tracing::info!(?kind, "Spotify device cannot connect yet"),
+                        Say::Warn => tracing::warn!(?kind, "Spotify device could not connect"),
+                        Say::Quiet => tracing::debug!(?kind, "Spotify device still cannot connect"),
+                    }
                     session.shutdown();
                     return match e.kind {
                         ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
@@ -792,6 +818,7 @@ impl ConnectDevice {
                     };
                 }
             };
+        lock(&self.patience).over();
         tracing::info!(device = %spotify_cfg.device_name, "Spotify Connect device is online");
         *lock(&self.spirc) = Some(spirc);
         let catalog = Arc::new(SessionCatalog::new(session.clone()));

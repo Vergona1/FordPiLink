@@ -19,6 +19,7 @@ use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
 use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::patience::{Patience, Say};
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::task::keep_running;
 use carlink_core::vehicle::VehicleBus;
@@ -29,6 +30,7 @@ use tokio::task::JoinHandle;
 pub mod accounts;
 pub mod android_health;
 pub mod android_size;
+mod android_start;
 mod android_watch;
 pub mod app_link;
 pub mod app_screen;
@@ -97,8 +99,8 @@ const CONTAINER_HEARTBEAT: Duration = Duration::from_secs(10);
 /// Heartbeats between two looks at the installed apps.
 const APPS_EVERY: u32 = 3;
 
-/// With `start_at_boot`, how long Android waits for the car to show its screen.
-const BOOT_START_AFTER: Duration = Duration::from_secs(40);
+/// The boot start of the container is no trouble until it fails for this long.
+const BOOT_PATIENCE: Duration = Duration::from_secs(60);
 
 /// First and longest pause before the boot start of the container is repeated.
 const BOOT_RETRY: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
@@ -715,7 +717,7 @@ where
     F: Future<Output = Result<(), carlink_core::ServiceError>>,
 {
     let mut pause = BOOT_RETRY.0;
-    let mut told = false;
+    let mut patience = Patience::new(BOOT_PATIENCE);
     loop {
         tokio::select! {
             _ = stop.wait() => return,
@@ -724,11 +726,17 @@ where
                     tracing::info!("Waydroid started at boot");
                     return;
                 }
-                Err(e) if !told => {
-                    told = true;
-                    tracing::warn!(kind = e.kind(), "Waydroid did not start at boot; trying again");
-                }
-                Err(e) => tracing::debug!(kind = e.kind(), "Waydroid still does not start"),
+                Err(e) => match patience.failed(false) {
+                    Say::Info => {
+                        tracing::info!(kind = e.kind(), "Waydroid has not started yet; trying again");
+                    }
+                    Say::Warn => {
+                        tracing::warn!(kind = e.kind(), "Waydroid does not start; trying again");
+                    }
+                    Say::Quiet => {
+                        tracing::debug!(kind = e.kind(), "Waydroid still does not start");
+                    }
+                },
             }
         }
         tokio::select! {
@@ -910,14 +918,14 @@ fn spawn_container_tasks(
         },
         shutdown.clone(),
     ));
+    let streams = android_start::spawn(waydroid, &deps.events, &shutdown);
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
         let mut boot_stop = shutdown.clone();
         tokio::spawn(async move {
-            // The car comes first: with its screen the start above follows anyway.
             tokio::select! {
                 () = boot_stop.wait() => return,
-                () = tokio::time::sleep(BOOT_START_AFTER) => {}
+                () = android_start::moment(streams) => {}
             }
             until_started(|| boot.ensure_ready(), boot_stop).await;
         });

@@ -3,10 +3,12 @@
 //! crate's tested modules.
 
 pub(crate) mod bar_apps;
+mod calls;
 pub mod dock;
 pub mod home;
 pub mod media;
 pub(crate) mod music;
+pub mod opening;
 pub mod overlay;
 pub mod phone;
 pub mod search;

@@ -25,9 +25,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use carlink_core::config::{CurrentConfig, TelephonyBackend};
+use carlink_core::patience::{Patience, Say};
 use carlink_core::task::keep_running;
 use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 
 use crate::hfp::{HfpEvent, HfpSnapshot, diff};
@@ -36,6 +37,9 @@ use crate::once::Outage;
 use crate::pbap::Reader;
 use crate::service::{COMMAND_TIMEOUT, CallBackend};
 
+/// The buses and the services on them come some seconds after the daemon: no trouble
+/// until it lasts this long.
+const PATIENCE: Duration = Duration::from_secs(45);
 /// How often the snapshot is read even without a bus signal.
 const POLL: Duration = Duration::from_secs(2);
 /// Pause before reconnecting to a telephony service that went away.
@@ -102,6 +106,8 @@ pub(crate) struct HfpLink {
 pub(crate) struct DbusBackend {
     cfg: Arc<Config>,
     current: Mutex<Option<Arc<dyn Session>>>,
+    /// Somebody asks for the lists of the phone.
+    read_again: Notify,
     /// Read by the pairing actor, which reconnects a phone when it is down.
     link: watch::Sender<HfpLink>,
 }
@@ -111,6 +117,7 @@ pub(crate) fn backend(cfg: Arc<Config>, link: watch::Sender<HfpLink>) -> Arc<dyn
     Arc::new(DbusBackend {
         cfg,
         current: Mutex::new(None),
+        read_again: Notify::new(),
         link,
     })
 }
@@ -169,6 +176,7 @@ impl DbusBackend {
         // The last reason no telephony service was reached, so the same reason
         // is reported once at warn and not every retry.
         let mut outage = Outage::default();
+        let mut patience = Patience::new(PATIENCE);
         // `true` while a call exists; the phone-book download waits for `false`.
         let (busy_tx, busy_rx) = watch::channel(false);
         loop {
@@ -190,7 +198,7 @@ impl DbusBackend {
                         Ok(Err(e)) => e.to_string(),
                         _ => "the telephony service did not answer in time".to_owned(),
                     };
-                    report_connect_failure(&mut outage, &reason);
+                    report_connect_failure(&mut outage, &mut patience, &reason);
                     if !pause(RETRY, &mut shutdown).await {
                         self.go_down();
                         return;
@@ -201,6 +209,7 @@ impl DbusBackend {
             tracing::info!("telephony service connected");
             // A later outage is news again.
             outage.clear();
+            patience.over();
             self.set_session(Some(Arc::clone(&session)));
 
             loop {
@@ -236,12 +245,12 @@ impl DbusBackend {
                 });
                 if self.cfg.phone.pbap_enabled {
                     let address = phone.and_then(|p| p.address.as_deref());
-                    phone_book.poll(address, !snap.calls.is_empty(), |address, delay| {
+                    phone_book.poll(address, !snap.calls.is_empty(), |address, order| {
                         obex::sync_phonebook(
                             address,
                             self.cfg.general.runtime_dir.clone(),
                             events.clone(),
-                            delay,
+                            order,
                             busy_rx.clone(),
                             shutdown.clone(),
                         )
@@ -254,6 +263,7 @@ impl DbusBackend {
                             break;
                         }
                     }
+                    () = self.read_again.notified() => phone_book.read_again(),
                     _ = shutdown.wait() => {
                         self.go_down();
                         return;
@@ -278,14 +288,21 @@ impl DbusBackend {
     }
 }
 
-/// Logs why no telephony service was reached: at warn the first time and
-/// whenever the reason changes, at debug while it stays the same. Spec 4.2:
+/// Logs why no telephony service was reached: once for each reason, and at warn only
+/// when it lasts, because PipeWire comes some seconds after the daemon. Spec 4.2:
 /// the usual cause is a daemon started outside the user session, which then
 /// cannot reach the session bus PipeWire telephony and obexd live on.
-fn report_connect_failure(outage: &mut Outage, reason: &str) {
-    if !outage.is_news(reason) {
-        tracing::debug!(error = %reason, "telephony service not available");
-        return;
+fn report_connect_failure(outage: &mut Outage, patience: &mut Patience, reason: &str) {
+    match patience.failed(outage.is_news(reason)) {
+        Say::Quiet => {
+            tracing::debug!(error = %reason, "telephony service not available");
+            return;
+        }
+        Say::Info => {
+            tracing::info!(error = %reason, "telephony service not there yet; trying again");
+            return;
+        }
+        Say::Warn => {}
     }
     tracing::warn!(
         error = %reason,
@@ -395,6 +412,10 @@ impl CallBackend for DbusBackend {
 
     async fn refuse_audio(&self, refuse: bool) -> ServiceResult<()> {
         self.session()?.refuse_audio(refuse).await
+    }
+
+    fn read_lists(&self) {
+        self.read_again.notify_one();
     }
 
     fn moves_audio(&self) -> bool {

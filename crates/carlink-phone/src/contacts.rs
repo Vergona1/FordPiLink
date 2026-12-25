@@ -4,7 +4,9 @@
 //! Contacts are personal data. They stay on the device, the cache file is
 //! written with mode 0600, and nothing here logs a name or a number.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use carlink_core::{Contact, fsutil};
 
@@ -14,10 +16,17 @@ use crate::number;
 /// Most results a search returns.
 pub const MAX_RESULTS: usize = 50;
 
-/// The contacts downloaded from the phone (or loaded from the cache).
+/// Longest list of all contacts, in bytes. It has to fit in one message to the
+/// screen ([`carlink_core::ipc::MAX_LINE_BYTES`]).
+const MAX_LIST_BYTES: usize = 200 * 1024;
+
+/// The contacts downloaded from the phone (or loaded from the cache). Cheap to clone.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContactBook {
-    contacts: Vec<Contact>,
+    contacts: Arc<Vec<Contact>>,
+    /// The place of the first contact with a number, by its [`number::match_key`]: a
+    /// call that rings has its name at once.
+    by_number: Arc<HashMap<String, usize>>,
 }
 
 impl ContactBook {
@@ -28,7 +37,17 @@ impl ContactBook {
 
     /// A book with the given contacts.
     pub fn from_contacts(contacts: Vec<Contact>) -> Self {
-        Self { contacts }
+        let mut by_number = HashMap::new();
+        for (place, contact) in contacts.iter().enumerate() {
+            let keys = contact.numbers.iter();
+            for key in keys.filter_map(|n| number::match_key(&n.number)) {
+                by_number.entry(key).or_insert(place);
+            }
+        }
+        Self {
+            contacts: Arc::new(contacts),
+            by_number: Arc::new(by_number),
+        }
     }
 
     /// Loads the cache. A missing or unreadable cache yields an empty book:
@@ -36,7 +55,7 @@ impl ContactBook {
     pub fn load(path: &Path) -> Self {
         match fsutil::read_optional(path) {
             Ok(Some(bytes)) => match serde_json::from_slice::<Vec<Contact>>(&bytes) {
-                Ok(contacts) => Self { contacts },
+                Ok(contacts) => Self::from_contacts(contacts),
                 Err(_) => {
                     tracing::warn!("phone book cache is unreadable; starting empty");
                     Self::new()
@@ -52,15 +71,36 @@ impl ContactBook {
 
     /// Writes the cache atomically with mode 0600.
     pub fn save(&self, path: &Path) -> Result<(), PhoneError> {
-        let bytes = serde_json::to_vec(&self.contacts)
+        let bytes = serde_json::to_vec(&*self.contacts)
             .map_err(|e| PhoneError::Start(format!("phone book encoding: {e}")))?;
         fsutil::write_atomic_private(path, &bytes)?;
         Ok(())
     }
 
-    /// Replaces the whole book (after a PBAP download).
-    pub fn replace(&mut self, contacts: Vec<Contact>) {
-        self.contacts = contacts;
+    /// Everybody by name, without the postal addresses.
+    pub fn all(&self) -> Vec<Contact> {
+        let mut sorted: Vec<(String, &Contact)> = self
+            .contacts
+            .iter()
+            .map(|c| (c.name.to_lowercase(), c))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut bytes = 0;
+        sorted
+            .into_iter()
+            .map(|(_, c)| c)
+            .take_while(|c| {
+                // With what the message adds to them.
+                let numbers = c.numbers.iter();
+                let numbers = numbers.map(|n| 32 + n.label.len() + n.number.len());
+                bytes += 48 + c.name.len() + numbers.sum::<usize>();
+                bytes <= MAX_LIST_BYTES
+            })
+            .map(|c| Contact {
+                address: None,
+                ..c.clone()
+            })
+            .collect()
     }
 
     /// Number of contacts.
@@ -76,12 +116,8 @@ impl ContactBook {
     /// The name of the contact that owns `number`, matching the last ten digits.
     pub fn name_for_number(&self, number_text: &str) -> Option<String> {
         let key = number::match_key(number_text)?;
-        self.contacts.iter().find_map(|c| {
-            c.numbers
-                .iter()
-                .any(|n| number::match_key(&n.number).as_deref() == Some(key.as_str()))
-                .then(|| c.name.clone())
-        })
+        let place = *self.by_number.get(&key)?;
+        self.contacts.get(place).map(|c| c.name.clone())
     }
 
     /// Fuzzy search by name (and by digits for numbers), best match first.
@@ -201,6 +237,21 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_book_is_by_name_and_fits_in_one_message() {
+        let names: Vec<String> = book().all().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Ana Lopez", "Anabel Ruiz", "Bob Stone", "Mom"]);
+        let many = |n: usize| {
+            let one = |i| contact(&format!("Somebody {i:05}"), &["+1 555 010 2030"]);
+            ContactBook::from_contacts((0..n).map(one).collect()).all()
+        };
+        assert_eq!(many(900).len(), 900);
+        let line = serde_json::to_string(&many(5_000)).unwrap();
+        assert!(line.len() + 100 < carlink_core::ipc::MAX_LINE_BYTES);
+        // A search for nothing is no list: the first of it might be called.
+        assert!(book().find("", 5).is_empty());
+    }
+
+    #[test]
     fn exact_name_ranks_first() {
         let b = book();
         let hits = b.find("mom", 5);
@@ -260,15 +311,5 @@ mod tests {
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, b"{ not json").unwrap();
         assert!(ContactBook::load(&bad).is_empty());
-    }
-
-    #[test]
-    fn replace_swaps_the_book() {
-        let mut b = book();
-        b.replace(vec![contact("Only", &["1"])]);
-        assert_eq!(b.len(), 1);
-        assert!(!b.is_empty());
-        assert_eq!(b.find("only", 5)[0].name, "Only");
-        assert!(b.find("mom", 5).is_empty());
     }
 }

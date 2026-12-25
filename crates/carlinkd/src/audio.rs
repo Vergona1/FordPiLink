@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use carlink_core::patience::{Patience, Say};
 use carlink_core::{AudioFormat, LocalAudio, PcmChunk, ServiceError, ServiceResult, Shutdown};
 use carlink_media::audio::{DropCounter, Gate, SilenceGate};
 use tokio::runtime::Handle;
@@ -59,6 +60,9 @@ pub fn alert_gate_ms(silence_gate_ms: u32) -> u32 {
     }
 }
 
+/// PipeWire comes some seconds after the daemon: no trouble until it lasts this long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// A sink that was silent for this long is quiet, ms.
 const QUIET_MS: u32 = 2_000;
 
@@ -74,7 +78,7 @@ pub async fn pump(
     mut shutdown: Shutdown,
 ) {
     let mut pause = RETRY.0;
-    let mut told = false;
+    let mut patience = Patience::new(PATIENCE);
     loop {
         tokio::select! {
             () = shutdown.wait() => return,
@@ -82,14 +86,14 @@ pub async fn pump(
                 Ok(true) => {
                     tracing::info!(sink, "audio capture ended; opening it again");
                     pause = RETRY.0;
-                    told = false;
+                    patience.over();
                 }
                 Ok(false) => {}
-                Err(e) if !told => {
-                    tracing::warn!(sink, error = %e, "no audio capture yet; trying again");
-                    told = true;
-                }
-                Err(e) => tracing::debug!(sink, error = %e, "still no audio capture"),
+                Err(e) => match patience.failed(false) {
+                    Say::Info => tracing::info!(sink, error = %e, "no audio capture yet; trying again"),
+                    Say::Warn => tracing::warn!(sink, error = %e, "no audio capture; trying again"),
+                    Say::Quiet => tracing::debug!(sink, error = %e, "still no audio capture"),
+                },
             }
         }
         sounds.store(false, Ordering::Relaxed);

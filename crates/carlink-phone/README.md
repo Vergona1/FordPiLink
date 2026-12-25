@@ -46,8 +46,10 @@ phone.bluetooth.forget("AA:BB:CC:DD:EE:01").await?;
 let mut pairing = phone.bluetooth.watch();       // watch::Receiver<PairingState>
 ```
 
-`dial` accepts digits, `+`, `*`, `#`, `,` (pause) and the letters A-D, plus
-the spaces and punctuation people type, up to 80 characters. `send_dtmf`
+`dial` accepts digits, `+`, `*`, `#`, `,` (pause) and after a pause the letters A-D, plus
+the spaces and punctuation people type, up to 80 characters. What follows a `;` or the
+word for an extension (`x`, `ext`) is not dialled. Other letters are refused: without
+them it would be another number. `send_dtmf`
 accepts digits, `+`, `*`, `#` and A-D (no pause), up to 32 characters.
 
 With a second call waiting, `answer` holds the current call and takes the new
@@ -81,7 +83,7 @@ Section `[phone]` of the carlink configuration:
 | `auto_connect` | `true` | Connects the paired phones, the last one connected first. Can be changed in Settings. |
 | `play_audio` | `true` | The phone may play its music and videos here (A2DP). Off drops only that profile. Can be changed in Settings. |
 | `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
-| `pbap_enabled` | `true` | Downloads the phone book when the phone connects. |
+| `pbap_enabled` | `true` | Downloads the phone book, the favourites and the newest 50 calls when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |
 | `contacts_refresh_min` | `720` | Downloads the phone book again after this many minutes while the phone stays connected, never during a call. `0`: only on connect. |
 | `ringtone` | `true` | Plays a ringtone on the local alert sink (`media.alert_sink`) while a call rings. No car stream is opened for it. |
@@ -158,12 +160,20 @@ of phone books (service 112E).
 | `SwitchOff` | OBEX 0x43, forbidden | 1, 5, 30 min |
 | `LinkTaken` | errno 111: the phone turned the link down | 30 s, 2 min, 10 min |
 | `Timeout`, `Other` | no answer; anything else | 2, 10, 30 min |
+| `NotAsked` | the list before it ended the session and no other one opened. Not a failure of this list. | 30 s, 2 min, 10 min |
 
 "phone book empty" is a result of its own, read again like `SwitchOff`; the cache is
 kept. After the last pause only a new connection or `contacts_refresh_min` reads
 again. The rules are in `pbap`, without a bus. The log holds the error name and
 number, never the address. `CallState::contacts` carries how the last read ended, and
 `contacts_at_unix_ms` when contacts last came.
+
+One session reads all three lists: `pb`, `fav` and `cch`. Each has a result and pauses
+of its own. After anything but `Refused` and `SwitchOff` the next list gets a new session
+(`pbap::read_lists`). `cch` is read again 5 s after a call. `Telephony::read_lists` reads
+all three at once, the missing ones first; the `_asked` fields of `PhoneLists` say so until
+each is there. Nothing is read during a call. Favourites and calls are in memory only
+(`Telephony::phone_lists`), without photos, and go when another phone connects.
 
 The download waits for the transfer's `PropertiesChanged` signals.
 obexd removes the transfer object as it completes, so a status poll (every
@@ -280,7 +290,7 @@ Run these on the Pi with the iPhone, in this order.
 7. Dial from the contacts list, then DTMF from the keypad (an automated phone
    menu is a good test).
 8. Mute: the far end hears nothing while muted.
-9. Phone book: the log says "phone book read" with a count, and a contact name
+9. Phone book: the log says "list of the phone read" with a count, and a contact name
    appears for an incoming call. If not, look up the `reason` above.
    Check that the phone book file is gone from the runtime directory.
 10. Forget: the device is removed and no longer reconnects.
@@ -289,8 +299,10 @@ Assumptions to verify in the truck:
 
 - The phone accepts the Pi as an HFP unit with wideband speech (16 kHz)
   and the car head unit or PipeWire stream accepts a telephony role.
-- The phone's "Sync Contacts" option is enabled for the Pi. The phone answers 0x41
-  or an empty book otherwise.
+- The phone's "Sync Contacts", "Phone Favorites" and "Phone Recents" are on for the Pi
+  (Settings > Bluetooth > (i)). With the first one off it answers 0x41 or an empty book.
+- What the phone answers while one of the last two is off is not known: refusals, empty
+  lists and plain failures are all shown as "not shared".
 - Whether 0x41 also comes from a phone that was paired while obexd did not run, or
   that has not been unlocked, and whether 111 means that the truck's own Bluetooth
   reads the phone book.

@@ -39,13 +39,10 @@ impl std::fmt::Debug for FakeAndroid {
     }
 }
 
-#[async_trait]
-impl AndroidHost for FakeAndroid {
-    async fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
-    }
-    async fn launch(&self, package: &str) -> ServiceResult<()> {
-        self.log.lock().unwrap().push(format!("start {package}"));
+impl FakeAndroid {
+    /// `how` tells whether the car screen speaks of it.
+    async fn start(&self, how: &str, package: &str) -> ServiceResult<()> {
+        self.log.lock().unwrap().push(format!("{how} {package}"));
         sleep(Duration::from_millis(self.slow_ms.load(Ordering::SeqCst))).await;
         if self.broken.load(Ordering::SeqCst) {
             return Err(ServiceError::not_found("not installed"));
@@ -57,6 +54,19 @@ impl AndroidHost for FakeAndroid {
         }
         self.ready.store(true, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl AndroidHost for FakeAndroid {
+    async fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+    async fn launch(&self, package: &str) -> ServiceResult<()> {
+        self.start("start", package).await
+    }
+    async fn launch_behind(&self, package: &str) -> ServiceResult<()> {
+        self.start("behind", package).await
     }
     async fn force_stop(&self, _: &str) -> ServiceResult<()> {
         Ok(())
@@ -508,7 +518,36 @@ async fn behind_our_own_screens_waze_and_spotify_are_only_started() {
     pass(5).await;
     assert_eq!(b.log(), ["front Spotify"]);
     pass(30).await;
-    assert_eq!(b.log()[1..], ["start com.waze", "start com.spotify.music"]);
+    assert_eq!(
+        b.log()[1..],
+        ["behind com.waze", "behind com.spotify.music"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_screen_speaks_of_the_last_app_only_while_it_will_come() {
+    for (other, then) in [
+        (None, Some("behind com.waze")),
+        (Some(AppId::YouTube), None),
+    ] {
+        let b = Bench::new();
+        b.save(&last(AppId::Waze));
+        b.android.slow_ms.store(20_000, Ordering::SeqCst);
+        let (_stop, _task) = b.start();
+        b.streams(true);
+        pass(15).await;
+        assert_eq!(b.log(), ["start com.waze"]);
+        // It says that Waze opens by itself. After a touch that is no longer true.
+        b.touch();
+        if let Some(app) = other {
+            b.events.publish(CoreEvent::Foreground(app));
+        }
+        pass(3).await;
+        let rest: Vec<String> = then.into_iter().map(str::to_owned).collect();
+        assert_eq!(b.log()[1..], rest);
+        pass(60).await;
+        assert!(!b.said("front"));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -536,14 +575,14 @@ async fn an_app_the_driver_opened_meanwhile_gets_the_screen_back() {
     let (_stop, _task) = b.start();
     b.streams(true);
     pass(15).await;
-    assert_eq!(b.log(), ["start com.waze"]);
+    assert_eq!(b.log(), ["behind com.waze"]);
     b.touch();
     let maps = AppId::GoogleMaps;
     b.events.publish(CoreEvent::Foreground(maps.clone()));
     pass(120).await;
     assert_eq!(
         b.log(),
-        ["start com.waze", "start com.google.android.apps.maps"]
+        ["behind com.waze", "behind com.google.android.apps.maps"]
     );
     assert_eq!(b.hub.read(Snapshot::front), maps);
 }
@@ -704,7 +743,7 @@ async fn the_spotify_app_gets_the_play_key_when_it_is_up() {
     assert_eq!(
         b.log(),
         [
-            "start com.spotify.music",
+            "behind com.spotify.music",
             "start com.waze",
             "front Waze",
             "play key"
@@ -762,7 +801,7 @@ async fn after_two_minutes_the_screen_no_longer_changes_by_itself() {
     let (_stop, _task) = b.start();
     b.streams(true);
     pass(200).await;
-    assert_eq!(b.log(), ["start com.waze"], "ready, but behind");
+    assert_eq!(b.log(), ["start com.waze", "behind com.waze"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -791,7 +830,7 @@ async fn answering_the_card_does_not_stop_the_music() {
         assert!(b.said(heard), "{accept} {:?}", b.log());
         if player == Player::SpotifyApp {
             // After "Continue" Waze comes with its route, not from here.
-            assert_eq!(b.said("start com.waze"), !accept);
+            assert_eq!(b.said("behind com.waze"), !accept);
         }
     }
 }
@@ -822,7 +861,7 @@ async fn nothing_is_started_over_a_route_from_the_phone() {
         let (_stop, _task) = b.start();
         b.streams(true);
         pass(14).await;
-        assert_eq!(b.log(), ["start com.waze"]);
+        assert_eq!(b.log(), ["behind com.waze"]);
         if sent {
             b.events.publish(CoreEvent::Foreground(AppId::Waze));
         } else {

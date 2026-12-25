@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::{
     AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
-    ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony, ToastLevel,
-    VehicleBus, VideoPlayer,
+    PhoneLists, ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony,
+    ToastLevel, VehicleBus, VideoPlayer,
 };
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -46,6 +47,7 @@ pub struct Sources {
     /// Asks for a new settings summary.
     pub refresh: Arc<Notify>,
     pub launcher: Arc<dyn AppLauncher>,
+    pub android: Arc<dyn AndroidHost>,
     pub navigator: Arc<dyn Navigator>,
     pub video: Arc<dyn VideoPlayer>,
     pub telephony: Arc<dyn Telephony>,
@@ -115,6 +117,12 @@ async fn resync(src: &Sources) {
     }
     let call = src.telephony.watch_calls().borrow().clone();
     src.hub.show(ShellEvent::Call(call));
+    let lists = src.telephony.phone_lists();
+    src.hub
+        .show(ShellEvent::PhoneLists(PhoneLists::clone(&lists)));
+    // Without it an opening picture could stay for an app that nobody opens any more.
+    src.hub
+        .show(ShellEvent::Android(src.android.shown_status()));
 }
 
 /// Hands the car's display to the touch layer.

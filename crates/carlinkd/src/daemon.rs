@@ -465,6 +465,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         settings: settings.clone(),
         refresh: refresh.clone(),
         launcher: apps.launcher.clone(),
+        android: apps.android.clone(),
         navigator: apps.navigator.clone(),
         video: apps.video.clone(),
         telephony: phone.telephony.clone(),

@@ -1,7 +1,7 @@
 //! Text for numbers, times and units. Internal values are metric; this module
 //! converts for display only (`general.units`).
 
-use chrono::{DateTime, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike};
 
 const METRES_PER_MILE: f64 = 1609.344;
 const METRES_PER_FOOT: f64 = 0.3048;
@@ -122,6 +122,10 @@ pub fn phone_digits(input: &str) -> String {
 /// A phone number for reading: `"(512) 555-0123"` for one of ten digits, with or
 /// without the 1 before it. Any other stays as it is.
 pub fn phone_number(input: &str) -> String {
+    // A pause or an extension must stay to be seen.
+    if input.contains(|c: char| matches!(c, ',' | ';') || c.is_alphabetic()) {
+        return input.trim().to_owned();
+    }
     let digits = phone_digits(input);
     let ten = digits.strip_prefix("+1").unwrap_or(&digits);
     let ten = ten
@@ -150,6 +154,23 @@ pub fn call_time(unix_ms: u64, now_ms: u64, twelve_hour: bool) -> String {
         1 => format!("Yesterday, {clock}"),
         _ => format!("{}, {clock}", then.format("%b %-d")),
     }
+}
+
+/// The Unix time at which a clock showed `clock_ms`, counted from the start of 1970 on
+/// that clock: one with our time, or with UTC. An hour that our clock skipped is
+/// taken as the next one.
+pub fn unix_of_clock(clock_ms: u64, utc: bool) -> u64 {
+    const HOUR: i64 = 3_600_000;
+    let ms = i64::try_from(clock_ms).unwrap_or(0);
+    if utc {
+        return clock_ms;
+    }
+    let ours = |ms: i64| {
+        let shown = DateTime::from_timestamp_millis(ms)?.naive_utc();
+        Local.from_local_datetime(&shown).earliest()
+    };
+    let at = ours(ms).or_else(|| ours(ms + HOUR));
+    at.map_or(clock_ms, |at| at.timestamp_millis().max(0).unsigned_abs())
 }
 
 /// How old something is: `"Updated just now"`, `"Updated 2 min ago"`.
@@ -244,6 +265,7 @@ mod tests {
     fn phone_and_code_text() {
         assert_eq!(phone_digits("+1 (512) 555-0100"), "+15125550100");
         assert_eq!(phone_digits("*31#"), "*31#");
+        assert_eq!(phone_number("+1 512 555 0,204"), "+1 512 555 0,204");
         assert_eq!(pairing_code("428193"), "428 193");
         assert_eq!(pairing_code("12"), "12");
     }

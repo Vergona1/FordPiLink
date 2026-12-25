@@ -1,6 +1,8 @@
 //! The state of Android as a whole: the size of its picture, what the status bar
 //! shows, whether Android works, and ending one that does not.
 
+use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -177,6 +179,65 @@ fn container_word(stdout: &str) -> Option<String> {
     known.contains(&word).then(|| word.to_owned())
 }
 
+/// The control groups of the system. LXC puts its container beside the slices of
+/// systemd, see `deploy/systemd/slices/weight.conf`.
+const GROUPS: &str = "/sys/fs/cgroup";
+const PAYLOAD: &str = "lxc.payload.waydroid";
+/// The files with a share, the low one and the usual one. A kernel or a card
+/// scheduler without the last two leaves them out.
+const SHARES: [(&str, &str, &str); 3] = [
+    ("cpu.weight", "25", "100"),
+    ("io.weight", "default 25", "default 100"),
+    ("io.bfq.weight", "default 25", "default 100"),
+];
+/// The container is there a moment after its session was started.
+const PACE_WAIT: Duration = Duration::from_secs(8);
+
+/// Sets how much Android gets when others want the processor or the card as well.
+/// Alone it still gets everything. A new container starts with the usual share.
+pub fn pace(word: &str) -> Result<String> {
+    let (low, wait) = match word {
+        "low" => (true, PACE_WAIT),
+        "normal" => (false, Duration::ZERO),
+        _ => bail!("low or normal"),
+    };
+    let until = Instant::now() + wait;
+    loop {
+        if set_shares(Path::new(GROUPS), low)? {
+            return Ok("set\n".to_owned());
+        }
+        if Instant::now() >= until {
+            return Ok("absent\n".to_owned());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `true` when there is a container. After one that did not end well the next one
+/// has a number behind its name.
+fn set_shares(groups: &Path, low: bool) -> Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir(groups).context("no control groups")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|n| n.strip_prefix(PAYLOAD));
+        let number = number.map(|n| n.trim_start_matches('-'));
+        if !number.is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        for (at, (file, less, usual)) in SHARES.into_iter().enumerate() {
+            let share = if low { less } else { usual };
+            // Never made anew: only the kernel has these files.
+            let open = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path().join(file));
+            let set = open.and_then(|mut f| f.write_all(share.as_bytes()));
+            found |= at == 0 && set.is_ok();
+        }
+    }
+    Ok(found)
+}
+
 /// The daemon waits 45 s for this helper: 10 + 20 + 10 and a little.
 const RESTART_LIMIT: Duration = Duration::from_secs(20);
 const STOPPED_LIMIT: Duration = Duration::from_secs(10);
@@ -255,6 +316,36 @@ mod tests {
         for bad in ["density=\n", "", "density=2;id\n"] {
             assert_eq!(density_line(bad), None);
         }
+    }
+
+    #[test]
+    fn only_the_container_of_android_gets_another_share() {
+        let dir = std::env::temp_dir().join(format!("carlink-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = [
+            "lxc.payload.waydroid",
+            "lxc.payload.waydroid-1",
+            "lxc.payload.waydroid-other",
+            "system.slice",
+        ];
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!set_shares(&dir, true).unwrap(), "no container yet");
+        for name in names {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("cpu.weight"), "").unwrap();
+        }
+        let io = dir.join(names[0]).join("io.weight");
+        std::fs::write(&io, "").unwrap();
+        let cpu =
+            || names.map(|n| std::fs::read_to_string(dir.join(n).join("cpu.weight")).unwrap());
+        assert!(set_shares(&dir, true).unwrap());
+        assert_eq!(cpu(), ["25", "25", "", ""]);
+        assert_eq!(std::fs::read_to_string(&io).unwrap(), "default 25");
+        assert!(!dir.join(names[0]).join("io.bfq.weight").exists());
+        assert!(set_shares(&dir, false).unwrap());
+        assert!(cpu()[0].starts_with("100"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(pace("low;id").is_err());
     }
 
     #[test]

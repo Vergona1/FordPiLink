@@ -30,7 +30,7 @@ use carlink_core::config::PhoneConfig;
 use carlink_core::task::{catch, keep_running};
 use carlink_core::{
     AudioFormat, CallState, CallStatus, Contact, ContactsRead, CoreEvent, EventBus, LocalAudio,
-    ServiceError, ServiceResult, Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind,
+    PhoneLists, ServiceError, ServiceResult, Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind,
     SpeechRequest, SpeechStream, Telephony, ToastLevel,
 };
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -105,6 +105,8 @@ pub trait CallBackend: Send + Sync + 'static {
     fn moves_audio(&self) -> bool {
         false
     }
+    /// Reads contacts, favourites and calls of the phone again soon.
+    fn read_lists(&self) {}
     /// `true` when `swap_calls` also holds and resumes a single call. PipeWire
     /// refuses that.
     fn holds_one_call(&self) -> bool {
@@ -165,6 +167,12 @@ enum Command {
         limit: usize,
         reply: oneshot::Sender<ServiceResult<Vec<Contact>>>,
     },
+    AllContacts {
+        reply: oneshot::Sender<ServiceResult<ContactBook>>,
+    },
+    ReadLists {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
 }
 
 /// Messages from the audio tasks to the actor.
@@ -183,6 +191,7 @@ enum TaskMsg {
 pub struct PhoneTelephony {
     cmd: mpsc::Sender<Command>,
     calls: watch::Receiver<CallState>,
+    lists: watch::Receiver<Arc<PhoneLists>>,
 }
 
 impl std::fmt::Debug for PhoneTelephony {
@@ -267,6 +276,22 @@ impl Telephony for PhoneTelephony {
         })
         .await
     }
+
+    async fn all_contacts(&self) -> ServiceResult<Vec<Contact>> {
+        let book = self.request(|reply| Command::AllContacts { reply }).await?;
+        // Sorting takes a moment; a call must not wait for it.
+        tokio::task::spawn_blocking(move || book.all())
+            .await
+            .map_err(|_| ServiceError::backend("the contacts could not be sorted"))
+    }
+
+    fn phone_lists(&self) -> Arc<PhoneLists> {
+        Arc::clone(&self.lists.borrow())
+    }
+
+    async fn read_lists(&self) -> ServiceResult<()> {
+        self.request(|reply| Command::ReadLists { reply }).await
+    }
 }
 
 /// A running bridge or ringtone task as the actor sees it.
@@ -323,6 +348,13 @@ struct Actor {
     link: Option<bool>,
     /// How the last read of the contacts ended, and when contacts came last.
     contacts: (ContactsRead, Option<u64>),
+    /// Favourites and calls of the phone, in memory only.
+    lists: watch::Sender<Arc<PhoneLists>>,
+    /// The phone they are from, by its address if that is known. `None` before the
+    /// first one.
+    lists_of: Option<Option<String>>,
+    /// `CallState::phone`.
+    phone: u64,
     route: Route,
     /// The first bridge failure of the current call has been logged at info.
     bridge_failure_logged: bool,
@@ -352,6 +384,7 @@ pub fn spawn(
     let (hfp_tx, hfp_rx) = mpsc::channel(64);
     let (task_tx, task_rx) = mpsc::channel(16);
     let (calls_tx, calls_rx) = watch::channel(CallTracker::new().snapshot());
+    let (lists_tx, lists_rx) = watch::channel(Arc::default());
 
     let runner = Arc::clone(&backend);
     let backend_shutdown = shutdown.clone();
@@ -394,6 +427,9 @@ pub fn spawn(
         toast_shown: false,
         link: None,
         contacts: (ContactsRead::NotYet, None),
+        lists: lists_tx,
+        lists_of: None,
+        phone: 0,
         route: Route::default(),
         bridge_failure_logged: false,
         bridge_block_logged: None,
@@ -411,6 +447,21 @@ pub fn spawn(
     PhoneTelephony {
         cmd: cmd_tx,
         calls: calls_rx,
+        lists: lists_rx,
+    }
+}
+
+/// Takes in how a read of a list ended. What was there stays when the phone did not
+/// answer, and goes when the phone says that there is nothing.
+fn take_list<T>(list: &mut Vec<T>, how: &mut ContactsRead, read: Result<Vec<T>, ContactsRead>) {
+    match read {
+        Ok(entries) => (*list, *how) = (entries, ContactsRead::Read),
+        Err(why) => {
+            if matches!(why, ContactsRead::Empty | ContactsRead::SwitchOff) {
+                list.clear();
+            }
+            *how = why;
+        }
     }
 }
 
@@ -541,6 +592,21 @@ impl Actor {
                 reply,
             } => {
                 let _ = reply.send(Ok(self.book.find(&query, limit)));
+            }
+            Command::AllContacts { reply } => {
+                let _ = reply.send(Ok(self.book.clone()));
+            }
+            Command::ReadLists { reply } => {
+                let connected = self.tracker.phone().is_some();
+                if connected {
+                    self.backend.read_lists();
+                    self.change_lists(|lists| lists.set_asked(true));
+                }
+                let _ = reply.send(if connected {
+                    Ok(())
+                } else {
+                    Err(ServiceError::unavailable("no phone connected"))
+                });
             }
         }
     }
@@ -686,22 +752,58 @@ impl Actor {
                 // The count is logged; the names never are.
                 tracing::info!(count = contacts.len(), "phone book downloaded");
                 self.contacts = (ContactsRead::Read, Some(unix_ms()));
-                self.book.replace(contacts);
+                self.book = ContactBook::from_contacts(contacts);
                 self.save_book();
                 self.fill_names();
+                self.change_lists(|lists| lists.contacts_asked = false);
+                return;
+            }
+            HfpEvent::Favourites(read) => {
+                self.change_lists(|lists| {
+                    lists.favourites_asked = false;
+                    take_list(&mut lists.favourites, &mut lists.favourites_read, read);
+                });
+                self.fill_names();
+                return;
+            }
+            HfpEvent::Calls(read) => {
+                self.change_lists(|lists| {
+                    lists.calls_asked = false;
+                    take_list(&mut lists.calls, &mut lists.calls_read, read);
+                });
                 return;
             }
             HfpEvent::NoPhoneBook(why) => {
                 self.contacts.0 = why;
+                self.change_lists(|lists| lists.contacts_asked = false);
+                return;
+            }
+            // Again, if another read ended meanwhile.
+            HfpEvent::ListsAsked => {
+                self.change_lists(|lists| lists.set_asked(true));
                 return;
             }
             other => other,
         };
         match &ev {
-            HfpEvent::PhoneConnected { .. } => tracing::info!("phone connected"),
+            HfpEvent::PhoneConnected { address, .. } => {
+                tracing::info!("phone connected");
+                // The calls of one phone are not for the owner of another.
+                if self.lists_of.as_ref() != Some(address) {
+                    self.lists_of = Some(address.clone());
+                    // The time, so that it is another one after a restart too.
+                    self.phone = unix_ms().max(self.phone + 1);
+                    self.change_lists(|lists| *lists = PhoneLists::default());
+                }
+            }
             HfpEvent::PhoneDisconnected => {
                 self.link = None;
                 self.contacts.0 = ContactsRead::NotYet;
+                self.change_lists(|lists| {
+                    lists.favourites_read = ContactsRead::NotYet;
+                    lists.calls_read = ContactsRead::NotYet;
+                    lists.set_asked(false);
+                });
                 tracing::info!("phone disconnected");
             }
             HfpEvent::AudioLink(up) => {
@@ -719,10 +821,47 @@ impl Actor {
 
     fn fill_names(&mut self) {
         for (id, number) in self.tracker.unnamed_numbers() {
-            if let Some(name) = self.book.name_for_number(&number) {
+            if let Some(name) = self.name_of(&number) {
                 self.tracker.set_name(&id, name);
             }
         }
+    }
+
+    /// Who has this number. The favourites know some names also when the phone does
+    /// not share its contacts.
+    fn name_of(&self, number: &str) -> Option<String> {
+        self.name_among(&self.lists.borrow().favourites, number)
+    }
+
+    fn name_among(&self, favourites: &[Contact], number: &str) -> Option<String> {
+        self.book.name_for_number(number).or_else(|| {
+            let key = number::match_key(number)?;
+            let has = |c: &&Contact| {
+                let mut keys = c.numbers.iter().map(|n| number::match_key(&n.number));
+                keys.any(|k| k.as_ref() == Some(&key))
+            };
+            favourites.iter().find(has).map(|c| c.name.clone())
+        })
+    }
+
+    /// Changes the lists, names the calls that have only a number, and tells the
+    /// screen when something is new.
+    fn change_lists(&self, change: impl FnOnce(&mut PhoneLists)) {
+        let mut lists = PhoneLists::clone(&self.lists.borrow());
+        change(&mut lists);
+        let PhoneLists {
+            favourites, calls, ..
+        } = &mut lists;
+        for call in calls.iter_mut().filter(|c| c.name.is_none()) {
+            let number = call.number.as_deref();
+            call.name = number.and_then(|n| self.name_among(favourites, n));
+        }
+        if **self.lists.borrow() == lists {
+            return;
+        }
+        let lists = Arc::new(lists);
+        self.lists.send_replace(Arc::clone(&lists));
+        self.events.publish(CoreEvent::PhoneLists(lists));
     }
 
     fn save_book(&self) {
@@ -942,6 +1081,7 @@ impl Actor {
     fn publish(&mut self) {
         let mut snapshot = self.tracker.snapshot();
         (snapshot.contacts, snapshot.contacts_at_unix_ms) = self.contacts;
+        snapshot.phone = self.phone;
         snapshot.can_hold = self.tracker.call_count() == 1
             && self.tracker.has_active_or_held()
             && self.backend.holds_one_call();
@@ -1259,7 +1399,8 @@ mod tests {
     use super::*;
     use crate::hfp::RemoteState;
     use carlink_core::{
-        AudioFormat, AudioNode, CallStatus, PcmChunk, PhoneNumber, ShutdownHandle, SpeechControl,
+        AudioFormat, AudioNode, CallKind, CallRecord, CallStatus, PcmChunk, PhoneNumber,
+        ShutdownHandle, SpeechControl,
     };
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2538,6 +2679,128 @@ mod tests {
         assert_eq!(state.contacts_at_unix_ms, at);
         h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
         wait_state(&mut calls, |s| s.contacts == ContactsRead::NotYet).await;
+    }
+
+    #[tokio::test]
+    async fn favourites_and_calls_are_told_named_and_kept_from_another_phone() {
+        let book = ContactBook::from_contacts(vec![contact("Ana", "+1 555-010-2030")]);
+        let h = harness(|_| {}, book);
+        let mut events = h.bus.subscribe();
+        let record = |number: &str| CallRecord {
+            number: Some(number.into()),
+            kind: CallKind::Missed,
+            ..CallRecord::default()
+        };
+        let mut told = async || {
+            loop {
+                if let CoreEvent::PhoneLists(lists) = events.recv().await.unwrap() {
+                    break lists;
+                }
+            }
+        };
+        h.events.send(phone()).await.unwrap();
+        let calls = vec![record("5550102030"), record("5550199")];
+        h.events.send(HfpEvent::Calls(Ok(calls))).await.unwrap();
+        let lists = told().await;
+        assert_eq!(lists.calls_read, ContactsRead::Read);
+        let names = |lists: &PhoneLists| -> Vec<Option<String>> {
+            lists.calls.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names(&lists), [Some("Ana".to_owned()), None]);
+
+        // The favourites know the other one, and name a call that rings.
+        let favourites = Ok(vec![contact("Bo", "555-0199")]);
+        h.events
+            .send(HfpEvent::Favourites(favourites))
+            .await
+            .unwrap();
+        let lists = told().await;
+        assert_eq!(lists.favourites.len(), 1);
+        assert_eq!(names(&lists)[1].as_deref(), Some("Bo"));
+        let mut calls = h.telephony.watch_calls();
+        let ring = added("/ag0/call0", RemoteState::Incoming, Some("5550199"));
+        h.events.send(ring).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Incoming).await;
+        assert_eq!(state.name.as_deref(), Some("Bo"));
+
+        // No answer keeps what is there; "nothing" does not.
+        for (why, left) in [(ContactsRead::Timeout, 1), (ContactsRead::Empty, 0)] {
+            h.events.send(HfpEvent::Favourites(Err(why))).await.unwrap();
+            let lists = told().await;
+            assert_eq!((lists.favourites_read, lists.favourites.len()), (why, left));
+        }
+        // They stay while the phone is gone, but another one does not get them.
+        h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
+        let lists = told().await;
+        assert_eq!(
+            (lists.calls_read, lists.calls.len()),
+            (ContactsRead::NotYet, 2)
+        );
+        let other = HfpEvent::PhoneConnected {
+            address: Some("AA:BB:CC:DD:EE:99".into()),
+            name: None,
+        };
+        let first = h.telephony.call_state().await.unwrap().phone;
+        h.events.send(other).await.unwrap();
+        assert_eq!(*told().await, PhoneLists::default());
+        let state = wait_state(&mut calls, |s| s.phone_connected).await;
+        assert!(
+            first > 0 && state.phone > first,
+            "the screen can tell them apart"
+        );
+        assert_eq!(*h.telephony.phone_lists(), PhoneLists::default());
+        // Nothing of it was written down.
+        let files = std::fs::read_dir(h._dir.path()).unwrap().count();
+        assert_eq!(files, 0);
+    }
+
+    #[tokio::test]
+    async fn lists_asked_for_by_hand_are_marked_until_each_is_there() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        wait_state(&mut calls, |s| s.phone_connected).await;
+        let asked = || {
+            let lists = h.telephony.phone_lists();
+            [
+                lists.contacts_asked,
+                lists.favourites_asked,
+                lists.calls_asked,
+            ]
+        };
+        assert_eq!(asked(), [false; 3]);
+        h.telephony.read_lists().await.unwrap();
+        assert_eq!(asked(), [true; 3]);
+        let no = ContactsRead::Timeout;
+        let mut left = [true; 3];
+        for (i, event) in [
+            (2, HfpEvent::Calls(Err(no))),
+            (1, HfpEvent::Favourites(Ok(vec![contact("Bo", "555-0199")]))),
+            (0, HfpEvent::NoPhoneBook(no)),
+        ] {
+            h.events.send(event).await.unwrap();
+            left[i] = false;
+            until(|| asked() == left).await;
+        }
+        // The read by hand began after another one had ended.
+        h.events.send(HfpEvent::ListsAsked).await.unwrap();
+        until(|| asked() == [true; 3]).await;
+        h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
+        until(|| asked() == [false; 3]).await;
+    }
+
+    #[tokio::test]
+    async fn the_list_of_all_contacts_is_no_search() {
+        let book = ContactBook::from_contacts(vec![
+            contact("Bo", "555-0199"),
+            contact("Ana", "555-010-2030"),
+        ]);
+        let h = harness(|_| {}, book);
+        let all = h.telephony.all_contacts().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "Ana");
+        assert!(h.telephony.find_contacts(" ", 5).await.unwrap().is_empty());
+        assert!(h.telephony.read_lists().await.is_err(), "no phone");
     }
 
     #[tokio::test]

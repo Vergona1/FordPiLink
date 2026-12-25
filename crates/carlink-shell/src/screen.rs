@@ -108,11 +108,11 @@ pub enum SettingsPage {
 /// A tab of the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhoneTab {
-    /// The phone book.
+    /// The favourites, and below them the last calls.
     #[default]
+    Calls,
+    /// The phone book.
     Contacts,
-    /// The calls of this drive.
-    Recents,
     /// The keys to dial with.
     Keypad,
 }
@@ -132,7 +132,7 @@ impl Default for ScreenStack {
         Self {
             stack: vec![Screen::Home],
             page: SettingsPage::Main,
-            phone: PhoneTab::Contacts,
+            phone: PhoneTab::Calls,
         }
     }
 }

@@ -596,16 +596,16 @@ pub struct WaitingCall {
     pub incoming: bool,
 }
 
-/// What the last read of the phone's contacts brought.
+/// What the last read of a list of the phone (contacts, favourites, calls) brought.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactsRead {
     /// None has ended since the phone connected.
     #[default]
     NotYet,
-    /// There were contacts.
+    /// There were entries.
     Read,
-    /// The phone sent an empty book.
+    /// The phone sent an empty list.
     Empty,
     /// The service that reads them is not there.
     NotReady,
@@ -627,6 +627,9 @@ pub enum ContactsRead {
 pub struct CallState {
     /// A phone is connected over HFP.
     pub phone_connected: bool,
+    /// Changes when another phone connects, and tells nothing else about it. 0 before
+    /// the first one.
+    pub phone: u64,
     /// Its Bluetooth name.
     pub phone_name: Option<String>,
     /// Call phase.
@@ -717,6 +720,69 @@ pub struct Contact {
     /// Postal address, when the phone book has one (a navigation target).
     #[serde(default)]
     pub address: Option<String>,
+}
+
+/// Which way a call went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    /// The phone did not tell.
+    #[default]
+    Unknown,
+    /// They called.
+    Incoming,
+    /// We called.
+    Outgoing,
+    /// They called and nobody answered.
+    Missed,
+}
+
+/// A call from the history of the phone (PBAP). It is kept in memory only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallRecord {
+    /// Name, from the record itself or from the contacts.
+    pub name: Option<String>,
+    /// The number, unless it was withheld.
+    pub number: Option<String>,
+    /// Which way it went.
+    pub kind: CallKind,
+    /// What the clock showed when it began, as milliseconds since the start of
+    /// 1970 on that same clock.
+    pub at_clock_ms: Option<u64>,
+    /// That clock showed UTC. The iPhone's shows the time where the phone is, and
+    /// does not say which zone that is.
+    pub at_utc: bool,
+}
+
+/// The favourites and the newest calls of the phone, newest first. They live only
+/// as long as the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneLists {
+    /// The favourites, in the order of the phone.
+    pub favourites: Vec<Contact>,
+    /// How the last read of the favourites ended.
+    pub favourites_read: ContactsRead,
+    /// The history.
+    pub calls: Vec<CallRecord>,
+    /// How the last read of the history ended.
+    pub calls_read: ContactsRead,
+    /// Somebody asked for the contacts by hand, and the answer is not there yet.
+    pub contacts_asked: bool,
+    /// The same for the favourites.
+    pub favourites_asked: bool,
+    /// The same for the history.
+    pub calls_asked: bool,
+}
+
+impl PhoneLists {
+    /// Marks all three lists as asked for, or not.
+    pub const fn set_asked(&mut self, asked: bool) {
+        self.contacts_asked = asked;
+        self.favourites_asked = asked;
+        self.calls_asked = asked;
+    }
 }
 
 /// Phase of the assistant, for the overlay.

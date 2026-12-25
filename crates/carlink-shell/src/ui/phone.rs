@@ -1,7 +1,8 @@
 //! Phone: keypad dialling (digits, `*`, `#` and a leading `+`), the active-call
 //! card with a DTMF keypad, and the contacts list with a name filter.
 //!
-//! Contacts and keypad are tabs, as in CarPlay; a call takes the whole screen.
+//! Calls ([`super::calls`]), contacts and keypad are tabs, as in CarPlay; a call takes
+//! the whole screen.
 //! While the name filter is being typed, the keyboard takes the full width with the
 //! field and the matching contacts above it.
 
@@ -126,8 +127,8 @@ impl ShellApp {
             return self.draw_numbers(pen, a, &contact);
         }
         // Every tab has its place, also without a call: nothing moves under a finger.
-        let tabs = [PhoneTab::Recents, PhoneTab::Contacts, PhoneTab::Keypad];
-        let names = ["Recents", "Contacts", "Keypad"];
+        let tabs = [PhoneTab::Calls, PhoneTab::Contacts, PhoneTab::Keypad];
+        let names = ["Calls", "Contacts", "Keypad"];
         let chosen = tabs.iter().position(|tab| *tab == self.stack.phone);
         let width = TAB_WIDTH * tabs.len() as f32;
         let motion = &mut self.motion;
@@ -137,53 +138,16 @@ impl ShellApp {
         }
         match self.stack.phone {
             PhoneTab::Contacts => self.draw_contacts(pen, a, now_ms),
-            PhoneTab::Recents => self.draw_recent_calls(pen, a),
+            PhoneTab::Calls => self.draw_calls(pen, a, now_ms),
             PhoneTab::Keypad => self.draw_dial_pad(pen, a),
-        }
-    }
-
-    /// The calls of this drive, the missed ones in red. A tap calls back.
-    fn draw_recent_calls(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
-        let p = &pen.p;
-        let calls = self.state.recent_calls.clone();
-        if calls.is_empty() {
-            // Calls from before the start are not known.
-            let width = rows::right(&pen.g) - LEFT;
-            rows::notice(pen, LEFT, frame::TOP, width, "No recent calls.", None);
-            return;
-        }
-        let capacity = rows::page_rows(&pen.g, frame::TOP);
-        let range = rows::page(pen, &mut self.list_offset, calls.len(), capacity);
-        let columns = Columns::new(pen, frame::TOP, ROW, range.len(), calls.len());
-        let now = crate::app::unix_ms();
-        for (slot, index) in range.enumerate() {
-            let call = &calls[index];
-            let number = call.number.as_deref();
-            let known = number.and_then(|n| contact_of(&self.state.contacts, n));
-            let name = call.name.as_deref().or(known.map(|c| c.name.as_str()));
-            let who = who(name, number, "Unknown caller");
-            let (colour, sign) = if call.missed {
-                (p.danger, Some(IconKind::Missed))
-            } else {
-                (p.text, None)
-            };
-            let when = format::call_time(call.at_unix_ms, now, self.imperial());
-            let row = columns.row(slot);
-            let Some(number) = number else {
-                // Nobody to call back.
-                row.show(pen, &who, Some(&when), colour, sign);
-                continue;
-            };
-            if row.draw(pen, &who, Some(&when), colour, sign, ("call", index)) {
-                self.dial(number.to_owned(), a);
-            }
         }
     }
 
     /// The phone book, with a field for a name.
     fn draw_contacts(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, now_ms: u64) {
         let (p, ctx) = (&pen.p, pen.ui.ctx());
-        let contacts = self.state.contacts.clone();
+        // Taken and put back: a whole phone book is not copied for every picture.
+        let contacts = std::mem::take(&mut self.state.contacts);
         let connected = self.state.call.phone_connected;
         let memory = egui::Id::unique("contacts-page");
         let known = ctx.data(|d| d.get_temp::<ContactsPage>(memory));
@@ -203,6 +167,10 @@ impl ShellApp {
         pen.press(field, 20.0, &response);
         if response.clicked() {
             self.contact_filter_open = true;
+            if !self.contact_filter.trim().is_empty() {
+                // The list has only what was found last; other names are typed now.
+                self.ask_for_contacts(String::new(), a);
+            }
             self.keyboard = crate::keyboard::Keyboard::new();
             self.repeat.release();
             self.list_offset = 0;
@@ -220,6 +188,7 @@ impl ShellApp {
                 self.choose_contact(&contacts[index], a);
             }
         }
+        self.state.contacts = contacts;
     }
 
     /// Calls a contact with one number; one with more has a list to pick from.
@@ -572,13 +541,13 @@ impl ShellApp {
 
     /// Asks for the contacts that match the current filter.
     fn search_contacts(&mut self, a: &mut Vec<UiAction>) {
+        self.ask_for_contacts(self.contact_filter.trim().to_owned(), a);
+    }
+
+    fn ask_for_contacts(&mut self, query: String, a: &mut Vec<UiAction>) {
         let request_id = self.request_id();
-        a.push(UiAction::Send(ShellCommand::Call(
-            CallCommand::FindContacts {
-                request_id,
-                query: self.contact_filter.trim().to_owned(),
-            },
-        )));
+        let find = CallCommand::FindContacts { request_id, query };
+        a.push(UiAction::Send(ShellCommand::Call(find)));
     }
 
     /// Hides the filter keyboard and asks for the filtered list.
@@ -590,14 +559,14 @@ impl ShellApp {
         self.search_contacts(a);
     }
 
-    /// Dials a number (digits only are sent; the daemon validates the rest).
-    fn dial(&mut self, number: String, a: &mut Vec<UiAction>) {
-        let digits = format::phone_digits(&number);
-        if digits.is_empty() {
+    /// Dials a number as it is. The daemon cleans it: what was left out here, as a
+    /// pause or a letter, would make another number of it.
+    pub(super) fn dial(&mut self, number: String, a: &mut Vec<UiAction>) {
+        if format::phone_digits(&number).is_empty() {
             return;
         }
         a.push(UiAction::Send(ShellCommand::Call(CallCommand::Dial {
-            number: digits,
+            number,
         })));
     }
 }
@@ -702,7 +671,7 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
 }
 
 /// The name of the other side, else the number in the form one reads it.
-fn who(name: Option<&str>, number: Option<&str>, nobody: &str) -> String {
+pub(super) fn who(name: Option<&str>, number: Option<&str>, nobody: &str) -> String {
     let some = |text: &str| !text.trim().is_empty();
     match (name.filter(|n| some(n)), number.filter(|n| some(n))) {
         (Some(name), _) => name.to_owned(),
@@ -712,7 +681,7 @@ fn who(name: Option<&str>, number: Option<&str>, nobody: &str) -> String {
 }
 
 /// The contact with this number, with or without the code of the country.
-fn contact_of<'c>(contacts: &'c [Contact], number: &str) -> Option<&'c Contact> {
+pub(super) fn contact_of<'c>(contacts: &'c [Contact], number: &str) -> Option<&'c Contact> {
     let plain = |number: &str| format::phone_digits(&format::phone_number(number));
     let wanted = plain(number);
     contacts
@@ -721,7 +690,7 @@ fn contact_of<'c>(contacts: &'c [Contact], number: &str) -> Option<&'c Contact> 
 }
 
 /// The numbers of a contact that can be called, each once.
-fn numbers_of(contact: &Contact) -> Vec<&PhoneNumber> {
+pub(super) fn numbers_of(contact: &Contact) -> Vec<&PhoneNumber> {
     let mut seen = Vec::new();
     let mut numbers = Vec::new();
     for number in &contact.numbers {
@@ -761,7 +730,7 @@ fn draw_contact(pen: &Pen<'_>, row: Row, contact: &Contact, index: usize) -> boo
 }
 
 /// `"mobile"` as `"Mobile"`.
-fn first_large(word: &str) -> String {
+pub(super) fn first_large(word: &str) -> String {
     let mut chars = word.trim().chars();
     let first = chars.next().map(char::to_uppercase);
     first.into_iter().flatten().chain(chars).collect()
@@ -872,7 +841,9 @@ mod tests {
                 if let UiAction::Send(ShellCommand::Call(command)) = action
                     && !matches!(
                         command,
-                        CallCommand::FindContacts { .. } | CallCommand::Dial { .. }
+                        CallCommand::FindContacts { .. }
+                            | CallCommand::Dial { .. }
+                            | CallCommand::ReadLists
                     )
                     && !sent.contains(&command)
                 {
@@ -1013,6 +984,7 @@ mod tests {
             assert_eq!(phones(&numbers_of(&contact)).as_deref(), Some(below));
             let mut app = crate::ui::testing::demo();
             app.open(Screen::Phone);
+            app.stack.phone = PhoneTab::Contacts;
             app.state.contacts = vec![contact];
             let (l, palette) = (app.layout(width, 882), app.palette());
             let touch = |app: &mut ShellApp, what: &str| {
@@ -1044,7 +1016,7 @@ mod tests {
             };
             let first = touch(&mut app, "\"row\"");
             if below == "Mobile" {
-                assert_eq!(first, call("+15125550123"));
+                assert_eq!(first, call("+1 512-555-0123"));
                 assert!(app.contact_shown.is_none());
                 continue;
             }

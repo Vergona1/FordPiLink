@@ -165,8 +165,14 @@ End or Back, Home.
 **While an app opens** our screen stays at first and takes no more taps. If the app is not in front after
 150 ms, a picture fades in: its icon, 170 px, in the middle, on the colour of the app, 85 % of the way to
 `#0B0B14`. It is dark by day too, like the strip beside it. After 2 s it says "Opening Waze", after 8 s
-"Waze is taking longer than usual", with Try again and Home. Once the app is in front, what is shown stays
-for another 250 ms, until the compositor has changed the windows.
+"Waze is taking longer than usual", with Try again and Home. While Android starts it says so at once,
+"Android is starting" (or "starting again") and below it "Waze opens by itself", without buttons; the 8 s
+begin when Android is there. Only after 100 s, or when Android gives up, come Try again and Home. The
+picture is the same when the assistant, the phone page or the last drive opens the app, but it never
+covers a call: then a note says that Android starts, and the picture comes when the call is over. An app that starts
+behind our screens has none. Home, or opening another screen, calls the app off. Once the app is in front, what is shown stays
+for another 250 ms, until the compositor has changed the windows. An app that had to start from nothing
+keeps the picture until it has drawn, for 5 s at most.
 
 ## 7. Our screens
 
@@ -179,7 +185,13 @@ for another 250 ms, until the compositor has changed the windows.
   is left out when it only repeats the shelf or the kind. A missing cover is a grey tile with a note. Lists follow the finger and roll on; a touch
   that stops a list does nothing else. The accent colour marks what plays, with a sign beside
   it. By day and by night like every other screen.
-- **Phone**: tabs Recents, Contacts and Keypad; rows of 110; round keys of 130; round buttons in a call.
+- **Phone**: opens on Calls, the first of the tabs Calls, Contacts and Keypad. Calls has up to six favorites
+  in rows of three, 170 high and 24 apart: name, which phone rings, and from 420 wide the initials in a circle.
+  One tap calls. Below them the last calls, the missed ones red with their sign; later pages have calls only.
+  Grey shapes keep the places while the iPhone is asked, 30 s at most. For half a second after the page
+  moved by itself, or shows somebody else in the same place, a tap calls nobody. After "Ask again" it says
+  "Asking your iPhone" until the answer is there, 45 s at most. A list that the iPhone does not share says so in one calm sentence with
+  the way to its switch, and the other list stays. On all tabs: rows of 110; round keys of 130; round buttons in a call.
   A contact with one number is called at once, one with more shows them to pick from. While a second call
   waits, the picture of the first caller and the keypad make room for its card.
 - Tabs are always all there, also when a list is empty: nothing moves under a finger.
@@ -189,7 +201,8 @@ for another 250 ms, until the compositor has changed the windows.
 - **Settings**: one column, one level per page. Display > Side bar is the way without dragging: the four
   places on the left as in the bar, the apps beside them; tap a place, then an app. "Empty" takes
   the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
-  contacts ended.
+  contacts, the favorites and the recents ended, and names the switch of a missing one. "Ask again" reads them
+  at once; until the answers are there it says "Asking" and takes no taps.
 - **Search**: a field of 100, three suggestions at most, keys at least 87 high. Chips are Fuel, Home and
   Work; recent destinations are rows with a clock.
 - **Set up with your phone**: title and code in the frame of every screen, the steps beside the code. What

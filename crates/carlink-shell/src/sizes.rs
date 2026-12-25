@@ -272,6 +272,8 @@ pub mod phone {
     pub const LEFT: f32 = frame::LEFT;
     /// Height of a row.
     pub const ROW: f32 = 110.0;
+    /// Height of a favourite.
+    pub const FAVOURITE: f32 = 170.0;
     /// Diameter of a key and of a button of the call screen.
     pub const KEY: f32 = 130.0;
     /// Text size of a digit.

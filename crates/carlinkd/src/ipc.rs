@@ -268,6 +268,7 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::Spotify(SpotifyCommand::SignIn { .. })
         | C::Call(
             CallCommand::FindContacts { .. }
+            | CallCommand::ReadLists
             | CallCommand::Answer
             | CallCommand::HangUp
             | CallCommand::HangUpAll
@@ -324,6 +325,7 @@ fn trouble(name: &str) -> &'static str {
         "call.dtmf" => "Could not send the digits",
         "call.set_muted" => "Could not mute or unmute the call",
         "call.find_contacts" => "Could not search the contacts",
+        "call.read_lists" => "Could not ask the phone",
         "pairing" => "Pairing did not work",
         "set_setting" => "Setting not saved",
         music if music.starts_with("music.") => "Could not control the music",
@@ -399,6 +401,7 @@ fn name(command: &ShellCommand) -> &'static str {
             CallCommand::SetMuted { .. } => "call.set_muted",
             CallCommand::SetAudio { .. } => "call.set_audio",
             CallCommand::FindContacts { .. } => "call.find_contacts",
+            CallCommand::ReadLists => "call.read_lists",
         },
         C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
         C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
@@ -915,8 +918,14 @@ async fn call(
         CallCommand::Dtmf { digits } => phone.send_dtmf(&digits).await,
         CallCommand::SetMuted { muted } => phone.set_muted(muted).await,
         CallCommand::SetAudio { in_car } => phone.set_audio_in_car(in_car).await,
+        CallCommand::ReadLists => phone.read_lists().await,
         CallCommand::FindContacts { request_id, query } => {
-            let items = phone.find_contacts(&query, RECENTS).await?;
+            // Without a name it is the list to scroll through.
+            let items = if query.trim().is_empty() {
+                phone.all_contacts().await?
+            } else {
+                phone.find_contacts(&query, RECENTS).await?
+            };
             let _ = reply.send(ShellEvent::Contacts { request_id, items }).await;
             Ok(())
         }

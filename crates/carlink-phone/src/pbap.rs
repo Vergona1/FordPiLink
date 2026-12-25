@@ -4,6 +4,12 @@
 //! long to wait for the service, what a failure means, when to try again, "is
 //! the transfer finished" and "which file is one of ours" are decided here, so
 //! they are tested without a bus.
+//!
+//! Three lists are read, in one session as long as it holds: the contacts, the
+//! favourites and the newest calls. The phone has a switch for each, so each has its
+//! own result and is asked for again on its own. A list that ends the session does not
+//! take the next ones with it: they get a new one. After a call the calls are read
+//! again.
 
 use std::fmt;
 use std::future::Future;
@@ -11,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_core::{Contact, ContactsRead, ServiceError, ServiceResult};
+use carlink_core::{ContactsRead, ServiceError, ServiceResult};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -40,6 +46,9 @@ pub enum Reason {
     LinkTaken,
     /// No answer in time.
     Timeout,
+    /// The list before it ended the session, and no other one opened. The phone was
+    /// not asked for this one.
+    NotAsked,
     /// Anything else.
     Other,
 }
@@ -49,13 +58,14 @@ impl fmt::Display for Reason {
         f.write_str(match self {
             Self::ServiceNotReady => "the phone book service is not ready",
             Self::Refused => {
-                "the phone refused; look at Sync Contacts for this device, with the phone unlocked"
+                "the phone refused; look at the switches for this device, with the phone unlocked"
             }
-            Self::SwitchOff => "the phone forbids it; Sync Contacts may be off for this device",
+            Self::SwitchOff => "the phone forbids it; its switch may be off for this device",
             Self::LinkTaken => {
                 "the phone turned the link down; another car kit may be reading its phone book"
             }
             Self::Timeout => "no answer in time",
+            Self::NotAsked => "the phone was not asked: the session had ended",
             Self::Other => "failed",
         })
     }
@@ -68,7 +78,7 @@ impl Reason {
     const fn pauses_s(self) -> [u64; 3] {
         match self {
             Self::ServiceNotReady => [5, 5, 5],
-            Self::LinkTaken => [30, 2 * 60, 10 * 60],
+            Self::LinkTaken | Self::NotAsked => [30, 2 * 60, 10 * 60],
             Self::Refused | Self::SwitchOff => [60, 5 * 60, 30 * 60],
             Self::Timeout | Self::Other => [2 * 60, 10 * 60, 30 * 60],
         }
@@ -146,7 +156,7 @@ impl From<Outcome> for ContactsRead {
             Outcome::Failed(Reason::Refused) => Self::Refused,
             Outcome::Failed(Reason::SwitchOff) => Self::SwitchOff,
             Outcome::Failed(Reason::LinkTaken) => Self::LinkTaken,
-            Outcome::Failed(Reason::Timeout) => Self::Timeout,
+            Outcome::Failed(Reason::Timeout | Reason::NotAsked) => Self::Timeout,
             Outcome::Failed(Reason::Other) => Self::Failed,
         }
     }
@@ -159,6 +169,8 @@ struct Tries {
     failures: u32,
     /// The service was not there, so the phone was not asked. Not a failure.
     not_ready: u32,
+    /// [`Reason::NotAsked`]. Not a failure of this list either.
+    not_asked: u32,
 }
 
 impl Tries {
@@ -169,9 +181,14 @@ impl Tries {
                 not_ready: self.not_ready.saturating_add(1),
                 ..self
             },
+            Outcome::Failed(Reason::NotAsked) => Self {
+                not_asked: self.not_asked.saturating_add(1),
+                ..self
+            },
             Outcome::Empty | Outcome::Failed(_) => Self {
                 failures: self.failures.saturating_add(1),
                 not_ready: 0,
+                not_asked: 0,
             },
         }
     }
@@ -190,6 +207,7 @@ impl Tries {
                 Some(NOT_READY_LATER)
             }
             Outcome::Failed(why @ Reason::ServiceNotReady) => nth(why, self.not_ready),
+            Outcome::Failed(why @ Reason::NotAsked) => nth(why, self.not_asked),
             // Usually the switch on the phone.
             Outcome::Empty => nth(Reason::SwitchOff, self.failures),
             Outcome::Failed(why) => nth(why, self.failures),
@@ -199,13 +217,122 @@ impl Tries {
     }
 }
 
+/// A list of the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// Everybody.
+    Contacts,
+    /// The favourites.
+    Favourites,
+    /// The newest calls.
+    Calls,
+}
+
+impl Folder {
+    /// In the order of the first read: the names first, a call may come at any time.
+    pub const ALL: [Self; 3] = [Self::Contacts, Self::Favourites, Self::Calls];
+
+    /// What to ask the phone for.
+    pub const fn pull(self) -> &'static Pull {
+        match self {
+            Self::Contacts => &CONTACTS,
+            Self::Favourites => &FAVOURITES,
+            Self::Calls => &CALLS,
+        }
+    }
+}
+
+/// How the read of each list ended, in the order of [`Folder::ALL`]. `None` for one
+/// that was not asked for.
+pub type Outcomes = [Option<Outcome>; 3];
+
+/// `reason` for each of `folders`.
+pub fn all_failed(folders: &[Folder], reason: Reason) -> Outcomes {
+    Folder::ALL.map(|f| folders.contains(&f).then_some(Outcome::Failed(reason)))
+}
+
+impl Reason {
+    /// The session may be gone, or hang. The next list needs another one.
+    const fn ends_session(self) -> bool {
+        !matches!(self, Self::Refused | Self::SwitchOff)
+    }
+
+    /// No other session would open now.
+    const fn ends_read(self) -> bool {
+        matches!(self, Self::ServiceNotReady | Self::LinkTaken)
+    }
+}
+
 /// Where a phone book comes from.
 #[async_trait]
 pub trait Source: Send + Sync {
     /// `true` when the service can open a session. Starts the service.
     async fn offered(&self) -> bool;
-    /// Reads the whole book.
-    async fn read(&self) -> ServiceResult<Vec<Contact>>;
+    /// Reads `folders` in this order and hands each list on as soon as it is there,
+    /// see [`read_lists`]. The error is for a first session that did not open.
+    async fn read(&self, folders: &[Folder]) -> ServiceResult<Outcomes>;
+}
+
+/// What [`read_lists`] needs of a phone.
+#[async_trait]
+pub trait Lists: Sync {
+    /// An open session. Dropping it ends it too.
+    type Session: Send + Sync;
+    /// Connects to the phone.
+    async fn open(&self) -> ServiceResult<Self::Session>;
+    /// Ends the session, and waits until it has ended.
+    async fn close(&self, session: Self::Session);
+    /// The cards of one list.
+    async fn fetch(&self, session: &Self::Session, folder: Folder) -> ServiceResult<String>;
+    /// Hands on what came of a list.
+    async fn report(&self, folder: Folder, read: ServiceResult<String>) -> Outcome;
+    /// Hands on that the phone was not asked for a list.
+    async fn report_not_asked(&self, folder: Folder);
+}
+
+/// Reads `folders`, in this order. A list that is switched off or refused leaves the
+/// session open for the next one. After any other failure the session may be gone (an
+/// iPhone may answer that way for a list whose switch is off), so the next list gets a
+/// new one.
+pub async fn read_lists<L: Lists>(phone: &L, folders: &[Folder]) -> ServiceResult<Outcomes> {
+    let mut outcomes: Outcomes = [None; 3];
+    let mut session = Some(phone.open().await?);
+    let mut over = false;
+    for &folder in folders {
+        if session.is_none() && !over {
+            match phone.open().await {
+                Ok(open) => session = Some(open),
+                Err(e) => {
+                    tracing::info!(error = %loggable(&e), "no new session with the phone");
+                    over = true;
+                }
+            }
+        }
+        let outcome = if let Some(open) = &session {
+            let read = phone.fetch(open, folder).await;
+            let why = read.as_ref().err().map(reason);
+            let outcome = phone.report(folder, read).await;
+            if why.is_some_and(Reason::ends_session)
+                && let Some(ended) = session.take()
+            {
+                phone.close(ended).await;
+            }
+            over |= why.is_some_and(Reason::ends_read);
+            outcome
+        } else {
+            phone.report_not_asked(folder).await;
+            Outcome::Failed(Reason::NotAsked)
+        };
+        for (known, slot) in Folder::ALL.into_iter().zip(&mut outcomes) {
+            if known == folder {
+                *slot = Some(outcome);
+            }
+        }
+    }
+    if let Some(session) = session {
+        phone.close(session).await;
+    }
+    Ok(outcomes)
 }
 
 /// Starts the service and waits until it can open a session, for at most
@@ -219,21 +346,22 @@ pub async fn wait_until_offered(source: &impl Source, limit: Duration) -> bool {
     tokio::time::timeout(limit, offered).await.is_ok()
 }
 
-/// Reads the phone book once, `delay` after the last call ended. A call that
+/// Reads `folders` once, `delay` after the last call ended. A call that
 /// starts in the middle stops the read; it begins again after that call.
 /// `None`: the owner of `busy` is gone.
 pub async fn read_once(
     source: &impl Source,
+    folders: &[Folder],
     mut delay: Duration,
     mut busy: watch::Receiver<bool>,
-) -> Option<ServiceResult<Vec<Contact>>> {
+) -> Option<ServiceResult<Outcomes>> {
     loop {
         busy.wait_for(|b| !*b).await.ok()?;
         let read = async {
             tokio::time::sleep(delay).await;
             // Tried even when the wait was in vain: the error then says why.
             wait_until_offered(source, OFFER_WAIT).await;
-            source.read().await
+            source.read(folders).await
         };
         let call = async { busy.wait_for(|b| *b).await.is_ok() };
         tokio::select! {
@@ -252,11 +380,10 @@ pub async fn read_once(
 /// One read that runs or has ended. Dropping it aborts the task, so a read
 /// never outlives the connection it was started for.
 struct Run {
-    address: String,
-    /// Before this read.
-    tries: Tries,
+    folders: Vec<Folder>,
+    by_hand: bool,
     started: Instant,
-    ended: Arc<OnceLock<(Instant, Outcome)>>,
+    ended: Arc<OnceLock<(Instant, Outcomes)>>,
     task: JoinHandle<()>,
 }
 
@@ -266,10 +393,52 @@ impl Drop for Run {
     }
 }
 
-/// Decides when the phone book is read. At most one read runs at a time.
+/// What is known of one list.
+#[derive(Debug, Clone, Copy, Default)]
+struct Track {
+    tries: Tries,
+    /// When and how the last read ended.
+    last: Option<(Instant, Outcome)>,
+    /// Asked for without a pause.
+    wanted: bool,
+}
+
+impl Track {
+    fn due(&self, refresh_min: u32) -> bool {
+        self.wanted
+            || self.last.is_none_or(|(at, outcome)| {
+                let pause = self.tries.pause(outcome, refresh_min);
+                pause.is_some_and(|pause| at.elapsed() >= pause)
+            })
+    }
+}
+
+/// The phone that is connected, and its lists in the order of [`Folder::ALL`].
+struct Link {
+    address: String,
+    tracks: [Track; 3],
+    run: Option<Run>,
+    /// There was a call since the calls were read.
+    called: bool,
+    /// Somebody waits for the lists.
+    by_hand: bool,
+}
+
+/// One read that is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Order {
+    /// What to read, in this order.
+    pub folders: Vec<Folder>,
+    /// For [`read_once`].
+    pub delay: Duration,
+    /// Somebody asked for it, see [`Reader::read_again`].
+    pub by_hand: bool,
+}
+
+/// Decides when the lists of the phone are read. At most one read runs at a time.
 pub struct Reader {
     refresh_min: u32,
-    run: Option<Run>,
+    link: Option<Link>,
 }
 
 impl fmt::Debug for Reader {
@@ -285,58 +454,118 @@ impl Reader {
     pub fn new(refresh_min: u32) -> Self {
         Self {
             refresh_min,
-            run: None,
+            link: None,
+        }
+    }
+
+    /// Reads everything again at the next [`poll`](Self::poll), what is missing
+    /// first: somebody may just have turned a switch on the phone. A second time
+    /// while that runs does nothing.
+    pub fn read_again(&mut self) {
+        if let Some(link) = &mut self.link {
+            let runs = |run: &Run| run.by_hand && !run.task.is_finished();
+            if link.run.as_ref().is_some_and(runs) {
+                return;
+            }
+            link.by_hand = true;
+            for track in &mut link.tracks {
+                (track.tries, track.wanted) = (Tries::default(), true);
+            }
         }
     }
 
     /// Takes the state of the hands-free link and starts a read when one is
     /// due. `phone` is the address of the connected phone, `busy` that a call
-    /// exists. `read` gets the address and the delay for [`read_once`]; `None`
-    /// from it means the read was given up.
+    /// exists. `read` gets the address and what to read; `None` from it means the
+    /// read was given up.
     pub fn poll<F>(
         &mut self,
         phone: Option<&str>,
         busy: bool,
-        read: impl FnOnce(String, Duration) -> F,
+        read: impl FnOnce(String, Order) -> F,
     ) where
-        F: Future<Output = Option<Outcome>> + Send + 'static,
+        F: Future<Output = Option<Outcomes>> + Send + 'static,
     {
         // A phone that left takes its read, and its failures, with it.
-        if self.run.as_ref().map(|run| run.address.as_str()) != phone {
-            self.run = None;
+        if self.link.as_ref().map(|link| link.address.as_str()) != phone {
+            self.link = phone.map(|address| Link {
+                address: address.to_owned(),
+                tracks: [Track::default(); 3],
+                run: None,
+                called: false,
+                by_hand: false,
+            });
         }
-        let Some(address) = phone else { return };
-        let (tries, delay) = match &self.run {
-            None => (Tries::default(), SETTLE),
-            Some(run) if !run.task.is_finished() => return,
-            Some(run) => {
-                // Without a word the task gave up or panicked.
-                let gave_up = (run.started, Outcome::Failed(Reason::Other));
-                let (at, outcome) = run.ended.get().copied().unwrap_or(gave_up);
-                let tries = run.tries.after(outcome);
-                let due = tries
-                    .pause(outcome, self.refresh_min)
-                    .is_some_and(|pause| at.elapsed() >= pause);
-                if !due {
-                    return;
+        let Some(link) = &mut self.link else { return };
+        link.called |= busy;
+        if let Some(run) = link.run.as_ref().filter(|run| !run.task.is_finished()) {
+            // This read waits for the end of the call by itself (`read_once`).
+            link.called &= !run.folders.contains(&Folder::Calls);
+            return;
+        }
+        if let Some(run) = link.run.take() {
+            // Without a word the task gave up or panicked.
+            let gave_up = (run.started, all_failed(&run.folders, Reason::Other));
+            let (at, outcomes) = run.ended.get().copied().unwrap_or(gave_up);
+            for (track, outcome) in link.tracks.iter_mut().zip(outcomes) {
+                if let Some(outcome) = outcome {
+                    track.tries = track.tries.after(outcome);
+                    track.last = Some((at, outcome));
                 }
-                (tries, Duration::ZERO)
             }
-        };
+        }
         if busy {
             return;
         }
+        let [_, _, calls] = &mut link.tracks;
+        let after_call = std::mem::take(&mut link.called);
+        // A phone that refuses its calls is not asked after each of them.
+        let answers = |outcome| {
+            matches!(
+                outcome,
+                Outcome::Read | Outcome::Empty | Outcome::Failed(Reason::NotAsked)
+            )
+        };
+        calls.wanted |= after_call && calls.last.is_some_and(|(_, outcome)| answers(outcome));
+        let first = link.tracks.iter().all(|track| track.last.is_none());
+        let mut due: Vec<(Folder, bool)> = Folder::ALL
+            .into_iter()
+            .zip(&link.tracks)
+            .filter(|(_, track)| track.due(self.refresh_min))
+            .map(|(folder, track)| (folder, matches!(track.last, Some((_, Outcome::Read)))))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        // The contacts take longest: they do not hold up what is missing.
+        due.sort_by_key(|(_, there)| *there);
+        let folders: Vec<Folder> = due.into_iter().map(|(folder, _)| folder).collect();
+        let by_hand = std::mem::take(&mut link.by_hand);
+        for track in &mut link.tracks {
+            track.wanted = false;
+        }
+        // The phone writes a call down some seconds after its end.
+        let delay = if after_call || (first && !by_hand) {
+            SETTLE
+        } else {
+            Duration::ZERO
+        };
         let ended = Arc::new(OnceLock::new());
         let report = Arc::clone(&ended);
-        let work = read(address.to_owned(), delay);
-        self.run = Some(Run {
-            address: address.to_owned(),
-            tries,
+        let order = Order {
+            folders: folders.clone(),
+            delay,
+            by_hand,
+        };
+        let work = read(link.address.clone(), order);
+        link.run = Some(Run {
+            folders,
+            by_hand,
             started: Instant::now(),
             ended,
             task: tokio::spawn(async move {
-                if let Some(outcome) = work.await {
-                    let _ = report.set((Instant::now(), outcome));
+                if let Some(outcomes) = work.await {
+                    let _ = report.set((Instant::now(), outcomes));
                 }
             }),
         });
@@ -344,7 +573,7 @@ impl Reader {
 
     /// Ends a read that runs, as when the phone leaves.
     pub fn stop(&mut self) {
-        self.run = None;
+        self.link = None;
     }
 }
 
@@ -353,7 +582,7 @@ impl Reader {
 pub struct Pull {
     /// Memory of the phone: `int` or `sim`.
     pub location: &'static str,
-    /// Folder in it; `pb` is the main book.
+    /// Folder in it; `pb` is the main book, `fav` the favourites, `cch` all calls.
     pub folder: &'static str,
     /// The vCard fields to ask for. No photos: they make a read slow.
     pub fields: &'static [&'static str],
@@ -367,6 +596,25 @@ pub const CONTACTS: Pull = Pull {
     folder: "pb",
     fields: &["N", "FN", "TEL", "ADR"],
     max: None,
+};
+
+/// The favourites: ordinary cards.
+pub const FAVOURITES: Pull = Pull {
+    location: "int",
+    folder: "fav",
+    fields: &["N", "FN", "TEL"],
+    max: Some(50),
+};
+
+/// Most calls that are read.
+pub const MAX_CALLS: u16 = 50;
+
+/// The newest calls of every kind.
+pub const CALLS: Pull = Pull {
+    location: "int",
+    folder: "cch",
+    fields: &["N", "FN", "TEL", "X-IRMC-CALL-DATETIME"],
+    max: Some(MAX_CALLS),
 };
 
 /// How a phone-book transfer ended.
@@ -518,6 +766,7 @@ mod tests {
     fn each_reason_has_its_pauses_and_then_the_phone_is_left_in_peace() {
         for (outcome, [a, b, c]) in [
             (Outcome::Failed(Reason::LinkTaken), [30, 120, 600]),
+            (Outcome::Failed(Reason::NotAsked), [30, 120, 600]),
             (Outcome::Failed(Reason::Refused), [60, 300, 1800]),
             (Outcome::Failed(Reason::SwitchOff), [60, 300, 1800]),
             (Outcome::Empty, [60, 300, 1800]),
@@ -559,8 +808,12 @@ mod tests {
     struct Fake {
         ready_at: Instant,
         answer: Result<usize, &'static str>,
+        /// What `answer` is for the calls, when it differs.
+        calls: Option<Outcome>,
         /// When each read began.
         reads: Mutex<Vec<Instant>>,
+        /// What each read asked for.
+        asked: Mutex<Vec<Vec<Folder>>>,
         running: AtomicU32,
         most_running: AtomicU32,
     }
@@ -579,7 +832,9 @@ mod tests {
             Arc::new(Self {
                 ready_at: Instant::now() + ready_after,
                 answer,
+                calls: None,
                 reads: Mutex::default(),
+                asked: Mutex::default(),
                 running: AtomicU32::new(0),
                 most_running: AtomicU32::new(0),
             })
@@ -605,23 +860,27 @@ mod tests {
             Instant::now() >= self.ready_at
         }
 
-        async fn read(&self) -> ServiceResult<Vec<Contact>> {
+        async fn read(&self, folders: &[Folder]) -> ServiceResult<Outcomes> {
             if !self.offered().await {
                 return Err(failed(NOT_THERE));
             }
             self.reads.lock().unwrap().push(Instant::now());
+            self.asked.lock().unwrap().push(folders.to_vec());
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             let _running = Running(&self.running);
             self.most_running.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(secs(TAKES)).await;
             match self.answer {
                 Ok(n) => {
-                    let ana = Contact {
-                        name: "Ana".into(),
-                        numbers: Vec::new(),
-                        address: None,
+                    let all = if n == 0 {
+                        Outcome::Empty
+                    } else {
+                        Outcome::Read
                     };
-                    Ok(vec![ana; n])
+                    Ok(Folder::ALL.map(|f| {
+                        let own = self.calls.filter(|_| f == Folder::Calls);
+                        folders.contains(&f).then_some(own.unwrap_or(all))
+                    }))
                 }
                 Err(text) => Err(failed(text)),
             }
@@ -654,14 +913,11 @@ mod tests {
         async fn run(&mut self, phone: Option<&str>, s: u64) {
             for _ in 0..s {
                 let is_busy = *self.busy.borrow();
-                self.reader.poll(phone, is_busy, |_, delay| {
+                self.reader.poll(phone, is_busy, |_, order| {
                     let (fake, busy) = (Arc::clone(&self.fake), self.busy.subscribe());
                     async move {
-                        Some(match read_once(&*fake, delay, busy).await? {
-                            Ok(contacts) if contacts.is_empty() => Outcome::Empty,
-                            Ok(_) => Outcome::Read,
-                            Err(e) => Outcome::Failed(reason(&e)),
-                        })
+                        let read = read_once(&*fake, &order.folders, order.delay, busy).await?;
+                        Some(read.unwrap_or_else(|e| all_failed(&order.folders, reason(&e))))
                     }
                 });
                 tokio::time::sleep(secs(1)).await;
@@ -672,14 +928,20 @@ mod tests {
             self.fake.reads_since(self.start)
         }
 
-        /// How the last read ended.
+        /// How the last read of the contacts ended.
         fn outcome(&self) -> Option<Outcome> {
-            let run = self.reader.run.as_ref()?;
-            run.ended.get().map(|(_, outcome)| *outcome)
+            let link = self.reader.link.as_ref()?;
+            let running = link.run.as_ref().and_then(|run| run.ended.get());
+            let last = link.tracks[0].last.map(|(_, outcome)| outcome);
+            running.map_or(last, |(_, outcomes)| outcomes[0])
         }
 
         fn failures(&self) -> u32 {
-            self.reader.run.as_ref().unwrap().tries.failures
+            self.reader.link.as_ref().unwrap().tracks[0].tries.failures
+        }
+
+        fn asked(&self) -> Vec<Vec<Folder>> {
+            self.fake.asked.lock().unwrap().clone()
         }
     }
 
@@ -773,6 +1035,204 @@ mod tests {
         // The owner may turn Sync Contacts on meanwhile.
         b.run(PHONE, 30).await;
         assert_eq!(b.reads().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_calls_are_read_again_five_seconds_after_a_call() {
+        let mut b = Bench::new(0, Duration::ZERO, Ok(3));
+        b.run(PHONE, 60).await;
+        assert_eq!(b.asked(), [Folder::ALL.to_vec()], "one session for all");
+        for n in 1..=2 {
+            b.busy.send_replace(true);
+            b.run(PHONE, 30).await;
+            assert_eq!(b.reads().len(), n, "never during a call");
+            b.busy.send_replace(false);
+            let ended = b.start.elapsed().as_secs();
+            b.run(PHONE, 60).await;
+            assert_eq!(b.asked()[n..], [vec![Folder::Calls]]);
+            let after = b.reads()[n] - ended;
+            assert!((5..=6).contains(&after), "{after}");
+        }
+        // A call in the middle of the first read: that one begins again, once.
+        b.run(None, 1).await;
+        b.run(PHONE, 7).await;
+        b.busy.send_replace(true);
+        b.run(PHONE, 20).await;
+        b.busy.send_replace(false);
+        b.run(PHONE, 60).await;
+        assert_eq!(b.asked()[3..], [Folder::ALL.to_vec(), Folder::ALL.to_vec()]);
+        assert_eq!(b.fake.most_running.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_is_switched_off_is_asked_for_alone_and_then_left_in_peace() {
+        let mut b = Bench::new(0, Duration::ZERO, Ok(3));
+        let fake = Arc::get_mut(&mut b.fake).unwrap();
+        fake.calls = Some(Outcome::Failed(Reason::SwitchOff));
+        b.run(PHONE, 7200).await;
+        let calls = vec![Folder::Calls];
+        let mut asked = vec![Folder::ALL.to_vec(), calls.clone(), calls.clone(), calls];
+        assert_eq!(b.asked(), asked);
+        // Nor after a call, but at once when somebody asks for it.
+        b.busy.send_replace(true);
+        b.run(PHONE, 5).await;
+        b.busy.send_replace(false);
+        b.run(PHONE, 60).await;
+        assert_eq!(b.asked(), asked);
+        b.reader.read_again();
+        let start = b.start.elapsed().as_secs();
+        b.run(PHONE, 2).await;
+        // What is missing comes before the long phone book.
+        asked.push(vec![Folder::Calls, Folder::Contacts, Folder::Favourites]);
+        assert_eq!(b.asked(), asked);
+        assert_eq!(b.reads().last(), Some(&start), "without a pause");
+        // A second tap while it runs asks for nothing more.
+        b.reader.read_again();
+        b.run(PHONE, 20).await;
+        assert_eq!(b.asked(), asked);
+        b.reader.read_again();
+        b.run(PHONE, 20).await;
+        assert_eq!(b.asked().len(), asked.len() + 1);
+    }
+
+    /// A phone that ends or stalls the session when it is asked for its favourites.
+    struct Switched {
+        /// What the read of the favourites ends with.
+        answer: Mutex<ServiceError>,
+        /// Sessions after the first one do not open.
+        shut: bool,
+        opened: AtomicU32,
+        closed: AtomicU32,
+        /// The list and the number of the session it was asked for in.
+        asked: Mutex<Vec<(Folder, u32)>>,
+    }
+
+    impl Switched {
+        fn new(answer: ServiceError, shut: bool) -> Self {
+            Self {
+                answer: Mutex::new(answer),
+                shut,
+                opened: AtomicU32::new(0),
+                closed: AtomicU32::new(0),
+                asked: Mutex::default(),
+            }
+        }
+    }
+
+    /// The number of a session, and whether it still works.
+    struct Open(u32, std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Lists for Switched {
+        type Session = Open;
+        async fn open(&self) -> ServiceResult<Open> {
+            let number = self.opened.load(Ordering::SeqCst);
+            if self.shut && number > 0 {
+                return Err(failed(TAKEN));
+            }
+            self.opened.store(number + 1, Ordering::SeqCst);
+            Ok(Open(number, true.into()))
+        }
+        async fn close(&self, _: Open) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn fetch(&self, session: &Open, folder: Folder) -> ServiceResult<String> {
+            self.asked.lock().unwrap().push((folder, session.0));
+            if folder == Folder::Favourites {
+                let answer = self.answer.lock().unwrap().clone();
+                if reason(&answer) != Reason::SwitchOff {
+                    session.1.store(false, Ordering::SeqCst);
+                }
+                return Err(answer);
+            }
+            if session.1.load(Ordering::SeqCst) {
+                Ok(String::new())
+            } else {
+                Err(failed("org.freedesktop.DBus.Error.UnknownObject: gone"))
+            }
+        }
+        async fn report(&self, _: Folder, read: ServiceResult<String>) -> Outcome {
+            read.map_or_else(|e| Outcome::Failed(reason(&e)), |_| Outcome::Read)
+        }
+        async fn report_not_asked(&self, _: Folder) {}
+    }
+
+    #[async_trait]
+    impl Source for Switched {
+        async fn offered(&self) -> bool {
+            true
+        }
+        async fn read(&self, folders: &[Folder]) -> ServiceResult<Outcomes> {
+            read_lists(self, folders).await
+        }
+    }
+
+    const DROPPED: &str = "org.bluez.obex.Error.Failed: The transport is not connected";
+
+    #[tokio::test]
+    async fn favourites_that_end_the_session_do_not_cost_the_calls() {
+        for (answer, why, sessions) in [
+            (failed(DROPPED), Reason::Other, 2),
+            (ServiceError::timeout("obexd"), Reason::Timeout, 2),
+            (failed("Select failed with 0x43"), Reason::SwitchOff, 1),
+        ] {
+            let phone = Switched::new(answer, false);
+            let read = read_lists(&phone, &Folder::ALL).await.unwrap();
+            let off = Outcome::Failed(why);
+            assert_eq!(
+                read,
+                [Some(Outcome::Read), Some(off), Some(Outcome::Read)],
+                "{why:?}"
+            );
+            let last = (Folder::Calls, sessions - 1);
+            assert_eq!(phone.asked.lock().unwrap().last(), Some(&last));
+            assert_eq!(phone.opened.load(Ordering::SeqCst), sessions);
+            assert_eq!(phone.closed.load(Ordering::SeqCst), sessions);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_the_phone_was_not_asked_for_is_read_alone_soon_after() {
+        let phone = Arc::new(Switched::new(failed(DROPPED), true));
+        let mut reader = Reader::new(0);
+        let busy = watch::Sender::new(false);
+        let mut run = async |seconds: u64| {
+            for _ in 0..seconds {
+                reader.poll(PHONE, false, |_, order| {
+                    let (phone, busy) = (Arc::clone(&phone), busy.subscribe());
+                    // Each read is a new connection.
+                    phone.opened.store(0, Ordering::SeqCst);
+                    async move {
+                        let read = read_once(&*phone, &order.folders, order.delay, busy).await?;
+                        Some(read.unwrap())
+                    }
+                });
+                tokio::time::sleep(secs(1)).await;
+            }
+        };
+        run(10).await;
+        let asked = |phone: &Switched| -> Vec<Folder> {
+            let asked = phone.asked.lock().unwrap();
+            asked.iter().map(|(folder, _)| *folder).collect()
+        };
+        assert_eq!(asked(&phone), [Folder::Contacts, Folder::Favourites]);
+        run(35).await;
+        let all = [Folder::Contacts, Folder::Favourites, Folder::Calls];
+        assert_eq!(asked(&phone), all, "not after the favourites again");
+    }
+
+    #[test]
+    fn favourites_and_calls_are_few_and_without_photos() {
+        for (folder, name, max) in [
+            (Folder::Contacts, "pb", None),
+            (Folder::Favourites, "fav", Some(50)),
+            (Folder::Calls, "cch", Some(50)),
+        ] {
+            let pull = folder.pull();
+            assert_eq!((pull.location, pull.folder, pull.max), ("int", name, max));
+            assert!(!pull.fields.contains(&"PHOTO"));
+        }
+        assert!(CALLS.fields.contains(&"X-IRMC-CALL-DATETIME"));
     }
 
     #[test]

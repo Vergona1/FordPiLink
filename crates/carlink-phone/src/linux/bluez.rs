@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use carlink_core::config::{CurrentConfig, PhoneConfig};
 use carlink_core::ipc::PairingState;
+use carlink_core::patience::{Patience, Say};
 use carlink_core::task::keep_running;
 use carlink_core::time::mono_ms;
 use carlink_core::{CoreEvent, EventBus, ServiceError, ServiceResult, Shutdown, ToastLevel};
@@ -282,6 +283,7 @@ async fn run(
     mut shutdown: Shutdown,
 ) {
     let mut outage = Outage::default();
+    let mut patience = Patience::new(super::PATIENCE);
     let mut car_events = events.subscribe();
     let mut car = CarWatch::default();
     let last_phone = reconnect::last_phone_path(&cfg.contacts_cache_path);
@@ -302,6 +304,7 @@ async fn run(
         match ready {
             Ok((conn, owner, agent_rx, goodbyes)) => {
                 outage.clear();
+                patience.over();
                 let now = settings.get();
                 let mut actor = Actor {
                     cfg: cfg.clone(),
@@ -335,14 +338,17 @@ async fn run(
                 tracing::warn!("BlueZ connection lost; reconnecting");
             }
             // Tried every few seconds, so a reason is reported once.
-            Err(e) if outage.is_news(&e.to_string()) => tracing::warn!(
-                error = %e,
-                adapter = %cfg.adapter,
-                "BlueZ not available; pairing and reconnects are off until it answers. Check \
-                 that bluetooth.service runs, that Bluetooth is not blocked (rfkill), and \
-                 phone.adapter"
-            ),
-            Err(e) => tracing::debug!(error = %e, "BlueZ not available"),
+            Err(e) => match patience.failed(outage.is_news(&e.to_string())) {
+                Say::Info => tracing::info!(error = %e, "BlueZ is not there yet; trying again"),
+                Say::Quiet => tracing::debug!(error = %e, "BlueZ not available"),
+                Say::Warn => tracing::warn!(
+                    error = %e,
+                    adapter = %cfg.adapter,
+                    "BlueZ not available; pairing and reconnects are off until it answers. Check \
+                     that bluetooth.service runs, that Bluetooth is not blocked (rfkill), and \
+                     phone.adapter"
+                ),
+            },
         }
         let _ = state.send_replace(PairingState::default());
         // Commands that arrive while BlueZ is away are answered, not queued.

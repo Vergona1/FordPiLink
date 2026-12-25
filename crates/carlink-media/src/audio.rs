@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use carlink_core::config::Config;
 use carlink_core::media::{AudioFormat, PcmChunk};
+use carlink_core::patience::{Patience, Say};
 use carlink_core::services::{AudioNode, LocalAudio};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::{ServiceError, ServiceResult};
@@ -29,6 +30,8 @@ use tokio::sync::mpsc;
 
 use crate::error::MediaError;
 
+/// PipeWire comes some seconds after the daemon: no trouble until it lasts this long.
+const NODE_PATIENCE: Duration = Duration::from_secs(30);
 /// Capacity of the PCM channels, in blocks. Capture drops blocks when it is full; playback
 /// back-pressures its producer.
 const PCM_QUEUE_BLOCKS: usize = 16;
@@ -357,6 +360,7 @@ impl AudioGraph {
     /// them every [`NODE_RECHECK`].
     async fn keep_nodes(self: Arc<Self>, specs: Vec<NodeSpec>, mut shutdown: Shutdown) {
         let mut failures = 0usize;
+        let mut patience = Patience::new(NODE_PATIENCE);
         loop {
             let ensured = tokio::select! {
                 () = shutdown.wait() => break,
@@ -369,13 +373,20 @@ impl AudioGraph {
                         tracing::info!("virtual audio nodes are ready");
                     }
                     failures = 0;
+                    patience.over();
                     NODE_RECHECK
                 }
                 Err(e) => {
-                    if failures == 0 {
-                        tracing::warn!(error = %e, "virtual audio nodes not ready; trying again");
-                    } else {
-                        tracing::debug!(error = %e, "virtual audio nodes still unavailable");
+                    match patience.failed(false) {
+                        Say::Info => {
+                            tracing::info!(error = %e, "virtual audio nodes not ready yet; trying again");
+                        }
+                        Say::Warn => {
+                            tracing::warn!(error = %e, "virtual audio nodes are missing; trying again");
+                        }
+                        Say::Quiet => {
+                            tracing::debug!(error = %e, "virtual audio nodes still unavailable");
+                        }
                     }
                     failures = failures.saturating_add(1);
                     NODE_RETRY_BACKOFF[(failures - 1).min(NODE_RETRY_BACKOFF.len() - 1)]

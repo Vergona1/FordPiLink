@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::apps::{
-    AppId, AssistantUiState, CallState, DictationState, NowPlaying, SpotifyStatus, VideoStatus,
+    AppId, AssistantUiState, CallState, DictationState, NowPlaying, PhoneLists, SpotifyStatus,
+    VideoStatus,
 };
 use crate::input::{ButtonEvent, KnobEvent, VoiceTrigger};
 use crate::media::DisplayInfo;
@@ -98,6 +99,8 @@ pub enum CoreEvent {
     Voice(VoiceTrigger),
     /// Phone or call state changed.
     Call(CallState),
+    /// The favourites or the call history of the phone changed.
+    PhoneLists(Arc<PhoneLists>),
     /// Navigation status changed.
     Nav(NavStatus),
     /// A destination arrived from the phone and waits for a tap.
@@ -115,6 +118,8 @@ pub enum CoreEvent {
     /// Android starts anew. The screen opens this app of it again, as if it was
     /// tapped, so that the next tap or Home calls it off.
     OpenAgain(AppId),
+    /// How far Android is, and which of its apps is being opened.
+    Android(crate::android::AndroidStatus),
     /// Assistant overlay state changed.
     Assistant(Arc<AssistantUiState>),
     /// Dictation into a text field changed state.

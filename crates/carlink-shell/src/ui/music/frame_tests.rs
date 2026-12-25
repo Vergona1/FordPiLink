@@ -237,6 +237,11 @@ fn call(app: &mut ShellApp, status: CallStatus) {
     app.state.call.active_since_unix_ms = Some(crate::app::unix_ms() - 65_000);
 }
 
+fn contacts(app: &mut ShellApp) {
+    app.open(Screen::Phone);
+    app.stack.phone = PhoneTab::Contacts;
+}
+
 fn ring(app: &mut ShellApp, number: Option<&str>) {
     for status in [CallStatus::Incoming, CallStatus::Idle] {
         app.show_event(ShellEvent::Call(CallState {
@@ -274,13 +279,14 @@ fn screens() -> Vec<(&'static str, Set)> {
             }));
             app.show_music_results();
         }),
-        ("contacts", |app| app.open(Screen::Phone)),
+        ("contacts", contacts),
+        ("favourites", |app| app.open(Screen::Phone)),
         ("recent calls", |app| {
             for number in [None, Some("5125550123"), Some("5550102030")] {
                 ring(app, number);
             }
             app.open(Screen::Phone);
-            app.stack.phone = PhoneTab::Recents;
+            app.stack.phone = PhoneTab::Calls;
         }),
         ("keypad", |app| {
             app.open(Screen::Phone);
@@ -715,10 +721,11 @@ fn the_tabs_stay_where_they_are_without_anything_recent() {
         stage.tap(at);
         assert!(stage.says("Nothing played yet."));
 
-        let mut stage = Stage::new(width, |app| app.open(Screen::Phone));
+        let mut stage = Stage::new(width, contacts);
         stage.app.state.recent_calls.clear();
+        stage.app.state.phone_lists.calls.clear();
         let place = stage.target("(\"tab\", \"Keypad\")");
-        let at = stage.target("(\"tab\", \"Recents\")").center();
+        let at = stage.target("(\"tab\", \"Calls\")").center();
         stage.tap(at);
         assert!(stage.says("No recent calls."));
         assert_eq!(stage.target("(\"tab\", \"Keypad\")"), place);
@@ -943,7 +950,8 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
                 ring(app, number);
             }
             app.open(Screen::Phone);
-            app.stack.phone = PhoneTab::Recents;
+            app.stack.phone = PhoneTab::Calls;
+            app.state.phone_lists = carlink_core::PhoneLists::default();
         });
         let contact = &mut stage.app.state.contacts[0];
         contact.name = "Alex Demo".into();
@@ -960,7 +968,7 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
         let all = stage.targets();
         let rows = all.iter().filter(|(_, w)| w.contains("(\"call\""));
         assert_eq!(rows.count(), 2);
-        let at = stage.target("(\"call\", 0)").center();
+        let at = stage.target("(\"call\", 0,").center();
         stage.tap(at);
         let dial = ShellCommand::Call(CallCommand::Dial {
             number: "5125550199".into(),
@@ -972,7 +980,7 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
 #[test]
 fn the_phone_book_shows_names_and_no_button_to_refresh() {
     for width in WIDTHS {
-        let mut stage = Stage::new(width, |app| app.open(Screen::Phone));
+        let mut stage = Stage::new(width, contacts);
         let contact = stage.app.state.contacts[0].clone();
         let words = stage.words();
         let has = |text: &str| words.iter().any(|w| w.text == text);
@@ -992,7 +1000,7 @@ fn the_phone_book_shows_names_and_no_button_to_refresh() {
 #[test]
 fn a_filter_without_a_match_can_be_dropped() {
     let mut app = demo_sized("1334x882");
-    app.open(Screen::Phone);
+    contacts(&mut app);
     app.pump(0);
     app.contact_filter = "zzz".into();
     app.state.contacts.clear();
@@ -1025,7 +1033,7 @@ fn a_filter_without_a_match_can_be_dropped() {
 
 #[test]
 fn the_contacts_page_says_why_there_are_none_and_leads_to_the_iphone() {
-    let mut stage = Stage::new(1334, |app| app.open(Screen::Phone));
+    let mut stage = Stage::new(1334, contacts);
     stage.app.state.contacts.clear();
     stage.app.state.no_contacts = true;
     let empty = "Your phone sent no contacts.";

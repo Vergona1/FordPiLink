@@ -236,7 +236,8 @@ pub struct WaydroidConfig {
     pub enabled: bool,
     /// `waydroid` executable.
     pub command: PathBuf,
-    /// Start the container session at boot (true) or on first use.
+    /// Start the container session at boot (true) or on first use. At boot means with
+    /// the first picture on the car, or 12 s after the daemon.
     pub start_at_boot: bool,
     /// Give the container this long to become ready, s.
     pub ready_timeout_s: u32,
@@ -719,7 +720,7 @@ pub struct PhoneConfig {
     /// Reconnect interval while the phone is away, s (the first two minutes are
     /// denser).
     pub reconnect_interval_s: u32,
-    /// Download the phone book over PBAP.
+    /// Download the phone book, the favourites and the newest calls over PBAP.
     pub pbap_enabled: bool,
     /// Where the downloaded phone book is cached.
     pub contacts_cache_path: PathBuf,

@@ -12,13 +12,13 @@
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use carlink_core::ServiceError;
 use carlink_core::config::{ThemeMode, WaydroidConfig};
 use carlink_core::nav::{GeoPoint, NavApp};
+use carlink_core::{AndroidStatus, ServiceError};
 use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -31,6 +31,7 @@ use crate::windows::AndroidPlace;
 
 mod adopt;
 mod heal;
+mod opening;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
@@ -302,6 +303,15 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn is_ready(&self) -> bool;
     /// Starts an installed app in the single Android window.
     async fn launch(&self, package: &str) -> Result<(), ServiceError>;
+    /// The same for an app that stays behind our own screens: the car screen is not
+    /// told that it opens.
+    async fn launch_behind(&self, package: &str) -> Result<(), ServiceError> {
+        self.launch(package).await
+    }
+    /// What the car screen was told last of Android, see [`crate::android_start`].
+    fn shown_status(&self) -> AndroidStatus {
+        AndroidStatus::default()
+    }
     /// The apps the owner installed, as `(package, title)`.
     fn tiles(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -404,6 +414,12 @@ struct State {
     opened: bool,
     /// Waze and Spotify may run on behind other apps in this session.
     kept: bool,
+    /// The app that was opened last in this session.
+    last: Option<String>,
+    /// Counts the marks of `opening.rs`.
+    marks: u64,
+    /// Whoever opens the app that is announced.
+    announced: Weak<opening::Announced>,
     /// The process of Waze when it was last opened.
     waze_pid: Option<u32>,
     /// `None` until it is known.
@@ -460,6 +476,11 @@ pub struct Waydroid {
     fitting: AsyncMutex<()>,
     /// Where Android's window belongs; sent after each change of its size.
     place: watch::Sender<Option<AndroidPlace>>,
+    /// The app that opens, and the one that has not drawn yet, see `opening.rs`.
+    opening: watch::Sender<opening::Mark>,
+    drawing: watch::Sender<opening::Mark>,
+    /// See [`AndroidHost::shown_status`].
+    shown: watch::Sender<AndroidStatus>,
     /// The car screen is dark; `None` until that is known.
     night: watch::Sender<Option<bool>>,
 }
@@ -481,6 +502,9 @@ impl Waydroid {
             phase: watch::Sender::new(Phase::Off),
             fitting: AsyncMutex::new(()),
             place: watch::Sender::new(None),
+            opening: watch::Sender::new(None),
+            drawing: watch::Sender::new(None),
+            shown: watch::Sender::new(AndroidStatus::default()),
             night: watch::Sender::new(None),
         })
     }
@@ -982,6 +1006,7 @@ impl Waydroid {
         if told {
             self.make_room().await;
         }
+        self.need_screen().await?;
         self.start_session(told)?;
         let mut started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
@@ -1062,7 +1087,7 @@ impl Waydroid {
             } else {
                 Vec::new()
             };
-            st.waze_pid = None;
+            (st.waze_pid, st.last) = (None, None);
             (st.physical, st.prepared, st.prepare_tries) = (None, false, 0);
             drop(st);
             let socket = self.socket();
@@ -1238,8 +1263,14 @@ impl Waydroid {
 
     /// Starts an installed app in the single Android window. The container
     /// runs long before Android in it has started, so a launch that fails is
-    /// tried again for `ready_timeout_s`.
+    /// tried again for `ready_timeout_s`. The car screen is told of it.
     pub async fn launch(&self, package: &str) -> Result<(), ServiceError> {
+        let _told = valid_package(package).then(|| self.announce(package));
+        self.launch_behind(package).await
+    }
+
+    /// See [`AndroidHost::launch_behind`].
+    pub async fn launch_behind(&self, package: &str) -> Result<(), ServiceError> {
         if !valid_package(package) {
             return Err(ServiceError::invalid("bad Android package name"));
         }
@@ -1259,6 +1290,7 @@ impl Waydroid {
             match self.help(&["open", package]).await {
                 Ok(out) if out.success && says(&out, "opened") => {
                     self.note_waze(&out.stdout);
+                    self.note_open(package, &out.stdout);
                     return Ok(());
                 }
                 Ok(out) if out.success => {
@@ -1314,9 +1346,12 @@ impl Waydroid {
         }
         let out = self.help(&["stop", package]).await.map_err(plain)?;
         if out.success {
+            let mut st = self.lock();
             if package == NavApp::Waze.package() {
-                self.lock().waze_pid = None;
+                st.waze_pid = None;
             }
+            // The next time it starts from nothing.
+            st.last.take_if(|last| last == package);
             Ok(())
         } else {
             Err(ServiceError::backend("could not stop the app"))
@@ -1326,6 +1361,7 @@ impl Waydroid {
     /// Fires a navigation intent into the app (spec 09 section 3.3), once.
     pub async fn send_link(&self, app: NavApp, uri_text: &str) -> Result<Fired, ServiceError> {
         uri::check_fire(app, uri_text).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        let _told = self.announce(app.package());
         self.hurry();
         self.ensure_ready().await?;
         let listed = self.is_installed(app.package()).await.unwrap_or(false);
@@ -1360,6 +1396,7 @@ impl Waydroid {
                 )));
             }
             self.note_waze(&out.stdout);
+            self.note_open(app.package(), &out.stdout);
             if says(&out, "opened") {
                 Ok(Fired::Opened)
             } else {
@@ -1484,6 +1521,14 @@ impl AndroidHost for Waydroid {
         Waydroid::launch(self, package).await
     }
 
+    async fn launch_behind(&self, package: &str) -> Result<(), ServiceError> {
+        Waydroid::launch_behind(self, package).await
+    }
+
+    fn shown_status(&self) -> AndroidStatus {
+        self.shown.borrow().clone()
+    }
+
     async fn open_store(&self, package: &str) -> Result<(), ServiceError> {
         Waydroid::open_store(self, package).await
     }
@@ -1590,7 +1635,7 @@ impl AndroidHost for Waydroid {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1938,13 +1983,13 @@ mod tests {
     /// The files `down` (no session) and `broken` (no answer about its state)
     /// change what they say; the size properties are files as well. With `foreign`
     /// somebody else has started the session.
-    pub(super) struct Fakes {
+    pub(crate) struct Fakes {
         pub(super) dir: tempfile::TempDir,
-        pub(super) android: Arc<Waydroid>,
+        pub(crate) android: Arc<Waydroid>,
     }
 
     impl Fakes {
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self::in_env(false)
         }
 
@@ -1987,6 +2032,9 @@ mod tests {
                      if \"%1\"==\"area\" if not exist \"%~dp0window\" echo session=1920x882\r\n\
                      if \"%1\"==\"density\" if exist \"%~dp0density\" type \"%~dp0density\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
+                     if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
+                     if \"%1\"==\"drawn\" echo drawn\r\n\
+                     if \"%1\"==\"pace\" if exist \"%~dp0group\" echo set\r\n\
                      if \"%1\"==\"fire\" type \"%~dp0answer\"\r\n\
                      exit /b 0\r\n",
                 ),
@@ -2022,7 +2070,9 @@ mod tests {
                      area) if [ -e \"$d/window\" ]; then cat \"$d/window\"; \
                      else echo session=1920x882; fi;;\n\
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
-                     open) echo opened;;\n\
+                     open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
+                     drawn) echo drawn;;\n\
+                     pace) [ ! -e \"$d/group\" ] || echo set;;\n\
                      fire) cat \"$d/answer\";;\n\
                      esac\nexit 0\n",
                 ),

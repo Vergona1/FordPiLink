@@ -25,6 +25,7 @@
 /// The product name: what the car, the phone and the UI title show.
 pub const PRODUCT_NAME: &str = "FordPiLink";
 
+pub mod android;
 pub mod apps;
 pub mod config;
 pub mod error;
@@ -34,6 +35,7 @@ pub mod input;
 pub mod ipc;
 pub mod media;
 pub mod nav;
+pub mod patience;
 pub mod secret;
 pub mod services;
 pub mod shutdown;
@@ -42,12 +44,13 @@ pub mod time;
 pub mod transport;
 pub mod vehicle;
 
+pub use android::{AndroidPhase, AndroidStatus};
 pub use apps::{
-    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, CallStatus,
-    Contact, ContactsRead, DictationPhase, DictationState, HomeLayout, MediaSource, MusicItem,
-    MusicKind, MusicPage, MusicSection, MusicTarget, NowPlaying, PhoneNumber, PickUp, RepeatMode,
-    SeekTo, SignInState, SpotifyAccount, SpotifyStatus, TextField, VideoItem, VideoStatus,
-    VideoTarget, WaitingCall,
+    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallKind, CallRecord,
+    CallState, CallStatus, Contact, ContactsRead, DictationPhase, DictationState, HomeLayout,
+    MediaSource, MusicItem, MusicKind, MusicPage, MusicSection, MusicTarget, NowPlaying,
+    PhoneLists, PhoneNumber, PickUp, RepeatMode, SeekTo, SignInState, SpotifyAccount,
+    SpotifyStatus, TextField, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 pub use config::Config;
 pub use error::{CoreError, ServiceError, ServiceResult};

@@ -13,4 +13,12 @@ A Raspberry Pi 5 device, written in Rust, that presents itself to a Ford SYNC 4 
 | `deploy/` | Installer, services, USB overlay, SD card and Wi-Fi setup scripts |
 | `android/` | Location helper for the Android apps |
 
+## What it does
+
+- **Apps**: Waze, Google Maps and Spotify run in Android, beside a fixed side bar. Android can start together with the Pi. When an app has to wait for it, the screen says so and the app opens by itself.
+- **Phone**: calls, and from the iPhone its contacts, favorites and recent calls. On the iPhone open Settings > Bluetooth, tap (i) next to the car's name and turn on Sync Contacts, Phone Favorites and Phone Recents. Favorites and recent calls are never written to the card.
+- **Assistant**: operates the apps and the phone by voice.
+
+Install `carlinkd`, `carlink-shell` and `/usr/libexec/carlink-intent` together, from the same version.
+
 This is an unofficial hobby project, not affiliated with or endorsed by Apple or Ford.

@@ -845,14 +845,9 @@ mod tests {
             Question::new(l, 2).rect.center()
         };
         let opening: Cover = |app, l| {
-            app.opening = Some(crate::ui::home::Opening {
-                app: carlink_core::AppId::Waze,
-                since: 0,
-                screen: Screen::Home,
-                failures: 0,
-                there: None,
-                from: 0,
-            });
+            let waze = carlink_core::AppId::Waze;
+            let opening = crate::ui::opening::Opening::new(waze, 0, Screen::Home, &app.state);
+            app.opening = Some(opening);
             l.home().icon_rect(1).center()
         };
         for (w, h) in [(1334, 882), (1920, 882), (1920, 720), (800, 480)] {

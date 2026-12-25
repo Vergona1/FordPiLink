@@ -510,6 +510,36 @@ fn slow() -> Reel {
     reel
 }
 
+/// When the opening picture changes by itself.
+fn next_change(reel: &Reel) -> Option<u64> {
+    let opening = reel.app.opening.as_ref().expect("the opening");
+    opening.next_ms(&reel.app.state, reel.now)
+}
+
+#[test]
+fn the_opening_picture_says_calmly_that_android_starts() {
+    for (page, words) in [
+        ("opening-start", "Android is starting"),
+        ("opening-restart", "Android is starting again"),
+    ] {
+        let mut reel = Reel::new();
+        reel.app.show_page(page);
+        // The words come in with the picture, and stay.
+        for ms in [300, 8_000, 80_000] {
+            reel.draw(ms, vec![]);
+            assert_eq!(reel.find(words).map(|w| w.1), Some(1.0), "{words}");
+            assert!(reel.find("Waze opens by itself").is_some());
+            assert!(reel.find("Try again").is_none());
+        }
+        assert!(reel.wait > STEP * 2, "nothing moves");
+    }
+    let mut reel = Reel::new();
+    reel.app.show_page("opening-stuck");
+    reel.draw(300, vec![]);
+    assert!(reel.find("Android does not start").is_some());
+    assert!(reel.find("Try again").is_some());
+}
+
 #[test]
 fn a_slow_app_says_so_and_then_offers_a_way_out() {
     let mut reel = slow();
@@ -524,15 +554,15 @@ fn a_slow_app_says_so_and_then_offers_a_way_out() {
     assert!(reel.find("Google Maps").is_none(), "home is still drawn");
     assert!(reel.find("Opening Waze").is_none());
     // Nothing until the words come.
-    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    let next = next_change(&reel);
     assert_eq!(next, Some(1_700));
     reel.draw(1_700, vec![]);
     assert!(reel.find("Opening Waze").is_some());
-    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    let next = next_change(&reel);
     assert_eq!(next, Some(6_000));
     reel.draw(6_000, vec![]);
     assert!(reel.find("Waze is taking longer than usual").is_some());
-    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    let next = next_change(&reel);
     assert_eq!(next, None);
     // Another try starts from the beginning, below the same picture.
     let launches = |reel: &Reel| {

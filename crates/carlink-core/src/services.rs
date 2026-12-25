@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::apps::{
     AppId, AppInfo, CallState, Contact, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying,
-    PickUp, SeekTo, TextField, VideoItem, VideoStatus, VideoTarget,
+    PhoneLists, PickUp, SeekTo, TextField, VideoItem, VideoStatus, VideoTarget,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
@@ -241,6 +241,21 @@ pub trait Telephony: Send + Sync {
     fn watch_calls(&self) -> watch::Receiver<CallState>;
     /// Looks contacts up by name (case-insensitive, fuzzy), best match first.
     async fn find_contacts(&self, query: &str, limit: usize) -> ServiceResult<Vec<Contact>>;
+    /// The whole phone book by name, without the postal addresses. A search for
+    /// nothing finds nobody, so that nobody is called by mistake; this is for a list.
+    async fn all_contacts(&self) -> ServiceResult<Vec<Contact>> {
+        Ok(Vec::new())
+    }
+    /// The favourites and the call history of the phone.
+    fn phone_lists(&self) -> Arc<PhoneLists> {
+        Arc::default()
+    }
+    /// Reads contacts, favourites and calls again soon.
+    async fn read_lists(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported(
+            "this phone link reads no lists",
+        ))
+    }
 }
 
 /// App launching and screen ownership on the Pi.

@@ -11,10 +11,10 @@ use std::sync::Arc;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
-    AppId, AppInfo, AssistantUiState, CallState, CallStatus, Contact, Destination, DictationPhase,
-    DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage, NavOutcome, NavStatus,
-    NowPlaying, Place, PlaceSuggestion, ServiceError, ShellEvent, SpotifyStatus, TextField,
-    ToastLevel, VideoItem, VideoStatus,
+    AndroidStatus, AppId, AppInfo, AssistantUiState, CallKind, CallState, CallStatus, Contact,
+    Destination, DictationPhase, DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage,
+    NavOutcome, NavStatus, NowPlaying, PhoneLists, Place, PlaceSuggestion, ServiceError,
+    ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem, VideoStatus,
 };
 
 /// Toasts stay this long, ms.
@@ -97,8 +97,8 @@ const MAX_PAGES: usize = 24;
 /// Calls remembered for the phone screen.
 const RECENT_CALLS: usize = 20;
 
-/// A call of this drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A call that this screen or the phone saw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecentCall {
     /// Who, when known.
     pub name: Option<String>,
@@ -108,8 +108,97 @@ pub struct RecentCall {
     pub incoming: bool,
     /// Nobody answered.
     pub missed: bool,
-    /// When it began, Unix milliseconds.
-    pub at_unix_ms: u64,
+    /// When it began, Unix milliseconds. The phone may not tell it.
+    pub at_unix_ms: Option<u64>,
+}
+
+/// The clocks of the phone and of the car differ by this much at most, ms.
+const CLOCKS_APART_MS: u64 = 2 * 60_000;
+/// The phone may show the time of another zone: those are half hours apart, ms.
+const ZONE_STEP_MS: i64 = 30 * 60_000;
+/// 14 hours of them.
+const ZONE_STEPS: i64 = 28;
+/// So many of our calls must agree on another zone. One alone may be another call of
+/// the same person, half an hour earlier.
+const ZONE_CALLS: usize = 2;
+
+impl RecentCall {
+    /// What two records of one call have in common: the number without the code of the
+    /// country, and the time.
+    fn key(&self) -> (String, Option<i64>) {
+        let number = self.number.as_deref().unwrap_or_default();
+        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+        let at = self.at_unix_ms.and_then(|at| i64::try_from(at).ok());
+        (digits[digits.len().saturating_sub(10)..].to_owned(), at)
+    }
+}
+
+/// The place of each of our own calls in the history, when the clock of the phone is
+/// `zone` ms behind ours.
+fn places(
+    history: &[(String, Option<i64>)],
+    own: &[(String, Option<i64>)],
+    zone: i64,
+) -> Vec<Option<usize>> {
+    let mut free = vec![true; history.len()];
+    let place = |(number, at): &(String, Option<i64>)| {
+        let at = (*at)?;
+        let known = history.iter().enumerate().filter(|(i, _)| free[*i]);
+        let same = known.filter_map(|(i, (theirs, then))| {
+            let apart = ((*then)? + zone).abs_diff(at);
+            (apart <= CLOCKS_APART_MS && theirs == number).then_some((apart, i))
+        });
+        let (_, i) = same.min()?;
+        free[i] = false;
+        Some(i)
+    };
+    own.iter().map(place).collect()
+}
+
+/// The history of the phone with our own calls that it does not have (yet), the
+/// newest first.
+fn merge_calls(mut history: Vec<RecentCall>, own: &VecDeque<RecentCall>) -> Vec<RecentCall> {
+    let theirs: Vec<_> = history.iter().map(RecentCall::key).collect();
+    let ours: Vec<_> = own.iter().map(RecentCall::key).collect();
+    let count = |found: &[Option<usize>]| found.iter().flatten().count();
+    let (mut zone, mut found) = (0, places(&theirs, &ours, 0));
+    if count(&found) == 0 && own.len() >= ZONE_CALLS {
+        for step in (1..=ZONE_STEPS).flat_map(|n| [n, -n]) {
+            let other = places(&theirs, &ours, step * ZONE_STEP_MS);
+            if count(&other) >= ZONE_CALLS && count(&other) > count(&found) {
+                (zone, found) = (step * ZONE_STEP_MS, other);
+            }
+        }
+    }
+    let missing: Vec<RecentCall> = own
+        .iter()
+        .zip(&found)
+        .filter(|(_, place)| place.is_none())
+        .map(|(call, _)| call.clone())
+        .collect();
+    for call in missing.into_iter().rev() {
+        let older = |known: &RecentCall| {
+            let at = known.at_unix_ms.map(|at| at.saturating_add_signed(zone));
+            at <= call.at_unix_ms
+        };
+        let place = history.iter().position(older).unwrap_or(history.len());
+        history.insert(place, call);
+    }
+    history
+}
+
+/// A phone that was asked for its lists by hand has this long to answer, ms. A long
+/// phone book, or one list without an answer, takes most of it.
+const ASKED_MS: u64 = 45_000;
+/// The daemon says this soon that it asks the phone, ms.
+const ASKED_TOLD_MS: u64 = 8_000;
+
+/// The lists of the phone were asked for by hand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Asked {
+    since_ms: Option<u64>,
+    /// The daemon has said so.
+    told: bool,
 }
 
 /// The complete view state.
@@ -123,6 +212,10 @@ pub struct ShellState {
     /// drained in one go (disconnect, connect and hello between two frames) still
     /// changes this, where `hello` alone would look unchanged.
     pub hello_count: u64,
+    /// How far Android is, and which of its apps is being opened.
+    pub android: AndroidStatus,
+    /// Since when Android is that far, monotonic ms.
+    pub android_since: u64,
     /// `launch` commands that failed.
     pub launch_failures: u64,
     /// The daemon sent a `Foreground` on this connection (its replay after `Hello`).
@@ -183,8 +276,13 @@ pub struct ShellState {
     pub missed_calls: u32,
     /// The call that rings was declined here.
     pub declined: bool,
+    /// The phone that `recent_calls` are from, as [`CallState::phone`] names it.
+    phone: u64,
     /// The calls since the shell started, newest first.
     pub recent_calls: VecDeque<RecentCall>,
+    /// Favourites and call history of the phone.
+    pub phone_lists: PhoneLists,
+    asked: Asked,
     /// Latest contact search results.
     pub contacts: Vec<Contact>,
     /// The newest search was answered without a contact.
@@ -214,6 +312,8 @@ impl Default for ShellState {
             connected: false,
             hello: false,
             hello_count: 0,
+            android: AndroidStatus::default(),
+            android_since: 0,
             launch_failures: 0,
             foreground_known: false,
             last_disconnect: None,
@@ -243,7 +343,10 @@ impl Default for ShellState {
             no_videos: false,
             call: CallState::default(),
             missed_calls: 0,
+            phone: 0,
             recent_calls: VecDeque::new(),
+            phone_lists: PhoneLists::default(),
+            asked: Asked::default(),
             declined: false,
             contacts: Vec::new(),
             no_contacts: false,
@@ -345,6 +448,12 @@ impl ShellState {
                 self.nav = status;
             }
             ShellEvent::OpenAgain { app } => self.open_again = Some(app),
+            ShellEvent::Android(status) => {
+                if self.android.phase != status.phase {
+                    self.android_since = now_ms;
+                }
+                self.android = status;
+            }
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {
                 destination,
@@ -389,6 +498,7 @@ impl ShellState {
                 }
             }
             ShellEvent::Call(call) => self.on_call(call),
+            ShellEvent::PhoneLists(lists) => self.on_phone_lists(lists, now_ms),
             ShellEvent::Contacts { request_id, items } => {
                 if self.expected.contacts == Some(request_id) {
                     self.expected.contacts = None;
@@ -411,6 +521,9 @@ impl ShellState {
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
                 self.launch_failures += u64::from(command == "launch");
+                if command == "call.read_lists" {
+                    self.asked = Asked::default();
+                }
                 tracing::warn!(command, error = error.message(), "a command failed");
                 self.push_toast(ToastLevel::Error, sentence(error.message()), now_ms);
             }
@@ -418,7 +531,47 @@ impl ShellState {
         }
     }
 
+    fn on_phone_lists(&mut self, lists: PhoneLists, now_ms: u64) {
+        if lists.contacts_asked || lists.favourites_asked || lists.calls_asked {
+            self.asked.since_ms.get_or_insert(now_ms);
+            self.asked.told = true;
+        } else if self.asked.told {
+            self.asked = Asked::default();
+        }
+        self.phone_lists = lists;
+    }
+
+    /// Somebody has just asked for the lists of the phone.
+    pub fn ask_lists(&mut self, now_ms: u64) {
+        self.asked = Asked {
+            since_ms: Some(now_ms),
+            told: false,
+        };
+    }
+
+    /// How much longer the answer of a list is awaited, ms. `asked` is what the daemon
+    /// says of it, as `PhoneLists::calls_asked`.
+    pub fn awaits_list(&self, asked: bool, now_ms: u64) -> Option<u64> {
+        let end = self.asked.since_ms?
+            + if self.asked.told {
+                ASKED_MS
+            } else {
+                ASKED_TOLD_MS
+            };
+        (asked || !self.asked.told)
+            .then(|| end.saturating_sub(now_ms))
+            .filter(|left| *left > 0)
+    }
+
     fn on_call(&mut self, call: CallState) {
+        // The calls of one phone are not for the owner of another.
+        if call.phone != 0 && call.phone != self.phone {
+            if self.phone != 0 {
+                self.recent_calls.clear();
+                self.missed_calls = 0;
+            }
+            self.phone = call.phone;
+        }
         let missed = self.call.status == CallStatus::Incoming
             && call.status == CallStatus::Idle
             && call.phone_connected
@@ -434,7 +587,7 @@ impl ShellState {
                 number: None,
                 incoming: call.incoming || call.status == CallStatus::Incoming,
                 missed: false,
-                at_unix_ms: crate::app::unix_ms(),
+                at_unix_ms: Some(crate::app::unix_ms()),
             });
         }
         if let Some(last) = self.recent_calls.front_mut() {
@@ -446,6 +599,20 @@ impl ShellState {
             }
         }
         self.call = call;
+    }
+
+    /// The calls to show: those the phone has, and our own until it has them too.
+    pub fn calls(&self) -> Vec<RecentCall> {
+        let history = self.phone_lists.calls.iter().map(|call| RecentCall {
+            name: call.name.clone(),
+            number: call.number.clone(),
+            incoming: matches!(call.kind, CallKind::Incoming | CallKind::Missed),
+            missed: call.kind == CallKind::Missed,
+            at_unix_ms: call
+                .at_clock_ms
+                .map(|ms| crate::format::unix_of_clock(ms, call.at_utc)),
+        });
+        merge_calls(history.collect(), &self.recent_calls)
     }
 
     /// The page at `uri`, or why there is none; `None` while it is not known.
@@ -635,6 +802,164 @@ mod tests {
             s.apply(call(CallStatus::Idle, true), 0);
             assert_eq!(s.missed_calls, missed + 1);
         }
+    }
+
+    #[test]
+    fn a_call_that_the_phone_has_too_is_there_once() {
+        const MIN: u64 = 60_000;
+        const NOON: u64 = 1_790_000_000_000;
+        let call = |number: Option<&str>, at: u64| RecentCall {
+            number: number.map(str::to_owned),
+            at_unix_ms: Some(at),
+            ..RecentCall::default()
+        };
+        let (ana, ana_here) = (Some("+1 (555) 010-2030"), Some("5550102030"));
+        let merged = |history: Vec<RecentCall>, own: Vec<RecentCall>| -> Vec<u64> {
+            let all = merge_calls(history, &own.into());
+            all.iter().map(|c| c.at_unix_ms.unwrap() / MIN).collect()
+        };
+        let noon = NOON / MIN;
+        // The clocks differ a little.
+        for at in [NOON - MIN, NOON + MIN] {
+            let one = merged(vec![call(ana, at)], vec![call(ana_here, NOON)]);
+            assert_eq!(one, [at / MIN]);
+        }
+        // Or by a time zone, when more than one call says so.
+        let bo = Some("5550199");
+        for zone in [60, -330] {
+            let there = |at: u64| at.saturating_add_signed(zone * MIN as i64);
+            let history = vec![
+                call(ana, there(NOON)),
+                call(bo, there(NOON - 7 * MIN)),
+                call(None, there(NOON - 20 * MIN)),
+            ];
+            let own = vec![
+                call(bo, NOON - 2 * MIN),
+                call(ana_here, NOON),
+                call(bo, NOON - 7 * MIN),
+            ];
+            let all = merged(history, own);
+            assert_eq!(all.len(), 4, "one that the phone does not have");
+            assert!(all.contains(&(noon - 2)));
+        }
+        // A call from before the drive hides no new one of the same person.
+        for before in [30, 60, 330] {
+            let old = vec![call(ana, NOON - before * MIN)];
+            let both = merged(old, vec![call(ana_here, NOON)]);
+            assert_eq!(both, [noon, noon - before]);
+        }
+        // Another number, a call without one, or another time is another call.
+        for other in [
+            call(Some("5550199"), NOON),
+            call(None, NOON),
+            call(ana, NOON - 10 * MIN),
+        ] {
+            assert_eq!(merged(vec![other], vec![call(ana_here, NOON)]).len(), 2);
+        }
+        let unknown = merged(vec![call(None, NOON)], vec![call(None, NOON)]);
+        assert_eq!(unknown.len(), 1);
+        // Two calls half an hour apart: the phone has not written down the new one.
+        let own = || vec![call(ana_here, NOON), call(ana_here, NOON - 30 * MIN)];
+        let old = call(ana, NOON - 30 * MIN);
+        assert_eq!(merged(vec![old.clone()], own()).len(), 2);
+        let both = merged(vec![call(ana, NOON), old.clone()], own());
+        assert_eq!(both, [noon, noon - 30]);
+        // Ours goes where its time belongs.
+        let between = merged(
+            vec![call(None, NOON), old],
+            vec![call(Some("5550199"), NOON - 7 * MIN)],
+        );
+        assert_eq!(between, [noon, noon - 7, noon - 30]);
+    }
+
+    #[test]
+    fn another_phone_does_not_get_the_calls_of_the_first() {
+        let call = |status, phone| {
+            event(ShellEvent::Call(CallState {
+                status,
+                phone,
+                phone_connected: true,
+                ..CallState::default()
+            }))
+        };
+        let mut s = ShellState::new();
+        s.apply(call(CallStatus::Incoming, 7), 0);
+        s.apply(call(CallStatus::Idle, 7), 0);
+        // It goes away and comes back; the daemon starts anew.
+        s.apply(event(ShellEvent::Call(CallState::default())), 0);
+        s.apply(call(CallStatus::Idle, 7), 0);
+        assert_eq!((s.calls().len(), s.missed_calls), (1, 1));
+        s.apply(call(CallStatus::Idle, 8), 0);
+        assert_eq!((s.calls().len(), s.missed_calls), (0, 0));
+        // One that rings at once is its own.
+        s.apply(call(CallStatus::Incoming, 9), 0);
+        assert_eq!(s.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_list_asked_for_by_hand_is_awaited_until_it_is_there_but_not_for_ever() {
+        let lists = |asked: bool| {
+            let mut lists = PhoneLists {
+                calls_read: carlink_core::ContactsRead::SwitchOff,
+                ..PhoneLists::default()
+            };
+            lists.set_asked(asked);
+            lists
+        };
+        let mut s = ShellState::new();
+        assert_eq!(s.awaits_list(false, 1_000), None);
+        s.ask_lists(1_000);
+        assert!(s.awaits_list(false, 1_000).is_some(), "at once");
+        assert_eq!(s.awaits_list(false, 1_000 + ASKED_TOLD_MS), None);
+        s.ask_lists(1_000);
+        s.apply(event(ShellEvent::PhoneLists(lists(true))), 1_100);
+        assert_eq!(s.awaits_list(true, 1_000 + ASKED_MS - 1), Some(1));
+        assert_eq!(s.awaits_list(true, 1_000 + ASKED_MS), None);
+        assert_eq!(s.awaits_list(false, 2_000), None, "this one is there");
+        s.apply(event(ShellEvent::PhoneLists(lists(false))), 30_000);
+        assert_eq!(s.awaits_list(true, 30_000), None);
+        // The daemon could not ask.
+        s.ask_lists(40_000);
+        let failed = ShellEvent::CommandFailed {
+            command: "call.read_lists".into(),
+            error: ServiceError::unavailable("no phone connected"),
+        };
+        s.apply(event(failed), 40_100);
+        assert_eq!(s.awaits_list(false, 40_200), None);
+    }
+
+    #[test]
+    fn the_calls_of_the_phone_show_the_time_of_its_clock() {
+        let record = |kind, at| carlink_core::CallRecord {
+            number: Some("5550102030".into()),
+            kind,
+            at_clock_ms: at,
+            ..carlink_core::CallRecord::default()
+        };
+        // 23:59:59 and 0:00:05 on the clock of the phone.
+        let midnight = 1_791_331_200_000;
+        let mut s = ShellState::new();
+        s.apply(
+            event(ShellEvent::PhoneLists(PhoneLists {
+                calls: vec![
+                    record(CallKind::Missed, Some(midnight + 5_000)),
+                    record(CallKind::Outgoing, Some(midnight - 1_000)),
+                    record(CallKind::Unknown, None),
+                ],
+                ..PhoneLists::default()
+            })),
+            0,
+        );
+        let calls = s.calls();
+        let shown = |i: usize| crate::format::clock_text(calls[i].at_unix_ms.unwrap(), false);
+        assert_eq!([shown(0), shown(1)], ["00:00", "23:59"]);
+        assert!(calls[0].missed && calls[0].incoming);
+        assert!(!calls[1].missed && !calls[1].incoming);
+        assert_eq!(calls[2].at_unix_ms, None);
+        // They are on two days.
+        let now = calls[0].at_unix_ms.unwrap();
+        let at = calls[1].at_unix_ms.unwrap();
+        assert_eq!(crate::format::call_time(at, now, false), "Yesterday, 23:59");
     }
 
     #[test]

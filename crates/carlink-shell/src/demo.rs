@@ -22,11 +22,12 @@ use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
 use carlink_core::{
-    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, Contact,
-    ContactsRead, Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem,
-    MusicPage, MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber,
-    Place, PlaceSuggestion, ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount,
-    SpotifyStatus, Stamp, ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
+    AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallKind, CallRecord,
+    CallState, Contact, ContactsRead, Destination, DestinationSource, GeoPoint, LinkPhase,
+    LinkStatus, MusicItem, MusicPage, MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus,
+    NowPlaying, PhoneLists, PhoneNumber, Place, PlaceSuggestion, ServiceError, ShellCommand,
+    ShellEvent, SignInState, SpotifyAccount, SpotifyStatus, Stamp, ToastLevel, VideoItem,
+    VideoStatus, VideoTarget, WaitingCall,
 };
 use carlink_core::{DictationPhase, DictationState};
 
@@ -120,6 +121,109 @@ const CONTACTS: &[(&str, &str)] = &[
     ("Office", "+15125550100"),
     ("Maximiliana Exampleton-Featherstonehaugh", "+15125550142"),
 ];
+
+/// The favourites of the made-up iPhone, and what they are called there.
+const FAVOURITES: &[(&str, &str, &str)] = &[
+    ("Alex Demo", "mobile", "+15125550123"),
+    ("Mom", "home", "+15125550111"),
+    ("Sam Sample", "mobile", "+15125550199"),
+    ("Office", "work", "+15125550100"),
+    (
+        "Maximiliana Exampleton-Featherstonehaugh",
+        "mobile",
+        "+15125550142",
+    ),
+];
+
+/// Its history: who, how many minutes ago, and which way.
+const HISTORY: &[(Option<&str>, Option<&str>, u64, CallKind)] = &[
+    (Some("Mom"), Some("+15125550111"), 24, CallKind::Missed),
+    (
+        Some("Alex Demo"),
+        Some("+15125550123"),
+        95,
+        CallKind::Outgoing,
+    ),
+    (None, Some("+15125550177"), 170, CallKind::Incoming),
+    (
+        Some("Office"),
+        Some("+15125550100"),
+        1_300,
+        CallKind::Outgoing,
+    ),
+    (
+        Some("Sam Sample"),
+        Some("+15125550199"),
+        1_420,
+        CallKind::Incoming,
+    ),
+    (None, None, 1_530, CallKind::Missed),
+    (
+        Some("Alex Demo"),
+        Some("+15125550123"),
+        2_900,
+        CallKind::Incoming,
+    ),
+    (Some("Mom"), Some("+15125550111"), 4_400, CallKind::Outgoing),
+    (
+        Some("Office"),
+        Some("+15125550100"),
+        5_900,
+        CallKind::Incoming,
+    ),
+    (
+        Some("Sam Sample"),
+        Some("+15125550199"),
+        7_300,
+        CallKind::Missed,
+    ),
+    (None, Some("+15125550178"), 8_800, CallKind::Outgoing),
+    (
+        Some("Alex Demo"),
+        Some("+15125550123"),
+        10_300,
+        CallKind::Incoming,
+    ),
+    (
+        Some("Mom"),
+        Some("+15125550111"),
+        11_700,
+        CallKind::Incoming,
+    ),
+    (
+        Some("Office"),
+        Some("+15125550100"),
+        13_200,
+        CallKind::Outgoing,
+    ),
+];
+
+/// The lists as the phone sends them.
+fn phone_lists(unix_ms: u64) -> PhoneLists {
+    let favourite = |(name, label, number): &(&str, &str, &str)| Contact {
+        name: (*name).into(),
+        numbers: vec![PhoneNumber {
+            label: (*label).into(),
+            number: (*number).into(),
+        }],
+        address: None,
+    };
+    let call =
+        |(name, number, min, kind): &(Option<&str>, Option<&str>, u64, CallKind)| CallRecord {
+            name: name.map(str::to_owned),
+            number: number.map(str::to_owned),
+            kind: *kind,
+            at_clock_ms: Some(unix_ms.saturating_sub(min * 60_000)),
+            at_utc: true,
+        };
+    PhoneLists {
+        favourites: FAVOURITES.iter().map(favourite).collect(),
+        favourites_read: ContactsRead::Read,
+        calls: HISTORY.iter().map(call).collect(),
+        calls_read: ContactsRead::Read,
+        ..PhoneLists::default()
+    }
+}
 
 /// Canned video results.
 const VIDEOS: &[(&str, &str, u32)] = &[
@@ -306,6 +410,7 @@ impl FakeDaemon {
             items: daemon.recents.clone(),
         });
         daemon.push(ShellEvent::Call(daemon.call.clone()));
+        daemon.push(ShellEvent::PhoneLists(phone_lists(unix_ms)));
         daemon.push(ShellEvent::Assistant(AssistantUiState::default()));
         daemon.push(ShellEvent::Nav(NavStatus {
             ready: true,
@@ -803,6 +908,9 @@ impl FakeDaemon {
             CallCommand::SetAudio { in_car } => {
                 self.call.audio_in_car = Some(in_car);
                 self.push(ShellEvent::Call(self.call.clone()));
+            }
+            CallCommand::ReadLists => {
+                self.push(ShellEvent::PhoneLists(phone_lists(self.unix_ms)));
             }
             CallCommand::FindContacts { request_id, query } => {
                 let q = query.to_lowercase();

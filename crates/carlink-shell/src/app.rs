@@ -18,8 +18,9 @@ use carlink_core::ipc::{
 };
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
-    AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DisplayInfo, NavAction, NavApp,
-    NavDelivery, NavOutcome, Place, ServiceError, ShellCommand, TextField, ToastLevel, WaitingCall,
+    AndroidPhase, AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DisplayInfo,
+    NavAction, NavApp, NavDelivery, NavOutcome, Place, ServiceError, ShellCommand, TextField,
+    ToastLevel, WaitingCall,
 };
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
@@ -36,7 +37,8 @@ use crate::state::{Gates, ShellInput, ShellState, TOAST_TTL_MS};
 use crate::theme::{self, Palette};
 use crate::tiles::{self, TileAction};
 use crate::ui::dock::HomePress;
-use crate::ui::home::{HomeView, Opening};
+use crate::ui::home::HomeView;
+use crate::ui::opening::Opening;
 use crate::ui::overlay::assistant_active;
 
 /// Where a finger is lifted that must not tap anything.
@@ -220,6 +222,10 @@ pub struct ShellApp {
     pub(crate) home: HomeView,
     /// An app that was started, until it is in front.
     pub(crate) opening: Option<Opening>,
+    /// The app that the daemon opens, once it had its picture here or was called off.
+    pub(crate) announced: Option<AppId>,
+    /// The same, once a note has said that Android starts for it.
+    pub(crate) noted: Option<AppId>,
     /// An external app showed through as of the last pump.
     seen_uncovered: bool,
     /// Our notice was there in place of a video as of the last pump.
@@ -314,6 +320,8 @@ impl ShellApp {
             motion: Motion::default(),
             home: HomeView::default(),
             opening: None,
+            announced: None,
+            noted: None,
             seen_uncovered: false,
             seen_gate: false,
             see_through: true,
@@ -518,6 +526,11 @@ impl ShellApp {
         self.opening.as_ref().map_or(0.0, |o| o.share(now))
     }
 
+    #[cfg(test)]
+    fn opening_share_at(&self, now_ms: u64) -> f32 {
+        self.opening.as_ref().map_or(0.0, |o| o.share(now_ms))
+    }
+
     /// One of our screens is drawn. It also stays until the picture of an app that
     /// opens has covered it.
     pub(crate) fn ours_drawn(&self) -> bool {
@@ -583,14 +596,12 @@ impl ShellApp {
                     // or for the next app.
                     let before = self.opening.take();
                     let before = before.filter(|o| o.app == app || o.share(now) > 0.0);
-                    self.opening = Some(Opening {
-                        app: app.clone(),
-                        since: now,
-                        from: before.map_or(now + OPENING_WAIT_MS, |o| o.from),
-                        screen: self.stack.current(),
-                        failures: self.state.launch_failures,
-                        there: None,
-                    });
+                    let screen = self.stack.current();
+                    let mut opening = Opening::new(app.clone(), now, screen, &self.state);
+                    if let Some(before) = before {
+                        opening.from = before.from;
+                    }
+                    self.opening = Some(opening);
                 }
                 self.send(ShellCommand::Launch { app });
             }
@@ -612,24 +623,19 @@ impl ShellApp {
                 _ if gated => (now_ms, now_ms.saturating_sub(motion::OPENING_MS as u64)),
                 _ => (now_ms, now_ms + OPENING_WAIT_MS),
             };
-            self.opening = Some(Opening {
-                app,
-                since,
-                from,
-                screen: self.stack.current(),
-                failures: self.state.launch_failures,
-                there: Some(now_ms),
-            });
+            let mut opening = Opening::new(app, since, self.stack.current(), &self.state);
+            (opening.from, opening.there) = (from, Some(now_ms));
+            self.opening = Some(opening);
         }
-        let over = self.opening.as_ref().is_some_and(|o| {
-            !self.state.connected
-                || self.state.video_gate_closed()
-                || match o.there {
-                    Some(there) => !external || now_ms.saturating_sub(there) >= OPENING_HOLD_MS,
-                    None => {
-                        self.state.launch_failures != o.failures || self.stack.current() != o.screen
-                    }
-                }
+        let (state, screen) = (&self.state, self.stack.current());
+        let over = self.opening.as_mut().is_some_and(|o| {
+            let called_off = o.there.is_none()
+                && !o.remote
+                && (state.launch_failures != o.failures || screen != o.screen);
+            !state.connected
+                || state.video_gate_closed()
+                || called_off
+                || o.is_over(state, external, now_ms)
         });
         if over {
             self.opening = None;
@@ -640,7 +646,7 @@ impl ShellApp {
     fn watch_missed_calls(&mut self) {
         let phone = self.stack.current() == Screen::Phone && !self.state.external_foreground();
         if phone && std::mem::take(&mut self.state.missed_calls) > 0 {
-            self.stack.phone = PhoneTab::Recents;
+            self.stack.phone = PhoneTab::Calls;
         }
     }
 
@@ -744,7 +750,8 @@ impl ShellApp {
     /// Opens a screen, running its entry commands. Over an external app the
     /// launcher comes back first, so the screen is not hidden behind it.
     pub fn open(&mut self, screen: Screen) {
-        let opening = self.opening.take().is_some();
+        let waits = self.call_off_announced();
+        let opening = self.opening.take().is_some() || waits;
         if self.state.external_foreground() {
             self.leave_external();
         } else if opening {
@@ -761,6 +768,10 @@ impl ShellApp {
         }
         self.contact_shown = None;
         self.list_offset = 0;
+        if screen == Screen::Phone && self.stack.current() != screen {
+            // Whoever is called most is one tap away.
+            self.stack.phone = PhoneTab::Calls;
+        }
         self.stack.push(screen);
     }
 
@@ -873,7 +884,9 @@ impl ShellApp {
             }
             UiAction::Home => {
                 self.finish_arranging();
-                if self.opening.take().is_some() && !self.state.external_foreground() {
+                let waits = self.call_off_announced();
+                let opening = self.opening.take().is_some() || waits;
+                if opening && !self.state.external_foreground() {
                     // It may still come up: ask for the launcher once more.
                     self.send(ShellCommand::GoHome);
                 }
@@ -1082,6 +1095,7 @@ impl ShellApp {
         {
             self.open_app(app);
         }
+        self.watch_announced(now_ms);
         self.watch_opening(now_ms);
         self.watch_missed_calls();
         self.watch_arranging(now_ms);
@@ -1190,7 +1204,17 @@ impl ShellApp {
                 && self.stack.current() != Screen::Phone
                 && !self.state.external_foreground()
             {
+                // Nobody chose this screen: an app that somebody else opens has its
+                // picture when the call is over.
+                let remote = self.opening.as_ref().is_some_and(|o| o.remote);
+                let waits = self.call_off_announced() || remote;
+                if remote {
+                    self.opening = None;
+                }
                 self.open(Screen::Phone);
+                if waits {
+                    self.announced = None;
+                }
             }
         }
 
@@ -1412,8 +1436,15 @@ impl ShellApp {
     /// Opens what no `--screen` names, for pictures of the demo. `false` when it does
     /// not know `name` either.
     pub fn show_page(&mut self, name: &str) -> bool {
-        if name == "opening" {
-            self.show_opening();
+        let phase = match name {
+            "opening" => Some(AndroidPhase::Up),
+            "opening-start" => Some(AndroidPhase::Starting),
+            "opening-restart" => Some(AndroidPhase::Restarting),
+            "opening-stuck" => Some(AndroidPhase::Stuck),
+            _ => None,
+        };
+        if let Some(phase) = phase {
+            self.show_opening(phase);
             return true;
         }
         let settings = match name {
@@ -1437,6 +1468,28 @@ impl ShellApp {
                 self.send(ShellCommand::Call(find));
                 self.state.call.contacts = ContactsRead::Refused;
                 self.state.call.contacts_at_unix_ms = None;
+                self.state.phone_lists.favourites_read = ContactsRead::Empty;
+                self.state.phone_lists.calls_read = ContactsRead::Read;
+            }
+            (None, "phone-contacts") => {
+                self.open(Screen::Phone);
+                self.stack.phone = PhoneTab::Contacts;
+            }
+            (None, "phone-off" | "phone-no-favourites" | "phone-no-calls" | "phone-waiting") => {
+                self.open(Screen::Phone);
+                let lists = &mut self.state.phone_lists;
+                if name != "phone-no-calls" {
+                    lists.favourites.clear();
+                    lists.favourites_read = ContactsRead::Empty;
+                }
+                if name != "phone-no-favourites" {
+                    lists.calls.clear();
+                    lists.calls_read = ContactsRead::Empty;
+                }
+                if name == "phone-waiting" {
+                    lists.favourites_read = ContactsRead::NotYet;
+                    lists.calls_read = ContactsRead::NotYet;
+                }
             }
             (None, "bluetooth-switches") => {
                 self.open(Screen::Bluetooth);
@@ -1469,16 +1522,13 @@ impl ShellApp {
     }
 
     /// Shows the picture of an app that opens, without starting the app.
-    fn show_opening(&mut self) {
+    fn show_opening(&mut self, phase: AndroidPhase) {
         let now = self.now_ms();
-        self.opening = Some(Opening {
-            app: AppId::Waze,
-            since: now,
-            from: now,
-            screen: self.stack.current(),
-            failures: self.state.launch_failures,
-            there: None,
-        });
+        self.state.android.phase = phase;
+        self.state.android_since = now;
+        let mut opening = Opening::new(AppId::Waze, now, self.stack.current(), &self.state);
+        opening.from = now;
+        self.opening = Some(opening);
     }
 
     /// How long until the screen needs the next redraw when nothing happens: what the
@@ -1527,7 +1577,8 @@ impl ShellApp {
             let left = (toast.at_ms + TOAST_TTL_MS).saturating_sub(now_ms);
             wait = wait.min(left.max(1));
         }
-        if let Some(left) = self.opening.as_ref().and_then(|o| o.next_ms(now_ms)) {
+        let opening = self.opening.as_ref();
+        if let Some(left) = opening.and_then(|o| o.next_ms(&self.state, now_ms)) {
             wait = wait.min(left.max(1));
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
@@ -2402,14 +2453,7 @@ mod tests {
     #[test]
     fn another_screen_calls_off_an_app_that_is_still_starting() {
         let mut app = demo();
-        app.opening = Some(Opening {
-            app: AppId::Waze,
-            since: 0,
-            screen: Screen::Home,
-            failures: 0,
-            there: None,
-            from: 0,
-        });
+        app.opening = Some(Opening::new(AppId::Waze, 0, Screen::Home, &app.state));
         app.open(Screen::Phone);
         assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));
     }
@@ -2467,6 +2511,120 @@ mod tests {
             inject(&mut app, ShellEvent::Foreground { app: next });
             app.pump(2_000);
             assert!(app.opening.is_none() && !app.window_needs_full());
+        }
+    }
+
+    fn android(app: &mut ShellApp, opening: Option<AppId>, drawing: Option<AppId>) {
+        let status = carlink_core::AndroidStatus {
+            phase: AndroidPhase::Up,
+            opening,
+            drawing,
+        };
+        inject(app, ShellEvent::Android(status));
+    }
+
+    #[test]
+    fn an_app_that_somebody_else_opens_has_its_picture_too() {
+        let mut app = demo();
+        app.pump(0);
+        app.sent.clear();
+        android(&mut app, Some(AppId::Waze), None);
+        app.pump(1_000);
+        assert!(app.opening.as_ref().is_some_and(|o| o.app == AppId::Waze));
+        let launch = ShellCommand::Launch { app: AppId::Waze };
+        assert!(!app.sent.contains(&launch), "it is on its way already");
+        app.pump(2_000);
+        assert_eq!(app.opening_share_at(2_000), 1.0);
+        // It is over in the daemon a moment before the app is in front.
+        android(&mut app, None, Some(AppId::Waze));
+        app.pump(2_100);
+        assert!(app.opening.is_some());
+        inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+        app.pump(2_200);
+        // The app has not drawn yet.
+        app.pump(3_000);
+        assert!(app.opening.is_some() && app.window_needs_full());
+        android(&mut app, None, None);
+        app.pump(3_010);
+        assert!(app.opening.is_none() && !app.window_needs_full());
+    }
+
+    #[test]
+    fn home_and_a_call_come_before_an_app_that_somebody_else_opens() {
+        let mut app = demo();
+        app.pump(0);
+        android(&mut app, Some(AppId::Waze), None);
+        app.pump(1_000);
+        app.apply(UiAction::Home);
+        assert!(app.sent.contains(&ShellCommand::GoHome));
+        app.pump(2_000);
+        assert!(app.opening.is_none(), "it does not come back");
+        android(&mut app, None, None);
+        app.open(Screen::Phone);
+        app.pump(3_000);
+        app.state.call.status = CallStatus::Active;
+        let starts = carlink_core::AndroidStatus {
+            phase: AndroidPhase::Starting,
+            opening: Some(AppId::Waze),
+            drawing: None,
+        };
+        let notes = |app: &ShellApp| {
+            let toasts = app.state.toasts.iter();
+            toasts.filter(|t| t.text.contains("Android")).count()
+        };
+        inject(&mut app, ShellEvent::Android(starts));
+        app.pump(4_000);
+        app.pump(4_100);
+        assert!(app.opening.is_none(), "the call stays");
+        assert_eq!(notes(&app), 1, "a note says it once");
+        // The app still opens when the call is over.
+        app.state.call.status = CallStatus::Idle;
+        app.pump(5_000);
+        assert!(app.opening.as_ref().is_some_and(|o| o.remote));
+    }
+
+    #[test]
+    fn a_call_that_begins_only_hides_an_app_that_somebody_else_opens() {
+        let mut app = demo();
+        app.pump(0);
+        android(&mut app, Some(AppId::Waze), None);
+        app.pump(1_000);
+        assert!(app.opening.is_some());
+        app.sent.clear();
+        inject(&mut app, call_event(CallStatus::Active, "1", None));
+        app.pump(2_000);
+        assert_eq!(app.stack.current(), Screen::Phone);
+        assert!(app.opening.is_none() && !app.sent.contains(&ShellCommand::GoHome));
+        inject(&mut app, call_event(CallStatus::Idle, "1", None));
+        app.pump(3_000);
+        assert!(app.opening.is_some());
+    }
+
+    #[test]
+    fn an_app_that_opens_behind_another_one_has_its_picture_when_that_goes() {
+        let mut app = demo();
+        app.pump(0);
+        for home in [false, true] {
+            inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+            app.pump(1_000);
+            app.pump(2_000);
+            android(&mut app, Some(AppId::Spotify), None);
+            app.pump(3_000);
+            assert!(app.opening.is_none(), "Waze stays");
+            if home {
+                app.apply(UiAction::Home);
+                assert!(app.sent.contains(&ShellCommand::GoHome));
+            }
+            // Android is lost, or Home was tapped.
+            inject(&mut app, ShellEvent::Foreground { app: AppId::Home });
+            app.pump(4_000);
+            app.pump(5_000);
+            let shown = app.opening.as_ref().map(|o| &o.app);
+            assert_eq!(shown, (!home).then_some(&AppId::Spotify));
+            android(&mut app, None, None);
+            app.pump(6_000);
+            app.pump(9_000);
+            assert!(app.opening.is_none());
         }
     }
 
@@ -2771,7 +2929,7 @@ mod tests {
         }
         app.open(Screen::Phone);
         app.pump(0);
-        assert_eq!(app.stack.phone, PhoneTab::Recents);
+        assert_eq!(app.stack.phone, PhoneTab::Calls);
         assert_eq!(app.state.missed_calls, 0);
     }
 

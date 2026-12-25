@@ -67,7 +67,9 @@ impl log::Log for Librespot {
         }
         let from = record.target();
         let text = librespot_line(&record.args().to_string());
-        if record.level() == log::Level::Error {
+        if is_early(&text, STARTED.elapsed()) {
+            tracing::info!(target: "librespot", from, "{text}");
+        } else if record.level() == log::Level::Error {
             tracing::error!(target: "librespot", from, "{text}");
         } else {
             tracing::warn!(target: "librespot", from, "{text}");
@@ -75,6 +77,29 @@ impl log::Log for Librespot {
     }
 
     fn flush(&self) {}
+}
+
+/// When the daemon started, as far as the log knows.
+static STARTED: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// The Pi gets its network later than the daemon starts.
+const NETWORK_LATE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A message that only says that there is no network yet.
+fn is_early(text: &str, up: std::time::Duration) -> bool {
+    const NO_NETWORK: [&str; 8] = [
+        "lookup address",
+        "name resolution",
+        "access point",
+        "apresolve",
+        "error trying to connect",
+        "unreachable",
+        "timed out",
+        "service unavailable",
+    ];
+    let text = text.to_ascii_lowercase();
+    up < NETWORK_LATE && NO_NETWORK.iter().any(|words| text.contains(words))
 }
 
 /// What of a librespot message may be logged: the first line up to a dumped
@@ -145,6 +170,7 @@ impl<'a> MakeWriter<'a> for Stderr {
 
 /// Starts logging at `level` (`RUST_LOG` wins when it is set).
 pub fn init(level: &str) {
+    std::sync::LazyLock::force(&STARTED);
     let levels = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
     let safe = filter_fn(|meta: &Metadata<'_>| header_safe(meta.target(), *meta.level()));
     let layer = tracing_subscriber::fmt::layer()
@@ -168,6 +194,15 @@ mod tests {
         assert!(!header_safe("tokio_tungstenite", Level::TRACE));
         assert!(header_safe("tungstenite::protocol", Level::DEBUG));
         assert!(header_safe("carlink_usb::driver", Level::TRACE));
+    }
+
+    #[test]
+    fn no_network_is_no_warning_while_the_pi_starts() {
+        let secs = std::time::Duration::from_secs;
+        let text = "Failed to resolve all access points, using fallbacks";
+        assert!(is_early(text, secs(20)));
+        assert!(!is_early(text, secs(200)), "it lasts");
+        assert!(!is_early("Track cannot be played", secs(20)));
     }
 
     #[test]

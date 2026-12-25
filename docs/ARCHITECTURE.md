@@ -428,8 +428,10 @@ module; the summary below is what other crates may rely on.
 | `media` | `PixelFormat`, `VideoFrame<'a>` (borrows pixels), `EncodedVideo { Config { sps, pps }, Frame { data, keyframe, pts_us } }`, `DisplayInfo`, `Rect`, `VideoRequest`, `AudioFormat`, `PcmChunk`, `AudioStreamKind` |
 | `input` | `TouchEvent { contacts: Vec<TouchContact>, time_ms }`, `TouchPhase`, `Button`, `ButtonEvent`, `KnobEvent`, `SiriAction`, `CarCallCommand` and `CarHidMessage` (requests that arrive over iAP2), `VoiceTrigger { Prewarm, PrewarmExpired, Activate, Release { held_ms }, Cancel }`, `InputEvent` |
 | `nav` | `NavApp`, `GeoPoint` (+ `distance_m`, `bearing_deg`), `Destination`, `DestinationSource`, `NavAction`, `NavRequest`, `NavOutcome`, `NavDelivery`, `NavStatus`, `ReportKind`, `RoutePreferences`, `RouteOption`, `RouteProgress`, `Place`, `PlaceSuggestion`, `PlaceQuery`, `FuelQuery` |
-| `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `ContactsRead`, `Contact`, `PhoneNumber`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
-| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, report, progress}` |
+| `android` | `AndroidPhase { Off, Starting, Restarting, Up, Stuck }`, `AndroidStatus { phase, opening, drawing }`: how far Android is, and which of its apps is on its way |
+| `patience` | `Patience`, `Say`: a failure that is tried again is info at first and a warning only when it lasts |
+| `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `ContactsRead`, `Contact`, `PhoneNumber`, `PhoneLists`, `CallRecord`, `CallKind`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all, read_lists}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, report, progress}` |
 | `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `SpotifyCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
@@ -820,6 +822,19 @@ home. A sign-in that is not finished within 5 minutes goes back to `SignedOut` w
 login URL is never logged or sent to the shell. The page opens in its own browser window; the YouTube
 host allow-list is not widened for it.
 
+**Start of Android.** With `start_at_boot` Android starts when the link says `Streaming`, else 12 s after
+`carlinkd`; the size of the car's screen also starts it. A session waits up to 30 s for the socket of the
+compositor. While Android boots and the car shows no picture of ours, `carlink-intent pace low` gives its
+control group a share of 25 in place of 100 of the processor and the card, for 60 s at most
+(`android_start.rs`). The share of the card only counts with the scheduler `bfq`.
+
+**An app that opens.** Whoever launches an app of Android, `Waydroid` announces it as `CoreEvent::Android`
+until the helper says that it is in front. Not with `AndroidHost::launch_behind`, for an app that stays behind
+our screens. After a lag of the event bus `watch::resync` shows the last status again. An app that had no process before is then marked as `drawing` until
+`carlink-intent drawn` finds `reportedDrawn=true` in what Android says of its activities (UNCONFIRMED on the
+Pi). An older helper does not know `pace` and `drawn`: Android then keeps its usual share, and the picture of
+the shell does not wait for the app.
+
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
 `shell.theme`, which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
 car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s without change and once after
@@ -864,6 +879,16 @@ The HFP audio nodes are found in this order: `phone.hfp_input_node_pattern` /
 `hfp_output_node_pattern` when set, then `LocalAudio::find_nodes_by_property("api.bluez5.address",
 <phone address>)` split by `media_class`, then the built-in name patterns. The phone book is
 downloaded on connect and again every `phone.contacts_refresh_min` while the phone stays connected.
+
+The same PBAP session reads the favourites (`fav`) and the newest 50 calls (`cch`), without photos. Each list
+has its own result and pauses, because the iPhone has a switch for each. The calls are read again 5 s after a
+call; nothing is read during one. `CoreEvent::PhoneLists` carries both. They are in memory only and go when
+another phone connects. A call without a name gets it from the contacts, else from the favourites.
+`Telephony::all_contacts` is the whole book for the screen, while `find_contacts("")` finds nobody, so that
+nobody is called by mistake. The time of a call has no zone: the shell reads it as its own local time, and
+finds its own record of the same call in the history. The phone may be in another zone: half hours between the
+two clocks count only when at least two calls agree on them. `CallState::phone` changes when another phone
+connects; the shell then drops the calls it has seen itself.
 
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.
@@ -953,7 +978,7 @@ Binary. `carlink-shell [--ipc 127.0.0.1:8790] [--config PATH] [--size WxH]`. Con
 daemon, sends `ShellCommand::Hello`, renders from `ShellEvent`s only. Without a daemon it shows a
 "connecting" screen and retries every second; `--demo` feeds canned events for UI work on
 Windows. Screens: launcher with dock, destination search (own keyboard, autocomplete, recents,
-fuel), now playing, phone (calls of this drive, contacts, keypad, call), assistant card, pairing,
+fuel), now playing, phone (favourites and last calls, contacts, keypad, call), assistant card, pairing,
 settings. When `ShellEvent::Foreground` names an external app the window shrinks to the side bar, 148 px
 wide at a height of 882, and Waydroid or Chromium shows beside it. An open assistant does not change that:
 its sign is in the side bar, and the app keeps its size and its touches.
@@ -961,7 +986,9 @@ its sign is in the side bar, and the app keeps its size and its touches.
 **Motion and pictures.** What moves by itself is worked out in `motion.rs` from the time that has passed: the
 screens draw at their final places, and `Motion` moves and fades the shapes afterwards. While something moves
 the window asks for a picture every 33.3 ms, and for none after that. An app that opens gets a picture of its
-own only when it is not in front within 150 ms. `icons.rs` draws icons and tiles once per size and keeps them
+own only when it is not in front within 150 ms (`ui/opening.rs`). It also comes for an app that somebody else
+launches, and stays until an app that had to start has drawn, 5 s at most. Under another app or a call it waits
+until our screen is free. `icons.rs` draws icons and tiles once per size and keeps them
 as textures. The values are in `docs/design/STYLEGUIDE.md`.
 
 **Two sizes of the picture.** With `carplay.view_areas` on, a car can offer two view areas.

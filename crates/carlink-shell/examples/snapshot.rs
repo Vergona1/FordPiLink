@@ -64,6 +64,9 @@ fn main() -> anyhow::Result<()> {
             | "home-phone"
             | "arrange"
             | "opening"
+            | "opening-start"
+            | "opening-restart"
+            | "opening-stuck"
             | "assistant"
             | "arrival"
             | "continue"
@@ -350,7 +353,7 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 }
 
 /// The pages that `ShellApp::show_page` knows.
-const PAGES: [&str; 11] = [
+const PAGES: [&str; 16] = [
     "side-bar",
     "iphone",
     "iphone-no-contacts",
@@ -359,6 +362,11 @@ const PAGES: [&str; 11] = [
     "spotify",
     "vehicle",
     "about",
+    "phone-contacts",
+    "phone-off",
+    "phone-no-favourites",
+    "phone-no-calls",
+    "phone-waiting",
     "phone-keypad",
     "phone-filter",
     "music-results",

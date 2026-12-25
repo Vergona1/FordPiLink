@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::{
-    AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination, DisplayInfo, EventBus,
-    LinkStatus, MotionState, NavStatus, NowPlaying, ShellEvent, SpotifyStatus, TextField,
-    VehicleState, VideoStatus,
+    AndroidStatus, AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination,
+    DisplayInfo, EventBus, LinkStatus, MotionState, NavStatus, NowPlaying, PhoneLists, ShellEvent,
+    SpotifyStatus, TextField, VehicleState, VideoStatus,
 };
 use tokio::sync::broadcast;
 
@@ -51,6 +51,7 @@ pub struct Snapshot {
     pub video: VideoStatus,
     pub sign_in_field: Option<TextField>,
     pub call: CallState,
+    pub phone_lists: PhoneLists,
     pub assistant: AssistantUiState,
     pub spotify: SpotifyStatus,
     pub pairing: PairingState,
@@ -58,6 +59,7 @@ pub struct Snapshot {
     pub apps: Vec<AppInfo>,
     /// The app to open again after Android has started anew.
     pub open_again: Option<AppId>,
+    pub android: AndroidStatus,
     pub arrival: Option<Waiting>,
     /// What the driver answered to the card about the route of the last drive.
     pub continued: Option<bool>,
@@ -115,12 +117,14 @@ impl Snapshot {
             field: self.sign_in_field.clone(),
         });
         out.push(ShellEvent::Call(self.call.clone()));
+        out.push(ShellEvent::PhoneLists(self.phone_lists.clone()));
         out.push(ShellEvent::Assistant(self.assistant.clone()));
         out.push(ShellEvent::Spotify(self.spotify.clone()));
         out.push(ShellEvent::Pairing(self.pairing.clone()));
         if let Some(settings) = &self.settings {
             out.push(ShellEvent::Settings(settings.clone()));
         }
+        out.push(ShellEvent::Android(self.android.clone()));
         if let Some(app) = self.open_again.clone() {
             out.push(ShellEvent::OpenAgain { app });
         }
@@ -283,10 +287,12 @@ impl Hub {
                 put(&mut now.nav, v.clone())
             }
             ShellEvent::OpenAgain { app } => put(&mut now.open_again, Some(app.clone())),
+            ShellEvent::Android(v) => put(&mut now.android, v.clone()),
             ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
             ShellEvent::Video(v) => put(&mut now.video, v.clone()),
             ShellEvent::SignInField { field } => put(&mut now.sign_in_field, field.clone()),
             ShellEvent::Call(v) => put(&mut now.call, v.clone()),
+            ShellEvent::PhoneLists(v) => put(&mut now.phone_lists, v.clone()),
             ShellEvent::Assistant(v) => put(&mut now.assistant, v.clone()),
             ShellEvent::Spotify(v) => put(&mut now.spotify, v.clone()),
             ShellEvent::Pairing(v) => put(&mut now.pairing, v.clone()),
@@ -329,6 +335,7 @@ impl Hub {
             CoreEvent::Display(display) => ShellEvent::Display { display },
             CoreEvent::NightMode(night) => ShellEvent::NightMode { night },
             CoreEvent::Call(v) => ShellEvent::Call(v),
+            CoreEvent::PhoneLists(v) => ShellEvent::PhoneLists(PhoneLists::clone(&v)),
             CoreEvent::Nav(v) => ShellEvent::Nav(v),
             CoreEvent::DestinationArrived(d) => ShellEvent::Arrival {
                 destination: Destination::clone(&d),
@@ -359,6 +366,7 @@ impl Hub {
                 return;
             }
             CoreEvent::OpenAgain(app) => ShellEvent::OpenAgain { app },
+            CoreEvent::Android(v) => ShellEvent::Android(v),
             CoreEvent::Assistant(v) => ShellEvent::Assistant(AssistantUiState::clone(&v)),
             CoreEvent::Dictation(v) => ShellEvent::Dictation((*v).clone()),
             CoreEvent::Toast { level, text } => ShellEvent::Toast { level, text },
@@ -411,6 +419,22 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ShellEvent::Arrival { .. }))
         );
+    }
+
+    #[test]
+    fn how_far_android_is_comes_once_and_again_for_a_new_shell() {
+        let hub = Hub::new(20);
+        let (_, mut rx) = hub.attach();
+        let status = AndroidStatus {
+            phase: carlink_core::AndroidPhase::Starting,
+            opening: Some(AppId::Waze),
+            drawing: None,
+        };
+        for _ in 0..2 {
+            hub.on_core(CoreEvent::Android(status.clone()));
+        }
+        assert_eq!(drain(&mut rx), [ShellEvent::Android(status.clone())]);
+        assert!(hub.attach().0.contains(&ShellEvent::Android(status)));
     }
 
     #[test]

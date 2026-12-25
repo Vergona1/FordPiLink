@@ -276,7 +276,7 @@ android_x() { grep -o 'MoveTo" x="[-0-9]*" y="0"' "$root/etc/carlink/labwc/rc.xm
 check "places of Android's window: two keys, the shell, a new window" "60 -233 0 60 " "$(android_x)"
 check "no placeholder left" "" "$(grep -rlE '@[A-Z_]+@' "$root/etc" || true)"
 for s in system user; do
-    check "$s.slice goes before Android" $'[Slice]\nCPUWeight=400' "$(grep -v '^#' "$root/etc/systemd/system/$s.slice.d/50-carlink.conf")"
+    check "$s.slice goes before Android" $'[Slice]\nCPUWeight=400\nIOWeight=400' "$(grep -v '^#' "$root/etc/systemd/system/$s.slice.d/50-carlink.conf")"
 done
 check "sound and picture may go before the apps" 1 "$(grep -c '^LimitNICE=-11$' "$root/etc/systemd/system/carlinkd.service")"
 check "dock width that differs from the settings is told" 1 "$(grep -c 'dock_px under .* is 148, but the dock is 120 wide' "$work/log1")"

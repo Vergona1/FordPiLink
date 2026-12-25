@@ -118,7 +118,12 @@ impl CallTracker {
             HfpEvent::CallRemoved { id } => {
                 self.calls.remove(id);
             }
-            HfpEvent::PhoneBook(_) | HfpEvent::NoPhoneBook(_) | HfpEvent::AudioLink(_) => {}
+            HfpEvent::PhoneBook(_)
+            | HfpEvent::NoPhoneBook(_)
+            | HfpEvent::ListsAsked
+            | HfpEvent::Favourites(_)
+            | HfpEvent::Calls(_)
+            | HfpEvent::AudioLink(_) => {}
         }
     }
 
@@ -221,11 +226,15 @@ impl CallTracker {
         })
     }
 
-    /// Calls with a number but no name yet, for phone-book lookup.
+    /// Calls with a number but no name yet, for phone-book lookup. Some phones give
+    /// the number as the name.
     pub fn unnamed_numbers(&self) -> Vec<(String, String)> {
         self.calls
             .iter()
-            .filter(|(_, c)| c.name.is_none())
+            .filter(|(_, c)| {
+                let name = c.name.as_deref().unwrap_or_default();
+                !name.chars().any(char::is_alphabetic)
+            })
             .filter_map(|(id, c)| c.number.as_ref().map(|n| (id.clone(), n.clone())))
             .collect()
     }
@@ -243,6 +252,7 @@ impl CallTracker {
         let primary = call(self.primary_id());
         CallState {
             phone_connected: self.phone.is_some(),
+            phone: 0,
             phone_name: self.phone.as_ref().and_then(|p| p.name.clone()),
             status: primary.map_or(CallStatus::Idle, |c| status_of(c.state)),
             number: primary.and_then(|c| c.number.clone()),
@@ -257,7 +267,7 @@ impl CallTracker {
             // The backend knows this, not the calls.
             can_hold: false,
             audio_in_car: None,
-            // The actor knows these.
+            // The actor knows these, and the number of the phone.
             contacts: ContactsRead::NotYet,
             contacts_at_unix_ms: None,
         }

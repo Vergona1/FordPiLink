@@ -106,7 +106,7 @@ impl Waydroid {
         let mut st = self.lock();
         (st.fitted, st.applied, st.kept) = (false, None, false);
         (st.prepared, st.prepare_tries) = (false, 0);
-        (st.apps, st.waze_pid) = (None, None);
+        (st.apps, st.waze_pid, st.last) = (None, None, None);
     }
 
     /// The driver wants an app now.
@@ -185,6 +185,15 @@ impl Waydroid {
                 false
             }
         }
+    }
+
+    /// Before a session starts: without a screen Android would start in vain. With one
+    /// nothing is waited for.
+    pub(super) async fn need_screen(&self) -> Result<(), ServiceError> {
+        if self.socket().is_some() || self.has_screen().await {
+            return Ok(());
+        }
+        Err(ServiceError::unavailable("There is no screen for Android"))
     }
 
     /// Waits for a compositor that stays. `true` when it is not known where its
@@ -460,6 +469,21 @@ mod tests {
         assert_eq!(f.phase(), Phase::Restarting);
         f.android.watch(false).await;
         assert_eq!(f.phase(), Phase::Up);
+    }
+
+    #[tokio::test]
+    async fn a_first_start_waits_for_the_compositor() {
+        let f = Fakes::with_screen();
+        f.flag("down");
+        {
+            let start = f.android.ensure_ready();
+            let early = tokio::time::timeout(Duration::from_millis(800), start).await;
+            assert!(early.is_err());
+        }
+        assert!(f.calls("session start").is_empty());
+        f.screen("one");
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.calls("session start").len(), 1);
     }
 
     #[tokio::test]

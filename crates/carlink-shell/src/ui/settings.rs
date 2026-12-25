@@ -8,7 +8,7 @@ use serde_json::json;
 
 use carlink_core::apps::MediaSource;
 use carlink_core::config::ThemeMode;
-use carlink_core::ipc::{PairingCommand, SpotifyCommand};
+use carlink_core::ipc::{CallCommand, PairingCommand, SpotifyCommand};
 use carlink_core::{
     AssistantSpend, ContactsRead, HomeLayout, NavApp, ShellCommand, SignInState, SpotifyAccount,
 };
@@ -22,6 +22,7 @@ use crate::screen::{Screen, SettingsPage};
 use crate::sizes::settings::{GROUP_RADIUS, LEFT, NAME, RIGHT, ROW, SWITCH};
 use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, SMALL_TEXT, TITLE, frame};
 use crate::theme::Palette;
+use crate::ui::calls;
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
@@ -430,7 +431,7 @@ impl ShellApp {
         }
     }
 
-    /// The page of the iPhone: calls, music and contacts with what is known of each.
+    /// The page of the iPhone: calls, music and its lists with what is known of each.
     pub(crate) fn draw_iphone(
         &mut self,
         ui: &mut Ui,
@@ -442,50 +443,84 @@ impl ShellApp {
         if pen.back_circle() {
             a.push(UiAction::Back);
         }
-        pen.title("iPhone", true, column(pen).right());
-        let rows = self.iphone_rows(crate::app::unix_ms());
-        let mut group = Group::new(pen, FIRST, rows.len());
-        for (name, value) in &rows {
-            let end = if *name == "Contacts" && self.contacts_failed() {
-                End::Trouble(value)
-            } else {
-                End::Value(value)
-            };
-            group.row(pen, name, None, end, false);
-        }
-        let top = FIRST + ROW * rows.len() as f32 + frame::GROUP_GAP;
+        let r = column(pen);
+        pen.title("iPhone", true, r.right() - ASK_WIDTH - 24.0);
         let on = self.state.settings.as_ref().is_none_or(|s| s.bluetooth);
+        let connected = on && self.state.call.phone_connected;
+        let troubles = self.lists().iter().any(|(_, read)| trouble(*read));
+        // Somebody may just have turned a switch on the phone.
+        let now_ms = self.now_ms();
+        let left = self.lists_awaited(now_ms).into_iter().flatten().max();
+        if connected && (troubles || left.is_some()) {
+            let ask = area(r.right() - ASK_WIDTH, 12.0, ASK_WIDTH, MAIN_TOUCH);
+            let words = if left.is_some() {
+                "Asking"
+            } else {
+                "Ask again"
+            };
+            if let Some(left) = left {
+                let ctx = pen.ui.ctx();
+                ctx.request_repaint_after(std::time::Duration::from_millis(left));
+            }
+            if pen.button(ask, words, None, Look::Primary, left.is_none()) {
+                self.state.ask_lists(now_ms);
+                a.push(UiAction::Send(ShellCommand::Call(CallCommand::ReadLists)));
+            }
+        }
+        let rows = self.iphone_rows(crate::app::unix_ms());
+        let mut group = Group::new(pen, FIRST, rows.len() + 1);
+        for row in &rows {
+            let end = if row.trouble {
+                End::Trouble(&row.value)
+            } else {
+                End::Value(&row.value)
+            };
+            group.row(pen, row.name, row.hint.as_deref(), end, false);
+        }
         let end = End::Leads(if on { "On" } else { "Off" });
-        if Group::new(pen, top, 1).row(pen, "Bluetooth", None, end, true) {
+        if group.row(pen, "Bluetooth", None, end, true) {
             a.push(UiAction::Open(Screen::BluetoothSwitches));
         }
-        if let Some(hint) = self.contacts_hint().filter(|_| on) {
-            let r = column(pen);
-            let top = top + ROW + frame::TILE_GAP;
-            let words = area(r.left() + INSET, top, r.width() - INSET * 2.0, 110.0);
-            pen.paragraph(words, hint, BODY, pen.p.text_dim);
+        if let Some(hint) = self.lists_hint().filter(|_| connected) {
+            let top = FIRST + ROW * (rows.len() + 1) as f32 + 16.0;
+            let words = area(r.left() + INSET, top, r.width() - INSET * 2.0, 100.0);
+            pen.paragraph(words, hint, SMALL_TEXT, pen.p.text_dim);
         }
     }
 
-    /// The last read of the contacts brought none.
-    fn contacts_failed(&self) -> bool {
-        let read = self.state.call.contacts;
-        !matches!(read, ContactsRead::NotYet | ContactsRead::Read)
+    /// The lists of the iPhone, and how the last read of each ended.
+    fn lists(&self) -> [(&'static str, ContactsRead); 3] {
+        let lists = &self.state.phone_lists;
+        [
+            ("Contacts", self.state.call.contacts),
+            ("Favorites", lists.favourites_read),
+            ("Recents", lists.calls_read),
+        ]
     }
 
-    /// What helps when the contacts stay away.
-    fn contacts_hint(&self) -> Option<&'static str> {
-        match self.state.call.contacts {
-            ContactsRead::Empty | ContactsRead::Refused | ContactsRead::SwitchOff => {
-                Some(SYNC_HINT)
-            }
-            ContactsRead::LinkTaken => Some(LINK_HINT),
-            _ => self.state.contacts.is_empty().then_some(SYNC_HINT),
+    /// How long the answer of each list is awaited after somebody asked, ms.
+    fn lists_awaited(&self, now_ms: u64) -> [Option<u64>; 3] {
+        let lists = &self.state.phone_lists;
+        [
+            lists.contacts_asked,
+            lists.favourites_asked,
+            lists.calls_asked,
+        ]
+        .map(|asked| self.state.awaits_list(asked, now_ms))
+    }
+
+    /// What helps when a list stays away.
+    fn lists_hint(&self) -> Option<&'static str> {
+        let reads = self.lists().map(|(_, read)| read);
+        if reads.contains(&ContactsRead::LinkTaken) {
+            return Some(LINK_HINT);
         }
+        let not_shared = |read| calls::missing(read) == Some(calls::Missing::NotShared);
+        reads.into_iter().any(not_shared).then_some(SWITCH_HINT)
     }
 
     /// The lines of the iPhone's page. Only what the shell was told.
-    fn iphone_rows(&self, now_ms: u64) -> [(&'static str, String); 4] {
+    fn iphone_rows(&self, now_ms: u64) -> [PhoneRow; 5] {
         let settings = self.state.settings.as_ref();
         let link = if settings.is_some_and(|s| !s.bluetooth) {
             Some("Bluetooth is off")
@@ -503,28 +538,56 @@ impl ShellApp {
             (None, Some(_)) => "Paused",
             (None, None) => "Nothing playing",
         };
+        let plain = |name, value: &str| PhoneRow {
+            name,
+            value: value.to_owned(),
+            ..PhoneRow::default()
+        };
         // Contacts of an earlier drive are there before the first read.
         let some = !self.state.contacts.is_empty();
-        let contacts = match self.state.call.contacts {
-            ContactsRead::NotYet if !some => "Not read yet",
-            ContactsRead::NotYet | ContactsRead::Read => "Ready",
-            ContactsRead::Empty => "The phone sent none",
-            ContactsRead::Refused => "The phone refused",
-            ContactsRead::SwitchOff => "Not allowed on the phone",
-            ContactsRead::LinkTaken => "The phone turned it down",
-            ContactsRead::Timeout => "No answer",
-            ContactsRead::NotReady | ContactsRead::Failed => "Failed",
-        };
-        let read = match self.state.call.contacts_at_unix_ms {
-            Some(at) => format::call_time(at, now_ms, self.imperial()),
-            None if some => "Not known".to_owned(),
-            None => "Not read yet".to_owned(),
-        };
+        let at = self.state.call.contacts_at_unix_ms;
+        let at = at.map(|at| format::call_time(at, now_ms, self.imperial()));
+        let mut awaited = self.lists_awaited(self.now_ms()).into_iter();
+        let [contacts, favourites, recents] = self.lists().map(|(name, read)| {
+            let contacts = name == "Contacts";
+            if awaited.next().flatten().is_some() {
+                return plain(name, "Asking");
+            }
+            let value = match read {
+                ContactsRead::NotYet if contacts && some => "Ready",
+                ContactsRead::NotYet => "Not read yet",
+                ContactsRead::Read => "Ready",
+                ContactsRead::Empty => "The phone sent none",
+                ContactsRead::Refused => "The phone refused",
+                ContactsRead::SwitchOff => "Not allowed on the phone",
+                ContactsRead::LinkTaken => "The phone turned it down",
+                ContactsRead::Timeout => "No answer",
+                ContactsRead::NotReady | ContactsRead::Failed => "Failed",
+            };
+            let hint = if calls::missing(read) == Some(calls::Missing::NotShared) {
+                let switch = match name {
+                    "Contacts" => "Sync Contacts",
+                    "Favorites" => "Phone Favorites",
+                    _ => "Phone Recents",
+                };
+                Some(format!("Its switch: {switch}"))
+            } else {
+                let at = at.as_ref().filter(|_| contacts);
+                at.map(|at| format!("Last read {at}"))
+            };
+            PhoneRow {
+                hint,
+                trouble: trouble(read),
+                ..plain(name, value)
+            }
+        });
+        let ready = link.unwrap_or("Ready");
         [
-            ("Calls", link.unwrap_or("Ready").to_owned()),
-            ("Music", music.to_owned()),
-            ("Contacts", contacts.to_owned()),
-            ("Contacts last read", read),
+            plain("Calls", ready),
+            plain("Music", music),
+            contacts,
+            favourites,
+            recents,
         ]
     }
 
@@ -762,9 +825,28 @@ impl ShellApp {
     }
 }
 
-/// The switch to look at when contacts are missing.
-const SYNC_HINT: &str = "To see contacts: on the iPhone open Settings > Bluetooth > (i) and turn \
-                             on Sync Contacts";
+/// A line of the iPhone's page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PhoneRow {
+    name: &'static str,
+    value: String,
+    /// Words below the name.
+    hint: Option<String>,
+    /// The value says that something went wrong.
+    trouble: bool,
+}
+
+/// The last read of a list brought nothing.
+fn trouble(read: ContactsRead) -> bool {
+    !matches!(read, ContactsRead::NotYet | ContactsRead::Read)
+}
+
+/// Width of the button that asks the iPhone again.
+const ASK_WIDTH: f32 = 260.0;
+
+/// The way to the switches when a list is missing.
+const SWITCH_HINT: &str = "On the iPhone open Settings > Bluetooth, tap (i) next to the car's name \
+                           and turn on what is missing.";
 
 /// What may help when the iPhone turns the link for its contacts down.
 const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
@@ -1018,14 +1100,15 @@ mod tests {
         app.state.contacts.clear();
         app.state.call.contacts = ContactsRead::NotYet;
         app.state.call.contacts_at_unix_ms = None;
-        let known = |app: &ShellApp| app.iphone_rows(NOW).map(|(_, value)| value);
+        app.state.phone_lists = carlink_core::PhoneLists::default();
+        let known = |app: &ShellApp| app.iphone_rows(NOW).map(|row| row.value);
         let not_yet = "Not read yet";
         // The song of the demo is Spotify's, not the phone's.
-        let first = ["Ready", "Nothing playing", not_yet, not_yet];
+        let first = ["Ready", "Nothing playing", not_yet, not_yet, not_yet];
         assert_eq!(known(&app), first);
         app.open(Screen::Bluetooth);
         app.pump(0);
-        assert_eq!(known(&app)[2..], ["Ready", "Not known"]);
+        assert_eq!(known(&app)[2..], ["Ready", not_yet, not_yet]);
         let now = app.state.now_playing.as_mut().expect("a song");
         (now.source, now.playing) = (MediaSource::Phone, true);
         assert_eq!(known(&app)[1], "Playing");
@@ -1033,11 +1116,21 @@ mod tests {
         assert_eq!(known(&app)[1], "Off");
         // How the last read ended, and when one brought something.
         app.state.call.contacts_at_unix_ms = Some(NOW);
-        assert_eq!(known(&app)[3], format::clock_text(NOW, app.imperial()));
-        assert_eq!(app.contacts_hint(), None);
+        let at = format::clock_text(NOW, app.imperial());
+        let hint = app.iphone_rows(NOW)[2].hint.clone();
+        assert_eq!(hint, Some(format!("Last read {at}")));
+        assert_eq!(app.lists_hint(), None);
         for (read, value, hint) in [
-            (ContactsRead::Refused, "The phone refused", Some(SYNC_HINT)),
-            (ContactsRead::Empty, "The phone sent none", Some(SYNC_HINT)),
+            (
+                ContactsRead::Refused,
+                "The phone refused",
+                Some(SWITCH_HINT),
+            ),
+            (
+                ContactsRead::Empty,
+                "The phone sent none",
+                Some(SWITCH_HINT),
+            ),
             (
                 ContactsRead::LinkTaken,
                 "The phone turned it down",
@@ -1046,25 +1139,57 @@ mod tests {
             (ContactsRead::Timeout, "No answer", None),
             (ContactsRead::Read, "Ready", None),
         ] {
-            app.state.call.contacts = read;
-            assert_eq!(app.contacts_failed(), read != ContactsRead::Read);
-            assert_eq!(value_colour(&mut app, value), {
+            for list in 0..3 {
+                let ready = ContactsRead::Read;
+                let lists = &mut app.state.phone_lists;
+                let mut reads = [ready; 3];
+                reads[list] = read;
+                app.state.call.contacts = reads[0];
+                (lists.favourites_read, lists.calls_read) = (reads[1], reads[2]);
                 let p = app.palette();
-                Some(if app.contacts_failed() {
-                    p.warning
-                } else {
-                    p.text_dim
-                })
-            });
-            assert_eq!(
-                (known(&app)[2].as_str(), app.contacts_hint()),
-                (value, hint)
-            );
+                let bad = read != ready;
+                let colour = if bad { p.warning } else { p.text_dim };
+                assert_eq!(value_colour(&mut app, value), Some(colour));
+                assert_eq!(
+                    (known(&app)[2 + list].as_str(), app.lists_hint()),
+                    (value, hint)
+                );
+                assert_eq!(app.iphone_rows(NOW)[2 + list].trouble, bad);
+                // Asking again helps only when something is missing.
+                let ask = UiAction::Send(ShellCommand::Call(CallCommand::ReadLists));
+                app.open(Screen::Bluetooth);
+                let targets = targets_of(&mut app);
+                assert_eq!(targets.iter().any(|t| t.contains("Ask again")), bad);
+                if bad {
+                    let mut lists = app.state.phone_lists.clone();
+                    assert_eq!(tap_row(&mut app, SIZES[0], "Ask again"), [ask]);
+                    // It says so until the answers are there, and takes no more taps.
+                    assert_eq!(known(&app)[2..], ["Asking"; 3]);
+                    assert!(value_colour(&mut app, "Ask again").is_none());
+                    assert!(tap_row(&mut app, SIZES[0], "Asking").is_empty());
+                    lists.set_asked(true);
+                    let tell = |app: &mut ShellApp, lists: &carlink_core::PhoneLists| {
+                        app.show_event(carlink_core::ShellEvent::PhoneLists(lists.clone()));
+                    };
+                    tell(&mut app, &lists);
+                    assert_eq!(known(&app)[2..], ["Asking"; 3]);
+                    lists.set_asked(false);
+                    tell(&mut app, &lists);
+                    assert_eq!(known(&app)[2 + list], value);
+                }
+            }
         }
         app.state.call.phone_connected = false;
         assert_eq!(known(&app)[..2], ["Not connected"; 2]);
         app.state.settings.as_mut().unwrap().bluetooth = false;
         assert_eq!(known(&app)[..2], ["Bluetooth is off"; 2]);
+    }
+
+    /// What can be tapped on the page of the iPhone.
+    fn targets_of(app: &mut ShellApp) -> Vec<String> {
+        take_targets();
+        let _ = value_colour(app, "");
+        take_targets().into_iter().map(|(_, name)| name).collect()
     }
 
     /// The colour of the first of these words on the page of the iPhone.

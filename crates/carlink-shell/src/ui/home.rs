@@ -4,16 +4,15 @@ use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, 
 
 use carlink_core::{AppId, HomeLayout, ToastLevel};
 
-use crate::app::{OPENING_HOLD_MS, ShellApp, UiAction};
+use crate::app::{ShellApp, UiAction};
 use crate::arrange::{self, Arranging, Finger, Gestures, Outcome, Under};
 use crate::background::Wallpaper;
 use crate::icons::{self, IconKind};
 use crate::layout::{HomeGeometry, Layout};
 use crate::motion::{self, Motion, Spring, Trail};
 use crate::pins;
-use crate::screen::Screen;
 use crate::sizes::{self, home as size};
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 use crate::tiles::{self, Tile};
 use crate::ui::bar_apps::BarView;
 use crate::ui::widgets::{self, Look, Press, hit};
@@ -23,13 +22,6 @@ use crate::ui::widgets::{self, Look, Press, hit};
 const FLICK: f32 = 700.0;
 /// How often a finger that rests is looked at.
 const GESTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
-/// An app that is not there after this long gets its name on the screen, ms.
-const OPENING_LABEL_MS: u64 = 2_000;
-/// After this long the user is offered a way out, ms.
-const OPENING_SLOW_MS: u64 = 8_000;
-/// How much of the ground of an app that opens is the colour of the night; the rest
-/// is the colour of the app.
-const OPENING_DARK: f32 = 0.85;
 
 /// What the launcher remembers between frames.
 #[derive(Debug, Default)]
@@ -132,53 +124,6 @@ impl HomeView {
             self.let_go();
             (self.grip, self.settling) = (None, None);
         }
-    }
-}
-
-/// An external app that was started and is not in front yet.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Opening {
-    /// The app.
-    pub app: AppId,
-    /// When it was asked for last, ms.
-    pub since: u64,
-    /// When its picture appears, if the app is not in front before, ms.
-    pub from: u64,
-    /// The screen it was started from.
-    pub screen: Screen,
-    /// `ShellState::launch_failures` at that time.
-    pub failures: u64,
-    /// When it came to the front, ms. The picture stays for a moment longer.
-    pub there: Option<u64>,
-}
-
-impl Opening {
-    /// How much one sees of its picture. An app that was fast gets none.
-    pub(crate) fn share(&self, now_ms: u64) -> f32 {
-        if self.there.is_some_and(|there| there <= self.from) {
-            0.0
-        } else {
-            motion::opening(self.from, now_ms)
-        }
-    }
-
-    /// How long until something changes on it, ms.
-    pub(crate) fn next_ms(&self, now_ms: u64) -> Option<u64> {
-        let share = self.share(now_ms);
-        let fades = (share > 0.0 && share < 1.0).then_some(motion::STEP.as_millis() as u64);
-        let times = match self.there {
-            Some(there) => [self.from, there + OPENING_HOLD_MS, 0],
-            None => [
-                self.from,
-                self.since + OPENING_LABEL_MS,
-                self.since + OPENING_SLOW_MS,
-            ],
-        };
-        let next = times.into_iter().filter(|at| *at > now_ms).min();
-        let next = next.map(|at| at - now_ms);
-        // It is due when it is over.
-        let over = self.there.is_some_and(|t| t + OPENING_HOLD_MS <= now_ms);
-        fades.into_iter().chain(next).chain(over.then_some(0)).min()
     }
 }
 
@@ -601,71 +546,6 @@ impl ShellApp {
             a.push(UiAction::Home);
         }
     }
-
-    /// The picture between a tap on an app and the app itself, in the colour of the
-    /// app: always a dark one, like the strip beside it. It says what is opening when
-    /// that takes long. Until it is there our screen shows, and takes no taps.
-    pub(crate) fn draw_opening(&self, ui: &mut Ui, l: &Layout, a: &mut Vec<UiAction>, now_ms: u64) {
-        let Some(opening) = &self.opening else { return };
-        let area = l.beside_dock();
-        let _ = hit(ui, area, "opening");
-        let share = opening.share(self.motion.now());
-        if share <= 0.0 {
-            return;
-        }
-        let (p, painter) = (&Palette::DARK, ui.painter().clone());
-        let mark = motion::mark(ui);
-        painter.rect_filled(area, 0.0, opening_ground(&painter, &opening.app));
-        let side = l.px(size::ICON);
-        let icon = Rect::from_center_size(area.center(), vec2(side, side));
-        let tiles = tiles::launcher_tiles(&self.state.apps);
-        let tile = tiles.iter().find(|tile| tile.id == opening.app);
-        let kind = tile.map_or(IconKind::App, |tile| tile.icon);
-        paint_app(&painter, &opening.app, kind, icon, 1.0);
-        motion::shift(ui, mark, Vec2::ZERO, share);
-        let age = now_ms.saturating_sub(opening.since);
-        if age < OPENING_LABEL_MS || opening.there.is_some() {
-            return;
-        }
-        let title = tile.map(|tile| tile.title.as_str());
-        let slow = age >= OPENING_SLOW_MS;
-        let text = if slow {
-            format!("{} is taking longer than usual", title.unwrap_or("The app"))
-        } else {
-            format!("Opening {}", title.unwrap_or("the app"))
-        };
-        let text_size = l.text(sizes::HEADING);
-        let room = area.width() - l.px(80.0);
-        widgets::text(
-            &painter,
-            pos2(area.center().x, icon.bottom() + l.px(70.0)),
-            Align2::CENTER_CENTER,
-            &widgets::fit_text(&painter, &text, text_size, room),
-            text_size,
-            p.text,
-        );
-        if slow {
-            let each = vec2(l.px(260.0), l.touch(sizes::MAIN_TOUCH));
-            let aside = vec2((each.x + l.px(sizes::TOUCH_GAP)) / 2.0, 0.0);
-            let middle = pos2(area.center().x, icon.bottom() + l.px(180.0));
-            let size = l.text(sizes::CONTROL);
-            let again = Rect::from_center_size(middle - aside, each);
-            if widgets::pill(ui, again, "Try again", None, Look::Primary, p, size) {
-                a.push(UiAction::OpenApp(opening.app.clone()));
-            }
-            let home = Rect::from_center_size(middle + aside, each);
-            if widgets::pill(ui, home, "Home", None, Look::Normal, p, size) {
-                a.push(UiAction::Home);
-            }
-        }
-    }
-}
-
-/// The ground of the picture of an app that opens.
-fn opening_ground(painter: &Painter, app: &AppId) -> Color32 {
-    let own = crate::app_icons::get(painter.ctx(), app);
-    let tile = own.map_or(theme::app_colours(app).0, |own| own.edge);
-    tile.lerp_to_gamma(Palette::DARK.background, OPENING_DARK)
 }
 
 /// A card lies on `r`.
@@ -785,6 +665,7 @@ fn draw_dots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::Screen;
     use crate::ui::testing::demo;
     use carlink_core::ShellCommand;
     use egui::Event;

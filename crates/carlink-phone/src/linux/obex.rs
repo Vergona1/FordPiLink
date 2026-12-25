@@ -7,7 +7,9 @@
 //! drop guard, so it also goes when the download is aborted (the phone
 //! disconnects, the daemon shuts down); files a killed process left behind
 //! are removed before the next download. Contacts never leave the device and
-//! are never logged; only counts, byte sizes and transfer states are.
+//! are never logged; only counts, byte sizes and transfer states are. The
+//! favourites and the call history come the same way, in the same session while it
+//! holds ([`pbap::read_lists`]).
 //!
 //! Completion is signal driven: obexd unregisters the transfer object in the
 //! same pass in which it sets `Status` to `complete`, so polling the property
@@ -26,7 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_core::{Contact, ServiceError, ServiceResult, Shutdown};
+use carlink_core::{ServiceError, ServiceResult, Shutdown};
 use futures_util::StreamExt;
 use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -38,7 +40,7 @@ use super::pipewire::prop_str;
 use super::{bounded, bus_error};
 use crate::hfp::HfpEvent;
 use crate::once::SeenOnce;
-use crate::pbap::{self, Outcome, Pull, Source, TransferEnd};
+use crate::pbap::{self, Folder, Lists, Order, Outcome, Outcomes, Pull, Source, TransferEnd};
 use crate::service::COMMAND_TIMEOUT;
 use crate::vcard::{self, MAX_VCARD_BYTES};
 
@@ -127,15 +129,18 @@ async fn remove_session(conn: &Connection, path: OwnedObjectPath) {
 struct ObexBook {
     address: String,
     runtime_dir: PathBuf,
+    /// Gets each list as soon as it is read.
+    events: Option<mpsc::Sender<HfpEvent>>,
     /// The session bus, connected at the first use.
     bus: OnceCell<Connection>,
 }
 
 impl ObexBook {
-    fn new(address: String, runtime_dir: PathBuf) -> Self {
+    fn new(address: String, runtime_dir: PathBuf, events: mpsc::Sender<HfpEvent>) -> Self {
         Self {
             address,
             runtime_dir,
+            events: Some(events),
             bus: OnceCell::new(),
         }
     }
@@ -150,6 +155,101 @@ impl ObexBook {
             .await
             .map_err(|_| ServiceError::unavailable("no session bus"))
     }
+
+    async fn tell(&self, event: HfpEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Lists for ObexBook {
+    type Session = ObexSession;
+
+    async fn open(&self) -> ServiceResult<ObexSession> {
+        open_session(self.bus().await?, &self.address).await
+    }
+
+    async fn close(&self, session: ObexSession) {
+        session.close().await;
+    }
+
+    async fn fetch(&self, session: &ObexSession, folder: Folder) -> ServiceResult<String> {
+        fetch(&session.conn, session, folder.pull(), &self.runtime_dir).await
+    }
+
+    /// Hands on what `folder` brought, and logs it without names.
+    async fn report(&self, folder: Folder, read: ServiceResult<String>) -> Outcome {
+        let (event, outcome) = match folder {
+            Folder::Contacts => match parsed(folder, read, vcard::parse_vcards).await {
+                Ok(contacts) => (HfpEvent::PhoneBook(contacts), Outcome::Read),
+                Err(why) => (HfpEvent::NoPhoneBook(why.into()), why),
+            },
+            Folder::Favourites => {
+                let cards = parsed(folder, read, vcard::parse_vcards).await;
+                let outcome = cards.as_ref().err().copied();
+                let event = HfpEvent::Favourites(cards.map_err(Into::into));
+                (event, outcome.unwrap_or(Outcome::Read))
+            }
+            Folder::Calls => {
+                let parse = |text: &str| vcard::parse_calls(text, usize::from(pbap::MAX_CALLS));
+                let calls = parsed(folder, read, parse).await;
+                let outcome = calls.as_ref().err().copied();
+                let event = HfpEvent::Calls(calls.map_err(Into::into));
+                (event, outcome.unwrap_or(Outcome::Read))
+            }
+        };
+        self.tell(event).await;
+        outcome
+    }
+
+    async fn report_not_asked(&self, folder: Folder) {
+        let why = pbap::Reason::NotAsked;
+        tracing::info!(?folder, "list of the phone not read: {why}");
+        let how = Outcome::Failed(why).into();
+        self.tell(match folder {
+            Folder::Contacts => HfpEvent::NoPhoneBook(how),
+            Folder::Favourites => HfpEvent::Favourites(Err(how)),
+            Folder::Calls => HfpEvent::Calls(Err(how)),
+        })
+        .await;
+    }
+}
+
+/// The entries of a list, or why there are none. Only their number is logged.
+async fn parsed<T: Send + 'static>(
+    folder: Folder,
+    read: ServiceResult<String>,
+    parse: impl FnOnce(&str) -> Vec<T> + Send + 'static,
+) -> Result<Vec<T>, Outcome> {
+    let read = match read {
+        // A thousand cards take a moment: that stays off the async workers.
+        Ok(text) => tokio::task::spawn_blocking(move || parse(&text))
+            .await
+            .map_err(bus_error),
+        Err(e) => Err(e),
+    };
+    match read {
+        Ok(entries) if entries.is_empty() => {
+            tracing::info!(?folder, "list of the phone is empty (its switch off?)");
+            Err(Outcome::Empty)
+        }
+        Ok(entries) => {
+            tracing::info!(?folder, count = entries.len(), "list of the phone read");
+            Ok(entries)
+        }
+        Err(e) => {
+            let reason = pbap::reason(&e);
+            tracing::info!(
+                ?folder,
+                ?reason,
+                error = %pbap::loggable(&e),
+                "list of the phone not read: {reason}"
+            );
+            Err(Outcome::Failed(reason))
+        }
+    }
 }
 
 #[async_trait]
@@ -161,8 +261,8 @@ impl Source for ObexBook {
         }
     }
 
-    async fn read(&self) -> ServiceResult<Vec<Contact>> {
-        download(self.bus().await?, &self.address, &self.runtime_dir).await
+    async fn read(&self, folders: &[Folder]) -> ServiceResult<Outcomes> {
+        pbap::read_lists(self, folders).await
     }
 }
 
@@ -183,7 +283,12 @@ async fn offers_client(conn: &Connection) -> bool {
 /// Starts obexd, so that a phone that pairs or connects can see that this
 /// device reads phone books, and the first read finds it running.
 pub(crate) async fn start_service(mut shutdown: Shutdown) {
-    let obexd = ObexBook::new(String::new(), PathBuf::new());
+    let obexd = ObexBook {
+        address: String::new(),
+        runtime_dir: PathBuf::new(),
+        events: None,
+        bus: OnceCell::new(),
+    };
     tokio::select! {
         offered = pbap::wait_until_offered(&obexd, START_WAIT) => {
             if offered {
@@ -196,19 +301,26 @@ pub(crate) async fn start_service(mut shutdown: Shutdown) {
     }
 }
 
-/// Reads the phone book of `address` after `delay` and sends it to the actor.
-/// Never during a call (spec 4.7). An empty book is not sent, so a cache is
+/// Reads the lists of the phone `address` and sends them to the actor. Never during a call (spec 4.7). An empty book is not sent, so a cache is
 /// kept. The log gets the reason of a failure, without address or names.
 /// `None` when the daemon stops.
 pub(crate) async fn sync_phonebook(
     address: String,
     runtime_dir: PathBuf,
     events: mpsc::Sender<HfpEvent>,
-    delay: Duration,
+    order: Order,
     busy: watch::Receiver<bool>,
     mut shutdown: Shutdown,
-) -> Option<Outcome> {
+) -> Option<Outcomes> {
+    let Order {
+        folders,
+        delay,
+        by_hand,
+    } = order;
     let attempt = async {
+        if by_hand {
+            let _ = events.send(HfpEvent::ListsAsked).await;
+        }
         // Only one download runs at a time (`pbap::Reader`), so any download
         // file found now is a leftover.
         let dir = runtime_dir.clone();
@@ -216,30 +328,20 @@ pub(crate) async fn sync_phonebook(
             Ok(0) | Err(_) => {}
             Ok(removed) => tracing::info!(removed, "stale phone book downloads removed"),
         }
-        let book = ObexBook::new(address, runtime_dir);
-        let outcome = match pbap::read_once(&book, delay, busy).await? {
-            Ok(contacts) if contacts.is_empty() => {
-                tracing::info!("phone book empty (Sync Contacts off?)");
-                Outcome::Empty
-            }
-            Ok(contacts) => {
-                tracing::info!(count = contacts.len(), "phone book read");
-                let _ = events.send(HfpEvent::PhoneBook(contacts)).await;
-                Outcome::Read
-            }
+        let book = ObexBook::new(address, runtime_dir, events);
+        let outcomes = match pbap::read_once(&book, &folders, delay, busy).await? {
+            Ok(outcomes) => outcomes,
             Err(e) => {
-                let reason = pbap::reason(&e);
-                tracing::info!(?reason, error = %pbap::loggable(&e), "phone book not read: {reason}");
-                Outcome::Failed(reason)
+                for folder in &folders {
+                    book.report(*folder, Err(e.clone())).await;
+                }
+                pbap::all_failed(&folders, pbap::reason(&e))
             }
         };
-        if outcome != Outcome::Read {
-            let _ = events.send(HfpEvent::NoPhoneBook(outcome.into())).await;
-        }
-        Some(outcome)
+        Some(outcomes)
     };
     tokio::select! {
-        outcome = attempt => outcome,
+        outcomes = attempt => outcomes,
         _ = shutdown.wait() => None,
     }
 }
@@ -262,12 +364,8 @@ fn remove_stale_downloads(dir: &Path) -> usize {
         .count()
 }
 
-/// One complete PBAP session: create, pull, close, parse.
-async fn download(
-    conn: &Connection,
-    address: &str,
-    runtime_dir: &Path,
-) -> ServiceResult<Vec<Contact>> {
+/// Connects to the phone.
+async fn open_session(conn: &Connection, address: &str) -> ServiceResult<ObexSession> {
     let mut options: HashMap<String, OwnedVariant> = HashMap::new();
     options.insert("Target".into(), OwnedVariant::from(Str::from("pbap")));
     let path: OwnedObjectPath = bounded(SESSION_TIMEOUT, WHAT, async {
@@ -279,23 +377,33 @@ async fn download(
             .map_err(bus_error)
     })
     .await?;
-    let session = ObexSession {
+    Ok(ObexSession {
         conn: conn.clone(),
-        path: Some(path.clone()),
-    };
+        path: Some(path),
+    })
+}
 
+/// The cards that `wanted` names.
+async fn fetch(
+    conn: &Connection,
+    session: &ObexSession,
+    wanted: &Pull,
+    runtime_dir: &Path,
+) -> ServiceResult<String> {
+    let Some(path) = &session.path else {
+        return Err(ServiceError::unavailable("the session is closed"));
+    };
     // From here on the file may exist. The guard removes it when this future
     // is dropped at any await below, and after parsing otherwise.
     let target = TempFile(next_target(runtime_dir));
-    let pulled = pull(conn, path.as_str(), &pbap::CONTACTS, &target.0).await;
-    session.close().await;
+    let pulled = pull(conn, path.as_str(), wanted, &target.0).await;
 
-    // Parsing a large file is CPU and disk work: it stays off the async workers.
+    // Disk work stays off the async workers.
     // The guard moves into the closure, so the file is removed once it has been
     // read (or right away when the pull failed).
     tokio::task::spawn_blocking(move || {
         let target = target;
-        pulled.and_then(|()| read_and_parse(&target.0))
+        pulled.and_then(|()| read_text(&target.0))
     })
     .await
     .map_err(bus_error)?
@@ -474,17 +582,16 @@ async fn wait_for_transfer(
     }
 }
 
-/// Reads the transferred file, refusing anything above the size cap, and parses
-/// it. Blocking: call from `spawn_blocking`.
-fn read_and_parse(path: &Path) -> ServiceResult<Vec<Contact>> {
+/// Reads the transferred file, refusing anything above the size cap. Blocking:
+/// call from `spawn_blocking`.
+fn read_text(path: &Path) -> ServiceResult<String> {
     let meta = std::fs::metadata(path).map_err(bus_error)?;
     tracing::debug!(bytes = meta.len(), "phone book file received");
     if meta.len() > MAX_VCARD_BYTES as u64 {
         return Err(ServiceError::backend("phone book is larger than the limit"));
     }
     let bytes = std::fs::read(path).map_err(bus_error)?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(vcard::parse_vcards(&text))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -497,6 +604,7 @@ mod tests {
 
     const SESSION: &str = "/org/bluez/obex/client/session0";
     const TRANSFER: &str = "/org/bluez/obex/client/session0/transfer0";
+    const FOLDERS: &[Folder] = &Folder::ALL;
     const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana\r\nTEL:5550102030\r\nEND:VCARD\r\n";
 
     /// What the stand-in for obexd saw.
@@ -505,7 +613,8 @@ mod tests {
         opened: u32,
         closed: u32,
         files: Vec<PathBuf>,
-        filters: Vec<String>,
+        filters: Vec<Vec<String>>,
+        folders: Vec<String>,
     }
 
     struct Client {
@@ -539,7 +648,15 @@ mod tests {
 
     #[zbus::interface(name = "org.bluez.obex.PhonebookAccess1")]
     impl Book {
-        fn select(&self, _location: String, _folder: String) {}
+        /// This phone has no favourites switched on.
+        fn select(&self, _location: String, folder: String) -> fdo::Result<()> {
+            let off = folder == "fav";
+            self.seen.lock().unwrap().folders.push(folder);
+            if off {
+                return Err(fdo::Error::Failed("OBEX SetPath failed with 0x43".into()));
+            }
+            Ok(())
+        }
 
         fn pull_all(
             &self,
@@ -549,8 +666,9 @@ mod tests {
             std::fs::write(&target, CARD).unwrap();
             let mut seen = self.seen.lock().unwrap();
             seen.files.push(target.into());
-            seen.filters = filters.into_keys().collect();
-            seen.filters.sort();
+            let mut filters: Vec<String> = filters.into_keys().collect();
+            filters.sort();
+            seen.filters.push(filters);
             let status = OwnedVariant::from(Str::from(self.status));
             (
                 OwnedObjectPath::try_from(TRANSFER).unwrap(),
@@ -612,6 +730,7 @@ mod tests {
         ObexBook {
             address: "AA:BB:CC:DD:EE:01".into(),
             runtime_dir: dir.to_path_buf(),
+            events: None,
             bus: OnceCell::new_with(Some(conn)),
         }
     }
@@ -630,18 +749,32 @@ mod tests {
     async fn the_client_is_noticed_once_it_is_there_and_then_the_book_loads() {
         let dir = tempfile::tempdir().unwrap();
         let (service, conn, seen) = obexd("complete").await;
-        let book = book(conn, dir.path());
+        let mut book = book(conn, dir.path());
+        let (events, mut told) = mpsc::channel(8);
+        book.events = Some(events);
         assert!(!book.offered().await);
-        let early = book.read().await.unwrap_err();
+        let early = book.read(FOLDERS).await.unwrap_err();
         assert_eq!(pbap::reason(&early), pbap::Reason::ServiceNotReady);
 
         offer(&service, &seen, None).await;
         assert!(book.offered().await);
-        assert_eq!(book.read().await.unwrap().len(), 1);
+        let off = Outcome::Failed(pbap::Reason::SwitchOff);
+        let want = [Some(Outcome::Read), Some(off), Some(Outcome::Read)];
+        assert_eq!(book.read(FOLDERS).await.unwrap(), want);
+        // Each list is handed on by itself, and one that is off stops no other.
+        let next = told.recv().await;
+        assert!(matches!(next, Some(HfpEvent::PhoneBook(all)) if all.len() == 1));
+        let next = told.recv().await;
+        let off = carlink_core::ContactsRead::SwitchOff;
+        assert_eq!(next, Some(HfpEvent::Favourites(Err(off))));
+        let next = told.recv().await;
+        assert!(matches!(next, Some(HfpEvent::Calls(Ok(all))) if all.len() == 1));
         let seen = seen.lock().unwrap();
-        assert_eq!((seen.opened, seen.closed), (1, 1));
-        assert_eq!(seen.filters, ["Fields", "Format"]);
-        assert!(!seen.files[0].exists());
+        assert_eq!((seen.opened, seen.closed), (1, 1), "one session for all");
+        assert_eq!(seen.folders, ["pb", "fav", "cch"]);
+        assert_eq!(seen.filters[0], ["Fields", "Format"]);
+        assert_eq!(seen.filters[1], ["Fields", "Format", "MaxCount"]);
+        assert!(seen.files.iter().all(|file| !file.exists()));
     }
 
     #[tokio::test]
@@ -649,7 +782,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (service, conn, seen) = obexd("complete").await;
         offer(&service, &seen, Some("OBEX Connect failed with 0x41")).await;
-        let error = book(conn, dir.path()).read().await.unwrap_err();
+        let error = book(conn, dir.path()).read(FOLDERS).await.unwrap_err();
         assert_eq!(pbap::reason(&error), pbap::Reason::Refused);
     }
 
@@ -659,7 +792,7 @@ mod tests {
         let (service, conn, seen) = obexd("active").await;
         offer(&service, &seen, None).await;
         let book = book(conn, dir.path());
-        let read = tokio::spawn(async move { book.read().await });
+        let read = tokio::spawn(async move { book.read(FOLDERS).await });
         wait_for(&seen, |seen| !seen.files.is_empty()).await;
         let file = seen.lock().unwrap().files[0].clone();
         assert!(file.exists());

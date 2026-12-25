@@ -5,8 +5,13 @@
 //! tolerant: a malformed property is dropped, never the whole phone book, and
 //! the input size and contact count are capped so a misbehaving phone cannot
 //! grow memory without bound.
+//!
+//! The call history comes as cards too: whose call it was, and in
+//! `X-IRMC-CALL-DATETIME` when and which way it went.
 
-use carlink_core::{Contact, PhoneNumber};
+use carlink_core::{CallKind, CallRecord, Contact, PhoneNumber};
+
+use crate::number;
 
 /// Largest phone-book payload accepted, bytes.
 pub const MAX_VCARD_BYTES: usize = 8 * 1024 * 1024;
@@ -18,6 +23,16 @@ const MAX_NUMBERS: usize = 8;
 /// Parses a payload with any number of vCards. Returns at most
 /// [`MAX_CONTACTS`] contacts, in file order.
 pub fn parse_vcards(text: &str) -> Vec<Contact> {
+    cards(text, MAX_CONTACTS, Card::finish)
+}
+
+/// Parses a call history, at most `max` calls in the order of the phone.
+pub fn parse_calls(text: &str, max: usize) -> Vec<CallRecord> {
+    cards(text, max, Card::into_call)
+}
+
+/// What `finish` makes of each complete card, at most `max` of them.
+fn cards<T>(text: &str, max: usize, finish: impl Fn(Card) -> Option<T>) -> Vec<T> {
     let text = if text.len() > MAX_VCARD_BYTES {
         // Cut on a character boundary, then keep only complete cards.
         let mut end = MAX_VCARD_BYTES;
@@ -38,9 +53,9 @@ pub fn parse_vcards(text: &str) -> Vec<Contact> {
         match prop.name.as_str() {
             "BEGIN" => card = Some(Card::default()),
             "END" => {
-                if let Some(done) = card.take().and_then(Card::finish) {
+                if let Some(done) = card.take().and_then(&finish) {
                     out.push(done);
-                    if out.len() >= MAX_CONTACTS {
+                    if out.len() >= max {
                         break;
                     }
                 }
@@ -144,6 +159,8 @@ struct Card {
     structured: Option<String>,
     numbers: Vec<PhoneNumber>,
     address: Option<String>,
+    /// Which way a call of the history went, and when: [`clock_ms`].
+    call: Option<(CallKind, Option<(u64, bool)>)>,
 }
 
 impl Card {
@@ -199,6 +216,19 @@ impl Card {
                     self.address = Some(text);
                 }
             }
+            "X-IRMC-CALL-DATETIME" => {
+                let is = |kind| prop.has_param(kind);
+                let kind = if is("MISSED") {
+                    CallKind::Missed
+                } else if is("RECEIVED") {
+                    CallKind::Incoming
+                } else if is("DIALED") {
+                    CallKind::Outgoing
+                } else {
+                    CallKind::Unknown
+                };
+                self.call.get_or_insert((kind, clock_ms(&prop.value)));
+            }
             _ => {}
         }
     }
@@ -217,6 +247,71 @@ impl Card {
             address: self.address,
         })
     }
+}
+
+impl Card {
+    /// A card that tells nothing, neither who nor when, is no call.
+    fn into_call(self) -> Option<CallRecord> {
+        let number = self.numbers.into_iter().next().map(|n| n.number);
+        // Some phones write the number, or nothing, where a name belongs.
+        let is_name = |name: &String| name.chars().any(char::is_alphabetic);
+        let name = self.full_name.filter(is_name);
+        let name = name.or(self.structured.filter(is_name));
+        let (kind, at) = self.call.unwrap_or_default();
+        if name.is_none() && number.is_none() && at.is_none() {
+            return None;
+        }
+        Some(CallRecord {
+            name,
+            number: number.filter(|n| number::match_key(n).is_some()),
+            kind,
+            at_clock_ms: at.map(|(ms, _)| ms),
+            at_utc: at.is_some_and(|(_, utc)| utc),
+        })
+    }
+}
+
+/// `20261007T111657`, or the same with a `Z` for UTC, as milliseconds since the
+/// start of 1970 on that clock. The seconds may be missing.
+fn clock_ms(text: &str) -> Option<(u64, bool)> {
+    let text = text.trim();
+    let (text, utc) = match text.strip_suffix(['Z', 'z']) {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    let plain: String = text.chars().filter(|c| !matches!(c, '-' | ':')).collect();
+    let (date, time) = plain.split_once(['T', 't'])?;
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if date.len() != 8 || !matches!(time.len(), 4 | 6) || !all_digits(date) || !all_digits(time) {
+        return None;
+    }
+    let part = |s: &str| s.parse::<u64>().ok();
+    let (year, month, day) = (part(&date[..4])?, part(&date[4..6])?, part(&date[6..])?);
+    let (hour, minute) = (part(&time[..2])?, part(&time[2..4])?);
+    let second = if time.len() == 6 {
+        part(&time[4..])?
+    } else {
+        0
+    };
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let month_days = match month {
+        2 => 28 + u64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if year < 1970 || day == 0 || day > month_days || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days since 1970-01-01, counted in years that begin in March.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    Some((seconds * 1_000, utc))
 }
 
 /// Maps the TYPE tokens of a `TEL` to the label the UI shows.
@@ -314,6 +409,55 @@ ADR;TYPE=HOME:;;12 Oak St;Springfield;IL;62701;USA\r\nEND:VCARD\r\n";
             c.address.as_deref(),
             Some("12 Oak St, Springfield, IL, 62701, USA")
         );
+    }
+
+    /// Made-up calls in the form an iPhone sends them.
+    const CALLS: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:\r\nN:\r\nTEL;TYPE=CELL:+15550102030\r\n\
+X-IRMC-CALL-DATETIME;MISSED:20261007T000005\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana Lopez\r\nTEL:5550199\r\n\
+X-IRMC-CALL-DATETIME;TYPE=DIALED:20261006T235959\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nN:+15550102030\r\nTEL:\r\n\
+X-IRMC-CALL-DATETIME;RECEIVED:20260301T1200Z\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:3.0\r\nEND:VCARD\r\n";
+
+    #[test]
+    fn a_history_card_may_have_no_name_and_a_bare_type() {
+        let calls = parse_calls(CALLS, 50);
+        assert_eq!(calls.len(), 3, "a card that says nothing is no call");
+        assert_eq!((calls[0].kind, &calls[0].name), (CallKind::Missed, &None));
+        assert_eq!(calls[0].number.as_deref(), Some("+15550102030"));
+        assert_eq!(calls[1].kind, CallKind::Outgoing);
+        assert_eq!(calls[1].name.as_deref(), Some("Ana Lopez"));
+        // The two are six seconds apart, over midnight.
+        let at = |i: usize| calls[i].at_clock_ms.unwrap();
+        assert_eq!(at(0) - at(1), 6_000);
+        assert!(!calls[0].at_utc && calls[2].at_utc);
+        // A number is no name, and one that was withheld is none.
+        let third = (calls[2].kind, &calls[2].name, &calls[2].number);
+        assert_eq!(third, (CallKind::Incoming, &None, &None));
+        assert_eq!(parse_calls(CALLS, 2).len(), 2);
+    }
+
+    #[test]
+    fn the_time_of_a_call_is_counted_on_its_own_clock() {
+        for (text, seconds) in [
+            ("19700101T000000", 0),
+            ("20000229T000000", 951_782_400),
+            ("20261007T111657", 1_791_371_817),
+            ("2026-10-07T11:16:57", 1_791_371_817),
+        ] {
+            assert_eq!(clock_ms(text), Some((seconds * 1_000, false)), "{text}");
+        }
+        for bad in [
+            "",
+            "T",
+            "20261007",
+            "20261307T000000",
+            "20260229T000000",
+            "2026100\u{e9}T0000",
+        ] {
+            assert_eq!(clock_ms(bad), None, "{bad}");
+        }
     }
 
     #[test]

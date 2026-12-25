@@ -768,14 +768,14 @@ impl Resume {
             if self.is_taken().await || self.is_leaving() || !self.front().is_shell_screen() {
                 return;
             }
-            self.start_app(&app, name).await;
+            self.start_app(&app, name, None).await;
             sleep(SETTLE).await;
         }
         let Some(name) = package else {
             return;
         };
         while start.elapsed() < FRONT_UNTIL && self.still_home().await && !self.is_leaving() {
-            match self.start_app(front, name).await {
+            match self.start_app(front, name, Some(start)).await {
                 Start::Runs => {
                     // Later the screen would change under the driver's eyes.
                     let soon = start.elapsed() < FRONT_UNTIL;
@@ -809,10 +809,33 @@ impl Resume {
         }
     }
 
-    /// Starts an Android app. Our own screens stay above it.
-    async fn start_app(&self, app: &AppId, package: &str) -> Start {
+    /// Nobody waits for the app of the last drive any more.
+    async fn front_is_off(&self, start: Instant) {
+        while start.elapsed() < FRONT_UNTIL && self.still_home().await && !self.is_leaving() {
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Starts an Android app. Our own screens stay above it, and do not speak of it.
+    /// Only for the one that comes to the `front` when it is there the car screen has
+    /// its opening picture, for as long as that is still so.
+    async fn start_app(&self, app: &AppId, package: &str, front: Option<Instant>) -> Start {
         self.mark(app).await;
-        let started = self.d.android.launch(package).await;
+        let shown = async {
+            let start = front?;
+            tokio::select! {
+                started = self.d.android.launch(package) => Some(started),
+                () = self.front_is_off(start) => None,
+            }
+        };
+        let started = match shown.await {
+            Some(started) => started,
+            // Under an app of Android, or a route, it would come over that.
+            None if front.is_some() && (self.is_leaving() || !self.front().is_shell_screen()) => {
+                Err(ServiceError::denied("something else is in front"))
+            }
+            None => self.d.android.launch_behind(package).await,
+        };
         self.give_back_front(package).await;
         if let Err(e) = started {
             // It was only refused. That is no crash.
@@ -835,7 +858,7 @@ impl Resume {
             return;
         }
         if let Some(package) = package_of(&front).filter(|p| *p != started) {
-            let _ = self.d.android.launch(package).await;
+            let _ = self.d.android.launch_behind(package).await;
         }
         if self.front() == front {
             self.d.events.publish(CoreEvent::Foreground(front));

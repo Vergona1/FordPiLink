@@ -11,6 +11,11 @@
 //!   window; prints `opened` or `absent`
 //! - for Waze both add `pid=<n>` (empty when it did not run) and `ended=...`, how
 //!   Android says its last process ended
+//! - both add `cold=1` when the app had to be started from nothing
+//! - `drawn <package>`: waits up to about 6 s until the app has drawn its first
+//!   picture; prints `drawn`, `blank` when it had not, or `unknown`
+//! - `pace <low|normal>`: Android's share of the processor and of the card, low
+//!   while the car connects; prints `set`, or `absent` without a container
 //! - `store <package>`: the page of an app in Google Play
 //! - `stop <package>`: `am force-stop`
 //! - `type`: reads one line from stdin and types it with `input text`
@@ -170,6 +175,8 @@ fn run(args: &[String]) -> Result<Option<String>> {
     {
         ["fire", tag, uri] => fire(tag, uri).map(Some),
         ["open", package] => open(package).map(Some),
+        ["drawn", package] => drawn(package).map(Some),
+        ["pace", word] => android::pace(word).map(Some),
         ["store", package] => store(package).map(|()| None),
         ["stop", package] => stop(package).map(|()| None),
         ["type"] => type_from_stdin().map(|()| None),
@@ -191,7 +198,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["companion-off"] => companion_off().map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
         ),
     }
 }
@@ -277,7 +284,8 @@ fn fire_in(android: &mut dyn Android, package: &str, uri: &str) -> Result<String
     let deadline = start + FIRE_BUDGET;
     let state = android.shell(&state_script(package), start + STATE_LIMIT);
     let state = state.unwrap_or_default().stdout;
-    if !state.lines().any(|l| l.trim() == "running") {
+    let runs = state.lines().any(|l| l.trim() == "running");
+    if !runs {
         // An app that is only just starting may lose the link.
         if let Ok(out) = android.shell(&open_script(package)?, deadline)
             && open_answer(&out.stdout, &out.stderr) == Some("absent\n")
@@ -308,7 +316,8 @@ fn fire_in(android: &mut dyn Android, package: &str, uri: &str) -> Result<String
     } else {
         "opening"
     };
-    Ok(format!("{answer}\n{}", process_note(&state)))
+    let cold = if runs { "" } else { COLD };
+    Ok(format!("{answer}\n{cold}{}", process_note(&state)))
 }
 
 /// Waits until the app is in front. `false` when it was not until then.
@@ -420,7 +429,7 @@ fn process_note(stdout: &str) -> String {
 /// What `am start` said itself, without the line that repeats the intent: a
 /// destination may be called "Error".
 fn said(stdout: &str) -> String {
-    let ours = ["Starting:", "exit: ", "pid=", "resumed"];
+    let ours = ["Starting:", "exit: ", "pid=", "cold=", "resumed"];
     let own = |l: &&str| !ours.iter().any(|o| l.trim_start().starts_with(o));
     stdout.lines().filter(own).collect::<Vec<_>>().join("\n")
 }
@@ -450,6 +459,13 @@ const ONE_WINDOW: &str = "setprop waydroid.active_apps Waydroid\n\
                           settings put secure immersive_mode_confirmations confirmed\n\
                           settings put global policy_control immersive.full=*\n";
 
+/// The app had no process: it shows nothing until it has drawn.
+const COLD: &str = "cold=1\n";
+
+fn is_cold(stdout: &str) -> bool {
+    stdout.lines().any(|l| l.trim() == COLD.trim())
+}
+
 fn open(package: &str) -> Result<String> {
     let out = shell(&open_script(package)?, one_call())?;
     let answer = open_answer(&out.stdout, &out.stderr);
@@ -459,7 +475,9 @@ fn open(package: &str) -> Result<String> {
             reply_detail(&said(&out.stdout), &out.stderr)
         )
     })?;
-    Ok(format!("{answer}{}", process_note(&out.stdout)))
+    let cold = is_cold(&out.stdout);
+    let cold = if cold { COLD } else { "" };
+    Ok(format!("{answer}{cold}{}", process_note(&out.stdout)))
 }
 
 fn open_script(package: &str) -> Result<String> {
@@ -468,7 +486,8 @@ fn open_script(package: &str) -> Result<String> {
     }
     let start = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
     Ok(format!(
-        "{}{ONE_WINDOW}\
+        "{}[ -n \"$(pidof {package})\" ] || echo cold=1\n\
+         {ONE_WINDOW}\
          c=$(cmd package resolve-activity --brief {start} {package} | tail -n 1)\n\
          case \"$c\" in\n\
          {package}/*) am start {start} -f 0x10200000 -n \"$c\";;\n\
@@ -489,6 +508,47 @@ fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// How often it is looked whether an app has drawn, half a second apart.
+const DRAWN_LOOKS: u32 = 10;
+
+/// Waits until an app that was just started has drawn something of its own.
+fn drawn(package: &str) -> Result<String> {
+    let out = shell(&drawn_script(package)?, one_call())?;
+    Ok(drawn_answer(&out.stdout))
+}
+
+/// Android notes for each screen of an app whether all its windows were drawn. Its
+/// own starting picture does not count. This is also what `am start -W` waits for;
+/// that one waits without end, and only from the start on. An Android that has no
+/// such note says `unknown` at once.
+fn drawn_script(package: &str) -> Result<String> {
+    if !valid_package(package) {
+        bail!("not an Android package name");
+    }
+    let name = package.replace('.', "\\.");
+    Ok(format!(
+        "n=0\n\
+         while [ $n -lt {DRAWN_LOOKS} ]; do\n\
+         s=$(dumpsys activity activities | sed -n '/Hist .* {name}\\//,/reportedDrawn=/p')\n\
+         case \"$s\" in\n\
+         *reportedDrawn=true*) echo drawn; break;;\n\
+         *reportedDrawn=*|'') ;;\n\
+         *) echo unknown; break;;\n\
+         esac\n\
+         sleep 0.5\n\
+         n=$((n + 1))\n\
+         done\nexit\n"
+    ))
+}
+
+fn drawn_answer(stdout: &str) -> String {
+    let known = ["drawn", "unknown"];
+    let word = known
+        .into_iter()
+        .find(|w| stdout.lines().any(|l| l.trim() == *w));
+    format!("{}\n", word.unwrap_or("blank"))
 }
 
 fn store(package: &str) -> Result<()> {
@@ -1161,6 +1221,52 @@ mod tests {
         for bad in ["waze", "com.waze;id", "com.$(id)", ""] {
             assert!(open_script(bad).is_err() && store_script(bad).is_err());
         }
+    }
+
+    #[test]
+    fn an_app_without_a_process_is_told() {
+        let script = open_script(SPOTIFY_PACKAGE).unwrap();
+        let cold = script.find("echo cold=1").unwrap();
+        assert!(cold < script.find("am start").unwrap());
+        assert!(is_cold("cold=1\nStarting: Intent { }\n"));
+        assert!(!is_cold("Starting: Intent { cold=1 }\n"));
+    }
+
+    #[test]
+    fn what_an_app_has_drawn_is_one_known_word() {
+        assert_eq!(drawn_answer("drawn\n"), "drawn\n");
+        assert_eq!(drawn_answer("unknown\n"), "unknown\n");
+        assert_eq!(drawn_answer("Error: x\n"), "blank\n");
+        assert!(drawn_script("com.waze;id").is_err());
+        assert!(DRAWN_LOOKS / 2 < SHELL_DEADLINE.as_secs() as u32);
+    }
+
+    /// Runs the script against an Android whose activities look like this.
+    #[cfg(unix)]
+    fn drawn_in(activities: &str) -> String {
+        let fakes = format!("sleep() {{ :; }}\ndumpsys() {{ cat <<'E'\n{activities}\nE\n}}\n");
+        let script = fakes + &drawn_script("com.spotify.music").unwrap();
+        let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
+        drawn_answer(&out.stdout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_picture_of_the_app_itself_counts() {
+        let one = |app: &str, drawn: &str| {
+            format!(
+                "    * Hist  #0: ActivityRecord{{1a u0 {app}/.Main t7}}\n        \
+                 mVisible=true mClientVisible=true reportedDrawn={drawn} reportedVisible=true"
+            )
+        };
+        let (app, other) = ("com.spotify.music", "com.waze");
+        assert_eq!(drawn_in(&one(app, "true")), "drawn\n");
+        let both = format!("{}\n{}", one(app, "false"), one(other, "true"));
+        assert_eq!(drawn_in(&both), "blank\n");
+        assert_eq!(drawn_in(&one("com.spotifyxmusic", "true")), "blank\n");
+        assert_eq!(drawn_in(""), "blank\n");
+        let bare = "    * Hist  #0: ActivityRecord{1a u0 com.spotify.music/.Main t7}";
+        assert_eq!(drawn_in(bare), "unknown\n");
     }
 
     #[test]

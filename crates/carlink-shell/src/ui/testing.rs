@@ -148,7 +148,11 @@ mod screens {
                 }));
                 app.show_music_results();
             }),
-            ("contacts", |app| app.open(Screen::Phone)),
+            ("contacts", |app| {
+                app.open(Screen::Phone);
+                app.stack.phone = PhoneTab::Contacts;
+            }),
+            ("favourites", |app| app.open(Screen::Phone)),
             ("recent calls", |app| {
                 let ring = |status| CallState {
                     phone_connected: true,
@@ -162,7 +166,7 @@ mod screens {
                     }
                 }
                 app.open(Screen::Phone);
-                app.stack.phone = PhoneTab::Recents;
+                app.stack.phone = PhoneTab::Calls;
             }),
             ("keypad", |app| {
                 app.open(Screen::Phone);
@@ -453,7 +457,7 @@ mod screens {
             "\"Phone\"",
             "\"Calls\"",
             "\"Music\"",
-            "Contacts last read",
+            "\"Favorites\"",
             "Spotify library",
             "Spotify player",
         ];
@@ -526,7 +530,10 @@ mod screens {
     #[test]
     fn a_low_row_has_its_words_beside_each_other() {
         for (size, low) in [(SIZES[0], true), (SIZES[0], false), (SIZES[1], true)] {
-            let mut stage = Stage::new(size, |app| app.open(Screen::Phone));
+            let mut stage = Stage::new(size, |app| {
+                app.open(Screen::Phone);
+                app.stack.phone = PhoneTab::Contacts;
+            });
             stage.app.contact_filter_open = low;
             stage.app.state.contacts[0].name = LONG.into();
             stage.app.state.contacts[0].numbers[0].label = "Weekend".into();
@@ -560,7 +567,10 @@ mod screens {
                 let last = rows.map(|(r, _)| r.right()).reduce(f32::max);
                 size.0 as f32 - last.expect("a row")
             };
-            let contacts: Set = |app| app.open(Screen::Phone);
+            let contacts: Set = |app| {
+                app.open(Screen::Phone);
+                app.stack.phone = PhoneTab::Contacts;
+            };
             assert!((12.0..=180.0).contains(&right(contacts, "(\"row\", ", false)));
             // The arrows need their room.
             assert!((104.0..=180.0).contains(&right(contacts, "(\"row\", ", true)));

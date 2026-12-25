@@ -22,7 +22,11 @@ const STOP_LIMIT: Duration = Duration::from_secs(45);
 /// `waydroid session stop` first asks Android to shut down.
 pub(super) const SESSION_STOP: Duration = Duration::from_secs(20);
 /// How often the settings of a start are tried.
-const PREPARE_TRIES: u32 = 5;
+pub(super) const PREPARE_TRIES: u32 = 5;
+/// While Android starts, looks begin this far apart ...
+const LOOK_PAUSE: Duration = Duration::from_secs(1);
+/// ... and one that waited inside Android is followed by the next after this.
+const LOOK_BREATH: Duration = Duration::from_millis(200);
 
 /// The helper is older than this daemon.
 pub(super) fn is_too_old(out: &CmdOutput) -> bool {
@@ -89,7 +93,23 @@ impl Waydroid {
             Ok(out) if is_too_old(&out) => Look::parse(""),
             _ => Look::Unknown,
         };
-        let seen = self.health(|h, now| h.see(&look, now));
+        self.take_look(&look);
+    }
+
+    /// The same, but the answer comes as soon as Android has started. `false` when the
+    /// helper cannot wait: then nothing was seen.
+    async fn look_when_started(&self) -> bool {
+        let look = match self.help(&["android-state", "wait"]).await {
+            Ok(out) if out.success => Look::parse(&out.stdout),
+            Ok(out) if is_too_old(&out) => return false,
+            _ => Look::Unknown,
+        };
+        self.take_look(&look);
+        true
+    }
+
+    fn take_look(&self, look: &Look) {
+        let seen = self.health(|h, now| h.see(look, now));
         match seen {
             Seen::Same => {}
             Seen::Up => tracing::info!("Android can open apps"),
@@ -106,6 +126,7 @@ impl Waydroid {
         let mut st = self.lock();
         (st.fitted, st.applied, st.kept) = (false, None, false);
         (st.prepared, st.prepare_tries) = (false, 0);
+        (st.quieted, st.quiet_tries) = (false, 0);
         (st.apps, st.waze_pid, st.last) = (None, None, None);
     }
 
@@ -119,8 +140,8 @@ impl Waydroid {
         self.health(|h, _| h.doubt());
     }
 
-    /// Android runs or is started, again if it was lost, and has its settings.
-    /// The caller holds `starting`.
+    /// Android runs or is started, again if it was lost. The caller holds `starting`
+    /// and calls [`Self::prepare`] before the first app.
     pub(super) async fn get_up(&self) -> Result<(), ServiceError> {
         loop {
             while let Some((_, pause)) = self.health(|h, now| h.due(now)) {
@@ -147,7 +168,6 @@ impl Waydroid {
                 Err(_) => {}
             }
         }
-        self.prepare().await;
         Ok(())
     }
 
@@ -226,13 +246,18 @@ impl Waydroid {
         });
         let limit = 2 * u64::from(self.cfg.ready_timeout_s);
         let deadline = Instant::now() + Duration::from_secs(limit);
+        let mut waits = true;
         loop {
             match *self.phase.borrow() {
                 Phase::Up => return Ok(()),
                 Phase::Booting => {}
                 _ => return Err(ServiceError::unavailable("Android had a problem")),
             }
-            self.look().await;
+            let asked = Instant::now();
+            waits = waits && self.look_when_started().await;
+            if !waits {
+                self.look().await;
+            }
             let socket = self.socket();
             self.health(|h, now| h.see_socket(socket, now));
             if *self.phase.borrow() != Phase::Booting {
@@ -241,7 +266,8 @@ impl Waydroid {
             if Instant::now() >= deadline {
                 return Err(ServiceError::timeout("Android did not start. Try again"));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let left = LOOK_PAUSE.saturating_sub(asked.elapsed());
+            tokio::time::sleep(left.max(LOOK_BREATH)).await;
         }
     }
 
@@ -261,8 +287,8 @@ impl Waydroid {
     }
 
     /// What Android has to be told before the first app of each start: a quiet
-    /// status bar. It never holds up an app.
-    async fn prepare(&self) {
+    /// status bar. One that is refused does not hold up an app.
+    pub(super) async fn prepare(&self) {
         {
             let mut st = self.lock();
             if st.prepared || st.prepare_tries >= PREPARE_TRIES {
@@ -319,7 +345,7 @@ impl Waydroid {
 }
 
 /// Logs what came of a setting. `true` when it is done.
-fn told(answer: &Result<CmdOutput, ServiceError>, what: &str) -> bool {
+pub(super) fn told(answer: &Result<CmdOutput, ServiceError>, what: &str) -> bool {
     match answer {
         Ok(out) if out.success => {
             let answer = out.stdout.trim();
@@ -385,6 +411,35 @@ mod tests {
         let all = f.calls("");
         let at = |start: &str| all.iter().position(|c| c.starts_with(start)).unwrap();
         assert!(at("quiet-bar") < at("open"));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cannot_wait_is_asked_the_old_way() {
+        let f = Fakes::new();
+        f.flag("old");
+        f.state(STARTS);
+        let launch = f.android.launch("com.waze");
+        tokio::pin!(launch);
+        let early = tokio::time::timeout(Duration::from_millis(2500), &mut launch).await;
+        assert!(early.is_err());
+        f.state(GOOD);
+        launch.await.unwrap();
+        assert_eq!(f.calls("android-state wait").len(), 1, "it says so once");
+        assert!(f.calls("android-state").len() >= 3);
+        assert_eq!(f.calls("open").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_app_waits_for_the_user_of_android() {
+        let f = Fakes::new();
+        f.state(&format!("{GOOD}user=locked\n"));
+        let launch = f.android.launch("com.waze");
+        tokio::pin!(launch);
+        let early = tokio::time::timeout(Duration::from_millis(1500), &mut launch).await;
+        assert!(early.is_err() && f.calls("open").is_empty());
+        f.state(GOOD);
+        launch.await.unwrap();
+        assert_eq!(f.calls("open").len(), 1);
     }
 
     #[tokio::test]

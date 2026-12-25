@@ -989,6 +989,7 @@ fn spawn_container_tasks(
                             unlink.beat(ready).await;
                             right.beat(ready).await;
                             beat.keep_apps().await;
+                            beat.quiet_apps().await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
                             if ready && beats.is_multiple_of(APPS_EVERY) {

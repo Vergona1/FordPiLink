@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use carlink_apps::android_size::{Drawing, SCALES, ZOOMS};
 
-use super::{WAYDROID_ENV, end, one_call, reply_detail, run_script, shell};
+use super::{
+    GMAPS_PACKAGE, WAYDROID_ENV, WAZE_PACKAGE, end, one_call, reply_detail, run_script, shell,
+};
 
 /// Apps made for an upright phone stay inside the picture instead of turning
 /// it, and apps that refuse another size get it all the same.
@@ -118,8 +120,93 @@ fn is_quiet(stdout: &str, stderr: &str) -> bool {
     stdout.lines().any(|l| l.trim() == "quiet") && !super::location_refused(stdout, stderr)
 }
 
+/// Our own note in Android's settings: we have made the apps quiet, so we may undo it.
+const QUIET_MARK: &str = "fordpilink_quiet_apps";
+
+/// No banner of any app comes over another one, and the map apps leave no small map
+/// of theirs over other apps. The notifications themselves still arrive. Android
+/// keeps both settings over its starts. Fixed: a caller must not be able to change
+/// the rights of other apps.
+fn quiet_apps_script(on: bool) -> String {
+    let start = "pm path android >/dev/null || exit 0\n";
+    let set = |banners: u8, mode: &str, wrong: &str| {
+        format!(
+            "ok=1\n\
+             settings put global heads_up_notifications_enabled {banners}\n\
+             [ \"$(settings get global heads_up_notifications_enabled)\" = {banners} ] || ok=\n\
+             for p in {GMAPS_PACKAGE} {WAZE_PACKAGE}; do\n\
+             pm path $p >/dev/null || continue\n\
+             cmd appops set $p PICTURE_IN_PICTURE {mode}\n\
+             now=$(cmd appops get $p PICTURE_IN_PICTURE)\n\
+             case \"$now\" in {wrong} ok=;; esac\n\
+             done\n\
+             [ -n \"$ok\" ] || exit 0\n"
+        )
+    };
+    if on {
+        let set = set(0, "ignore", "*ignore*) ;; *)");
+        return format!(
+            "{start}settings put global {QUIET_MARK} 1\n\
+             {set}echo quiet=on\nexit\n"
+        );
+    }
+    // What the owner has set himself is left alone.
+    let set = set(1, "default", "*ignore*)");
+    format!(
+        "{start}case \"$(settings get global {QUIET_MARK})\" in\n\
+         1) ;;\n\
+         null) echo quiet=own; exit 0;;\n\
+         *) exit 0;;\n\
+         esac\n\
+         {set}settings delete global {QUIET_MARK} >/dev/null\n\
+         echo quiet=off\nexit\n"
+    )
+}
+
+pub fn quiet_apps(on: bool) -> Result<String> {
+    let out = shell(&quiet_apps_script(on), one_call())?;
+    let answer = quiet_apps_answer(&out.stdout, on);
+    answer.map(str::to_owned).with_context(|| {
+        format!(
+            "Android kept its banners or floating maps: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        )
+    })
+}
+
+fn quiet_apps_answer(stdout: &str, on: bool) -> Option<&'static str> {
+    let known: &[&str] = if on {
+        &["quiet=on\n"]
+    } else {
+        &["quiet=off\n", "quiet=own\n"]
+    };
+    let said = |word: &str| stdout.lines().any(|l| l.trim() == word.trim_end());
+    known.iter().copied().find(|word| said(word))
+}
+
+/// Until the user of Android is unlocked, most apps cannot be found. That is up to
+/// some tenths of a second after `sys.boot_completed`. Only the known words count: an
+/// Android that says something else is not waited for.
+const LOCKED: &str = "locked() {\n\
+    case \"$(cmd activity get-started-user-state 0 2>/dev/null)\" in\n\
+    BOOTING*|RUNNING_LOCKED*|RUNNING_UNLOCKING*) return 0;;\n\
+    esac\n\
+    return 1\n\
+    }\n";
+
+/// Waits up to about 4 s for the end of Android's start. The looks are made inside
+/// Android: each start of `waydroid shell` costs the Pi much more.
+const WAIT_BOOTED: &str = "n=0\n\
+    while [ $n -lt 20 ]; do\n\
+    [ \"$(getprop sys.boot_completed)\" = 1 ] && ! locked && break\n\
+    sleep 0.2\n\
+    n=$((n + 1))\n\
+    done\n";
+
 /// What the daemon decides from: only states of Android's own parts.
-const STATE: &str = "echo \"boot=$(getprop sys.boot_completed)\"\n\
+const STATE: &str = "boot=$(getprop sys.boot_completed)\n\
+    echo \"boot=$boot\"\n\
+    [ \"$boot\" = 1 ] && locked && echo user=locked\n\
     case \"$(getprop service.bootanim.exit):$(getprop init.svc.bootanim)\" in\n\
     1:*|*:stopped) echo picture=over;;\n\
     esac\n\
@@ -134,8 +221,9 @@ const STATE: &str = "echo \"boot=$(getprop sys.boot_completed)\"\n\
     done\nexit\n";
 
 /// Whether the container runs, and what Android in it says about itself. A
-/// container that sleeps is not asked: it would not answer.
-pub fn state() -> Result<String> {
+/// container that sleeps is not asked: it would not answer. With `wait` the answer
+/// comes when Android has started, or after some seconds.
+pub fn state(wait: bool) -> Result<String> {
     // Without a word about the container the daemon takes Android as it is: a tool
     // that is missing here must not end an Android that works.
     let Ok(container) = container_state() else {
@@ -144,11 +232,16 @@ pub fn state() -> Result<String> {
     let mut answer = format!("container={container}\n");
     if container == "RUNNING" {
         // Without an answer of Android the daemon gets the first line alone.
-        if let Ok(out) = shell(STATE, one_call()) {
+        if let Ok(out) = shell(&state_script(wait), one_call()) {
             answer.push_str(&plain_lines(&out.stdout));
         }
     }
     Ok(answer)
+}
+
+fn state_script(wait: bool) -> String {
+    let wait = if wait { WAIT_BOOTED } else { "" };
+    format!("{LOCKED}{wait}{STATE}")
 }
 
 fn plain_lines(stdout: &str) -> String {
@@ -424,12 +517,106 @@ mod tests {
                      init.svc.bootanim) echo stopped;; *hwc*) echo restarting;; esac; }\n\
                      service() { [ $2 = window ] && echo 'Service window: found' || \
                      echo 'Service activity: not found'; }\n";
-        let script = fakes.to_owned() + STATE;
-        let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
-        assert_eq!(
-            plain_lines(&out.stdout),
-            "boot=1\npicture=over\ncomposer=restarting\nflinger=\nstarts=\n\
-             window=found\nactivity=missing\n"
+        let run = |more: &str, wait: bool| {
+            let script = format!("{fakes}{more}{}", state_script(wait));
+            let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
+            plain_lines(&out.stdout)
+        };
+        let rest = "picture=over\ncomposer=restarting\nflinger=\nstarts=\n\
+                    window=found\nactivity=missing\n";
+        // This Android does not know the question for its user.
+        let unknown = "cmd() { return 1; }\n";
+        assert_eq!(run(unknown, false), format!("boot=1\n{rest}"));
+        let user = |state: &str| format!("cmd() {{ echo {state}; }}\n");
+        for (state, locked) in [
+            ("RUNNING_LOCKED", true),
+            ("RUNNING_UNLOCKING", true),
+            ("RUNNING_UNLOCKED", false),
+            ("SHUTDOWN", false),
+        ] {
+            let line = if locked { "user=locked\n" } else { "" };
+            let wanted = format!("boot=1\n{line}{rest}");
+            assert_eq!(run(&user(state), false), wanted);
+        }
+        // It waits inside Android, but not for ever.
+        let slow = "sleep() { echo slept=1; }\n".to_owned();
+        let waited = run(&(slow.clone() + &user("RUNNING_LOCKED")), true);
+        assert!(waited.starts_with("slept=1\n"));
+        let at_once = run(&(slow + &user("RUNNING_UNLOCKED")), true);
+        assert_eq!(at_once, format!("boot=1\n{rest}"));
+    }
+
+    #[test]
+    fn only_the_map_apps_lose_a_right_and_android_has_to_say_so() {
+        for on in [true, false] {
+            let script = quiet_apps_script(on);
+            assert!(script.contains("for p in com.google.android.apps.maps com.waze; do\n"));
+            assert_eq!(
+                script.matches("appops set $p PICTURE_IN_PICTURE").count(),
+                1
+            );
+        }
+        assert_eq!(quiet_apps_answer("quiet=on\n", true), Some("quiet=on\n"));
+        assert_eq!(quiet_apps_answer("quiet=own\n", false), Some("quiet=own\n"));
+        for (text, on) in [("quiet=on\n", false), ("", false), ("quiet=on; id\n", true)] {
+            assert_eq!(quiet_apps_answer(text, on), None, "{text}");
+        }
+    }
+
+    /// Runs the script in an Android whose settings and rights are files in `dir`.
+    #[cfg(unix)]
+    fn quiet_apps_in(dir: &Path, on: bool) -> Option<&'static str> {
+        let fakes = format!(
+            "cd '{}' || exit 1\n\
+             pm() {{ [ ! -e down ] && [ \"$2\" != com.waze ]; }}\n\
+             settings() {{ case $1 in\n\
+             get) if [ -e \"$3\" ]; then cat \"$3\"; else echo null; fi;;\n\
+             put) echo \"$4\" >\"$3\";;\n\
+             delete) rm -f \"$3\"; echo 'Deleted 1 rows';;\n\
+             esac; }}\n\
+             cmd() {{ case $2 in\n\
+             set) [ -e deaf ] || echo \"$5\" >\"$3\";;\n\
+             get) echo \"$4: $(cat \"$3\")\";;\n\
+             esac; }}\n",
+            dir.display()
         );
+        let script = fakes + &quiet_apps_script(on);
+        let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
+        quiet_apps_answer(&out.stdout, on)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiet_apps_can_be_undone_and_the_choice_of_the_owner_stays() {
+        let dir = std::env::temp_dir().join(format!("carlink-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str| {
+            let text = std::fs::read_to_string(dir.join(name));
+            text.ok().map(|t| t.trim().to_owned())
+        };
+        let banners = "heads_up_notifications_enabled";
+        // Android still starts: nothing is written.
+        std::fs::write(dir.join("down"), "").unwrap();
+        assert_eq!(quiet_apps_in(&dir, true), None);
+        assert_eq!(read(QUIET_MARK), None);
+        std::fs::remove_file(dir.join("down")).unwrap();
+        // The owner's own setting is not touched.
+        std::fs::write(dir.join(banners), "0\n").unwrap();
+        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=own\n"));
+        assert_eq!(read(banners).as_deref(), Some("0"));
+        assert_eq!(quiet_apps_in(&dir, true), Some("quiet=on\n"));
+        assert_eq!(read(banners).as_deref(), Some("0"));
+        assert_eq!(read(GMAPS_PACKAGE).as_deref(), Some("ignore"));
+        assert_eq!(read(WAZE_PACKAGE), None, "it is not installed");
+        // One that was not taken back is tried again.
+        std::fs::write(dir.join("deaf"), "").unwrap();
+        assert_eq!(quiet_apps_in(&dir, false), None);
+        std::fs::remove_file(dir.join("deaf")).unwrap();
+        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=off\n"));
+        assert_eq!(read(banners).as_deref(), Some("1"));
+        assert_eq!(read(GMAPS_PACKAGE).as_deref(), Some("default"));
+        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=own\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

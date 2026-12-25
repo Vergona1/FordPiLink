@@ -56,7 +56,7 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
   `extra_apps`, `dock_px`, `mock_location`, `mock_location_method`, `companion_package`,
   `smooth_location`, `location_hz`, `car_position_delay_ms`, `render_scale_pct`,
-  `render_scale_wide_pct`
+  `render_scale_wide_pct`, `quiet_apps`
 - `[shell]` `app_size_pct` (how large Android draws)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
@@ -155,8 +155,16 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   to the location helper nobody can look, and nothing is sent again.
 - `quiet-bar` empties Android's status bar (`cmd statusbar send-disable-flag`). The bar itself
   stays, for the apps and dialogs that count on it. Android forgets it with each start.
-- `android-state` and `android-stop` are for `android_health.rs`: Android counts as ready when it
-  can open apps, not when its container runs. It is started again when the compositor was started
+- `quiet-apps <on|off>` switches off the banners of notifications (`heads_up_notifications_enabled`)
+  and picture in picture of Google Maps and Waze, and of no other app: the names are constants in
+  the helper. The notifications still arrive, which `turns.rs` needs. Android keeps both over its
+  starts, so this is told once for each start and no app waits for it (`waydroid/quiet.rs`). A note
+  in Android's settings, `fordpilink_quiet_apps`, tells that they are ours: with
+  `quiet_apps = false` they go back to Android's defaults, and without the note nothing is touched.
+- `android-state [wait]` and `android-stop` are for `android_health.rs`: Android counts as ready when it
+  can open apps, not when its container runs: its start is over, its user is unlocked (before that
+  most apps cannot be found), and what draws is there. While Android starts, `wait` looks inside
+  Android five times a second and answers when it is so far, or after about 4 s. It is started again when the compositor was started
   anew, or when it does not work for 30 s; `android-stop` ends a container whose session is over.
   `waydroid status` says STOPPED too when only its service was started anew: an Android that works
   is never ended for that (`waydroid/adopt.rs`).
@@ -182,6 +190,10 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   a page over the map, a link that does not answer. So a change can wait until Waze is
   opened again. With the link switched off the daemon knows its own routes only.
   UNCONFIRMED on the Pi: whether Waze keeps its route through the change.
+- `drawn <package>` looks for some seconds whether an app that was started from nothing has drawn its
+  first picture. The daemon asks again for up to 25 s: on 25 December the first picture of Waze came
+  9 s after its start, right after the boot. An app that has ended or shows a question of another app
+  (`other`) is not waited for.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.

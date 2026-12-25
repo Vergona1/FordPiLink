@@ -25,8 +25,10 @@ const SLOW_MS: u64 = 8_000;
 /// A start of Android may take this long, ms. It needs about 30 s, twice that when it
 /// starts again for the size of the screen, and more while the car connects.
 const ANDROID_SLOW_MS: u64 = 100_000;
-/// An app in front that has not drawn yet is covered for so long at most, ms.
-const DRAW_MS: u64 = 5_000;
+/// An app in front that has not drawn yet is covered for so long at most, ms. The
+/// daemon looks and says at once when it has drawn, and gives up after 25 s: this only
+/// counts when word of that got lost.
+const DRAW_MS: u64 = 30_000;
 /// Once nobody opens the app any more it is in front, or will not come, ms.
 const LEFT_MS: u64 = 2_000;
 /// The picture of an app that somebody else opens stays for so long at most, ms. The
@@ -387,9 +389,9 @@ mod tests {
         assert!(!waze.is_over(&s, true, 1_250));
         assert!(waze.share(1_300) > 0.0);
         assert_eq!(waze.next_ms(&s, 2_900), Some(100), "its name");
-        assert_eq!(waze.next_ms(&s, 4_000), Some(2_000));
-        assert!(!waze.is_over(&s, true, 5_999));
-        assert!(waze.clone().is_over(&s, true, 6_000), "enough");
+        assert_eq!(waze.next_ms(&s, 4_000), Some(DRAW_MS - 3_000));
+        assert!(!waze.is_over(&s, true, DRAW_MS + 999));
+        assert!(waze.clone().is_over(&s, true, DRAW_MS + 1_000), "enough");
         assert!(waze.clone().is_over(&s, false, 2_000), "it has left");
         // Drawn. Another app does not count.
         s.android.drawing = Some(AppId::GoogleMaps);

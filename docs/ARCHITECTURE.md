@@ -832,13 +832,23 @@ host allow-list is not widened for it.
 `carlinkd`; the size of the car's screen also starts it. A session waits up to 30 s for the socket of the
 compositor. While Android boots and the car shows no picture of ours, `carlink-intent pace low` gives its
 control group a share of 25 in place of 100 of the processor and the card, for 60 s at most
-(`android_start.rs`). The share of the card only counts with the scheduler `bfq`.
+(`android_start.rs`). When Android is up while the car is still being connected, the share stays small
+within these 60 s until `Streaming`: the handshake comes before the first app. The share of the card only counts with the scheduler `bfq`.
+
+Android is up when `android-state` says so: `sys.boot_completed`, the opening film over, the user unlocked,
+and the parts that draw and open apps there. While it starts, one call of the helper waits inside Android for
+that. The opening film is switched off by `waydroid-setup.sh configure`: Android plays it to its end before
+it sets `sys.boot_completed`. A film or a user that never gets ready is waited for 10 s, not longer. Then the
+size and the quiet status bar are set side by side. A session of our own whose window has the right size is
+not asked what size is stored, which took four processes more; a window that is too small still starts Android
+again before an app opens.
 
 **An app that opens.** Whoever launches an app of Android, `Waydroid` announces it as `CoreEvent::Android`
 until the helper says that it is in front. Not with `AndroidHost::launch_behind`, for an app that stays behind
 our screens. After a lag of the event bus `watch::resync` shows the last status again. An app that had no process before is then marked as `drawing` until
-`carlink-intent drawn` finds `reportedDrawn=true` in what Android says of its activities (UNCONFIRMED on the
-Pi). An older helper does not know `pace` and `drawn`: Android then keeps its usual share, and the picture of
+`carlink-intent drawn` finds `reportedDrawn=true` in what Android says of its activities. One look lasts about
+5 s and is repeated for up to 25 s, because Waze needs 9 s right after a boot; the mark goes at once when the
+app has drawn, has ended or shows a question of another app. An older helper does not know `pace` and `drawn`: Android then keeps its usual share, and the picture of
 the shell does not wait for the app.
 
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
@@ -993,7 +1003,7 @@ its sign is in the side bar, and the app keeps its size and its touches.
 screens draw at their final places, and `Motion` moves and fades the shapes afterwards. While something moves
 the window asks for a picture every 33.3 ms, and for none after that. An app that opens gets a picture of its
 own only when it is not in front within 150 ms (`ui/opening.rs`). It also comes for an app that somebody else
-launches, and stays until an app that had to start has drawn, 5 s at most. Under another app or a call it waits
+launches, and stays until an app that had to start has drawn (30 s at most, should word of that get lost). Under another app or a call it waits
 until our screen is free. `icons.rs` draws icons and tiles once per size and keeps them
 as textures. The values are in `docs/design/STYLEGUIDE.md`.
 
@@ -1180,7 +1190,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
-| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
 | `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |

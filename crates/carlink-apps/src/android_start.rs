@@ -4,7 +4,7 @@
 //! The link to the car comes first: Android needs about 30 s of all processors, and
 //! a car that is not answered in time stops asking. That was once a pause of 40 s
 //! before Android. Now it starts early and only gets what is left over, until the car
-//! shows our picture or Android is there.
+//! shows our picture, or until Android is there and no car is being connected.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,13 +36,14 @@ pub fn spawn(
     shutdown: &Shutdown,
 ) -> watch::Receiver<bool> {
     let (streams, shown) = watch::channel(false);
+    let (link, links) = watch::channel(LinkPhase::Idle);
     let mut stop = shutdown.clone();
-    let follow = follow_car(events.clone(), streams);
+    let follow = follow_car(events.clone(), streams, link);
     let share = {
-        let (android, shown) = (android.clone(), shown.clone());
+        let android = android.clone();
         async move {
             let phase = android.phase();
-            hold_back(phase, shown, |low| {
+            hold_back(phase, links, |low| {
                 let android = android.clone();
                 async move { android.set_pace(low).await.unwrap_or(false) }
             })
@@ -74,13 +75,18 @@ pub async fn moment(mut streams: watch::Receiver<bool>) {
     }
 }
 
-async fn follow_car(events: EventBus, streams: watch::Sender<bool>) {
+async fn follow_car(
+    events: EventBus,
+    streams: watch::Sender<bool>,
+    phase: watch::Sender<LinkPhase>,
+) {
     let mut events = events.subscribe();
     loop {
         match events.recv().await {
             Ok(CoreEvent::Link(link)) => {
                 let on = link.phase == LinkPhase::Streaming;
                 streams.send_if_modified(|was| std::mem::replace(was, on) != on);
+                phase.send_if_modified(|was| std::mem::replace(was, link.phase) != link.phase);
             }
             Err(RecvError::Closed) => return,
             _ => {}
@@ -88,11 +94,21 @@ async fn follow_car(events: EventBus, streams: watch::Sender<bool>) {
     }
 }
 
+/// The car has begun to talk to us, and its answers must not come late.
+const fn connects(link: LinkPhase) -> bool {
+    !matches!(
+        link,
+        LinkPhase::Idle | LinkPhase::GadgetPresented | LinkPhase::Backoff | LinkPhase::Streaming
+    )
+}
+
 /// Keeps the share of Android small while it starts and the car does not show our
-/// picture yet. `set` answers `false` when that has to be tried again.
+/// picture yet. When Android is there before the car is connected it stays small until
+/// then: its apps start now and want everything. `set` answers `false` when that has to
+/// be tried again.
 async fn hold_back<F: Future<Output = bool>>(
     mut phase: watch::Receiver<Phase>,
-    mut streams: watch::Receiver<bool>,
+    mut link: watch::Receiver<LinkPhase>,
     set: impl Fn(bool) -> F,
 ) {
     // What the container has. A new one has the usual share.
@@ -101,7 +117,7 @@ async fn hold_back<F: Future<Output = bool>>(
     let mut was = Phase::Off;
     loop {
         let now = *phase.borrow_and_update();
-        let shown = *streams.borrow_and_update();
+        let car = *link.borrow_and_update();
         if now != was {
             if now == Phase::Booting {
                 (has, began) = (None, Instant::now());
@@ -109,7 +125,12 @@ async fn hold_back<F: Future<Output = bool>>(
             was = now;
         }
         let left = HELD_BACK.saturating_sub(began.elapsed());
-        let low = now == Phase::Booting && !shown && !left.is_zero();
+        let first = match now {
+            Phase::Booting => car != LinkPhase::Streaming,
+            Phase::Up => connects(car),
+            _ => false,
+        };
+        let low = first && !left.is_zero();
         // Without an Android there is nothing to set.
         let wants = matches!(now, Phase::Booting | Phase::Up) && has != Some(low);
         if wants && set(low).await {
@@ -129,7 +150,7 @@ async fn hold_back<F: Future<Output = bool>>(
         };
         tokio::select! {
             changed = phase.changed() => if changed.is_err() { return },
-            changed = streams.changed() => if changed.is_err() { return },
+            changed = link.changed() => if changed.is_err() { return },
             () = again => {}
         }
     }
@@ -213,10 +234,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn android_is_held_back_until_the_car_shows_our_picture_or_it_is_there() {
         let (phase, phases) = watch::channel(Phase::Off);
-        let (streams, shown) = watch::channel(false);
+        let (link, links) = watch::channel(LinkPhase::Idle);
         let set = Arc::new(Mutex::new((Vec::new(), true)));
         let sets = set.clone();
-        tokio::spawn(hold_back(phases, shown, move |low| {
+        tokio::spawn(hold_back(phases, links, move |low| {
             let mut sets = sets.lock().unwrap();
             sets.0.push(low);
             std::future::ready(sets.1)
@@ -231,7 +252,7 @@ mod tests {
         assert!(after(5).await.is_empty(), "there is none");
         phase.send_replace(Phase::Booting);
         assert_eq!(after(5).await, [true]);
-        streams.send_replace(true);
+        link.send_replace(LinkPhase::Streaming);
         assert_eq!(after(5).await, [false]);
         phase.send_replace(Phase::Up);
         assert!(after(5).await.is_empty());
@@ -241,13 +262,28 @@ mod tests {
         phase.send_replace(Phase::Booting);
         assert_eq!(after(5).await, [false]);
         // Without a car, Android that is there is not held back.
-        streams.send_replace(false);
+        link.send_replace(LinkPhase::Idle);
         phase.send_replace(Phase::Restarting);
         after(1).await;
         phase.send_replace(Phase::Booting);
         assert_eq!(after(1).await, [true]);
         phase.send_replace(Phase::Up);
         assert_eq!(after(1).await, [false]);
+        // While a car is being connected it is, until our picture is there.
+        phase.send_replace(Phase::Restarting);
+        after(1).await;
+        phase.send_replace(Phase::Booting);
+        after(1).await;
+        link.send_replace(LinkPhase::Iap2Negotiating);
+        phase.send_replace(Phase::Up);
+        assert!(after(5).await.is_empty(), "the share stays small");
+        link.send_replace(LinkPhase::Streaming);
+        assert_eq!(after(1).await, [false]);
+        // A car that comes back much later finds the usual share.
+        after(HELD_BACK.as_secs()).await;
+        link.send_replace(LinkPhase::Connecting);
+        assert!(after(5).await.is_empty());
+        link.send_replace(LinkPhase::Idle);
         // Nor one that takes for ever.
         phase.send_replace(Phase::Restarting);
         after(1).await;

@@ -182,6 +182,16 @@ for s in window transition; do sudo waydroid shell -- settings put global ${s}_a
 An Android that was set up earlier gets the change the same way with `0` instead of `1`, or by
 running `configure` again with the same `--density` as before.
 
+`configure` also switches off Android's opening film (`debug.sf.nobootanimation=1` in
+`/var/lib/waydroid/waydroid.cfg`). Android plays it to the end before it says that it has started, and
+does nothing else for about 8 s. An Android that was set up earlier keeps the film until `configure`
+runs again, with the same `--density` as before. With `--boot-film` it comes back.
+
+At each start of Android `carlinkd` switches off the banners of notifications and the small floating maps
+(picture in picture) of Google Maps and Waze. The notifications still arrive, and other apps keep their
+picture in picture. To get both back, set `quiet_apps = false` under `[apps.waydroid]` and restart
+`carlinkd`; what you have set in Android yourself is not touched then.
+
 Android starts dark and then follows the colours of the car screen: `carlinkd` tells it day or night
 once that has lasted 5 s, and never while a route may run: when Waze or Google Maps has been open, it
 waits until that app is in front with its plain map. Waze and Google Maps follow only when their

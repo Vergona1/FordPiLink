@@ -32,6 +32,7 @@ use crate::windows::AndroidPlace;
 mod adopt;
 mod heal;
 mod opening;
+mod quiet;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
@@ -444,6 +445,9 @@ struct State {
     /// The settings that come before the first app are made, see `heal.rs`.
     prepared: bool,
     prepare_tries: u32,
+    /// Android was told about banners and floating maps, see `quiet.rs`.
+    quieted: bool,
+    quiet_tries: u32,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
     /// The colours the owner chose; `None` counts as [`ThemeMode::Auto`].
@@ -644,19 +648,26 @@ impl Waydroid {
         // One start at a time. Callers that queue here do not block is_ready().
         let _turn = self.starting.lock().await;
         self.get_up().await?;
-        let (screen, mut known, may_restart) = {
+        let wanted = {
             let mut st = self.lock();
-            let Some(screen) = st.screen.filter(|_| !st.fitted) else {
-                return Ok(());
-            };
             // Only a session of our own, in which nothing was opened yet. When another
             // one runs already, the process we start ends at once.
             let ours = st.session.as_mut();
             let ours = ours.is_some_and(|s| matches!(s.try_wait(), Ok(None)));
             let may_restart = ours && !st.opened;
-            (screen, st.stored == Some(screen.session), may_restart)
+            let screen = st.screen.filter(|_| !st.fitted);
+            screen.map(|s| (s, st.stored == Some(s.session), may_restart))
+        };
+        let Some((screen, mut known, may_restart)) = wanted else {
+            self.prepare().await;
+            return Ok(());
         };
         let mut restarted = false;
+        // Side by side: the first app waits for both.
+        let (mut fits, ()) = tokio::join!(self.fit_soon(), self.prepare());
+        if !known && may_restart {
+            known = self.window_suits(screen);
+        }
         if !known && may_restart {
             // Android answers slowly while it starts.
             let mut grows = self.store_size(screen.session).await;
@@ -676,10 +687,10 @@ impl Waydroid {
                 tracing::info!(?size, "Android starts again with the size of the screen");
                 self.end_session().await;
                 self.get_up().await?;
+                (fits, ()) = tokio::join!(self.fit_soon(), self.prepare());
                 restarted = true;
             }
         }
-        let mut fits = self.fit_soon().await;
         // The size may have been stored long before, but for a later start than this.
         let small = {
             let st = self.lock();
@@ -691,7 +702,7 @@ impl Waydroid {
             tracing::info!("Android starts again: its window is smaller than the screen");
             self.end_session().await;
             self.get_up().await?;
-            fits = self.fit_soon().await;
+            (fits, ()) = tokio::join!(self.fit_soon(), self.prepare());
         }
         let mut st = self.lock();
         if !known && (!may_restart || st.opened) {
@@ -791,9 +802,26 @@ impl Waydroid {
             return Some(false);
         };
         let guess = self.lock().screen.is_some_and(|s| s.guess);
+        Some(self.suits((width, height), size, guess))
+    }
+
+    /// A window of this size will do for a screen that wants `size`.
+    fn suits(&self, (width, height): (u32, u32), size: (u32, u32), guess: bool) -> bool {
         let app = size.0.saturating_sub(self.cfg.dock_px);
         let fits = guess || AndroidPlace::fits(self.cfg.dock_px, width, app);
-        Some(height == size.1 && (width == size.0 || (width > size.0 && fits)))
+        height == size.1 && (width == size.0 || (width > size.0 && fits))
+    }
+
+    /// The window that Android has got will do. A session of our own has the size that
+    /// was stored when it started, so nobody has to ask what is stored: that takes four
+    /// more processes while an app waits. Not when another size was stored since.
+    fn window_suits(&self, screen: Screen) -> bool {
+        let (stored, window) = {
+            let st = self.lock();
+            (st.stored, st.physical)
+        };
+        let suits = |window| self.suits(window, screen.session, screen.guess);
+        stored.is_none() && window.is_some_and(suits)
     }
 
     /// Gives Android's picture the size of the screen beside the dock, and does
@@ -1094,6 +1122,7 @@ impl Waydroid {
             };
             (st.waze_pid, st.last) = (None, None);
             (st.physical, st.prepared, st.prepare_tries) = (None, false, 0);
+            (st.quieted, st.quiet_tries) = (false, 0);
             drop(st);
             let socket = self.socket();
             self.health(|h, now| h.started(socket, now));
@@ -1180,6 +1209,7 @@ impl Waydroid {
             st.tiles_file.clone()
         };
         tracing::info!(apps = tiles.len(), "the installed Android apps changed");
+        self.quiet_again();
         if let (Some(file), Ok(text)) = (file, serde_json::to_vec(&tiles))
             && let Err(e) = carlink_core::fsutil::write_atomic(&file, &text)
         {
@@ -1300,7 +1330,9 @@ impl Waydroid {
             return Err(ServiceError::invalid("bad Android package name"));
         }
         self.hurry();
+        let asked = Instant::now();
         self.ensure_ready().await?;
+        let ready_ms = asked.elapsed().as_millis();
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
@@ -1314,6 +1346,8 @@ impl Waydroid {
             self.fit_area().await;
             match self.help(&["open", package]).await {
                 Ok(out) if out.success && says(&out, "opened") => {
+                    let after_ms = asked.elapsed().as_millis();
+                    tracing::info!(package, ready_ms, after_ms, "an Android app is open");
                     self.note_waze(&out.stdout);
                     self.note_open(package, &out.stdout);
                     return Ok(());
@@ -2011,7 +2045,8 @@ pub(crate) mod tests {
     /// With `deaf` the process of the session stays when Android is down.
     /// The files `down` (no session) and `broken` (no answer about its state)
     /// change what they say; the size properties are files as well. With `foreign`
-    /// somebody else has started the session.
+    /// somebody else has started the session. An `old` helper does not know the newer
+    /// commands.
     pub(crate) struct Fakes {
         pub(super) dir: tempfile::TempDir,
         pub(crate) android: Arc<Waydroid>,
@@ -2019,15 +2054,19 @@ pub(crate) mod tests {
 
     impl Fakes {
         pub(crate) fn new() -> Self {
-            Self::in_env(false)
+            Self::in_env(false, |_| {})
+        }
+
+        pub(super) fn with_config(change: impl FnOnce(&mut WaydroidConfig)) -> Self {
+            Self::in_env(false, change)
         }
 
         /// With a compositor whose socket is the file `wayland-test`.
         pub(super) fn with_screen() -> Self {
-            Self::in_env(true)
+            Self::in_env(true, |_| {})
         }
 
-        fn in_env(screen: bool) -> Self {
+        fn in_env(screen: bool, change: impl FnOnce(&mut WaydroidConfig)) -> Self {
             #[cfg(windows)]
             let scripts = [
                 (
@@ -2054,6 +2093,8 @@ pub(crate) mod tests {
                     "@echo off\r\n\
                      >>\"%~dp0calls\" echo %*\r\n\
                      if exist \"%~dp0refuse\" exit /b 1\r\n\
+                     if exist \"%~dp0old\" if \"%1\"==\"drawn\" goto old\r\n\
+                     if exist \"%~dp0old\" if \"%2\"==\"wait\" goto old\r\n\
                      if \"%1\"==\"quiet-bar\" if exist \"%~dp0loud\" exit /b 1\r\n\
                      if \"%1\"==\"android-stop\" if exist \"%~dp0undead\" exit /b 1\r\n\
                      if \"%1\"==\"android-state\" if exist \"%~dp0state\" type \"%~dp0state\"\r\n\
@@ -2062,10 +2103,14 @@ pub(crate) mod tests {
                      if \"%1\"==\"density\" if exist \"%~dp0density\" type \"%~dp0density\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
                      if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
-                     if \"%1\"==\"drawn\" echo drawn\r\n\
+                     if \"%1\"==\"drawn\" if exist \"%~dp0picture\" type \"%~dp0picture\"\r\n\
+                     if \"%1\"==\"drawn\" if not exist \"%~dp0picture\" echo drawn\r\n\
                      if \"%1\"==\"pace\" if exist \"%~dp0group\" echo set\r\n\
                      if \"%1\"==\"fire\" type \"%~dp0answer\"\r\n\
-                     exit /b 0\r\n",
+                     exit /b 0\r\n\
+                     :old\r\n\
+                     echo usage: 1>&2\r\n\
+                     exit /b 1\r\n",
                 ),
             ];
             #[cfg(not(windows))]
@@ -2092,6 +2137,9 @@ pub(crate) mod tests {
                     "helper",
                     "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >>\"$d/calls\"\n\
                      [ ! -e \"$d/refuse\" ] || exit 1\n\
+                     if [ -e \"$d/old\" ]; then case \"$1 $2\" in\n\
+                     drawn*|*' wait') echo usage: >&2; exit 1;;\n\
+                     esac; fi\n\
                      case $1 in\n\
                      quiet-bar) [ ! -e \"$d/loud\" ] || exit 1;;\n\
                      android-stop) [ ! -e \"$d/undead\" ] || exit 1;;\n\
@@ -2100,7 +2148,8 @@ pub(crate) mod tests {
                      else echo session=1920x882; fi;;\n\
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
                      open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
-                     drawn) echo drawn;;\n\
+                     drawn) if [ -e \"$d/picture\" ]; then cat \"$d/picture\"; \
+                     else echo drawn; fi;;\n\
                      pace) [ ! -e \"$d/group\" ] || echo set;;\n\
                      fire) cat \"$d/answer\";;\n\
                      esac\nexit 0\n",
@@ -2108,12 +2157,13 @@ pub(crate) mod tests {
             ];
             let dir = tempfile::tempdir().unwrap();
             let [command, helper] = scripts.map(|(n, s)| install_script(dir.path(), n, s));
-            let cfg = WaydroidConfig {
+            let mut cfg = WaydroidConfig {
                 enabled: true,
                 command,
                 ready_timeout_s: 3,
                 ..WaydroidConfig::default()
             };
+            change(&mut cfg);
             let env = if screen {
                 ChildEnv::session(&carlink_core::config::MediaConfig {
                     wayland_display: "wayland-test".into(),
@@ -2226,7 +2276,8 @@ pub(crate) mod tests {
         f.android.launch("com.waze").await.unwrap();
         f.android.set_screen((1920, 882), LARGEST);
         f.android.ensure_ready().await.unwrap();
-        assert!(f.calls("prop set").is_empty());
+        // Its window said that it is right: nobody was asked what is stored.
+        assert!(f.calls("prop").is_empty());
         assert!(f.calls("session stop").is_empty());
         assert_eq!(
             f.calls("area"),
@@ -2265,6 +2316,10 @@ pub(crate) mod tests {
         let f = Fakes::new();
         let window = |text: &str| std::fs::write(f.dir.path().join("window"), text).unwrap();
         window("session=1334x882\n");
+        for (name, value) in [("width", "1334\n"), ("height", "882\n")] {
+            let path = f.dir.path().join(format!("persist.waydroid.{name}"));
+            std::fs::write(path, value).unwrap();
+        }
         f.flag("down");
         f.android.set_screen((1334, 882), None);
         f.android.launch("com.waze").await.unwrap();

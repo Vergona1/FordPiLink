@@ -2,7 +2,7 @@
 //! whether it has drawn anything yet. And the share of the Pi that Android gets.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use carlink_core::{AndroidStatus, ServiceError};
 use tokio::sync::watch;
@@ -11,7 +11,13 @@ use super::heal::is_too_old;
 use super::{Waydroid, says};
 
 /// The helper needs a little longer than the 10 s of its call into Android.
-const DRAWN_LIMIT: Duration = Duration::from_secs(12);
+const DRAWN_CALL: Duration = Duration::from_secs(12);
+/// So long an app may take for its first picture. Waze took 9 s right after a start of
+/// Android, when everything else in it starts as well. The shell has a limit of its own,
+/// a little longer (`DRAW_MS`).
+const DRAWN_LIMIT: Duration = Duration::from_secs(25);
+/// Two questions begin at least this far apart.
+const DRAWN_PAUSE: Duration = Duration::from_secs(1);
 
 /// An app that is on its way, with a number that tells it from the next.
 pub(super) type Mark = Option<(u64, String)>;
@@ -105,8 +111,8 @@ impl Waydroid {
         loop {
             let mark = marks.borrow_and_update().clone();
             if let Some((number, package)) = mark {
-                let args = ["drawn", package.as_str()];
-                let asked = tokio::time::timeout(DRAWN_LIMIT, self.help(&args));
+                let began = Instant::now();
+                let asked = tokio::time::timeout(DRAWN_LIMIT, self.first_picture(&package));
                 tokio::select! {
                     changed = marks.changed() => {
                         if changed.is_err() {
@@ -115,8 +121,9 @@ impl Waydroid {
                         continue;
                     }
                     answer = asked => {
-                        let drawn = matches!(&answer, Ok(Ok(out)) if says(out, "drawn"));
-                        tracing::info!(package, drawn, "the first picture of an app");
+                        let seen = answer.unwrap_or("blank");
+                        let after_ms = began.elapsed().as_millis();
+                        tracing::info!(package, seen, after_ms, "the first picture of an app");
                         take_away(&self.drawing, number);
                     }
                 }
@@ -124,6 +131,28 @@ impl Waydroid {
             if marks.changed().await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Asks until an answer ends the waiting. The look of the helper is shorter than the
+    /// first start of a large app, and under load it may fail.
+    async fn first_picture(&self, package: &str) -> &'static str {
+        loop {
+            let asked = Instant::now();
+            let answer = tokio::time::timeout(DRAWN_CALL, self.help(&["drawn", package])).await;
+            if let Ok(Ok(out)) = &answer {
+                let ends = ["drawn", "other", "unknown"];
+                if is_too_old(out) {
+                    return "unknown";
+                }
+                if let Some(word) = ends.into_iter().find(|word| says(out, word)) {
+                    return word;
+                }
+            }
+            if !self.may_be_up() {
+                return "blank";
+            }
+            tokio::time::sleep(DRAWN_PAUSE.saturating_sub(asked.elapsed())).await;
         }
     }
 
@@ -227,6 +256,40 @@ mod tests {
         f.unflag("cold");
         f.android.launch("com.spotify.music").await.unwrap();
         assert_eq!(package(&drawing), None);
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_picture_is_awaited_and_a_ready_app_is_not_held_back() {
+        let f = Fakes::new();
+        f.android.ensure_ready().await.unwrap();
+        let picture = |word: &str| {
+            std::fs::write(f.dir.path().join("picture"), format!("{word}\n")).unwrap();
+        };
+        // The look of the helper is over before the app has drawn.
+        picture("blank");
+        {
+            let slow = f.android.first_picture("com.waze");
+            tokio::pin!(slow);
+            let early = tokio::time::timeout(Duration::from_millis(1500), &mut slow).await;
+            assert!(early.is_err());
+            picture("drawn");
+            assert_eq!(slow.await, "drawn");
+        }
+        assert!(f.calls("drawn").len() >= 2);
+        for word in ["drawn", "other", "unknown"] {
+            picture(word);
+            let before = f.calls("drawn").len();
+            assert_eq!(f.android.first_picture("com.waze").await, word);
+            assert_eq!(f.calls("drawn").len(), before + 1, "one question");
+        }
+        // A helper from before there was such a question.
+        f.flag("old");
+        assert_eq!(f.android.first_picture("com.waze").await, "unknown");
+        f.unflag("old");
+        // Android itself is lost: nothing comes any more.
+        picture("blank");
+        f.android.health(|h, now| h.started(None, now));
+        assert_eq!(f.android.first_picture("com.waze").await, "blank");
     }
 
     #[tokio::test]

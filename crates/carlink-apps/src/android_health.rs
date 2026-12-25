@@ -51,6 +51,8 @@ pub struct Facts {
     pub booted: bool,
     /// Its opening picture is gone.
     pub picture_over: bool,
+    /// The user of Android is not unlocked yet: most apps cannot be found.
+    pub locked: bool,
     /// What draws, and what opens apps, is there.
     pub works: bool,
     /// How often its system was started since the container was.
@@ -74,6 +76,7 @@ impl Look {
                 return Self::Runs(Facts {
                     booted: true,
                     picture_over: true,
+                    locked: false,
                     works: true,
                     starts: None,
                 });
@@ -89,6 +92,7 @@ impl Look {
         Self::Runs(Facts {
             booted: get("boot") == Some("1"),
             picture_over: get("picture") == Some("over"),
+            locked: get("user") == Some("locked"),
             works: runs("composer") && runs("flinger") && found("window") && found("activity"),
             starts: get("starts").and_then(|n| n.parse().ok()),
         })
@@ -127,7 +131,8 @@ const GOOD_AFTER: Duration = Duration::from_secs(600);
 const BOOT_LIMIT: Duration = Duration::from_secs(180);
 /// A new compositor has to stay this long.
 const SOCKET_STEADY: Duration = Duration::from_secs(3);
-/// Android says it is ready, but its opening picture never says it is over.
+/// Android says it is ready, but its opening picture never says it is over, or its
+/// user stays locked.
 const PICTURE_LIMIT: Duration = Duration::from_secs(10);
 /// So many bad looks ...
 const BAD_LOOKS: u32 = 3;
@@ -145,7 +150,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(10);
 pub struct Health {
     phase: Phase,
     since: Option<Instant>,
-    /// Ready but for the opening picture since then.
+    /// Ready but for the opening picture or the user since then.
     nearly: Option<Instant>,
     /// The first of the bad looks, and how many there were.
     bad: Option<(Instant, u32)>,
@@ -262,7 +267,7 @@ impl Health {
                     }
                     return Seen::Same;
                 }
-                let over = !matches!(look, Look::Runs(f) if !f.picture_over);
+                let over = !matches!(look, Look::Runs(f) if !f.picture_over || f.locked);
                 if over || ago(*self.nearly.get_or_insert(now)) >= PICTURE_LIMIT {
                     self.enter(Phase::Up, now);
                     return Seen::Up;
@@ -364,6 +369,7 @@ mod tests {
         Look::Runs(Facts {
             booted,
             picture_over,
+            locked: false,
             works,
             starts: Some(starts),
         })
@@ -418,6 +424,24 @@ mod tests {
         assert!(h.wants_look(t + secs(91)));
         h.doubt();
         assert!(h.wants_look(t + secs(32)));
+    }
+
+    #[test]
+    fn android_is_not_up_before_its_user_is_unlocked() {
+        let t = Instant::now();
+        let good = "container=RUNNING\nboot=1\npicture=over\nwindow=found\nactivity=found\n";
+        let locked = Look::parse(&format!("{good}user=locked\n"));
+        let mut h = Health::default();
+        h.started(None, t);
+        assert_eq!(h.see(&locked, t + secs(20)), Seen::Same);
+        assert_eq!(h.see(&Look::parse(good), t + secs(21)), Seen::Up);
+        // One that never says that it is unlocked is not waited for without end.
+        h.started(None, t);
+        assert_eq!(h.see(&locked, t + secs(20)), Seen::Same);
+        assert_eq!(h.see(&locked, t + secs(30)), Seen::Up);
+        // It is no reason to end one that is up.
+        assert_eq!(h.see(&locked, t + secs(90)), Seen::Same);
+        assert!(!h.wants_look(t + secs(100)));
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //!   Android says its last process ended
 //! - both add `cold=1` when the app had to be started from nothing
 //! - `drawn <package>`: waits up to about 6 s until the app has drawn its first
-//!   picture; prints `drawn`, `blank` when it had not, or `unknown`
+//!   picture; prints `drawn`, `blank` when it had not, `other` when another app is in
+//!   front by then, or `unknown`
 //! - `pace <low|normal>`: Android's share of the processor and of the card, low
 //!   while the car connects; prints `set`, or `absent` without a container
 //! - `store <package>`: the page of an app in Google Play
@@ -32,8 +33,11 @@
 //! - `density`: the density that Android has now; prints `density=<n>`
 //! - `quiet-bar`: takes the clock and the icons out of Android's status bar; prints
 //!   `quiet`
-//! - `android-state`: the state of the container and of Android's main parts, one
-//!   `name=value` in a line
+//! - `quiet-apps <on|off>`: no banners of notifications, and no small floating map of
+//!   Google Maps and Waze (and of no other app); `off` takes back what `on` has set.
+//!   Prints `quiet=on`, `quiet=off`, or `quiet=own` when nothing was set by us
+//! - `android-state [wait]`: the state of the container and of Android's main parts, one
+//!   `name=value` in a line; with `wait` when Android has started, or after about 4 s
 //! - `android-stop`: ends the container when it is still there after its session;
 //!   prints `stopped`
 //! - `keep`: lets Waze and Spotify (and no other app) run on while another app is
@@ -191,7 +195,10 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["music-pause"] => music_pause().map(|m| Some(format!("{m}\n"))),
         ["density"] => android::density_now().map(Some),
         ["quiet-bar"] => android::quiet_bar().map(Some),
-        ["android-state"] => android::state().map(Some),
+        ["quiet-apps", "on"] => android::quiet_apps(true).map(Some),
+        ["quiet-apps", "off"] => android::quiet_apps(false).map(Some),
+        ["android-state"] => android::state(false).map(Some),
+        ["android-state", "wait"] => android::state(true).map(Some),
         ["android-stop"] => android::stop().map(Some),
         ["area", width, height, percent, scale] => {
             android::area([width, height, percent, scale]).map(Some)
@@ -205,7 +212,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }
@@ -517,10 +524,12 @@ fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
     }
 }
 
-/// How often it is looked whether an app has drawn, half a second apart.
-const DRAWN_LOOKS: u32 = 10;
+/// How often it is looked whether an app has drawn, half a second apart. Under load a
+/// look takes long, and all of them have to fit into [`SHELL_DEADLINE`].
+const DRAWN_LOOKS: u32 = 8;
 
-/// Waits until an app that was just started has drawn something of its own.
+/// Waits until an app that was just started has drawn something of its own. Right after
+/// a start of Android that took Waze 9 s: the daemon asks again after `blank`.
 fn drawn(package: &str) -> Result<String> {
     let out = shell(&drawn_script(package)?, one_call())?;
     Ok(drawn_answer(&out.stdout))
@@ -529,7 +538,8 @@ fn drawn(package: &str) -> Result<String> {
 /// Android notes for each screen of an app whether all its windows were drawn. Its
 /// own starting picture does not count. This is also what `am start -W` waits for;
 /// that one waits without end, and only from the start on. An Android that has no
-/// such note says `unknown` at once.
+/// such note says `unknown` at once. An app that has ended, or asks something with a
+/// screen of another app, is not in front any more: `other`.
 fn drawn_script(package: &str) -> Result<String> {
     if !valid_package(package) {
         bail!("not an Android package name");
@@ -546,12 +556,18 @@ fn drawn_script(package: &str) -> Result<String> {
          esac\n\
          sleep 0.5\n\
          n=$((n + 1))\n\
-         done\nexit\n"
+         done\n\
+         if [ $n -ge {DRAWN_LOOKS} ]; then\n\
+         case \"$(dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity')\" in\n\
+         *' {package}/'*) ;;\n\
+         *'ActivityRecord{{'*) echo other;;\n\
+         esac\n\
+         fi\nexit\n"
     ))
 }
 
 fn drawn_answer(stdout: &str) -> String {
-    let known = ["drawn", "unknown"];
+    let known = ["drawn", "unknown", "other"];
     let word = known
         .into_iter()
         .find(|w| stdout.lines().any(|l| l.trim() == *w));
@@ -1288,6 +1304,7 @@ mod tests {
     fn what_an_app_has_drawn_is_one_known_word() {
         assert_eq!(drawn_answer("drawn\n"), "drawn\n");
         assert_eq!(drawn_answer("unknown\n"), "unknown\n");
+        assert_eq!(drawn_answer("other\n"), "other\n");
         assert_eq!(drawn_answer("Error: x\n"), "blank\n");
         assert!(drawn_script("com.waze;id").is_err());
         assert!(DRAWN_LOOKS / 2 < SHELL_DEADLINE.as_secs() as u32);
@@ -1319,6 +1336,12 @@ mod tests {
         assert_eq!(drawn_in(""), "blank\n");
         let bare = "    * Hist  #0: ActivityRecord{1a u0 com.spotify.music/.Main t7}";
         assert_eq!(drawn_in(bare), "unknown\n");
+        // A question of Android over an app that has drawn nothing.
+        let front = |app: &str| format!("  topResumedActivity=ActivityRecord{{1b u0 {app}/.A t8}}");
+        let asks = format!("{}\n{}", one(app, "false"), front("com.example.asks"));
+        assert_eq!(drawn_in(&asks), "other\n");
+        let waits = format!("{}\n{}", one(app, "false"), front(app));
+        assert_eq!(drawn_in(&waits), "blank\n");
     }
 
     #[test]

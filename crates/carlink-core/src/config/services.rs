@@ -272,6 +272,9 @@ pub struct WaydroidConfig {
     /// The same while the car shows the wide part of its screen.
     #[serde(deserialize_with = "render_scale_pct")]
     pub render_scale_wide_pct: u16,
+    /// No banners of notifications over the apps of Android, and no small floating map
+    /// of Google Maps and Waze. The notifications still arrive. Off takes it back.
+    pub quiet_apps: bool,
 }
 
 /// What `render_scale_pct` may be.
@@ -331,6 +334,7 @@ impl Default for WaydroidConfig {
             car_position_delay_ms: 800,
             render_scale_pct: 80,
             render_scale_wide_pct: 70,
+            quiet_apps: true,
         }
     }
 }

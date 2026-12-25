@@ -205,7 +205,7 @@ picture is the same when the assistant, the phone page or the last drive opens t
 covers a call: then a note says that Android starts, and the picture comes when the call is over. An app that starts
 behind our screens has none. Home, or opening another screen, calls the app off. Once the app is in front, what is shown stays
 for another 250 ms, until the compositor has changed the windows. An app that had to start from nothing
-keeps the picture until it has drawn, for 5 s at most.
+keeps the picture until it has drawn, for about 25 s at most; one that is ready is never held back.
 
 ## 7. Our screens
 

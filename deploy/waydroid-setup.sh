@@ -21,9 +21,10 @@ usage: sudo deploy/waydroid-setup.sh [--dry-run] <command>
   install                     add the Waydroid package source and install it
   init gapps|vanilla          download the Android images (about 1 GB). "gapps" has
                               Google Play; Google's terms are between you and Google
-  configure [--density N] [--software-gl]
+  configure [--density N] [--software-gl] [--boot-film]
                               one full-screen window without zoom effects, screen
-                              density, slow GPU fallback
+                              density, slow GPU fallback; without Android's opening
+                              film, which keeps apps waiting (--boot-film: with it)
   location [APK]              install the app that gives Waze and Maps the car's position
                               (default: the one built in android/location-helper)
   certify                     show the Android ID to register with Google, and how
@@ -134,18 +135,22 @@ EOF
         ;;
     configure)
         need_waydroid
-        props=()
+        props=() film=1
         while [ $# -gt 0 ]; do
             case $1 in
                 --density)
                     [[ ${2:-} =~ ^[1-9][0-9]{2}$ ]] || die "--density must be 100 to 999 (270 is a good start)"
                     props+=("ro.sf.lcd_density=$2"); shift ;;
                 --software-gl) props+=(ro.hardware.gralloc=default ro.hardware.egl=swiftshader) ;;
+                --boot-film) film=0 ;;
                 *) usage >&2; die "unknown option: $1" ;;
             esac
             shift
         done
         [ ${#props[@]} -gt 0 ] || props=(ro.sf.lcd_density=270)
+        # Android plays its opening film to the end before it says that it has started:
+        # about 8 s in which it does nothing else.
+        props+=("debug.sf.nobootanimation=$film")
         if [ ! -f "$DEST/var/lib/waydroid/waydroid.cfg" ] && ! pretend; then die "run the init command first"; fi
         edit_file /var/lib/waydroid/waydroid.cfg waydroid_props "${props[@]}"
         run waydroid upgrade -o

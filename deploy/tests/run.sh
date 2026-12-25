@@ -82,6 +82,16 @@ got=$(ini_set General Class 0x200408 <<<"$ini")
 check "ini replaces a commented default" "$want" "$got"
 check "ini twice = once" "$want" "$(ini_set General Class 0x200408 <<<"$got")"
 check "ini adds a key before the next section" $'[a]\nx=1\nnew=2\n[b]' "$(ini_set a new 2 <<<$'[a]\nx=1\n[b]')"
+cfg=$'[waydroid]\narch = arm64\n\n[properties]\nro.sf.lcd_density = 270'
+film() { # <options of configure>: the properties it writes
+    (
+        eval "$(sed -n '/^waydroid_props() {/,/^}/p' waydroid-setup.sh)"
+        eval "$(sed -n '/^        props=() film=1$/,/^        props+=/p' waydroid-setup.sh)"
+        waydroid_props "${props[@]}" <<<"$cfg" | sed -n '/^\[properties\]/,$p'
+    )
+}
+check "Android starts without its film" $'[properties]\nro.sf.lcd_density=270\ndebug.sf.nobootanimation=1' "$(film)"
+check "the film can come back" $'[properties]\nro.sf.lcd_density=200\ndebug.sf.nobootanimation=0' "$(film --density 200 --boot-film)"
 check "ini adds a section" $'[a]\n[b]\nk=v' "$(ini_set b k v <<<'[a]')"
 
 toml=$'[usb]\nncm = "kernel" # note\n[shell]\nspawn = false # x'

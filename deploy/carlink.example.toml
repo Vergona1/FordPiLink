@@ -249,6 +249,7 @@ location_hz = 2
 car_position_delay_ms = 800
 render_scale_pct = 80
 render_scale_wide_pct = 70
+quiet_apps = true
 
 [apps.youtube]
 enabled = true

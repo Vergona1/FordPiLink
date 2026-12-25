@@ -110,8 +110,30 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
     }
 }
 
+/// Writes everything of the file system that `folder` is on to the card: also what other
+/// programs have written. Blocks until it is there, which can take a second.
+pub fn write_out(folder: &Path) -> Result<(), CoreError> {
+    #[cfg(target_os = "linux")]
+    let done = fs::File::open(folder).and_then(|f| Ok(rustix::fs::syncfs(&f)?));
+    // Only the Pi loses its power.
+    #[cfg(not(target_os = "linux"))]
+    let done = fs::metadata(folder).map(|_| ());
+    done.map_err(|e| io_err(folder, e))
+}
+
+/// `true` when the last write to this file was cut off in the middle of a line.
+fn ends_inside_a_line(file: &mut fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [b'\n'];
+    let read = file
+        .seek(SeekFrom::End(-1))
+        .and_then(|_| file.read_exact(&mut last));
+    read.is_ok() && last[0] != b'\n'
+}
+
 /// Appends one line and fsyncs it. Used by the probe and first-contact logs,
-/// whose last line before a brown-out is the one that matters.
+/// whose last line before a brown-out is the one that matters. A line that a power cut
+/// left unfinished is ended first, so that it does not swallow this one.
 pub fn append_line_synced(path: &Path, line: &str) -> Result<(), CoreError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -121,9 +143,13 @@ pub fn append_line_synced(path: &Path, line: &str) -> Result<(), CoreError> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
+        .read(true)
         .open(path)
         .map_err(|e| io_err(path, e))?;
-    let mut buf = Vec::with_capacity(line.len() + 1);
+    let mut buf = Vec::with_capacity(line.len() + 2);
+    if ends_inside_a_line(&mut file) {
+        buf.push(b'\n');
+    }
     buf.extend_from_slice(line.trim_end_matches(['\r', '\n']).as_bytes());
     buf.push(b'\n');
     file.write_all(&buf).map_err(|e| io_err(path, e))?;
@@ -209,5 +235,15 @@ mod tests {
         append_line_synced(&p, "a").unwrap();
         append_line_synced(&p, "b\r\n").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\n");
+        fs::write(&p, "a\ncut o").unwrap();
+        append_line_synced(&p, "b").unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\ncut o\nb\n");
+    }
+
+    #[test]
+    fn the_whole_file_system_is_written_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write_out(dir.path()).unwrap();
+        assert!(write_out(&dir.path().join("none")).is_err());
     }
 }

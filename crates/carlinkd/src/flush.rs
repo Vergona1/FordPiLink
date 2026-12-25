@@ -123,7 +123,10 @@ pub async fn run(
 
 /// Before the USB port is given back at a stop: the truck may cut the power then.
 pub async fn at_stop(folder: &Path) {
-    if tokio::time::timeout(AT_STOP, write_out(folder)).await.is_err() {
+    if tokio::time::timeout(AT_STOP, write_out(folder))
+        .await
+        .is_err()
+    {
         tracing::warn!("the card was too slow to write everything before the stop");
     }
 }

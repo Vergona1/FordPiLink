@@ -245,15 +245,17 @@ impl MapQuality {
     /// All of them, the finest first.
     pub const ALL: [Self; 3] = [Self::Sharp, Self::Balanced, Self::Smooth];
 
-    /// The scale Android draws with, per cent, from the one that is configured for
-    /// [`Self::Balanced`].
-    pub fn scale(self, balanced: u16) -> u16 {
-        let scale = match self {
-            Self::Sharp => balanced.saturating_add(10),
-            Self::Balanced => balanced,
-            Self::Smooth => balanced.saturating_sub(10),
+    /// The scales Android draws with in the usual and in the wide part of the screen, per
+    /// cent, from those that are configured for [`Self::Balanced`]. The wide part has
+    /// more points already: 10 more per cent there would halve the pictures per second.
+    pub fn scales(self, usual: u16, wide: u16) -> (u16, u16) {
+        let (usual, wide) = match self {
+            Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
+            Self::Balanced => (usual, wide),
+            Self::Smooth => (usual.saturating_sub(10), wide.saturating_sub(10)),
         };
-        scale.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end())
+        let fits = |scale: u16| scale.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end());
+        (fits(usual), fits(wide))
     }
 }
 
@@ -308,7 +310,7 @@ pub struct WaydroidConfig {
     /// How large the picture is that Android draws, per cent of its place on the
     /// screen, 60 to 100. Android enlarges it, and everything keeps its size. Less
     /// makes maps smoother and a little softer. This is for the map quality "Balanced";
-    /// "Sharp" takes 10 more and "Smooth" 10 less, see [`MapQuality`].
+    /// "Sharp" takes more and "Smooth" less, see [`MapQuality`].
     #[serde(deserialize_with = "render_scale_pct")]
     pub render_scale_pct: u16,
     /// The same while the car shows the wide part of its screen.

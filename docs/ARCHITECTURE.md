@@ -290,11 +290,17 @@ gpsd TPV (optional USB GNSS) ─────────────────
                                                                                            ─► Waydroid mock location
 ```
 
+**The direction of the car.** A map turns with the car only when a position has a bearing. The sentences of
+the car have none while it stands, so `location/heading.rs` gives every position the direction of the last
+move and keeps it in `<data_dir>/heading` over a restart. Our app in Android (`TestProvider`) sends it on `gps`
+and `fused` with its error, also for a position that it repeats. Only the backup way without our app
+(`cmd location`) has no field for it.
+
 ### 3.8 Operating Waze and Google Maps by voice
 
 ```
 assistant tool (report_road, add_stop, remove_stops, route_options, choose_route, route_preferences,
-trip_progress, cancel_navigation)
+turn_map_with_car, trip_progress, cancel_navigation)
   ─► Navigator (apps::NavigationService): one operation at a time, 35 s at most
        Waze:        waze.rs (the driver) ─► AppScreen ─► app_link.rs, TCP 2948 on the Waydroid bridge
                       ◄─ our app in Android connects out, hello with token
@@ -438,7 +444,7 @@ module; the summary below is what other crates may rely on.
 | `android` | `AndroidPhase { Off, Starting, Restarting, Up, Stuck }`, `AndroidStatus { phase, opening, drawing }`: how far Android is, and which of its apps is on its way |
 | `patience` | `Patience`, `Say`: a failure that is tried again is info at first and a warning only when it lasts |
 | `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `ContactsRead`, `Contact`, `PhoneNumber`, `PhoneLists`, `CallRecord`, `CallKind`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
-| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all, read_lists}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, report, progress}` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all, read_lists}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, turn_map_with_car, report, progress}`, `AppLauncher::restart_android`, `MusicPlayer::restart` |
 | `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `SpotifyCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
@@ -852,6 +858,25 @@ our screens. After a lag of the event bus `watch::resync` shows the last status 
 app has drawn, has ended or shows a question of another app. An older helper does not know `pace` and `drawn`: Android then keeps its usual share, and the picture of
 the shell does not wait for the app.
 
+**An app that starts anew.** `AppLauncher::restart` stops an app of Android and opens it again. A route that
+is known is taken out of `NavigationService` first (`TakenRoute`) and goes on afterwards, with the stops of
+Google Maps; when a tap on another app comes in between, the card "Continue the route?" offers it. Of a route
+that was started inside the app only Waze itself may know the way. YouTube gets a new browser. Spotify is a
+part of the daemon: `ConnectDevice` ends its session and makes a new one, and what played goes on.
+`restart_android` tells `Health` that the owner wants it; the rest is the way of a broken Android.
+
+**How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` (the default) draws 10 points
+above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below. A new
+scale may end a route, so it waits, like the scale of the other part of the screen, until some looks in a row
+at the map app say that no route runs (`android_watch::fit_scale`).
+
+**A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.
+The cause is not proven. After each change of size while Waze or Google Maps was opened last,
+`carlink-intent redraw` shows Android's home screen for a moment and the app again: Android gives it a new
+surface, its process and its route stay. It does nothing when another app is in front.
+`redraw_after_resize = false` turns it off. No picture is looked at: a map at night, or without internet,
+is dark and flat too.
+
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
 `shell.theme` (dark by default), which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
 car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s without change and once after
@@ -979,10 +1004,10 @@ Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refe
 |---|---|
 | YouTube | `youtube_search`, `youtube_play`, `youtube_pause`, `youtube_resume`, `youtube_mute`, `youtube_unmute`, `youtube_set_volume`, `youtube_seek`, `youtube_next`, `youtube_previous`, `youtube_fullscreen`, `youtube_close`, `youtube_status` |
 | Spotify | `spotify_search`, `spotify_play`, `spotify_pause`, `spotify_resume`, `spotify_next`, `spotify_previous`, `spotify_queue`, `spotify_set_volume`, `spotify_now_playing`, `spotify_like` |
-| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `trip_progress`, `report_road` |
+| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `turn_map_with_car`, `trip_progress`, `report_road` |
 | Phone | `phone_call`, `phone_answer`, `phone_hang_up`, `phone_find_contact`, `phone_status` |
 | Vehicle | `get_vehicle_state` |
-| Apps | `open_app`, `go_home` |
+| Apps | `open_app`, `restart_app`, `go_home` |
 | Web | hosted `web_search` (runs at OpenAI, no local handler) |
 
 Every tool returns a JSON object with `ok: bool` and, on failure, `error` (the `ServiceError`
@@ -1194,8 +1219,8 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
-| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
-| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "sharp"` (or `balanced`, `smooth`), scale, minimum touch target, banner time |
+| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), `redraw_after_resize = true`, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
 | `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
@@ -1312,6 +1337,9 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 * **Voice control of Waze has never met the real Waze.** Its labels come from help pages and other
   projects. Until the first test (section 10, row 17) expect some of them to be wrong; a wrong one makes
   a task fail, not press something else.
+* **The names of Waze's settings for the map** ("Map display", "Keep map north up") come from help pages too.
+  A wrong one makes `turn_map_with_car` fail and changes nothing; `nav.control.waze_labels` corrects it.
+* **The empty map of Waze** has not been reproduced: whether the new surface helps is open. "Restart" does.
 * **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
   there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the

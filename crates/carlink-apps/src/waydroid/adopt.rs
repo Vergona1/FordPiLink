@@ -249,6 +249,10 @@ mod tests {
         assert_eq!(f.calls("area").len(), 1, "a route may run");
         f.android.take_scale().await;
         assert_eq!(f.calls("area").last().unwrap(), "area 1186 882 100 70");
+        let scales = |quality: MapQuality| quality.scales(80, 70);
+        assert_eq!(scales(MapQuality::Sharp), (90, 75));
+        assert_eq!(scales(MapQuality::Smooth), (70, 60));
+        assert_eq!(MapQuality::Sharp.scales(100, 100), (100, 100));
         assert!(!f.android.has_other_scale());
         // The same again changes nothing.
         assert!(f.android.set_map_quality(MapQuality::Smooth).await);

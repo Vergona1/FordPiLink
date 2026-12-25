@@ -56,8 +56,8 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
   `extra_apps`, `dock_px`, `mock_location`, `mock_location_method`, `companion_package`,
   `smooth_location`, `location_hz`, `car_position_delay_ms`, `render_scale_pct`,
-  `render_scale_wide_pct`, `quiet_apps`
-- `[shell]` `app_size_pct` (how large Android draws)
+  `render_scale_wide_pct`, `quiet_apps`, `redraw_after_resize`
+- `[shell]` `app_size_pct` (how large Android draws), `map_quality` (how fine)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,

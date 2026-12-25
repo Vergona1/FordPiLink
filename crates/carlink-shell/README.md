@@ -72,8 +72,10 @@ The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
 - **Side bar:** see [below](#side-bar). It is always on the left; a right-hand-drive layout is
   not made.
 - **Settings, Display:** day, night or automatic colours, the size of the Android apps (100, 125 or
-  150 percent), reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
-  (`shell.theme`, `shell.app_size_pct`, `shell.reduce_motion`, `shell.home`).
+  150 percent), the quality of the maps, reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
+  (`shell.theme`, `shell.app_size_pct`, `shell.map_quality`, `shell.reduce_motion`, `shell.home`).
+- **Settings, Apps:** ends an app and opens it again. All apps from Android at once take a second
+  tap. **Settings, Driving:** takes the map of Waze off its north lock.
 
 To look at a screen without a window (a software-drawn PPM picture):
 
@@ -82,7 +84,7 @@ cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
 Screens: `home`, `arrange`, `arrange-bar`, `arrange-order`, `arrange-off`, `side-bar`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
-pages `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
+pages `apps`, `apps-asks`, `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
 (`call-active`, `call-map` and more, see the example) and the names of `--screen`.
 
 ## Layout

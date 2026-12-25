@@ -248,7 +248,8 @@ after the microphone opens is the turn's item; the id of the turn before is igno
   is on, listening continues once with the new floor and a fresh no-speech window; otherwise the
   turn is committed. The noise floor and thresholds are logged at info at the end of each listen.
 - `open_app` offers the built-in screens plus the titles in `apps.waydroid.extra_apps`; those are
-  launched as `AppId::Android(package)`.
+  launched as `AppId::Android(package)`. `restart_app` takes the same apps without our own pages, and
+  `all` for Android as a whole.
 - Each spoken sentence is an out-of-band Realtime response (`response.conversation = "none"`,
   hard-coded: there is no config field for it), so earlier sentences are not billed as context.
 

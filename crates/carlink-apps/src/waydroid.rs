@@ -932,11 +932,7 @@ impl Waydroid {
     }
 
     fn scales_of(&self, quality: MapQuality) -> (u16, u16) {
-        let cfg = &self.cfg;
-        (
-            quality.scale(cfg.render_scale_pct),
-            quality.scale(cfg.render_scale_wide_pct),
-        )
+        quality.scales(self.cfg.render_scale_pct, self.cfg.render_scale_wide_pct)
     }
 
     /// See [`AndroidHost::set_map_quality`].

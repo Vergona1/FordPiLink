@@ -283,7 +283,10 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 - Two columns run to the right margin when the list has no arrows. The phone has only one.
 - **Fuel stops**: the distance, and "Closed" in the colour of a warning when that is known. Closed ones come
   last. An open page asks again when its list is five minutes old.
-- **Settings**: one column, one level per page. Display > Side bar is the way without dragging: the four
+- **Settings**: one column, one level per page. A row is 104 high; the first page makes its rows lower, down to
+  90, before it moves under the finger. Words at the right in the accent colour are what a tap does to the
+  thing the row names ("Waze", "Restart"). When something is lost by it they turn red and ask for a second tap.
+  Display > Side bar is the way without dragging: the four
   places on the left as in the bar, the apps beside them; tap a place, then an app. "Empty" takes
   the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
   contacts, the favorites and the recents ended, and names the switch of a missing one. "Ask again" reads them

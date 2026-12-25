@@ -70,17 +70,32 @@ const fn even_down(v: u32) -> u32 {
     v & !1
 }
 
+/// The configured bitrate is meant for a picture of this many pixels.
+const BITRATE_PIXELS: u64 = 1280 * 720;
+/// More is of no use on a map, and takes time to encode. kbit/s.
+const MOST_KBPS: u64 = 12_000;
+
+/// The bitrate for a picture of this size: each pixel gets the same share. Never less
+/// than what is configured.
+fn bitrate_for(configured: u32, width: u32, height: u32) -> u32 {
+    let pixels = u64::from(width) * u64::from(height);
+    let scaled = (u64::from(configured) * pixels / BITRATE_PIXELS).min(MOST_KBPS);
+    configured.max(u32::try_from(scaled).unwrap_or(configured))
+}
+
 impl EncoderSettings {
     /// Settings for a display, honouring `[carplay.video]` forced sizes and frame cap.
     /// Odd dimensions are rounded down to even ones (the caller logs the rounding); a
     /// zero dimension stays zero and is refused by validation.
     pub fn for_display(cfg: &Config, display: DisplayInfo) -> Self {
         let video = &cfg.carplay.video;
+        let width = even_down(video.force_width.unwrap_or(display.stream_size().0));
+        let height = even_down(video.force_height.unwrap_or(display.stream_size().1));
         Self {
-            width: even_down(video.force_width.unwrap_or(display.stream_size().0)),
-            height: even_down(video.force_height.unwrap_or(display.stream_size().1)),
+            width,
+            height,
             fps: video.max_fps.min(display.max_fps.max(1)).max(1),
-            bitrate_kbps: video.bitrate_kbps,
+            bitrate_kbps: bitrate_for(video.bitrate_kbps, width, height),
             keyframe_interval: video.keyframe_interval,
             threads: cfg.media.encoder_threads.max(1),
         }
@@ -226,6 +241,20 @@ mod tests {
         cfg.carplay.video.max_fps = 30;
         let s = EncoderSettings::for_display(&cfg, display);
         assert_eq!((s.width, s.height, s.fps), (1280, 720, 25));
+    }
+
+    #[test]
+    fn a_larger_picture_gets_more_bits() {
+        assert_eq!(bitrate_for(4000, 1280, 720), 4000);
+        assert_eq!(bitrate_for(4000, 1920, 886), 7383);
+        assert_eq!(bitrate_for(4000, 800, 480), 4000, "never less");
+        assert_eq!(bitrate_for(9000, 1920, 1080), 12_000);
+        assert_eq!(bitrate_for(20_000, 1920, 1080), 20_000, "the owner's word");
+        // Level 4.0 allows 245760 macroblocks a second and 20 Mbit/s.
+        let blocks = 1920u32.div_ceil(16) * 886u32.div_ceil(16);
+        assert!(blocks * 30 <= 245_760 && blocks <= 8192);
+        let s = EncoderSettings::for_display(&Config::default(), DisplayInfo::new(1920, 886, 30));
+        assert_eq!(s.bitrate_kbps, 7383);
     }
 
     #[test]

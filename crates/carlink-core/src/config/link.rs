@@ -614,7 +614,8 @@ pub struct CarPlayVideoConfig {
     pub force_height: Option<u32>,
     /// Frame rate cap.
     pub max_fps: u32,
-    /// Target bitrate, kbit/s.
+    /// Target bitrate for 1280x720, kbit/s. A larger picture gets more by its size, up
+    /// to 12 Mbit/s.
     pub bitrate_kbps: u32,
     /// Keyframe interval in frames (0: only on request).
     pub keyframe_interval: u32,

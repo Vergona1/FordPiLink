@@ -58,7 +58,8 @@ Encoder choice (`media.encoder`): `auto` (OpenH264 if compiled in, else ffmpeg),
 - `touch_device_name`, `touch_max_contacts`.
 - `pw_cat_path`, `pw_link_path`, `pw_cli_path`, sink and source names, `audio_block_ms`
   (clamped to 5..=100), `silence_gate_ms`.
-- `[carplay.video]`: `force_width/height`, `max_fps` (capped by the display), `bitrate_kbps`,
+- `[carplay.video]`: `force_width/height`, `max_fps` (capped by the display), `bitrate_kbps`
+  (for 1280x720; a larger picture gets more by its size, up to 12 Mbit/s: 7383 for 1920x886),
   `keyframe_interval` (0 = only on request).
 
 ## Behaviour notes

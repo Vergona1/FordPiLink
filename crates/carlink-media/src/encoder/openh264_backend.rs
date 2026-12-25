@@ -10,7 +10,7 @@ use carlink_core::media::{EncodedVideo, PixelFormat, VideoFrame};
 use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Level,
-    Profile, RateControlMode, SpsPpsStrategy, UsageType,
+    Profile, QpRange, RateControlMode, SpsPpsStrategy, UsageType,
 };
 use openh264::formats::YUVSlices;
 
@@ -53,6 +53,11 @@ fn start(config: EncoderConfig) -> Result<Encoder, MediaError> {
         .map_err(|e| MediaError::NoEncoder(format!("OpenH264 start failed: {e:?}")))
 }
 
+/// The coarsest step of the quantiser. Without a limit a turning map becomes a blur until
+/// it stands still again; with it such pictures take more bits than the target for a
+/// while. The finest one is what the encoder takes by itself.
+const QP: QpRange = QpRange::new(12, 36);
+
 fn config(s: &EncoderSettings) -> EncoderConfig {
     let level = if u64::from(s.width) * u64::from(s.height) <= 1280 * 720 && s.fps <= 30 {
         Level::Level_3_1
@@ -69,6 +74,7 @@ fn config(s: &EncoderSettings) -> EncoderConfig {
         .max_frame_rate(FrameRate::from_hz(s.fps as f32))
         .usage_type(UsageType::CameraVideoRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
+        .qp(QP)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .profile(Profile::Baseline)
         .level(level)
@@ -311,8 +317,15 @@ mod tests {
 
         const FRAMES: usize = 90;
         type Change = fn(EncoderConfig) -> EncoderConfig;
-        let variants: [(&str, Change); 5] = [
+        let variants: [(&str, Change); 9] = [
             ("today", |c| c),
+            ("any quantiser", |c| c.qp(QpRange::new(0, 51))),
+            ("any quantiser, 4000 kbit/s", |c| {
+                c.qp(QpRange::new(0, 51))
+                    .bitrate(BitRate::from_bps(4_000_000))
+            }),
+            ("quantiser to 32", |c| c.qp(QpRange::new(12, 32))),
+            ("quantiser to 40", |c| c.qp(QpRange::new(12, 40))),
             ("no adaptive quantisation", |c| {
                 c.adaptive_quantization(false)
             }),
@@ -329,7 +342,7 @@ mod tests {
                 width: w as u32,
                 height: h as u32,
                 fps: 30,
-                bitrate_kbps: 4000,
+                bitrate_kbps: 7383,
                 keyframe_interval: 0,
                 threads: 1,
             };
@@ -337,7 +350,7 @@ mod tests {
             let pictures: Vec<Vec<u8>> = (0..FRAMES)
                 .map(|n| map_picture(w, h, n, n / (FRAMES / 2)))
                 .collect();
-            let mut best = [f64::MAX; 5];
+            let mut best = [f64::MAX; 9];
             for round in 0..5 {
                 for (at, (name, change)) in variants.iter().enumerate() {
                     let mut encoder = start(change(config(&settings))).unwrap();

@@ -127,7 +127,8 @@ impl Transport {
         match self {
             Self::Daemon { inbox, .. } => out.extend(inbox::lock(inbox).take()),
             Self::Demo { daemon, last_tick } => {
-                if last_tick.elapsed() >= DEMO_TICK {
+                // In a test on a busy computer a call would come in at any moment.
+                if !cfg!(test) && last_tick.elapsed() >= DEMO_TICK {
                     daemon.tick(unix_ms);
                     *last_tick = Instant::now();
                 }

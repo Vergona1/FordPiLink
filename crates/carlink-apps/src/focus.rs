@@ -116,6 +116,10 @@ impl MusicPlayer for FocusedMusic {
         Ok(())
     }
 
+    async fn restart(&self) -> ServiceResult<()> {
+        self.music.restart().await
+    }
+
     async fn next(&self) -> ServiceResult<()> {
         self.music.next().await
     }

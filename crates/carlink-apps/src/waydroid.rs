@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use carlink_core::config::{ThemeMode, WaydroidConfig};
+use carlink_core::config::{MapQuality, ThemeMode, WaydroidConfig};
 use carlink_core::nav::{GeoPoint, NavApp};
 use carlink_core::{AndroidStatus, ServiceError};
 use tokio::process::Child;
@@ -336,6 +336,15 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn set_zoom(&self, _percent: u16) -> Result<(), ServiceError> {
         Ok(())
     }
+    /// How fine the maps are drawn. `false` when apps are open: then it changes as soon
+    /// as no route runs.
+    async fn set_map_quality(&self, _quality: MapQuality) -> bool {
+        true
+    }
+    /// Starts Android anew, with every app in it. Returns before it is back.
+    fn restart(&self) -> Result<(), ServiceError> {
+        Err(ServiceError::not_supported("there is no Android here"))
+    }
     /// The colours the owner chose for the car screen. Android gets the same a
     /// little later, see [`Waydroid::night`].
     fn set_theme(&self, _theme: ThemeMode) {}
@@ -453,6 +462,8 @@ struct State {
     map_apps: Vec<NavApp>,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
+    /// How fine Android draws; `None` until the owner chose.
+    quality: Option<MapQuality>,
     /// The colours the owner chose; `None` counts as the default.
     theme: Option<ThemeMode>,
     /// What the car said last. The car screen is dark until then; Android keeps what
@@ -495,6 +506,8 @@ pub struct Waydroid {
     shown: watch::Sender<AndroidStatus>,
     /// The car screen is dark; `None` until that is known.
     night: watch::Sender<Option<bool>>,
+    /// Counts the choices of the map quality.
+    quality_news: watch::Sender<u64>,
 }
 
 impl Waydroid {
@@ -518,6 +531,7 @@ impl Waydroid {
             drawing: watch::Sender::new(None),
             shown: watch::Sender::new(AndroidStatus::default()),
             night: watch::Sender::new(None),
+            quality_news: watch::Sender::new(0),
         })
     }
 
@@ -857,7 +871,7 @@ impl Waydroid {
             let window = physical.unwrap_or(screen.session);
             let width = screen.size.0.min(window.0).saturating_sub(self.cfg.dock_px);
             let height = screen.size.1.min(window.1);
-            let (usual, wide) = (self.cfg.render_scale_pct, self.cfg.render_scale_wide_pct);
+            let (usual, wide) = self.scales();
             // With an app open the scale stays: another one changes the density, and
             // a map app that starts anew for that may lose its route. Only its width
             // changes then, as the driver asked for.
@@ -887,12 +901,16 @@ impl Waydroid {
                         ?window,
                         "Android has a new size"
                     );
-                    let mut st = self.lock();
-                    st.applied = Some(wanted);
-                    st.physical = session.or(st.physical);
-                    drop(st);
+                    {
+                        let mut st = self.lock();
+                        st.applied = Some(wanted);
+                        st.physical = session.or(st.physical);
+                    }
                     let place = AndroidPlace::of(self.cfg.dock_px, window.0, width);
                     self.place.send_replace(Some(place));
+                    if applied.is_some() {
+                        self.redraw().await;
+                    }
                 }
                 Ok(out) => {
                     let detail = helper_detail(&out.stderr);
@@ -906,6 +924,90 @@ impl Waydroid {
             }
         }
         true
+    }
+
+    /// The scales of the usual and of the wide part of the screen, per cent.
+    fn scales(&self) -> (u16, u16) {
+        self.scales_of(self.lock().quality.unwrap_or(MapQuality::Balanced))
+    }
+
+    fn scales_of(&self, quality: MapQuality) -> (u16, u16) {
+        let cfg = &self.cfg;
+        (
+            quality.scale(cfg.render_scale_pct),
+            quality.scale(cfg.render_scale_wide_pct),
+        )
+    }
+
+    /// See [`AndroidHost::set_map_quality`].
+    pub async fn set_map_quality(&self, quality: MapQuality) -> bool {
+        self.lock().quality = Some(quality);
+        if !self.recently_ready() {
+            // It gets the scale when it starts.
+            self.lock().fitted = false;
+            return true;
+        }
+        if !self.scale_stays() {
+            self.fit_area().await;
+        }
+        self.quality_news.send_modify(|n| *n += 1);
+        !self.has_other_scale()
+    }
+
+    /// Changes when the owner has chosen a map quality.
+    pub(crate) fn quality_news(&self) -> watch::Receiver<u64> {
+        self.quality_news.subscribe()
+    }
+
+    /// The map app that was opened last, if the last app was one.
+    fn last_map(&self) -> Option<NavApp> {
+        let st = self.lock();
+        let last = st.last.as_deref()?;
+        [NavApp::Waze, NavApp::GoogleMaps]
+            .into_iter()
+            .find(|app| app.package() == last)
+    }
+
+    /// The map app that may be in front inside Android, also behind our own screens.
+    /// Before this daemon has opened one, that is any.
+    pub(crate) fn maps_in_front(&self) -> Vec<NavApp> {
+        if self.lock().last.is_none() {
+            return vec![NavApp::Waze, NavApp::GoogleMaps];
+        }
+        self.last_map().into_iter().collect()
+    }
+
+    /// After a change of size a map app is hidden and shown again inside Android: its
+    /// map can stay empty when its surface changes while it draws. Its route goes on.
+    async fn redraw(&self) {
+        let Some(app) = self.last_map().filter(|_| self.cfg.redraw_after_resize) else {
+            return;
+        };
+        // An app that opens gets a new surface by itself.
+        if self.opening.borrow().is_some() {
+            return;
+        }
+        match self.help(&["redraw", app.package()]).await {
+            Ok(out) if out.success => {
+                let answer = out.stdout.trim().to_owned();
+                tracing::info!(app = app.package(), answer, "a map draws anew");
+            }
+            Ok(out) => {
+                let detail = helper_detail(&out.stderr);
+                tracing::info!(%detail, "a map was not drawn anew");
+            }
+            Err(e) => tracing::info!(error = %e, "a map was not drawn anew"),
+        }
+    }
+
+    /// See [`AndroidHost::restart`].
+    pub fn restart(&self) -> Result<(), ServiceError> {
+        if !self.cfg.enabled {
+            return Err(ServiceError::not_supported("Android apps are turned off"));
+        }
+        tracing::info!("the owner starts Android anew");
+        self.health(|h, now| h.restart(now));
+        Ok(())
     }
 
     /// Makes what Android draws larger or smaller. A session that is not there
@@ -1627,6 +1729,14 @@ impl AndroidHost for Waydroid {
 
     async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
         Waydroid::set_zoom(self, percent).await
+    }
+
+    async fn set_map_quality(&self, quality: MapQuality) -> bool {
+        Waydroid::set_map_quality(self, quality).await
+    }
+
+    fn restart(&self) -> Result<(), ServiceError> {
+        Waydroid::restart(self)
     }
 
     fn set_theme(&self, theme: ThemeMode) {

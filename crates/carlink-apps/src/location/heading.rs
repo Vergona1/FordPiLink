@@ -45,7 +45,7 @@ impl HeldHeading {
 
     /// What has to be stored now: once for each stop, because the Pi may lose its
     /// power there.
-    pub fn to_store(&mut self, fix: &Motion) -> Option<(PathBuf, f64)> {
+    pub fn take_due(&mut self, fix: &Motion) -> Option<(PathBuf, f64)> {
         let file = self.file.as_ref()?;
         let last = self.last?;
         let stands = fix.speed_mps.is_some_and(|v| v < STANDS_MPS);
@@ -115,7 +115,7 @@ mod tests {
         let mut drive = |speed, heading| {
             let mut fix = at(Some(speed), Some(heading));
             held.fill(&mut fix);
-            let due = held.to_store(&fix);
+            let due = held.take_due(&fix);
             if let Some((file, heading)) = &due {
                 write(file, *heading);
             }

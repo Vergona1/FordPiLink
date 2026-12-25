@@ -346,6 +346,13 @@ impl Health {
         }
     }
 
+    /// The owner wants Android to start anew, whatever it does now.
+    pub fn restart(&mut self, now: Instant) {
+        self.tries = 0;
+        self.enter(Phase::Restarting, now);
+        self.due = Some((Cause::Android, now));
+    }
+
     /// The driver wants an app: no more waiting, and one more try.
     pub fn hurry(&mut self, now: Instant) {
         if self.phase == Phase::GaveUp {
@@ -381,6 +388,24 @@ mod tests {
         h.started(Some((1, 1)), now);
         assert_eq!(h.see(&look(true, true, true, 1), now), Seen::Up);
         h
+    }
+
+    #[test]
+    fn the_owner_can_start_android_anew_at_any_time() {
+        let now = Instant::now();
+        for phase in [Phase::Off, Phase::Booting, Phase::Up, Phase::GaveUp] {
+            let mut h = Health {
+                phase,
+                tries: TRIES,
+                ..Health::default()
+            };
+            h.restart(now);
+            assert_eq!(h.phase(), Phase::Restarting);
+            assert_eq!(h.due(now), Some((Cause::Android, Duration::ZERO)));
+            h.trying();
+            h.started(None, now);
+            assert_eq!((h.phase(), h.due(now)), (Phase::Booting, None));
+        }
     }
 
     #[test]

@@ -95,6 +95,8 @@ pub enum SettingsPage {
     /// The way to all others.
     #[default]
     Main,
+    /// Each app with the way to start it anew.
+    Apps,
     /// Units, and what is allowed while driving.
     Driving,
     /// The two sign-ins.

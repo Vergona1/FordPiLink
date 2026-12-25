@@ -82,6 +82,11 @@ pub trait Navigator: Send + Sync {
     async fn set_route_preferences(&self, _roads: RoutePreferences) -> ServiceResult<()> {
         Err(no_app_control())
     }
+    /// Makes the map of Waze turn with the car again: off with its setting "north up",
+    /// and back to the car when the map was moved away.
+    async fn turn_map_with_car(&self) -> ServiceResult<()> {
+        Err(no_app_control())
+    }
     /// Reports something at the car's position to other drivers. Other people
     /// see it: callers ask the driver first.
     async fn report(&self, _kind: ReportKind) -> ServiceResult<()> {
@@ -121,6 +126,10 @@ pub trait MusicPlayer: Send + Sync {
     /// Goes on with music of an earlier drive. Unlike [`MusicPlayer::play`] it
     /// leaves the screen alone.
     async fn pick_up(&self, _music: PickUp) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("this player cannot do that"))
+    }
+    /// Starts the player itself anew. What played goes on.
+    async fn restart(&self) -> ServiceResult<()> {
         Err(ServiceError::not_supported("this player cannot do that"))
     }
     /// Next track.
@@ -293,6 +302,16 @@ pub trait AppLauncher: Send + Sync {
     }
     /// Closes an app (no effect on shell screens).
     async fn close(&self, app: AppId) -> ServiceResult<()>;
+    /// Ends an app, opens it again and brings it to the front. A route that is known to
+    /// run in it goes on.
+    async fn restart(&self, app: AppId) -> ServiceResult<()> {
+        self.close(app.clone()).await?;
+        self.launch(app).await
+    }
+    /// Starts Android, with all its apps, anew. Returns before it is back.
+    async fn restart_android(&self) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("there is no Android here"))
+    }
     /// Makes what the app in front draws larger or smaller; 100 is the usual size.
     async fn set_zoom(&self, _percent: u16) -> ServiceResult<()> {
         Ok(())

@@ -28,6 +28,7 @@ enum Page {
     MainMenu,
     Settings,
     Navigation,
+    MapDisplay,
     /// Something the driver does not know.
     Strange,
     /// Another app is in front.
@@ -83,6 +84,9 @@ struct State {
     place_asks: bool,
     routes: Vec<(&'static str, &'static str)>,
     switches: [bool; 3],
+    north_up: bool,
+    /// The map was moved away from the car.
+    moved: bool,
     /// The switches do not say their state.
     blind_switches: bool,
     frozen: bool,
@@ -135,6 +139,8 @@ impl Default for State {
             place_asks: true,
             routes: vec![("via I-35 N", "18 min"), ("via Oak St", "25 min")],
             switches: [false, true, false],
+            north_up: false,
+            moved: false,
             blind_switches: false,
             frozen: false,
             slow: Duration::ZERO,
@@ -261,6 +267,10 @@ impl State {
         );
         d.add(Some(root), node("", "Talk to report"), "microphone");
         d.add(Some(root), node("", "Menu"), "main_menu");
+        d.add(Some(root), node("", "Compass"), "compass");
+        if self.moved {
+            d.button(root, "Re-center", "recenter");
+        }
         // An alert of another driver, with public votes.
         let alert = d.add(Some(root), node("genTakeOverPanel", ""), "alert");
         d.named(alert, "genTakeOverLine1", "Police");
@@ -422,6 +432,26 @@ impl State {
                 let list = list(&mut d);
                 d.button(list, "Privacy", "privacy");
                 d.button(list, "Navigation", "navigation");
+                d.button(list, "Map display", "map_display");
+            }
+            Page::MapDisplay => {
+                let list = list(&mut d);
+                let rows = [("Auto zoom", true), ("Keep map north up", self.north_up)];
+                for (label, on) in rows {
+                    let row = d.add(Some(list), Node::default(), label);
+                    d.text(row, label);
+                    let class = if self.blind_switches {
+                        "View"
+                    } else {
+                        "SwitchCompat"
+                    };
+                    let switch = Node {
+                        class: class.into(),
+                        checked: on && !self.blind_switches,
+                        ..Node::default()
+                    };
+                    d.add(Some(row), switch, "");
+                }
             }
             Page::Navigation => {
                 let list = list(&mut d);
@@ -473,6 +503,7 @@ impl State {
             "main_menu" => Page::MainMenu,
             "settings" => Page::Settings,
             "navigation" => Page::Navigation,
+            "map_display" => Page::MapDisplay,
             "trip" => Page::Trip,
             "alternate_routes" => Page::Routes,
             "stop_row" => Page::StopRow,
@@ -499,6 +530,8 @@ impl State {
                         self.home();
                     }
                     "tip" => self.tip = None,
+                    "recenter" => self.moved = false,
+                    "compass" | "Keep map north up" => self.north_up = !self.north_up,
                     _ => {
                         if let Some(tile) = key.strip_prefix("tile:") {
                             self.kind = tile.to_owned();
@@ -1318,6 +1351,27 @@ async fn only_switches_in_the_wrong_position_are_pressed() {
         .set_route_preferences(RoutePreferences::default())
         .await;
     assert_eq!(nothing.unwrap_err().kind(), "invalid_argument");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_map_turns_with_the_car_again() {
+    let (waze, fake) = waze(|s| (s.north_up, s.moved) = (true, true));
+    waze.turn_with_car().await.unwrap();
+    assert!(!fake.state().north_up && !fake.state().moved);
+    assert_eq!(fake.pressed("Keep map north up"), 1);
+    assert_eq!(fake.page(), Page::Map, "the route is on the screen again");
+    // It does already: nothing is turned over.
+    waze.turn_with_car().await.unwrap();
+    assert!(!fake.state().north_up);
+    assert_eq!(fake.pressed("Keep map north up"), 1);
+    assert_eq!(fake.pressed("compass"), 0);
+    assert_eq!(fake.pressed("Auto zoom"), 0);
+    // A switch that does not say its state is left alone.
+    fake.state().blind_switches = true;
+    fake.state().north_up = true;
+    assert!(waze.turn_with_car().await.is_err());
+    assert!(fake.state().north_up);
+    assert_eq!(fake.page(), Page::Map);
 }
 
 #[tokio::test(start_paused = true)]

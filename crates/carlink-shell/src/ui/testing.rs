@@ -201,6 +201,7 @@ mod screens {
             }),
             ("dialing", |app| call(app, CallStatus::Dialing)),
             ("settings", |app| app.open(Screen::Settings)),
+            ("apps", |app| page(app, SettingsPage::Apps)),
             ("driving", |app| page(app, SettingsPage::Driving)),
             ("spotify", |app| page(app, SettingsPage::Spotify)),
             ("vehicle", |app| page(app, SettingsPage::Vehicle)),

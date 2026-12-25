@@ -18,6 +18,9 @@ use crate::spotify_pages::{Catalog, TrackRecord, is_list};
 /// How long a player may take to start what it was asked for.
 const START_WAIT: Duration = Duration::from_secs(8);
 
+/// How long a player that was started anew may take to be online again.
+const ONLINE_WAIT: Duration = Duration::from_secs(40);
+
 /// How often it is asked whether it started.
 const START_POLL: Duration = Duration::from_millis(100);
 
@@ -72,6 +75,8 @@ pub trait LocalPlayer: Send + Sync {
     fn send(&self, command: LocalCommand) -> ServiceResult<()>;
     /// Whether it plays, for those who have to make room for it.
     fn playing(&self) -> watch::Receiver<bool>;
+    /// Ends its connection and makes a new one. It is offline at once.
+    fn restart(&self) {}
     /// Its connection for looking things up, while it is online.
     fn catalog(&self) -> Option<Arc<dyn Catalog>> {
         None
@@ -129,6 +134,21 @@ pub async fn play(player: &dyn LocalPlayer, command: LocalCommand) -> ServiceRes
             .filter(|n| n.playing)
             .ok_or_else(|| ServiceError::timeout("Spotify did not start that")),
     }
+}
+
+/// Starts the player anew and waits until it is online. Returns what played before.
+pub async fn restart(player: &dyn LocalPlayer) -> ServiceResult<Option<NowPlaying>> {
+    let before = player.now().filter(|n| n.playing);
+    player.restart();
+    let online = async {
+        while !player.online() {
+            tokio::time::sleep(START_POLL).await;
+        }
+    };
+    tokio::time::timeout(ONLINE_WAIT, online)
+        .await
+        .map_err(|_| ServiceError::unavailable("Spotify is not connected"))?;
+    Ok(before)
 }
 
 /// Goes on with the music: the loaded item, or what the account last played.

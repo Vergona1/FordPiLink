@@ -989,7 +989,7 @@ impl Run {
     // ---- settings ----
 
     pub async fn set_route_preferences(&mut self, roads: RoutePreferences) -> ServiceResult<()> {
-        let mut open: Vec<(El, bool)> = [
+        let open = [
             (El::AvoidTolls, roads.avoid_tolls),
             (El::AvoidHighways, roads.avoid_highways),
             (El::AvoidFerries, roads.avoid_ferries),
@@ -998,19 +998,41 @@ impl Run {
         .filter_map(|(el, on)| Some((el, on?)))
         .collect();
         self.reach_map().await?;
+        self.set_switches("navigation_settings", El::NavigationSettings, open)
+            .await
+    }
+
+    /// Lets the map turn with the car again. North at the top is a setting that Waze
+    /// keeps; a tap on its compass sets it too. The compass itself is not pressed: it
+    /// turns the setting over, whatever it is.
+    pub async fn turn_with_car(&mut self) -> ServiceResult<()> {
+        self.reach_map().await?;
+        if matches!(self.view.find(El::Recenter), Ok(Some(_))) {
+            self.press("recenter", El::Recenter).await?;
+            self.reach_map().await?;
+        }
+        let off = vec![(El::NorthUp, false)];
+        self.set_switches("map_display", El::MapDisplay, off).await
+    }
+
+    /// Opens a page of the settings from the map and puts these switches in the wanted
+    /// positions.
+    async fn set_switches(
+        &mut self,
+        step: &'static str,
+        page: El,
+        mut open: Vec<(El, bool)>,
+    ) -> ServiceResult<()> {
         self.open("main_menu", El::MainMenu).await?;
         self.scroll_to("settings", El::Settings).await?;
         self.open("settings", El::Settings).await?;
-        self.scroll_to("navigation_settings", El::NavigationSettings)
-            .await?;
-        self.open("navigation_settings", El::NavigationSettings)
-            .await?;
-        let avoid = [El::AvoidTolls, El::AvoidHighways, El::AvoidFerries];
-        let shown = move |v: &View| Ok(avoid.iter().any(|el| v.has(*el)).then_some(()));
+        self.scroll_to(step, page).await?;
+        self.open(step, page).await?;
+        let shown = |v: &View| Ok(El::SWITCHES.iter().any(|el| v.has(*el)).then_some(()));
         for page in 0..=MAX_PAGES {
             let limit = if page == 0 { STEP } else { MAYBE };
             // The rows may be further down.
-            let _ = self.wait_for("avoid", limit, shown).await;
+            let _ = self.wait_for("switches", limit, shown).await;
             let here: Vec<(El, bool)> = open
                 .iter()
                 .copied()
@@ -1027,7 +1049,7 @@ impl Run {
                 break;
             }
         }
-        self.note("avoid").await;
+        self.note("switches").await;
         Err(ServiceError::Backend(
             "not all of these settings were found in Waze; the ones that were are set".into(),
         ))

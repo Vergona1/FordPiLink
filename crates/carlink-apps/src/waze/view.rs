@@ -239,8 +239,7 @@ impl View {
         if self.has(El::Go) || self.has(El::AddStop) {
             return Place::Destination;
         }
-        let avoid = [El::AvoidTolls, El::AvoidHighways, El::AvoidFerries];
-        if avoid.iter().any(|el| self.has(*el)) || self.has(El::Settings) {
+        if El::SWITCHES.iter().any(|el| self.has(*el)) || self.has(El::Settings) {
             return Place::Settings;
         }
         if self.has(El::MapReport) || self.driving() {
@@ -547,8 +546,7 @@ impl View {
         if hits.iter().any(|i| !self.contains(*i, label)) {
             return Err(unclear(el));
         }
-        let avoid = [El::AvoidTolls, El::AvoidHighways, El::AvoidFerries];
-        let others: Vec<usize> = avoid
+        let others: Vec<usize> = El::SWITCHES
             .iter()
             .filter(|o| **o != el)
             .flat_map(|o| self.hits(*o))

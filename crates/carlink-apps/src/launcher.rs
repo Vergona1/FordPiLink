@@ -256,6 +256,42 @@ impl AppLauncher for Launcher {
         Ok(())
     }
 
+    async fn restart(&self, app: AppId) -> ServiceResult<()> {
+        let Some(package) = Self::package_of(&app) else {
+            return match app {
+                AppId::YouTube => {
+                    self.wish(&app);
+                    self.youtube.restart().await?;
+                    self.set_foreground(app);
+                    Ok(())
+                }
+                // A screen of ours begins anew whenever it opens.
+                AppId::Search => self.launch(app).await,
+                _ => Err(ServiceError::not_supported(
+                    "this app has nothing to restart",
+                )),
+            };
+        };
+        if !valid_package(&package) {
+            return Err(ServiceError::invalid("bad Android package name"));
+        }
+        self.wish(&app);
+        // Before it ends: with the app its route goes.
+        let route = app.nav_app().and_then(|nav| self.nav.take_route(nav));
+        tracing::info!(package, route = route.is_some(), "an app starts anew");
+        let stopped = self.waydroid.force_stop(&package).await;
+        // Also when it could not be stopped it comes to the front, with its route.
+        match route {
+            Some(route) => self.nav.bring_back(route).await?,
+            None => self.launch(app).await?,
+        }
+        stopped
+    }
+
+    async fn restart_android(&self) -> ServiceResult<()> {
+        self.waydroid.restart()
+    }
+
     async fn open_sign_in_page(&self, url: &str) -> ServiceResult<()> {
         self.sign_in.show(url).await?;
         self.set_foreground(AppId::Browser);
@@ -532,6 +568,73 @@ pub(crate) mod tests {
         assert!(waze.await.unwrap().is_err());
         host.hold_launches(false);
         assert_eq!(l.foreground().await.unwrap(), AppId::Home);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_app_is_stopped_first_and_comes_to_the_front() {
+        use crate::testkit::RecordingHost;
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventBus::new(64);
+        let host = Arc::new(RecordingHost::ready());
+        let l = launcher_on(dir.path(), &events, host.clone());
+        for app in [AppId::GoogleMaps, AppId::Android("org.example.app".into())] {
+            l.restart(app.clone()).await.unwrap();
+            assert_eq!(l.foreground().await.unwrap(), app);
+        }
+        let maps = "com.google.android.apps.maps";
+        assert_eq!(
+            host.steps(),
+            [
+                format!("stop {maps}"),
+                format!("launch {maps}"),
+                "stop org.example.app".into(),
+                "launch org.example.app".into()
+            ]
+        );
+        assert!(l.restart(AppId::Home).await.is_err());
+        assert!(l.restart(AppId::Android("bad".into())).await.is_err());
+        l.restart_android().await.unwrap();
+        assert_eq!(host.steps().last().unwrap(), "restart");
+    }
+
+    #[tokio::test]
+    async fn the_route_of_a_restarted_app_goes_on() {
+        use crate::testkit::RecordingHost;
+        use carlink_core::nav::{Destination, DestinationSource, GeoPoint, NavAction, NavRequest};
+        use carlink_core::services::Navigator;
+        for app in [NavApp::Waze, NavApp::GoogleMaps] {
+            let dir = tempfile::tempdir().unwrap();
+            let events = EventBus::new(64);
+            let host = Arc::new(RecordingHost::ready());
+            let l = launcher_on(dir.path(), &events, host.clone());
+            let lake = Destination::from_coords(
+                "Lake",
+                GeoPoint::new(30.5, -97.5),
+                DestinationSource::Screen,
+            );
+            let drive = NavRequest {
+                destination: lake,
+                app: Some(app),
+                action: NavAction::Navigate,
+                replace_active: false,
+            };
+            l.nav().navigate(drive).await.unwrap();
+            let links = host.fired().len();
+            // The other one has no part in it.
+            let other = match app {
+                NavApp::Waze => AppId::GoogleMaps,
+                NavApp::GoogleMaps => AppId::Waze,
+            };
+            l.restart(other).await.unwrap();
+            assert_eq!(host.fired().len(), links);
+            assert!(l.nav().is_navigating());
+            l.restart(AppId::from_nav_app(app)).await.unwrap();
+            assert_eq!(host.fired().len(), links + 1, "{app:?}");
+            assert_eq!(host.fired().last().unwrap().0, app);
+            assert!(l.nav().is_navigating());
+            let status = l.nav().status().await.unwrap();
+            assert_eq!(status.destination.unwrap().label, "Lake");
+        }
     }
 
     /// Finds a window only at the given try, and records every call.

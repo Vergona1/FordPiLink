@@ -557,7 +557,7 @@ impl ShellState {
                     self.wishes = Wishes::default();
                     self.show_playing(false, now_ms);
                 }
-                self.launch_failures += u64::from(command == "launch");
+                self.launch_failures += u64::from(command == "launch" || command == "restart_app");
                 self.dial_failures += u64::from(command == "call.dial" || command == "call");
                 self.call_failures +=
                     u64::from(command.starts_with("call") && command != "call.read_lists");

@@ -570,6 +570,16 @@ impl FakeDaemon {
             ShellCommand::SwitchScreenSize => self.switch_size(),
             ShellCommand::Dictate { op } => self.dictate(op),
             ShellCommand::Launch { app } => self.launch(app),
+            ShellCommand::RestartApp { app } => {
+                if app == AppId::YouTube {
+                    self.video.open = false;
+                }
+                if app != AppId::Spotify {
+                    self.launch(app);
+                }
+            }
+            ShellCommand::RestartAndroid => {}
+            ShellCommand::TurnMapWithCar => self.launch(AppId::Waze),
             ShellCommand::GoHome => {
                 self.browser_front = false;
                 self.push(ShellEvent::Foreground { app: AppId::Home });
@@ -1139,6 +1149,7 @@ impl FakeDaemon {
             "general.pick_up" => put(&mut self.settings.pick_up, value),
             "phone.play_audio" => put(&mut self.settings.phone_audio, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),
+            "shell.map_quality" => put(&mut self.settings.look.map_quality, value),
             "shell.reduce_motion" => put(&mut self.settings.look.reduce_motion, value),
             "shell.home" => put(&mut self.settings.look.home, value),
             _ => {

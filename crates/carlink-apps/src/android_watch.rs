@@ -23,6 +23,8 @@ const ROUTE_LOOKS: u32 = 8;
 const ROUTE_PAUSE: Duration = Duration::from_secs(2);
 /// ... and has no route when so many looks in a row say so.
 const PLAIN_LOOKS: u32 = 3;
+/// Pause after looks that found a route, or could not tell.
+const ROUTE_AGAIN: Duration = Duration::from_secs(20);
 
 /// Starts the tasks.
 pub fn spawn(
@@ -58,7 +60,7 @@ pub fn spawn(
         shutdown.clone(),
     );
     tokio::spawn(task);
-    let scale = fit_scale(android.clone(), launcher.clone(), nav.clone());
+    let scale = fit_scale(android.clone(), nav.clone());
     let mut stop = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -69,23 +71,33 @@ pub fn spawn(
 }
 
 /// With an app open Android keeps its scale when the driver switches to the other
-/// part of the screen, because another one may end a route. When the map app in front
-/// surely has none, Android takes the scale of the new part after all.
-async fn fit_scale(android: Arc<Waydroid>, launcher: Arc<Launcher>, nav: Arc<NavigationService>) {
-    let mut place = android.window_place();
-    while place.changed().await.is_ok() {
-        if !android.has_scale_of_other_part() {
+/// part of the screen or chooses another map quality, because another scale may end a
+/// route. As soon as the map app in front surely has none, Android takes it.
+async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>) {
+    let (mut place, mut quality) = (android.window_place(), android.quality_news());
+    loop {
+        tokio::select! {
+            changed = place.changed() => if changed.is_err() { return },
+            changed = quality.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(ROUTE_AGAIN), if android.has_other_scale() => {}
+        }
+        if !android.has_other_scale() {
             continue;
         }
         let free = no_route(|| {
-            let (launcher, nav) = (launcher.clone(), nav.clone());
+            let (android, nav) = (android.clone(), nav.clone());
             async move {
-                let app = launcher.android_in_front()?.nav_app()?;
-                nav.has_route(app).await
+                for app in android.maps_in_front() {
+                    let found = nav.has_route(app).await;
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+                None
             }
         });
-        if free.await && android.has_scale_of_other_part() {
-            tracing::info!("no route runs: Android takes the scale of this part of the screen");
+        if free.await && android.has_other_scale() {
+            tracing::info!("no route runs: Android takes its new scale");
             android.take_scale().await;
         }
     }

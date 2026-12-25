@@ -200,6 +200,9 @@ impl Navigator for FakeNav {
         self.roads.lock().unwrap().push(roads);
         self.works()
     }
+    async fn turn_map_with_car(&self) -> ServiceResult<()> {
+        self.works()
+    }
     async fn report(&self, kind: ReportKind) -> ServiceResult<()> {
         self.reports.lock().unwrap().push(kind);
         self.works()
@@ -348,6 +351,8 @@ impl Telephony for FakePhone {
 #[derive(Default)]
 struct FakeLauncher {
     launched: Mutex<Vec<AppId>>,
+    /// `None` is Android as a whole.
+    restarted: Mutex<Vec<Option<AppId>>>,
 }
 
 #[async_trait]
@@ -358,6 +363,14 @@ impl AppLauncher for FakeLauncher {
     }
     async fn close(&self, _: AppId) -> ServiceResult<()> {
         unavailable()
+    }
+    async fn restart(&self, app: AppId) -> ServiceResult<()> {
+        self.restarted.lock().unwrap().push(Some(app));
+        Ok(())
+    }
+    async fn restart_android(&self) -> ServiceResult<()> {
+        self.restarted.lock().unwrap().push(None);
+        Ok(())
     }
     async fn go_home(&self) -> ServiceResult<()> {
         unavailable()
@@ -451,6 +464,7 @@ async fn video_is_refused_while_moving_when_the_gate_is_off() {
         ("youtube_previous", json!({})),
         ("youtube_fullscreen", json!({"on": true})),
         ("open_app", json!({"app": "youtube"})),
+        ("restart_app", json!({"app": "youtube"})),
     ] {
         let v = r.tools.invoke(name, &args).await;
         assert_eq!(v["ok"], json!(false), "{name}: {v}");
@@ -849,7 +863,7 @@ async fn the_in_process_server_lists_every_enabled_tool() {
     let r = rig(cfg, false);
     let (client, _task) = serve_in_process(Arc::clone(&r.tools)).await.expect("serve");
     let listed = client.list_all_tools().await.expect("list");
-    assert_eq!(listed.len(), 42);
+    assert_eq!(listed.len(), 44);
     assert!(!listed.iter().any(|t| t.name == "go_home"));
 }
 
@@ -1010,6 +1024,28 @@ async fn open_app_takes_its_apps_from_the_configuration() {
         .invoke("open_app", &json!({"app": "Gaia GPS"}))
         .await;
     assert_eq!(v["ok"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn an_app_or_all_of_them_start_anew_on_request() {
+    let r = rig(Config::default(), false);
+    for app in ["waze", "all"] {
+        let v = r.tools.invoke("restart_app", &json!({ "app": app })).await;
+        assert_eq!(v["ok"], json!(true), "{app}: {v}");
+    }
+    // The player is no app of Android, and this one cannot do it.
+    let v = r
+        .tools
+        .invoke("restart_app", &json!({"app": "spotify"}))
+        .await;
+    assert_eq!(kind_of(&v), "not_supported", "{v}");
+    let v = r
+        .tools
+        .invoke("restart_app", &json!({"app": "phone"}))
+        .await;
+    assert_eq!(kind_of(&v), "invalid_argument", "{v}");
+    let restarted = r.launcher.restarted.lock().unwrap();
+    assert_eq!(*restarted, [Some(AppId::Waze), None]);
 }
 
 #[tokio::test]
@@ -1333,6 +1369,7 @@ async fn failures_of_the_navigation_app_lead_to_an_honest_answer() {
         ("remove_stops", json!({})),
         ("choose_route", json!({"number": 2})),
         ("route_preferences", json!({"avoid_tolls": true})),
+        ("turn_map_with_car", json!({})),
     ];
     let looking = [("route_options", json!({})), ("trip_progress", json!({}))];
     let r = rig(Config::default(), false);
@@ -1366,7 +1403,7 @@ async fn the_navigation_tools_reach_the_model_with_closed_schemas() {
         .await
         .expect("bridge");
     let wire = bridge.responses_tools(false, "web_search");
-    assert_eq!(wire.len(), 43);
+    assert_eq!(wire.len(), 45);
     for (name, arguments, required) in [
         ("add_stop", vec!["lat", "lon", "place"], json!(["place"])),
         ("remove_stops", vec![], json!([])),
@@ -1377,6 +1414,7 @@ async fn the_navigation_tools_reach_the_model_with_closed_schemas() {
             vec!["avoid_ferries", "avoid_highways", "avoid_tolls"],
             json!([]),
         ),
+        ("turn_map_with_car", vec![], json!([])),
         ("trip_progress", vec!["only_turn"], json!([])),
         ("report_road", vec!["confirmed", "kind"], json!(["kind"])),
         (

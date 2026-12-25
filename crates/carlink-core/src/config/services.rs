@@ -144,6 +144,8 @@ pub struct ShellConfig {
     /// How large the Android apps draw, per cent, 50 to 200.
     #[serde(deserialize_with = "app_size_pct")]
     pub app_size_pct: u16,
+    /// How fine Waze and Google Maps draw.
+    pub map_quality: MapQuality,
     /// Plain cuts in place of movement.
     pub reduce_motion: bool,
     /// A card over an app takes only the touches on itself; the map beside it stays
@@ -161,6 +163,7 @@ impl ShellConfig {
         ShellLook {
             theme: self.theme,
             app_size_pct: self.app_size_pct,
+            map_quality: self.map_quality,
             reduce_motion: self.reduce_motion,
             home: self.home.clone(),
         }
@@ -175,6 +178,8 @@ pub struct ShellLook {
     pub theme: ThemeMode,
     /// `shell.app_size_pct`.
     pub app_size_pct: u16,
+    /// `shell.map_quality`.
+    pub map_quality: MapQuality,
     /// `shell.reduce_motion`.
     pub reduce_motion: bool,
     /// The arranged launcher.
@@ -201,6 +206,7 @@ impl Default for ShellConfig {
             min_touch_target_mm: 12.0,
             arrival_banner_s: 20,
             app_size_pct: 100,
+            map_quality: MapQuality::default(),
             reduce_motion: false,
             touch_beside_cards: false,
             home: crate::apps::HomeLayout::default(),
@@ -219,6 +225,36 @@ pub enum ThemeMode {
     /// Always dark.
     #[default]
     Dark,
+}
+
+/// How fine the apps from Android draw. A finer map has fewer pictures per second:
+/// the graphics chip of the Pi is the limit. The size of texts does not change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapQuality {
+    /// The finest picture that still moves well.
+    #[default]
+    Sharp,
+    /// Between the two.
+    Balanced,
+    /// The softest picture and the smoothest movement.
+    Smooth,
+}
+
+impl MapQuality {
+    /// All of them, the finest first.
+    pub const ALL: [Self; 3] = [Self::Sharp, Self::Balanced, Self::Smooth];
+
+    /// The scale Android draws with, per cent, from the one that is configured for
+    /// [`Self::Balanced`].
+    pub fn scale(self, balanced: u16) -> u16 {
+        let scale = match self {
+            Self::Sharp => balanced.saturating_add(10),
+            Self::Balanced => balanced,
+            Self::Smooth => balanced.saturating_sub(10),
+        };
+        scale.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end())
+    }
 }
 
 /// `[apps]`: Waydroid, YouTube and Spotify (spec 06).
@@ -271,7 +307,8 @@ pub struct WaydroidConfig {
     pub car_position_delay_ms: u32,
     /// How large the picture is that Android draws, per cent of its place on the
     /// screen, 60 to 100. Android enlarges it, and everything keeps its size. Less
-    /// makes maps smoother and a little softer.
+    /// makes maps smoother and a little softer. This is for the map quality "Balanced";
+    /// "Sharp" takes 10 more and "Smooth" 10 less, see [`MapQuality`].
     #[serde(deserialize_with = "render_scale_pct")]
     pub render_scale_pct: u16,
     /// The same while the car shows the wide part of its screen.
@@ -280,6 +317,9 @@ pub struct WaydroidConfig {
     /// No banners of notifications over the apps of Android, and no small floating map
     /// of Google Maps and Waze. The notifications still arrive. Off takes it back.
     pub quiet_apps: bool,
+    /// After a change of size the map app in front is hidden and shown again inside
+    /// Android, so that it draws its map anew. Off when that does more harm than good.
+    pub redraw_after_resize: bool,
 }
 
 /// What `render_scale_pct` may be.
@@ -340,6 +380,7 @@ impl Default for WaydroidConfig {
             render_scale_pct: 80,
             render_scale_wide_pct: 70,
             quiet_apps: true,
+            redraw_after_resize: true,
         }
     }
 }

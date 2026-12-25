@@ -1641,6 +1641,22 @@ impl MusicPlayer for SpotifyPlayer {
         local::play(player.as_ref(), command).await.map(drop)
     }
 
+    async fn restart(&self) -> ServiceResult<()> {
+        let Some(player) = self.local.get() else {
+            let text = "Spotify plays on another device: restart it there";
+            return Err(ServiceError::not_supported(text));
+        };
+        let Some(played) = local::restart(player.as_ref()).await? else {
+            return Ok(());
+        };
+        self.pick_up(PickUp {
+            uri: played.uri,
+            context_uri: played.context_uri,
+            position_ms: played.position_ms.unwrap_or(0),
+        })
+        .await
+    }
+
     async fn next(&self) -> ServiceResult<()> {
         if let Some(player) = self.local().await {
             return loaded(player)?.send(LocalCommand::Next);
@@ -1929,6 +1945,29 @@ impl MusicPlayer for SpotifyPlayer {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_player_that_starts_anew_goes_on_with_what_played() {
+        use crate::spotify_local::fake::FakeLocal;
+        use crate::spotify_pages::fake::uri;
+        for playing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = "http://127.0.0.1:1".to_owned();
+            let (player, _port, _events) = login_player(dir.path(), base).await;
+            assert!(player.restart().await.is_err(), "another device plays");
+            let fake = Arc::new(FakeLocal::new(false));
+            player.attach_local(fake.clone());
+            fake.load(&uri("track", "s1"), playing);
+            player.restart().await.unwrap();
+            let sent = fake.sent.lock().unwrap();
+            let goes_on = matches!(
+                sent.as_slice(),
+                [LocalCommand::PlayFrom { uri: song, .. }] if *song == uri("track", "s1")
+            );
+            assert_eq!(goes_on, playing);
+            assert_eq!(sent.is_empty(), !playing);
+        }
+    }
+
     #[tokio::test]
     async fn music_of_the_last_drive_goes_on_without_taking_the_screen() {
         use crate::spotify_local::fake::FakeLocal;

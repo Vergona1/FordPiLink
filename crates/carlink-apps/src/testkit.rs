@@ -86,6 +86,8 @@ pub struct RecordingHost {
     pub pause_failures: AtomicUsize,
     /// How many more times it gets no play key.
     pub play_failures: AtomicUsize,
+    /// Apps that were opened and stopped, in order.
+    steps: Mutex<Vec<String>>,
 }
 
 impl RecordingHost {
@@ -173,6 +175,18 @@ impl RecordingHost {
         self.fired.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// What was opened, stopped and started anew so far, in order.
+    pub fn steps(&self) -> Vec<String> {
+        self.steps.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn step(&self, step: String) {
+        self.steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(step);
+    }
+
     /// Mock GPS fixes received so far, in order.
     pub fn located(&self) -> Vec<GeoPoint> {
         self.located
@@ -193,14 +207,21 @@ impl AndroidHost for RecordingHost {
         self.ready
     }
 
-    async fn launch(&self, _: &str) -> Result<(), ServiceError> {
+    async fn launch(&self, package: &str) -> Result<(), ServiceError> {
         while self.launches_wait.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        self.step(format!("launch {package}"));
         Ok(())
     }
 
-    async fn force_stop(&self, _: &str) -> Result<(), ServiceError> {
+    async fn force_stop(&self, package: &str) -> Result<(), ServiceError> {
+        self.step(format!("stop {package}"));
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), ServiceError> {
+        self.step("restart".into());
         Ok(())
     }
 

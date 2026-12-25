@@ -214,7 +214,25 @@ pub fn definitions_for(cfg: &Config) -> Vec<ToolDef> {
     if let Some(def) = defs.iter_mut().find(|d| d.name == "open_app") {
         def.input_schema = open_app_schema(&apps);
     }
+    if let Some(def) = defs.iter_mut().find(|d| d.name == "restart_app") {
+        def.input_schema = restart_app_schema(&apps);
+    }
     defs
+}
+
+/// The built-in screens that have nothing to start anew.
+const NEVER_RESTARTED: &[&str] = &["home", "phone", "now_playing", "settings"];
+/// The word for all apps from Android at once.
+const ALL_APPS: &str = "all";
+
+fn restart_app_schema<S: AsRef<str>>(apps: &[S]) -> Value {
+    let apps = apps.iter().map(AsRef::as_ref);
+    let apps = apps.filter(|name| !NEVER_RESTARTED.contains(name));
+    let apps: Vec<&str> = apps.chain([ALL_APPS]).collect();
+    object(
+        vec![("app", choice("App to restart, or all of them.", &apps))],
+        &["app"],
+    )
 }
 
 fn open_app_schema<S: AsRef<str>>(apps: &[S]) -> Value {
@@ -501,6 +519,13 @@ fn build_definitions() -> Vec<ToolDef> {
             ),
         ),
         t(
+            "turn_map_with_car",
+            Group::Navigation,
+            "Make the map of Waze turn with the car again, when it stays with north at the top or \
+             was moved away from the car.",
+            empty(),
+        ),
+        t(
             "route_preferences",
             Group::Navigation,
             "Avoid or allow toll roads, highways or ferries. Give only what the driver mentioned.",
@@ -658,6 +683,13 @@ fn build_definitions() -> Vec<ToolDef> {
             Group::Apps,
             "Bring an app to the car screen.",
             open_app_schema(BUILTIN_APPS),
+        ),
+        t(
+            "restart_app",
+            Group::Apps,
+            "End an app and open it again, when the driver asks for it or says that it hangs or \
+             shows nothing. A route in it goes on. All apps together take about a minute.",
+            restart_app_schema(BUILTIN_APPS),
         ),
         t("go_home", Group::Apps, "Return to the launcher.", empty()),
     ]
@@ -986,7 +1018,7 @@ impl CarTools {
     }
 
     fn video_blocked(&self, name: &str, args: &Value) -> bool {
-        let opens_video = name == "open_app"
+        let opens_video = matches!(name, "open_app" | "restart_app")
             && opt_str(args, "app").and_then(|a| self.app_id(a)) == Some(AppId::YouTube);
         let shows_video = matches!(
             name,
@@ -1075,6 +1107,10 @@ impl CarTools {
                 Ok(done(taken, |route| json!({"taken": route_json(&route)})))
             }
             "route_preferences" => self.route_preferences(args).await,
+            "turn_map_with_car" => {
+                let turned = self.deps.navigator.turn_map_with_car().await;
+                Ok(done(turned, |()| json!({"map": "turns with the car"})))
+            }
             "trip_progress" => self.trip_progress(args).await,
             "report_road" => self.report_road(args).await,
             "search_places" => self.search_places(args).await,
@@ -1118,6 +1154,7 @@ impl CarTools {
                 Ok(ok_with(value))
             }
             "open_app" => self.open_app(args).await,
+            "restart_app" => self.restart_app(args).await,
             "go_home" => {
                 self.deps.launcher.go_home().await?;
                 Ok(ok_with(json!({"screen": "home"})))
@@ -1601,6 +1638,26 @@ impl CarTools {
             .ok_or_else(|| ServiceError::invalid("unknown app"))?;
         self.deps.launcher.launch(app).await?;
         Ok(ok_with(json!({"opened": name})))
+    }
+
+    async fn restart_app(&self, args: &Value) -> ServiceResult<Value> {
+        let name = str_arg(args, "app")?;
+        if name.eq_ignore_ascii_case(ALL_APPS) {
+            self.deps.launcher.restart_android().await?;
+            return Ok(ok_with(json!({
+                "restarting": ALL_APPS,
+                "note": "the apps are back in about a minute"
+            })));
+        }
+        let app = self
+            .app_id(name)
+            .ok_or_else(|| ServiceError::invalid("unknown app"))?;
+        if app == AppId::Spotify {
+            self.deps.music.restart().await?;
+        } else {
+            self.deps.launcher.restart(app).await?;
+        }
+        Ok(ok_with(json!({"restarted": name})))
     }
 
     /// Maps an `open_app` name to an app: an extra Android app from the configuration by its
@@ -2116,7 +2173,7 @@ mod tests {
         let defs = definitions();
         let names: HashSet<&str> = defs.iter().map(|d| d.name).collect();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 13 + 10 + 12 + 5 + 1 + 2);
+        assert_eq!(defs.len(), 13 + 10 + 13 + 5 + 1 + 3);
         for d in defs {
             assert_eq!(
                 d.input_schema["additionalProperties"],
@@ -2225,6 +2282,20 @@ mod tests {
         assert!(names.contains(&"Gaia GPS"), "{names:?}");
         assert!(names.contains(&"now_playing"), "{names:?}");
         assert_eq!(names.len(), BUILTIN_APPS.len() + 1, "{names:?}");
+        let restart = defs.iter().find(|d| d.name == "restart_app").unwrap();
+        let names = &restart.input_schema["properties"]["app"]["enum"];
+        assert_eq!(
+            *names,
+            json!([
+                "search",
+                "waze",
+                "google_maps",
+                "spotify",
+                "youtube",
+                "Gaia GPS",
+                "all"
+            ])
+        );
         // The built-in set is unchanged by another configuration's apps.
         let builtin = definition("open_app").unwrap();
         assert_eq!(

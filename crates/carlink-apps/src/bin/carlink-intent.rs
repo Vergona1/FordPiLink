@@ -185,6 +185,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["fire", tag, uri] => fire(tag, uri).map(Some),
         ["open", package] => open(package).map(Some),
         ["drawn", package] => drawn(package).map(Some),
+        ["redraw", package] => redraw(package).map(Some),
         ["pace", word] => android::pace(word).map(Some),
         ["store", package] => store(package).map(|()| None),
         ["stop", package] => stop(package).map(|()| None),
@@ -212,7 +213,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }
@@ -480,6 +481,9 @@ fn is_cold(stdout: &str) -> bool {
     stdout.lines().any(|l| l.trim() == COLD.trim())
 }
 
+/// How the first screen of an app is asked for.
+const LAUNCHER: &str = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
+
 fn open(package: &str) -> Result<String> {
     let out = shell(&open_script(package)?, one_call())?;
     let answer = open_answer(&out.stdout, &out.stderr);
@@ -498,7 +502,7 @@ fn open_script(package: &str) -> Result<String> {
     if !valid_package(package) {
         bail!("not an Android package name");
     }
-    let start = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
+    let start = LAUNCHER;
     Ok(format!(
         "{}[ -n \"$(pidof {package})\" ] || echo cold=1\n\
          {ONE_WINDOW}\
@@ -527,6 +531,41 @@ fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
 /// How often it is looked whether an app has drawn, half a second apart. Under load a
 /// look takes long, and all of them have to fit into [`SHELL_DEADLINE`].
 const DRAWN_LOOKS: u32 = 8;
+
+/// Hides an app and shows it again, so that Android gives it a new surface to draw on.
+/// Only the app that is in front: `redrawn`, else `other`.
+fn redraw(package: &str) -> Result<String> {
+    let out = shell(&redraw_script(package)?, one_call())?;
+    let redrawn = out.stdout.lines().any(|l| l.trim() == "redrawn");
+    let word = if redrawn { "redrawn" } else { "other" };
+    Ok(format!("{word}\n"))
+}
+
+/// Its process goes on, and with it a route: this is what a press on Home and a tap on
+/// the app do. The app is started like in [`open_script`], or it could be another task.
+fn redraw_script(package: &str) -> Result<String> {
+    if !valid_package(package) {
+        bail!("not an Android package name");
+    }
+    Ok(format!(
+        "front() {{\n\
+         case \"$(dumpsys activity activities | grep -m 1 -E 'mResumedActivity|topResumedActivity')\" in\n\
+         *' {package}/'*) return 0;;\n\
+         esac\n\
+         return 1\n\
+         }}\n\
+         front || {{ echo other; exit 0; }}\n\
+         c=$(cmd package resolve-activity --brief {LAUNCHER} {package} | tail -n 1)\n\
+         case \"$c\" in\n\
+         {package}/*) ;;\n\
+         *) echo other; exit 0;;\n\
+         esac\n\
+         am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null\n\
+         n=0\n\
+         while [ $n -lt 10 ] && front; do sleep 0.1; n=$((n + 1)); done\n\
+         am start {LAUNCHER} -f 0x10200000 -n \"$c\" >/dev/null && echo redrawn\nexit\n"
+    ))
+}
 
 /// Waits until an app that was just started has drawn something of its own. Right after
 /// a start of Android that took Waze 9 s: the daemon asks again after `blank`.
@@ -1272,6 +1311,17 @@ fn read_capped<R: Read>(pipe: Option<R>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_is_hidden_and_shown_only_while_it_is_in_front() {
+        let script = redraw_script("com.waze").unwrap();
+        let at = |part: &str| script.find(part).expect(part);
+        assert!(at("front || { echo other; exit 0; }") < at("category.HOME"));
+        assert!(at("category.HOME") < at("-n \"$c\""));
+        // The process stays, and the route in it.
+        assert!(!script.contains("force-stop") && !script.contains("kill"));
+        assert!(redraw_script("com.waze; reboot").is_err());
+    }
 
     #[test]
     fn an_app_opens_in_the_one_window() {

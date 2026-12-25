@@ -315,6 +315,16 @@ pub enum ShellCommand {
         /// Which app.
         app: AppId,
     },
+    /// End an app and open it again. A route in it that is known goes on.
+    RestartApp {
+        /// Which app.
+        app: AppId,
+    },
+    /// Start Android, and with it every app from it, anew. It takes about a minute.
+    RestartAndroid,
+    /// Make the map of Waze turn with the car again: off with its "north up", and back
+    /// to the car.
+    TurnMapWithCar,
     /// Return to the launcher.
     GoHome,
     /// How large the apps draw, in per cent: the car's screen knows one finger only,
@@ -818,6 +828,11 @@ mod tests {
             DestinationSource::Screen,
         );
         let commands = vec![
+            ShellCommand::RestartApp {
+                app: AppId::Android("org.example.app".into()),
+            },
+            ShellCommand::RestartAndroid,
+            ShellCommand::TurnMapWithCar,
             ShellCommand::GoHome,
             ShellCommand::Zoom { percent: 125 },
             ShellCommand::SwitchScreenSize,

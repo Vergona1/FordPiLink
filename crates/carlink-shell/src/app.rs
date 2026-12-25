@@ -165,6 +165,8 @@ pub enum UiAction {
     TypeSheet(bool),
     /// An app's icon was tapped.
     OpenApp(AppId),
+    /// An app is to end and to open again.
+    RestartApp(AppId),
     /// Open (`true`) or close "Set up with your phone". Open again: a new code.
     PhoneSetup(bool),
 }
@@ -649,25 +651,44 @@ impl ShellApp {
                 if self.state.foreground.as_ref() == Some(&app) {
                     return;
                 }
-                let now = self.now_ms();
-                if !self.centre_is_ours() {
-                    let failures = self.state.launch_failures;
-                    self.wanted = Some((app.clone(), now, failures));
-                } else {
-                    // The picture of an app that is there already stays, for another try
-                    // or for the next app.
-                    let before = self.opening.take();
-                    let before = before.filter(|o| o.app == app || o.share(now) > 0.0);
-                    let screen = self.stack.current();
-                    let mut opening = Opening::new(app.clone(), now, screen, &self.state);
-                    if let Some(before) = before {
-                        opening.from = before.from;
-                    }
-                    self.opening = Some(opening);
-                }
-                self.send(ShellCommand::Launch { app });
+                let command = ShellCommand::Launch { app: app.clone() };
+                self.bring_up(app, command);
             }
         }
+    }
+
+    /// Ends an app and opens it again.
+    fn restart_app(&mut self, app: AppId) {
+        let command = ShellCommand::RestartApp { app: app.clone() };
+        match tiles::action_for(&app) {
+            // Its connection is made anew; the daemon tells when it is there.
+            _ if app == AppId::Spotify => self.send(command),
+            TileAction::Launch(app) => self.bring_up(app, command),
+            // A screen of ours begins from nothing when it opens.
+            TileAction::Open(screen) => self.open(screen),
+            TileAction::Assistant => {}
+        }
+    }
+
+    /// Sends the command that brings an app to the front, and shows that it opens.
+    fn bring_up(&mut self, app: AppId, command: ShellCommand) {
+        let now = self.now_ms();
+        if !self.centre_is_ours() {
+            let failures = self.state.launch_failures;
+            self.wanted = Some((app.clone(), now, failures));
+        } else {
+            // The picture of an app that is there already stays, for another try
+            // or for the next app.
+            let before = self.opening.take();
+            let before = before.filter(|o| o.app == app || o.share(now) > 0.0);
+            let screen = self.stack.current();
+            let mut opening = Opening::new(app.clone(), now, screen, &self.state);
+            if let Some(before) = before {
+                opening.from = before.from;
+            }
+            self.opening = Some(opening);
+        }
+        self.send(command);
     }
 
     /// Keeps our own screen, or the picture of an app that opens, until the window of
@@ -1043,6 +1064,7 @@ impl ShellApp {
                 }
             }
             UiAction::OpenApp(app) => self.open_app(app),
+            UiAction::RestartApp(app) => self.restart_app(app),
             UiAction::PhoneSetup(true) => {
                 let now_ms = self.now_ms();
                 self.open_setup(now_ms);
@@ -1235,7 +1257,10 @@ impl ShellApp {
             self.layout_before = None;
         }
         let over = |since: u64| now_ms >= since + crate::ui::settings::FORGET_ASKS_MS;
-        let asks = matches!(self.stack.current(), Screen::Bluetooth | Screen::Pairing);
+        let asks = matches!(
+            self.stack.current(),
+            Screen::Bluetooth | Screen::Pairing | Screen::Settings
+        );
         if !asks || self.forgets.as_ref().is_some_and(|(_, s)| over(*s)) {
             self.forgets = None;
         }
@@ -1620,6 +1645,7 @@ impl ShellApp {
             return true;
         }
         let settings = match name {
+            "apps" | "apps-asks" => Some(SettingsPage::Apps),
             "driving" => Some(SettingsPage::Driving),
             "spotify" => Some(SettingsPage::Spotify),
             "vehicle" => Some(SettingsPage::Vehicle),
@@ -1630,6 +1656,10 @@ impl ShellApp {
             (Some(page), _) => {
                 self.open(Screen::Settings);
                 self.stack.open_page(page);
+                if name == "apps-asks" {
+                    let all = crate::ui::settings::ALL_APPS.to_owned();
+                    self.forgets = Some((all, self.now_ms()));
+                }
             }
             (None, "cover") => self.state.connected = false,
             (None, "layout-reset") => {

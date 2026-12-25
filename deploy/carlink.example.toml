@@ -231,6 +231,7 @@ theme = "dark"
 min_touch_target_mm = 12.0
 arrival_banner_s = 20
 app_size_pct = 100
+map_quality = "sharp"
 reduce_motion = false
 touch_beside_cards = false
 
@@ -251,6 +252,7 @@ car_position_delay_ms = 800
 render_scale_pct = 80
 render_scale_wide_pct = 70
 quiet_apps = true
+redraw_after_resize = true
 
 [apps.youtube]
 enabled = true
@@ -520,6 +522,10 @@ timeouts_ms = [
     30000,
 ],
     [
+    "restart_app",
+    60000,
+],
+    [
     "add_stop",
     40000,
 ],
@@ -537,6 +543,10 @@ timeouts_ms = [
 ],
     [
     "route_preferences",
+    40000,
+],
+    [
+    "turn_map_with_car",
     40000,
 ],
     [

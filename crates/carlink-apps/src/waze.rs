@@ -394,6 +394,11 @@ impl Waze {
             .set_route_preferences(roads))
     }
 
+    /// Lets the map turn with the car again.
+    pub async fn turn_with_car(&self) -> ServiceResult<()> {
+        task!(self, "turn_with_car", LONG_LIMIT, |run| run.turn_with_car())
+    }
+
     /// What the map shows about the drive. `NotFound` without a route.
     pub async fn progress(&self) -> ServiceResult<RouteProgress> {
         task!(self, "progress", LIMIT, |run| run.progress())

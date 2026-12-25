@@ -42,6 +42,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "phone.play_audio" => cfg.phone.play_audio = typed(key, value)?,
         "shell.theme" => cfg.shell.theme = typed(key, value)?,
         "shell.app_size_pct" => cfg.shell.app_size_pct = typed::<u16>(key, value)?.clamp(50, 200),
+        "shell.map_quality" => cfg.shell.map_quality = typed(key, value)?,
         "shell.reduce_motion" => cfg.shell.reduce_motion = typed(key, value)?,
         "shell.home" => cfg.shell.home = typed::<HomeLayout>(key, value)?.tidy(),
         _ => return Err(ServiceError::invalid("this setting cannot be changed here")),
@@ -221,6 +222,7 @@ mod tests {
             ("assistant.base_url", json!("https://example.com")),
             ("shell.command", json!("/bin/sh")),
             ("general.units", json!("furlongs")),
+            ("shell.map_quality", json!("best")),
             ("safety.allow_video_in_motion", json!("yes")),
         ] {
             let err = settings.set(key, value).await.unwrap_err();

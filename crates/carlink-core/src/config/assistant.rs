@@ -451,11 +451,14 @@ const TOOL_TIMEOUTS_MS: &[(&str, u64)] = &[
     ("navigate", 30_000),
     ("cancel_navigation", 30_000),
     ("open_app", 30_000),
+    // It opens the app again, and its route.
+    ("restart_app", 60_000),
     ("add_stop", 40_000),
     ("remove_stops", 40_000),
     ("route_options", 40_000),
     ("choose_route", 40_000),
     ("route_preferences", 40_000),
+    ("turn_map_with_car", 40_000),
     ("trip_progress", 40_000),
     ("report_road", 30_000),
 ];

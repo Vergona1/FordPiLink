@@ -292,6 +292,8 @@ pub(crate) struct ConnectDevice {
     playing: watch::Sender<bool>,
     /// Wakes the device thread when `fresh` was filled.
     signed_in: Notify,
+    /// The owner wants a new connection.
+    anew: Notify,
     /// The task waiting for the browser, while a sign-in runs.
     login: AsyncMutex<Option<Login>>,
 }
@@ -328,6 +330,7 @@ impl ConnectDevice {
             http,
             fresh: Mutex::new(None),
             signed_in: Notify::new(),
+            anew: Notify::new(),
             login: AsyncMutex::new(None),
         });
         let runner = Arc::clone(&device);
@@ -667,6 +670,7 @@ impl ConnectDevice {
                 tokio::select! {
                     _ = shutdown.wait() => return,
                     _ = self.signed_in.notified() => continue,
+                    _ = self.anew.notified() => continue,
                     _ = tokio::time::sleep(plan::reconnect_delay(failures)), if try_again => continue,
                 }
             };
@@ -738,6 +742,7 @@ impl ConnectDevice {
                 _ = shutdown.wait() => return,
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.signed_in.notified() => {}
+                _ = self.anew.notified() => {}
             }
         }
     }
@@ -856,6 +861,12 @@ impl ConnectDevice {
                         continue;
                     }
                     self.say_goodbye();
+                    let _ = tokio::time::timeout(SPIRC_GOODBYE, &mut spirc_task).await;
+                    session.shutdown();
+                    return SessionEnd::Replaced;
+                }
+                // The goodbye was said by `restart`.
+                _ = self.anew.notified() => {
                     let _ = tokio::time::timeout(SPIRC_GOODBYE, &mut spirc_task).await;
                     session.shutdown();
                     return SessionEnd::Replaced;
@@ -1051,6 +1062,13 @@ impl LocalPlayer for ConnectDevice {
 
     fn playing(&self) -> watch::Receiver<bool> {
         self.playing.subscribe()
+    }
+
+    fn restart(&self) {
+        tracing::info!("the owner starts Spotify anew");
+        self.say_goodbye();
+        *lock(&self.spirc) = None;
+        self.anew.notify_one();
     }
 
     fn catalog(&self) -> Option<Arc<dyn Catalog>> {

@@ -1985,6 +1985,12 @@ impl Navigator for NavigationService {
         .await
     }
 
+    async fn turn_map_with_car(&self) -> ServiceResult<()> {
+        self.control()?;
+        self.operate(async { self.waze_in_front().await?.turn_with_car().await })
+            .await
+    }
+
     async fn report(&self, kind: ReportKind) -> ServiceResult<()> {
         if self.guiding_app() == Some(NavApp::GoogleMaps) {
             return Err(only_in_waze("reporting"));

@@ -512,7 +512,7 @@ impl Output {
     fn send(&mut self, mut fix: Option<Motion>) {
         if let Some(fix) = &mut fix {
             self.held.fill(fix);
-            if let Some((file, heading)) = self.held.to_store(fix) {
+            if let Some((file, heading)) = self.held.take_due(fix) {
                 tokio::task::spawn_blocking(move || heading::write(&file, heading));
             }
         }

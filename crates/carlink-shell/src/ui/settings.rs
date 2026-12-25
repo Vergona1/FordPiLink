@@ -7,10 +7,11 @@ use egui::{Align2, Rect, Ui};
 use serde_json::json;
 
 use carlink_core::apps::MediaSource;
-use carlink_core::config::ThemeMode;
+use carlink_core::config::{MapQuality, ThemeMode};
 use carlink_core::ipc::{CallCommand, PairingCommand, SpotifyCommand};
 use carlink_core::{
-    AssistantSpend, ContactsRead, HomeLayout, NavApp, ShellCommand, SignInState, SpotifyAccount,
+    AppId, AssistantSpend, ContactsRead, HomeLayout, NavApp, ShellCommand, SignInState,
+    SpotifyAccount,
 };
 
 use crate::app::{ShellApp, UiAction};
@@ -20,9 +21,11 @@ use crate::layout::Layout;
 use crate::screen::grid::{EDGE, Pen, area, around};
 use crate::screen::{Screen, SettingsPage};
 use crate::sizes::settings::{GROUP_RADIUS, LEFT, NAME, RIGHT, ROW, SWITCH};
-use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, SMALL_TEXT, TITLE, frame};
+use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, MIN_TOUCH, SMALL_TEXT, TITLE, frame};
 use crate::theme::Palette;
+use crate::tiles;
 use crate::ui::calls;
+use crate::ui::roll::{Frame, Lying, TOP_BAR};
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
@@ -35,6 +38,8 @@ const APP_SIZES: [u16; 3] = [100, 125, 150];
 /// first one that counts, ms.
 pub(crate) const FORGET_ASKS_MS: u64 = 5_000;
 const FORGET_SOON_MS: u64 = 400;
+/// Asks for a second tap before all apps from Android start anew.
+pub(crate) const ALL_APPS: &str = "all apps";
 /// Paired phones shown of each kind.
 const MAX_DEVICES: usize = 3;
 
@@ -51,6 +56,10 @@ enum End<'a> {
     Leads(&'a str),
     /// Words of what a tap does at once.
     Action(&'a str),
+    /// What a tap does to the thing that the row names.
+    Does(&'a str),
+    /// The same, and it asks for a second tap.
+    Asks(&'a str),
 }
 
 /// A group of rows below the title, and which of them come next.
@@ -59,18 +68,34 @@ struct Group {
     width: f32,
     top: f32,
     next: usize,
+    /// Height of a row.
+    row: f32,
+    /// The list it moves with.
+    list: Option<Lying>,
 }
 
 impl Group {
+    /// The same in a list, from `top` on. `pen` draws only where one sees the list.
+    fn moving(pen: &Pen<'_>, list: Lying, top: f32, count: usize, row: f32) -> Self {
+        Self {
+            list: Some(list),
+            ..Self::of(pen, top, count, row)
+        }
+    }
+
     /// Draws the ground of `count` rows from `top` on.
     fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
+        Self::of(pen, top, count, ROW)
+    }
+
+    fn of(pen: &Pen<'_>, top: f32, count: usize, row: f32) -> Self {
         let r = column(pen);
-        let group = area(r.left(), top, r.width(), ROW * count as f32);
+        let group = area(r.left(), top, r.width(), row * count as f32);
         pen.fill(group, GROUP_RADIUS, pen.p.raised);
         for i in 1..count {
             let line = area(
                 r.left() + INSET,
-                top + ROW * i as f32 - frame::LINE,
+                top + row * i as f32 - frame::LINE,
                 r.width() - INSET * 2.0,
                 frame::LINE,
             );
@@ -81,14 +106,16 @@ impl Group {
             width: r.width(),
             top,
             next: 0,
+            row,
+            list: None,
         }
     }
 
     /// The place of the next row.
     fn place(&mut self) -> Rect {
-        let top = self.top + ROW * self.next as f32;
+        let top = self.top + self.row * self.next as f32;
         self.next += 1;
-        area(self.left, top, self.width, ROW)
+        area(self.left, top, self.width, self.row)
     }
 
     /// The next row: its name, words below it, and what is at its end. All of it
@@ -102,9 +129,10 @@ impl Group {
         enabled: bool,
     ) -> bool {
         let (r, p) = (self.place(), &pen.p);
-        let response = pen.hit(r, ("setting", name));
-        if enabled {
-            pen.press(r, GROUP_RADIUS, &response);
+        let part = self.list.map_or(Some(r), |list| list.reach(r));
+        let response = part.map(|part| pen.hit(part, ("setting", name)));
+        if let Some(response) = response.as_ref().filter(|_| enabled) {
+            pen.press(r, GROUP_RADIUS, response);
         }
         let (mut right, cy) = (r.right() - INSET, r.center().y);
         let quiet = p.text_dim;
@@ -141,14 +169,23 @@ impl Group {
                 pen.fill(knob, radius, ink);
                 right = track.left();
             }
-            End::Value(value) | End::Leads(value) | End::Action(value) => {
+            End::Value(value)
+            | End::Leads(value)
+            | End::Action(value)
+            | End::Does(value)
+            | End::Asks(value) => {
                 if matches!(end, End::Leads(_)) {
                     pen.leads_on(right - 8.0, cy, quiet);
                     right -= 36.0;
                 }
                 let room = r.width() * 0.5;
                 let align = Align2::RIGHT_CENTER;
-                pen.text(right, cy, align, value, BODY, quiet, room);
+                let ink = match end {
+                    End::Does(_) => p.accent,
+                    End::Asks(_) => p.danger,
+                    _ => quiet,
+                };
+                pen.text(right, cy, align, value, BODY, ink, room);
                 right -= pen.width(value, BODY).min(room);
             }
         }
@@ -168,7 +205,7 @@ impl Group {
             }
             None => pen.text(x, cy, left, name, NAME, ink, room),
         }
-        enabled && response.clicked()
+        enabled && response.is_some_and(|r| r.clicked())
     }
 
     /// The next row: its name and pills to choose from. Returns the one that was
@@ -235,6 +272,7 @@ impl ShellApp {
         let pen = &Pen::new(ui, l, p);
         let title = match self.stack.page() {
             SettingsPage::Main => return self.draw_settings_main(pen, a),
+            SettingsPage::Apps => "Apps",
             SettingsPage::Driving => "Driving",
             SettingsPage::Spotify => "Spotify",
             SettingsPage::Vehicle => "Vehicle",
@@ -246,6 +284,7 @@ impl ShellApp {
         pen.title(title, true, column(pen).right());
         match self.stack.page() {
             SettingsPage::Main => {}
+            SettingsPage::Apps => self.draw_apps(pen, a),
             SettingsPage::Driving => self.draw_driving(pen, a),
             SettingsPage::Spotify => self.draw_spotify(pen, a),
             SettingsPage::Vehicle => self.draw_vehicle(pen),
@@ -256,7 +295,8 @@ impl ShellApp {
     fn draw_settings_main(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         pen.title("Settings", false, column(pen).right());
         let s = self.state.settings.clone().unwrap_or_default();
-        let phone = match &self.state.call.phone_name {
+        let phone_name = self.state.call.phone_name.clone();
+        let phone = match &phone_name {
             _ if !s.bluetooth => "Off",
             Some(name) if self.state.call.phone_connected => name,
             _ => "",
@@ -273,6 +313,7 @@ impl ShellApp {
         let rows = [
             ("iPhone", phone, None, Some(Screen::Bluetooth)),
             ("Display", theme, None, Some(Screen::Display)),
+            ("Apps", "Restart", Some(SettingsPage::Apps), None),
             (
                 "Driving",
                 s.default_nav_app.display_name(),
@@ -302,7 +343,14 @@ impl ShellApp {
                 None,
             ),
         ];
-        let mut group = Group::new(pen, FIRST, rows.len() + 1);
+        let count = rows.len() + 1;
+        // Lower rows rather than one that is out of sight. More of them move.
+        let room = pen.g.height - EDGE - FIRST;
+        let row = (room / count as f32).clamp(MIN_TOUCH, ROW);
+        let frame = Frame::down(pen, LEFT, TOP_BAR, FIRST).of(row, count);
+        let list = self.roll_page(pen, frame, true);
+        let pen = &pen.clipped(list.seen);
+        let mut group = Group::moving(pen, list, list.top, count, row);
         // The way to everything that is tedious to type in a car comes first.
         let keys = End::Leads("Keys and sign-ins");
         if group.row(pen, "Set up with your phone", None, keys, true) {
@@ -316,20 +364,89 @@ impl ShellApp {
             }
         }
         if let Some(page) = to {
+            self.list = crate::ui::roll::List::default();
             self.stack.open_page(page);
         }
+    }
+
+    /// Every app that can hang, and a tap that starts it anew. Then all apps from
+    /// Android at once.
+    fn draw_apps(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
+        let restarts = |app: &AppId| {
+            !matches!(
+                app,
+                AppId::Phone | AppId::Settings | AppId::Assistant | AppId::Home
+            )
+        };
+        let apps = tiles::launcher_tiles(&self.state.apps).into_iter();
+        let apps: Vec<_> = apps
+            .filter(|tile| tile.available && restarts(&tile.id))
+            .collect();
+        let gap = frame::GROUP_GAP;
+        // The room between the groups counts as the head of the list.
+        let frame = Frame {
+            head: gap,
+            ..Frame::down(pen, LEFT, TOP_BAR, FIRST).of(ROW, apps.len() + 1)
+        };
+        let list = self.roll_page(pen, frame, true);
+        let pen = &pen.clipped(list.seen);
+
+        let mut group = Group::moving(pen, list, list.top, apps.len(), ROW);
+        for tile in &apps {
+            // A route whose destination nobody knows here may not come back.
+            let nav = &self.state.nav;
+            let lost = nav.navigating
+                && nav.destination.is_none()
+                && nav.app.map(AppId::from_nav_app).as_ref() == Some(&tile.id);
+            let name = tile.title.as_str();
+            let hint = lost.then_some("Its route may end");
+            if self.restart_row(pen, &mut group, name, hint, name, lost) {
+                a.push(UiAction::RestartApp(tile.id.clone()));
+            }
+        }
+        let top = list.top + ROW * apps.len() as f32 + gap;
+        let mut group = Group::moving(pen, list, top, 1, ROW);
+        let hint = Some("Waze, Google Maps and others. About a minute");
+        if self.restart_row(pen, &mut group, "Restart all apps", hint, ALL_APPS, true) {
+            a.push(UiAction::Send(ShellCommand::RestartAndroid));
+        }
+    }
+
+    /// A row that starts something anew, after a second tap if something is `lost`.
+    fn restart_row(
+        &mut self,
+        pen: &Pen<'_>,
+        group: &mut Group,
+        name: &str,
+        hint: Option<&str>,
+        id: &str,
+        lost: bool,
+    ) -> bool {
+        let asked = lost && self.is_asked(id);
+        let end = if asked {
+            End::Asks("Tap again to restart")
+        } else {
+            End::Does("Restart")
+        };
+        let tapped = group.row(pen, name, hint, end, true);
+        tapped && (!lost || self.second_tap(id))
     }
 
     /// Units, the navigation app, what is allowed while driving, and whether the
     /// last drive goes on.
     fn draw_driving(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let s = self.state.settings.clone().unwrap_or_default();
-        let mut group = Group::new(pen, FIRST, 5);
+        let mut group = Group::new(pen, FIRST, 6);
         let apps = ["Waze", "Google Maps"];
         let chosen = usize::from(s.default_nav_app != NavApp::Waze);
         if let Some(i) = group.choices(pen, "Navigation app", &apps, Some(chosen)) {
             let app = ["waze", "google_maps"][i];
             a.push(set("nav.default_app", json!(app)));
+        }
+        let hint = Some("When north stays at the top");
+        let end = End::Does("Turn with the car");
+        if group.row(pen, "Waze map", hint, end, true) {
+            a.push(UiAction::Send(ShellCommand::TurnMapWithCar));
         }
         let units = ["Miles, °F", "Km, °C"];
         let chosen = usize::from(!s.imperial_units);
@@ -685,7 +802,7 @@ impl ShellApp {
         }
         pen.title("Display", true, column(pen).right());
         let look = self.look();
-        let mut group = Group::new(pen, FIRST, 3);
+        let mut group = Group::new(pen, FIRST, 4);
         let themes = [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark];
         let chosen = themes.iter().position(|mode| *mode == look.theme);
         let names = ["Auto", "Day", "Night"];
@@ -700,11 +817,16 @@ impl ShellApp {
         if let Some(i) = group.choices(pen, "App size", &names, chosen) {
             a.push(UiAction::Zoom(APP_SIZES[i]));
         }
+        let chosen = MapQuality::ALL.iter().position(|q| *q == look.map_quality);
+        let names = ["Sharp", "Balanced", "Smooth"];
+        if let Some(i) = group.choices(pen, "Map quality", &names, chosen) {
+            a.push(set("shell.map_quality", json!(MapQuality::ALL[i])));
+        }
         let reduced = look.reduce_motion;
         if group.row(pen, "Reduce motion", None, End::Switch(reduced), true) {
             a.push(set("shell.reduce_motion", json!(!reduced)));
         }
-        let mut apps = Group::new(pen, FIRST + ROW * 3.0 + frame::GROUP_GAP, 2);
+        let mut apps = Group::new(pen, FIRST + ROW * 4.0 + frame::GROUP_GAP, 2);
         if apps.row(pen, "Side bar", None, End::Leads("Choose the apps"), true) {
             a.push(UiAction::Open(Screen::SideBar));
         }
@@ -726,10 +848,7 @@ impl ShellApp {
     /// Whether the button of this device was tapped for the second time. The first tap
     /// only asks, because the way back is to pair again.
     fn forget(&mut self, pen: &Pen<'_>, r: Rect, verb: &str, name: &str, id: &str) -> bool {
-        let now_ms = self.now_ms();
-        let since = self.forgets.as_ref().filter(|(of, _)| of == id);
-        let since = since.map(|(_, since)| *since);
-        let asked = since.is_some_and(|since| now_ms.saturating_sub(since) < FORGET_ASKS_MS);
+        let asked = self.is_asked(id);
         let label = format!("{verb} {name}");
         let tapped = if asked {
             let label = format!("Tap again to {}", verb.to_lowercase());
@@ -737,14 +856,28 @@ impl ShellApp {
         } else {
             pen.button(r, &label, None, Look::Normal, true)
         };
-        if !tapped {
-            return false;
-        }
+        tapped && self.second_tap(id)
+    }
+
+    /// Since when this waits for a second tap, if it does.
+    fn asked_since(&self, id: &str) -> Option<u64> {
+        let (of, since) = self.forgets.as_ref()?;
+        let waits = of == id && self.now_ms().saturating_sub(*since) < FORGET_ASKS_MS;
+        waits.then_some(*since)
+    }
+
+    fn is_asked(&self, id: &str) -> bool {
+        self.asked_since(id).is_some()
+    }
+
+    /// Takes a tap on something that needs two. `true` for the second one.
+    fn second_tap(&mut self, id: &str) -> bool {
+        let (now_ms, since) = (self.now_ms(), self.asked_since(id));
         // Two taps in a row are one that was meant for something else.
-        let sure = asked && since.is_some_and(|s| now_ms.saturating_sub(s) >= FORGET_SOON_MS);
+        let sure = since.is_some_and(|s| now_ms.saturating_sub(s) >= FORGET_SOON_MS);
         if sure {
             self.forgets = None;
-        } else if !asked {
+        } else if since.is_none() {
             self.forgets = Some((id.to_owned(), now_ms));
         }
         sure
@@ -1055,6 +1188,7 @@ mod tests {
     fn every_page_is_one_tap_away_and_its_circle_leads_back() {
         for size in SIZES {
             for (row, page) in [
+                ("\"Apps\"", SettingsPage::Apps),
                 ("Driving", SettingsPage::Driving),
                 ("\"Spotify\"", SettingsPage::Spotify),
                 ("Vehicle", SettingsPage::Vehicle),
@@ -1113,6 +1247,10 @@ mod tests {
             app.state.settings.as_mut().unwrap().imperial_units = true;
             app.open(Screen::Settings);
             app.stack.open_page(SettingsPage::Driving);
+            let turn = UiAction::Send(ShellCommand::TurnMapWithCar);
+            assert_eq!(tap_row(&mut app, size, "Waze map"), [turn]);
+            app.open(Screen::Settings);
+            app.stack.open_page(SettingsPage::Driving);
             let metric = set_to("general.units", json!("metric"));
             assert_eq!(tap_row(&mut app, size, "Km"), metric);
             let video = !app.state.settings.as_ref().unwrap().allow_video_in_motion;
@@ -1121,6 +1259,10 @@ mod tests {
             app.open(Screen::Display);
             for (name, theme) in [("Auto", "auto"), ("Day", "light"), ("Night", "dark")] {
                 let chosen = set_to("shell.theme", json!(theme));
+                assert_eq!(tap_row(&mut app, size, name), chosen);
+            }
+            for (name, quality) in [("Smooth", "smooth"), ("Sharp", "sharp")] {
+                let chosen = set_to("shell.map_quality", json!(quality));
                 assert_eq!(tap_row(&mut app, size, name), chosen);
             }
             let side_bar = [UiAction::Open(Screen::SideBar)];
@@ -1138,6 +1280,64 @@ mod tests {
             app.pump(0);
             assert_eq!(app.layout_before, None);
         }
+    }
+
+    #[test]
+    fn a_tap_restarts_an_app_and_two_restart_them_all() {
+        for size in SIZES {
+            let open = |app: &mut ShellApp| {
+                app.apply(UiAction::Home);
+                app.open(Screen::Settings);
+                app.stack.open_page(SettingsPage::Apps);
+                app.pump(0);
+            };
+            let mut app = demo();
+            app.set_clock(100);
+            open(&mut app);
+            for (name, id) in [
+                ("\"Google Maps\"", AppId::GoogleMaps),
+                ("\"Waze\"", AppId::Waze),
+                ("\"YouTube\"", AppId::YouTube),
+                ("\"Spotify\"", AppId::Spotify),
+            ] {
+                assert_eq!(
+                    tap_row(&mut app, size, name),
+                    [UiAction::RestartApp(id.clone())]
+                );
+                assert_eq!(
+                    app.sent.last(),
+                    Some(&ShellCommand::RestartApp { app: id.clone() })
+                );
+                open(&mut app);
+            }
+            // The search is ours: it opens empty.
+            app.search.set_text("old words".into(), 0);
+            tap_row(&mut app, size, "\"Destination\"");
+            assert_eq!(app.stack.current(), Screen::Search);
+            assert!(app.search.text().is_empty());
+            open(&mut app);
+            assert!(tap_row(&mut app, size, "Restart all").is_empty());
+            app.set_clock(1_000);
+            app.pump(1_000);
+            assert_eq!(
+                tap_row(&mut app, size, "Restart all"),
+                [UiAction::Send(ShellCommand::RestartAndroid)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_that_may_not_come_back_is_asked_about() {
+        let mut app = demo();
+        app.open(Screen::Settings);
+        app.stack.open_page(SettingsPage::Apps);
+        app.pump(0);
+        app.state.nav.navigating = true;
+        app.state.nav.app = Some(NavApp::Waze);
+        app.state.nav.destination = None;
+        assert!(tap_row(&mut app, SIZES[1], "\"Waze\"").is_empty());
+        let maps = [UiAction::RestartApp(AppId::GoogleMaps)];
+        assert_eq!(tap_row(&mut app, SIZES[1], "\"Google Maps\""), maps);
     }
 
     #[test]

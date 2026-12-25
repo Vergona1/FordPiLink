@@ -307,6 +307,21 @@ impl YouTubePlayer {
         Ok(())
     }
 
+    /// Ends the browser with everything in it, and starts a new one with the start page.
+    pub async fn restart(&self) -> ServiceResult<()> {
+        if !self.cfg.enabled {
+            return Err(ServiceError::not_supported("YouTube is turned off"));
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            self.stop_browser(&mut inner).await;
+            inner.open = false;
+        }
+        self.events
+            .publish(CoreEvent::Video(VideoStatus::default()));
+        self.open().await
+    }
+
     async fn show_page(&self, inner: &mut Inner) -> ServiceResult<()> {
         let blank = self
             .script(inner, "location.href === 'about:blank'")

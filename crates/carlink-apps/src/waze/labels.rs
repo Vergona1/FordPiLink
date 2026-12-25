@@ -177,6 +177,14 @@ elements! {
     MainMenu = "main_menu" { text: ["Menu", "My Waze", "Main menu"], }
     Settings = "settings" { text: ["Settings"], }
     NavigationSettings = "navigation_settings" { text: ["Navigation"], }
+    /// The page with the look of the map.
+    MapDisplay = "map_display" { text: ["Map display", "Display & map", "Map and display"], }
+    /// The switch that keeps north at the top.
+    NorthUp = "north_up" {
+        text: ["Keep map north up", "Keep north up", "Lock north up", "Lock north-up mode"],
+    }
+    /// On the map while it was moved away from the car.
+    Recenter = "recenter" { text: ["Re-center", "Recenter", "Re-centre", "Recentre"], }
     AvoidTolls = "avoid_tolls" { text: ["Avoid toll roads", "Avoid tolls"], }
     AvoidHighways = "avoid_highways" { text: ["Avoid freeways", "Avoid highways"], }
     AvoidFerries = "avoid_ferries" { text: ["Avoid ferries"], }
@@ -194,6 +202,14 @@ impl El {
         El::Closure,
         El::BlockedLane,
         El::BadWeather,
+    ];
+
+    /// The settings that are switches.
+    pub const SWITCHES: [El; 4] = [
+        El::AvoidTolls,
+        El::AvoidHighways,
+        El::AvoidFerries,
+        El::NorthUp,
     ];
 
     /// The tile of a report.
@@ -250,6 +266,8 @@ impl El {
                 | El::MainMenu
                 | El::Settings
                 | El::NavigationSettings
+                | El::MapDisplay
+                | El::Recenter
         )
     }
 

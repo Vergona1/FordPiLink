@@ -6,6 +6,7 @@ use super::heal::is_too_old;
 use super::{Waydroid, helper_detail, scale_for};
 use crate::android_health::{Look, Phase};
 use crate::android_size::Drawing;
+use carlink_core::config::MapQuality;
 
 impl Waydroid {
     /// The session is one of our own, and its process still runs.
@@ -97,15 +98,18 @@ impl Waydroid {
         };
         let now = out.stdout.trim().strip_prefix("density=");
         let now = now.and_then(|d| d.parse::<u32>().ok());
-        let ours = [self.cfg.render_scale_pct, self.cfg.render_scale_wide_pct];
+        // Those of now first: two may round to the same density.
+        let (usual, wide) = self.scales();
+        let any = MapQuality::ALL.map(|q| self.scales_of(q));
+        let any = any.into_iter().flat_map(|(usual, wide)| [usual, wide]);
         let has = |s: &u16| Some(Drawing::of(area, zoom, *s).density) == now;
-        Ok(ours.into_iter().find(has))
+        Ok([usual, wide].into_iter().chain(any).find(has))
     }
 
-    /// Android draws with the scale of the other part of the screen, because apps
-    /// were open when the part changed.
-    pub fn has_scale_of_other_part(&self) -> bool {
-        let (usual, wide) = (self.cfg.render_scale_pct, self.cfg.render_scale_wide_pct);
+    /// Android draws with another scale than the one of this part of the screen and of
+    /// the chosen map quality, because apps were open when one of them changed.
+    pub fn has_other_scale(&self) -> bool {
+        let (usual, wide) = self.scales();
         let applied = self.lock().applied;
         applied.is_some_and(|(width, _, _, scale)| scale != scale_for(width, usual, wide))
     }
@@ -220,13 +224,53 @@ mod tests {
         let f = Fakes::new();
         f.android.set_screen((1334, 882), LARGEST);
         f.android.launch("com.waze").await.unwrap();
-        assert!(!f.android.has_scale_of_other_part());
+        assert!(!f.android.has_other_scale());
         f.android.set_screen((1920, 882), LARGEST);
         f.android.ensure_ready().await.unwrap();
         assert_eq!(f.calls("area").last().unwrap(), "area 1772 882 100 80");
-        assert!(f.android.has_scale_of_other_part());
+        assert!(f.android.has_other_scale());
         f.android.take_scale().await;
         assert_eq!(f.calls("area").last().unwrap(), "area 1772 882 100 70");
-        assert!(!f.android.has_scale_of_other_part() && f.android.scale_stays());
+        assert!(!f.android.has_other_scale() && f.android.scale_stays());
+    }
+
+    #[tokio::test]
+    async fn the_map_quality_waits_for_an_open_app_and_not_for_a_later_start() {
+        let f = Fakes::new();
+        // Before the first app it counts at once.
+        assert!(f.android.set_map_quality(MapQuality::Sharp).await);
+        f.android.set_screen((1334, 882), LARGEST);
+        f.android.launch("com.waze").await.unwrap();
+        assert_eq!(f.calls("area"), ["area 1186 882 100 90"]);
+        let mut news = f.android.quality_news();
+        news.borrow_and_update();
+        assert!(!f.android.set_map_quality(MapQuality::Smooth).await);
+        assert!(news.has_changed().unwrap());
+        assert_eq!(f.calls("area").len(), 1, "a route may run");
+        f.android.take_scale().await;
+        assert_eq!(f.calls("area").last().unwrap(), "area 1186 882 100 70");
+        assert!(!f.android.has_other_scale());
+        // The same again changes nothing.
+        assert!(f.android.set_map_quality(MapQuality::Smooth).await);
+        assert_eq!(f.calls("area").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_map_draws_anew_after_a_change_of_size() {
+        for (package, on, times) in [
+            ("com.waze", true, 1),
+            ("com.waze", false, 0),
+            ("com.example.game", true, 0),
+        ] {
+            let f = Fakes::with_config(|c| c.redraw_after_resize = on);
+            f.android.set_screen((1334, 882), LARGEST);
+            f.android.launch(package).await.unwrap();
+            assert!(f.calls("redraw").is_empty(), "it draws for the first time");
+            f.android.set_screen((1920, 882), LARGEST);
+            f.android.ensure_ready().await.unwrap();
+            assert_eq!(f.calls("redraw").len(), times, "{package} {on}");
+            f.android.ensure_ready().await.unwrap();
+            assert_eq!(f.calls("redraw").len(), times, "nothing changed");
+        }
     }
 }

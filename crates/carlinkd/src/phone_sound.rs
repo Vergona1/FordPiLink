@@ -503,6 +503,10 @@ impl MusicPlayer for EitherMusic {
         self.0.music.pick_up(music).await
     }
 
+    async fn restart(&self) -> ServiceResult<()> {
+        self.0.music.restart().await
+    }
+
     async fn next(&self) -> ServiceResult<()> {
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Next).await;

@@ -65,6 +65,9 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
     match command {
         ShellCommand::Hello { .. } => "hello",
         ShellCommand::Launch { .. } => "launch",
+        ShellCommand::RestartApp { .. } => "restart_app",
+        ShellCommand::RestartAndroid => "restart_android",
+        ShellCommand::TurnMapWithCar => "turn_map_with_car",
         ShellCommand::GoHome => "go_home",
         ShellCommand::Zoom { .. } => "zoom",
         ShellCommand::SwitchScreenSize => "switch_screen_size",

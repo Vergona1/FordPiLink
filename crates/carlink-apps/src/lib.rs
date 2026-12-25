@@ -328,6 +328,7 @@ pub async fn start(
     let _ = waydroid.set_zoom(cfg.shell.app_size_pct).await;
     waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height), None);
     waydroid.set_theme(cfg.shell.theme);
+    let _ = waydroid.set_map_quality(cfg.shell.map_quality).await;
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));

@@ -341,8 +341,6 @@ impl ShellState {
                 }
                 self.nav = status;
             }
-            // The apps in the side bar have fixed places.
-            ShellEvent::RecentApps { .. } => {}
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {
                 destination,

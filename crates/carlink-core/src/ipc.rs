@@ -576,11 +576,6 @@ pub enum ShellEvent {
         /// Seconds the card stays.
         timeout_s: u32,
     },
-    /// The apps of the last drive for the side bar, the one used last first.
-    RecentApps {
-        /// The apps.
-        apps: Vec<AppId>,
-    },
     /// Now playing; `None` when nothing is loaded.
     NowPlaying {
         /// The record.
@@ -919,9 +914,6 @@ mod tests {
             ShellEvent::ContinueRoute {
                 destination: dest,
                 timeout_s: 60,
-            },
-            ShellEvent::RecentApps {
-                apps: vec![AppId::Waze, AppId::Android("com.example".into())],
             },
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),

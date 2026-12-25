@@ -2191,12 +2191,9 @@ mod tests {
     }
 
     #[test]
-    fn the_last_drive_leaves_the_side_bar_alone_and_its_route_waits_for_a_tap() {
+    fn the_route_of_the_last_drive_waits_for_a_tap() {
         let mut app = demo();
         app.pump(0);
-        let bar = app.places(&app.look().home);
-        let apps = vec![AppId::YouTube, AppId::GoogleMaps];
-        inject(&mut app, ShellEvent::RecentApps { apps });
         let destination = Destination::from_query("Camp", DestinationSource::Shortcut);
         inject(
             &mut app,
@@ -2206,7 +2203,6 @@ mod tests {
             },
         );
         app.pump(0);
-        assert_eq!(app.places(&app.look().home), bar);
         assert!(app.state.arrival.as_ref().is_some_and(|a| a.again));
         let running = app.state.nav.navigating;
         app.apply(UiAction::ResolveArrival { accept: false });

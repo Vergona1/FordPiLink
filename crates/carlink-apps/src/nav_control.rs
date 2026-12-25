@@ -37,6 +37,11 @@ impl NavControl {
         self.screen.as_ref()
     }
 
+    /// The same for a task of its own.
+    pub fn shared_screen(&self) -> Arc<dyn AppScreen> {
+        self.screen.clone()
+    }
+
     /// The driver for one operation. What ends the operations before it does
     /// not end this one.
     pub fn waze(&self) -> Waze {

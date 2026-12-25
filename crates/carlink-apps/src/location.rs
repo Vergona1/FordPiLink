@@ -5,8 +5,7 @@
 //! vehicle state) is fed to Android on one of two routes:
 //!
 //! - **Companion** (option L1): our helper app in the container reads the
-//!   position from [`crate::location_feed`], with speed and course, the moment
-//!   the car reports it.
+//!   position from [`crate::location_feed`], with speed and course.
 //! - **Shell** (option L2): `cmd location` through the root helper, once a second;
 //!   position and accuracy only.
 //!
@@ -15,33 +14,60 @@
 //! does not connect. Only one route feeds Android at a time: both would own
 //! the same `gps` test provider.
 //!
-//! When the car reports no fresh position for a moment, the last fix is
-//! repeated for a short while, so a stationary car keeps its marker.
+//! The car reports every 0.6 s, unevenly, and each position is almost a second
+//! old. So Android gets positions computed for the moment they are sent, at an
+//! even pace (see [`smooth`]). With `apps.waydroid.smooth_location` off it gets
+//! each report as it comes, and for a short while the last one again when no new
+//! one comes.
+//!
+//! The positions, the look at the container and the calls of the shell route are
+//! tasks of their own: a container that answers slowly holds up no position.
 
+pub mod smooth;
+
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carlink_core::ServiceError;
-use carlink_core::config::MockLocationMethod;
+use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::nav::GeoPoint;
 use carlink_core::shutdown::Shutdown;
-use carlink_core::time::Stamp;
-use carlink_core::vehicle::{VehicleBus, VehicleState};
-use tokio::task::JoinHandle;
+use carlink_core::time::{Stamp, mono_ms};
+use carlink_core::vehicle::{DataSource, Epoch, EpochReceiver, VehicleBus, VehicleState};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::MissedTickBehavior;
 
 use crate::app_link::AppLink;
 use crate::app_screen::AppScreen;
 use crate::location_feed::{self, Feed, FeedClock, Motion, Serving, tpv_line};
 use crate::waydroid::{AndroidHost, CompanionStart};
+use smooth::Smoother;
 
-/// Time between two fixes when the car reports no new one.
+/// Time between two looks at the container, and between two fixes when the car
+/// reports no new one and nothing is smoothed.
 pub const FIX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The last fix is repeated for this long when the car reports nothing new.
 pub const REPEAT_FOR: Duration = Duration::from_secs(30);
 
+/// The shell gets the first position after this pause. That is one a second at
+/// every pace, although the positions come a few milliseconds early or late.
+const SHELL_EVERY: Duration = Duration::from_millis(900);
+
+/// The fastest report of this long tells how far the reports are behind.
+const PUNCTUAL_OVER_MS: u64 = 60_000;
+
+/// When the GPS time and our clock move apart by more than this, one was set.
+const CLOCK_SET_MS: u128 = 5_000;
+
 /// Accuracy used when the car does not report one, metres.
 pub const DEFAULT_ACCURACY_M: f64 = 10.0;
+
+/// Without a position from the car a bend of the road stays unseen, so the
+/// accuracy gets worse by this part of the way driven.
+const BLIND_ERROR: f64 = 0.2;
 
 /// With `auto`, the shell takes over when the app has not been connected for
 /// this long. Its own longest pause between two attempts is 15 s.
@@ -346,76 +372,151 @@ impl ShellRoute {
     }
 }
 
-/// Starts the once-a-second feed. Stops at shutdown.
+/// How the positions are computed between the reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Smooth {
+    /// Positions per second.
+    pub hz: u8,
+    /// How old a position of the car is when it reaches us, ms.
+    pub car_delay_ms: u32,
+}
+
+/// What the feed takes from the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// The way into Android.
+    pub method: MockLocationMethod,
+    /// A value older than this is not sent; only without `smooth`.
+    pub max_age_ms: u64,
+    /// `None` sends each report as it comes.
+    pub smooth: Option<Smooth>,
+}
+
+impl Options {
+    /// The options in `cfg`.
+    pub fn from_config(cfg: &Config) -> Self {
+        let android = &cfg.apps.waydroid;
+        Self {
+            method: android.mock_location_method,
+            max_age_ms: cfg.vehicle.max_age_ms,
+            smooth: android.smooth_location.then_some(Smooth {
+                hz: android.location_hz,
+                car_delay_ms: android.car_position_delay_ms,
+            }),
+        }
+    }
+}
+
+/// Starts the feed. It stops at shutdown. The app gets the token of `link` when it
+/// is started. With [`MockLocationMethod::Shell`] the app is never started, so it
+/// never links.
 pub fn spawn(
     host: Arc<dyn AndroidHost>,
     vehicle: VehicleBus,
-    max_age_ms: u64,
-    method: MockLocationMethod,
-    stop: Shutdown,
-) {
-    spawn_linked(host, vehicle, max_age_ms, method, None, stop);
-}
-
-/// [`spawn`], and the app gets the token of `link` when it is started. With
-/// [`MockLocationMethod::Shell`] the app is never started, so it never links.
-pub fn spawn_linked(
-    host: Arc<dyn AndroidHost>,
-    vehicle: VehicleBus,
-    max_age_ms: u64,
-    method: MockLocationMethod,
+    options: Options,
     link: Option<Arc<AppLink>>,
     stop: Shutdown,
 ) {
-    let feed = (method != MockLocationMethod::Shell).then(|| {
+    let feed = (options.method != MockLocationMethod::Shell).then(|| {
         Feed::spawn(
             location_feed::bridge_address,
             location_feed::FEED_PORT,
             stop.clone(),
         )
     });
-    let companion = Companion::new(method, host.clone(), link);
-    tokio::spawn(run(host, vehicle, max_age_ms, companion, feed, stop));
+    let companion = Companion::new(options.method, host.clone(), link);
+    tokio::spawn(run(host, vehicle, options, companion, feed, stop));
 }
 
 async fn run(
     host: Arc<dyn AndroidHost>,
     vehicle: VehicleBus,
-    max_age_ms: u64,
-    mut companion: Companion,
+    options: Options,
+    companion: Companion,
     feed: Option<Feed>,
     mut stop: Shutdown,
 ) {
-    let clock = FeedClock::start();
-    let mut shell = ShellRoute {
-        host: host.clone(),
-        reply_logged: false,
-        error_logged: false,
+    let feed = feed.map(Arc::new);
+    let (fixes, new_fixes) = watch::channel(None);
+    let (route, routes) = watch::channel(None);
+    let output = Output {
+        feed: feed.clone(),
+        fixes,
+        clock: FeedClock::start(),
     };
+    // Dropped at the end of this function, and the tasks with it.
+    let mut parts = JoinSet::new();
+    match options.smooth {
+        Some(smooth) => parts.spawn(send_evenly(vehicle.epochs(), smooth, output)),
+        None => parts.spawn(send_reports(vehicle, options.max_age_ms, output)),
+    };
+    parts.spawn(feed_shell(host.clone(), new_fixes, routes));
+    parts.spawn(watch_container(host, companion, feed, route));
+    stop.wait().await;
+}
+
+/// Where the positions go.
+struct Output {
+    /// The helper app.
+    feed: Option<Arc<Feed>>,
+    /// The shell route.
+    fixes: watch::Sender<Option<Motion>>,
+    clock: FeedClock,
+}
+
+impl Output {
+    fn send(&self, fix: Option<Motion>) {
+        // A connected app gets its line whatever the container state says.
+        if let Some(feed) = &self.feed {
+            feed.send(tpv_line(fix.as_ref(), self.clock.now_ms()));
+        }
+        self.fixes.send_replace(fix);
+    }
+}
+
+/// Sends the position of the present moment at an even pace.
+async fn send_evenly(mut epochs: EpochReceiver, smooth: Smooth, output: Output) {
+    // The clock of the reports, counted by the timer that paces the positions.
+    let (began, began_ms) = (tokio::time::Instant::now(), mono_ms());
+    let mut track = LiveTrack::new(smooth.car_delay_ms);
+    let every = Duration::from_secs(1) / u32::from(smooth.hz.clamp(1, 5));
+    let mut tick = tokio::time::interval(every);
+    // After a pause the pace goes on; what was missed is not sent in a burst.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        while let Some(epoch) = epochs.try_next() {
+            track.take(&epoch);
+        }
+        let passed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        output.send(track.position_at(began_ms.saturating_add(passed)));
+    }
+}
+
+/// Sends each report as it comes, and once a second the last one.
+async fn send_reports(vehicle: VehicleBus, max_age_ms: u64, output: Output) {
     let mut last: Option<(Motion, Instant)> = None;
-    let mut used: Option<Route> = None;
     let mut news = vehicle.subscribe();
     let mut sent = None;
     let mut tick = tokio::time::interval(FIX_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = stop.wait() => break,
             _ = tick.tick() => {}
             // The app gets a new position at once: a second is 30 m on a highway,
             // which is the difference between before and after a turn.
-            Ok(()) = news.changed(), if feed.is_some() => {
+            Ok(()) = news.changed(), if output.feed.is_some() => {
                 let now = Stamp::now();
                 let (at, fresh) = {
                     let state = news.borrow_and_update();
                     (state.position.map(|p| p.at), motion_of(&state, now, max_age_ms))
                 };
-                if let (Some(feed), Some(fresh)) = (&feed, fresh)
+                if let Some(fresh) = fresh
                     && sent != Some((at, fresh))
                 {
                     sent = Some((at, fresh));
                     last = Some((fresh, Instant::now()));
-                    feed.send(tpv_line(Some(&fresh), clock.now_ms()));
+                    output.send(Some(fresh));
                 }
                 continue;
             }
@@ -425,42 +526,179 @@ async fn run(
         if let Some(fresh) = fresh {
             last = Some((fresh, Instant::now()));
         }
-        let fix = fix_to_send(fresh, last, Instant::now());
-        // A connected app gets its line whatever the container state says.
-        if let Some(feed) = &feed {
-            feed.send(tpv_line(fix.as_ref(), clock.now_ms()));
-        }
+        output.send(fix_to_send(fresh, last, Instant::now()));
+    }
+}
+
+/// Once a second: is the container up, is the app there, which route is used.
+async fn watch_container(
+    host: Arc<dyn AndroidHost>,
+    mut companion: Companion,
+    feed: Option<Arc<Feed>>,
+    current: watch::Sender<Option<Route>>,
+) {
+    let mut used: Option<Route> = None;
+    let mut tick = tokio::time::interval(FIX_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
         if !host.is_ready().await {
             companion.container_gone();
+            current.send_replace(None);
             continue;
         }
         let (serving, watching) = feed
             .as_ref()
             .map_or((Serving::Down, 0), |f| (f.serving(), f.watching()));
-        let Some(route) = companion.step(serving, watching).await else {
-            continue;
-        };
-        if used.replace(route) != Some(route) {
+        let next = companion.step(serving, watching).await;
+        current.send_replace(next);
+        if let Some(route) = next
+            && used.replace(route) != next
+        {
             tracing::info!(?route, "mock location route");
         }
-        if route == Route::Shell
-            && let Some(fix) = &fix
+    }
+}
+
+/// Gives the shell the newest position once a second while it is the route. A
+/// slow call delays only the next one.
+async fn feed_shell(
+    host: Arc<dyn AndroidHost>,
+    mut fixes: watch::Receiver<Option<Motion>>,
+    route: watch::Receiver<Option<Route>>,
+) {
+    let mut shell = ShellRoute {
+        host,
+        reply_logged: false,
+        error_logged: false,
+    };
+    let mut sent: Option<tokio::time::Instant> = None;
+    while fixes.changed().await.is_ok() {
+        let fix = *fixes.borrow_and_update();
+        let wanted = *route.borrow() == Some(Route::Shell);
+        if let Some(fix) = fix
+            && wanted
+            && sent.is_none_or(|at| at.elapsed() >= SHELL_EVERY)
         {
-            shell.send(fix).await;
+            sent = Some(tokio::time::Instant::now());
+            shell.send(&fix).await;
         }
+    }
+}
+
+/// How far the GPS time of a source is behind our clock when its report arrives.
+/// The fastest report counts: the others were held up on the way.
+#[derive(Debug, Default)]
+struct Lag {
+    /// Arrival, and arrival minus GPS time.
+    seen: VecDeque<(u64, i128)>,
+}
+
+impl Lag {
+    fn add(&mut self, epoch: &Epoch) {
+        let arrived = epoch.arrived.mono_ms;
+        let lag = i128::from(arrived) - i128::from(epoch.gps_ms);
+        if self
+            .lowest()
+            .is_some_and(|low| low.abs_diff(lag) > CLOCK_SET_MS)
+        {
+            self.seen.clear();
+        }
+        self.seen
+            .retain(|(at, _)| arrived.saturating_sub(*at) <= PUNCTUAL_OVER_MS);
+        self.seen.push_back((arrived, lag));
+    }
+
+    fn lowest(&self) -> Option<i128> {
+        self.seen.iter().map(|(_, lag)| *lag).min()
+    }
+}
+
+/// The smoothed position on our own clock.
+#[derive(Debug)]
+struct LiveTrack {
+    smoother: Smoother,
+    car_delay_ms: u32,
+    car: Lag,
+    gpsd: Lag,
+    /// Who reported the last position.
+    source: Option<DataSource>,
+}
+
+impl LiveTrack {
+    fn new(car_delay_ms: u32) -> Self {
+        Self {
+            smoother: Smoother::new(),
+            car_delay_ms,
+            car: Lag::default(),
+            gpsd: Lag::default(),
+            source: None,
+        }
+    }
+
+    fn take(&mut self, epoch: &Epoch) {
+        if epoch.position.is_some() {
+            self.source = Some(epoch.source);
+        }
+        match epoch.source {
+            DataSource::Gpsd => self.gpsd.add(epoch),
+            _ => self.car.add(epoch),
+        }
+        self.smoother.update(epoch);
+    }
+
+    /// Where the car is at `now_ms` of the process clock.
+    fn position_at(&self, now_ms: u64) -> Option<Motion> {
+        // gpsd passes a position on at once; the car holds it back.
+        let (lag, delay_ms) = match self.source? {
+            DataSource::Gpsd => (&self.gpsd, 0),
+            _ => (&self.car, self.car_delay_ms),
+        };
+        let gps_ms = i128::from(now_ms) - lag.lowest()? + i128::from(delay_ms);
+        let now = self.smoother.predict(u64::try_from(gps_ms).ok()?)?;
+        Some(Motion {
+            lat: now.point.lat,
+            lon: now.point.lon,
+            accuracy_m: accuracy_or_default(now.accuracy_m) + BLIND_ERROR * now.blind_m,
+            altitude_m: now.altitude_m.map(f64::from),
+            speed_mps: now.speed_mps,
+            heading_deg: now.heading_deg,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_link::LinkToken;
     use crate::testkit::RecordingHost;
+    use crate::waydroid::AndroidKey;
     use carlink_core::ShutdownHandle;
+    use carlink_core::nav::NavApp;
     use carlink_core::vehicle::{
         DataSource, FixQuality, GeoFix, Sourced, VehicleReading, VehicleSample,
     };
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Each report as it comes.
+    const AS_REPORTED: Options = Options {
+        method: MockLocationMethod::Auto,
+        max_age_ms: 60_000,
+        smooth: None,
+    };
+
+    /// So many positions per second.
+    const fn smoothed(hz: u8) -> Options {
+        Options {
+            smooth: Some(Smooth {
+                hz,
+                car_delay_ms: 800,
+            }),
+            ..AS_REPORTED
+        }
+    }
 
     fn fix(lat: f64) -> Motion {
         Motion {
@@ -592,7 +830,14 @@ mod tests {
         let vehicle = bus_at(30.0);
         let (_run_handle, stop) = ShutdownHandle::new();
         let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
-        tokio::spawn(run(host.clone(), vehicle, 60_000, helper, Some(feed), stop));
+        tokio::spawn(run(
+            host.clone(),
+            vehicle,
+            AS_REPORTED,
+            helper,
+            Some(feed),
+            stop,
+        ));
         until("the app is started", || !host.companion_starts().is_empty()).await;
         assert_eq!(host.companion_starts()[0], Ipv4Addr::LOCALHOST);
         // The app connects and gets the position; the shell stays unused.
@@ -625,7 +870,7 @@ mod tests {
         tokio::spawn(run(
             host.clone(),
             vehicle.clone(),
-            60_000,
+            AS_REPORTED,
             helper,
             Some(feed),
             stop,
@@ -686,7 +931,7 @@ mod tests {
         let feeding = run(
             host.clone(),
             vehicle.clone(),
-            60_000,
+            AS_REPORTED,
             helper,
             Some(feed),
             stop,
@@ -796,9 +1041,308 @@ mod tests {
         let vehicle = bus_at(31.0);
         let (_handle, stop) = ShutdownHandle::new();
         let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
-        tokio::spawn(run(host.clone(), vehicle, 60_000, helper, None, stop));
+        tokio::spawn(run(host.clone(), vehicle, AS_REPORTED, helper, None, stop));
         until("the shell is used", || !host.located().is_empty()).await;
         assert_eq!(host.located()[0].lat, 31.0);
         assert!(host.companion_starts().is_empty());
+    }
+
+    /// 2026-09-21T00:00:00Z
+    const GPS_START: u64 = 1_789_948_800_000;
+    /// Open water.
+    const ORIGIN: GeoPoint = GeoPoint::new(10.0, -140.0);
+    const SPEED_MPS: f64 = 20.0;
+
+    fn metres_north(lat: f64) -> f64 {
+        (lat - ORIGIN.lat).to_radians() * GeoPoint::EARTH_RADIUS_M
+    }
+
+    /// A car that has driven north for `gps_ms`; the report arrives at `mono_ms`.
+    fn epoch(source: DataSource, gps_ms: u64, mono_ms: u64) -> Epoch {
+        let north = SPEED_MPS * gps_ms as f64 / 1000.0;
+        let lat = ORIGIN.lat + (north / GeoPoint::EARTH_RADIUS_M).to_degrees();
+        let point = GeoPoint::new(lat, ORIGIN.lon);
+        Epoch {
+            source,
+            arrived: Stamp::new(mono_ms, 0),
+            gps_ms: GPS_START + gps_ms,
+            position: Some(GeoFix::new(point, FixQuality::Gps)),
+            course_deg: Some(0.0),
+            gps_speed_mps: Some(SPEED_MPS as f32),
+            wheel: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_options_follow_the_configuration() {
+        let mut cfg = Config::default();
+        cfg.apps.waydroid.location_hz = 4;
+        cfg.apps.waydroid.car_position_delay_ms = 650;
+        let smooth = Smooth {
+            hz: 4,
+            car_delay_ms: 650,
+        };
+        assert_eq!(Options::from_config(&cfg).smooth, Some(smooth));
+        cfg.apps.waydroid.smooth_location = false;
+        assert_eq!(Options::from_config(&cfg).smooth, None);
+    }
+
+    #[test]
+    fn the_fastest_report_of_a_minute_tells_the_lag() {
+        const DAY_MS: i64 = 86_400_000;
+        let mut lag = Lag::default();
+        assert_eq!(lag.lowest(), None);
+        // Arrival, GPS time, and the lag that counts then.
+        for (mono_ms, gps_ms, lowest) in [
+            (30, 0, 30),
+            (605, 600, 5),
+            (1_245, 1_200, 5),
+            (60_020, 60_000, 5),
+            // The report with 5 ms is older than a minute now.
+            (61_040, 61_000, 20),
+            // The date was wrong until here.
+            (61_640, 61_600 + DAY_MS, 40 - DAY_MS),
+            // And is set back.
+            (62_235, 62_200, 35),
+        ] {
+            let gps_ms = u64::try_from(gps_ms).unwrap();
+            lag.add(&epoch(DataSource::Iap2Location, gps_ms, mono_ms));
+            let expected = i128::from(lowest) - i128::from(GPS_START);
+            assert_eq!(lag.lowest(), Some(expected), "at {mono_ms}");
+        }
+    }
+
+    #[test]
+    fn the_delay_of_the_car_is_made_up_for_and_gpsd_has_none() {
+        for (source, delay_ms) in [(DataSource::Iap2Location, 800), (DataSource::Gpsd, 0)] {
+            let mut track = LiveTrack::new(800);
+            assert_eq!(track.position_at(5_000), None);
+            for i in 0..20 {
+                // Every third report is held up on the way.
+                let held = if i % 3 == 1 { 150 } else { 0 };
+                track.take(&epoch(source, i * 600, 5_000 + i * 600 + delay_ms + held));
+            }
+            let since_last = 250 + delay_ms;
+            let got = track.position_at(5_000 + 19 * 600 + since_last).unwrap();
+            let expected = SPEED_MPS * (19 * 600 + since_last) as f64 / 1000.0;
+            let is = metres_north(got.lat);
+            assert!((is - expected).abs() < 0.5, "{source:?}: {is}, {expected}");
+            assert!((got.speed_mps.unwrap() - SPEED_MPS).abs() < 0.1);
+            assert!(got.heading_deg.is_some());
+        }
+    }
+
+    #[test]
+    fn a_position_from_the_wheels_alone_gets_less_accurate() {
+        let mut track = LiveTrack::new(800);
+        let mut take = |i: u64, with_position: bool| {
+            let mut epoch = epoch(DataSource::Iap2Location, i * 600, 5_000 + i * 600);
+            if !with_position {
+                epoch.position = None;
+            }
+            track.take(&epoch);
+            track.position_at(5_000 + i * 600).unwrap().accuracy_m
+        };
+        for i in 0..10 {
+            assert_eq!(take(i, true), DEFAULT_ACCURACY_M);
+        }
+        // Ten seconds in a tunnel: about 200 m.
+        let blind = (10..27).map(|i| take(i, false)).last().unwrap();
+        assert!((blind - 50.0).abs() < 2.0, "{blind}");
+        assert_eq!(take(27, true), DEFAULT_ACCURACY_M);
+    }
+
+    /// A container that takes a long time for some calls.
+    #[derive(Debug, Default)]
+    struct SlowHost {
+        /// Only the calls that send a position are slow.
+        ready_at_once: bool,
+        located: AtomicUsize,
+    }
+
+    const SLOW: Duration = Duration::from_secs(8);
+
+    #[async_trait::async_trait]
+    impl AndroidHost for SlowHost {
+        async fn is_ready(&self) -> bool {
+            if !self.ready_at_once {
+                tokio::time::sleep(SLOW).await;
+            }
+            true
+        }
+
+        async fn launch(&self, _: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        async fn force_stop(&self, _: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        async fn fire_intent(&self, _: NavApp, _: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        async fn type_text(&self, _: &str) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        async fn press(&self, _: AndroidKey) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        async fn set_location(&self, _: GeoPoint, _: f64) -> Result<String, ServiceError> {
+            self.located.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(SLOW).await;
+            Ok("ok".into())
+        }
+
+        async fn companion_installed(&self) -> Result<bool, ServiceError> {
+            Ok(false)
+        }
+
+        async fn start_companion(
+            &self,
+            _: Ipv4Addr,
+            _: Option<&LinkToken>,
+        ) -> Result<CompanionStart, ServiceError> {
+            Ok(CompanionStart::Started)
+        }
+    }
+
+    /// A driving car: a report every 0.6 s, up to 40 ms late.
+    async fn drive(vehicle: VehicleBus, reports: u64) {
+        let (began, began_ms) = (tokio::time::Instant::now(), mono_ms());
+        for i in 0..reports {
+            let arrives = i * 600 + (i * 17) % 41;
+            tokio::time::sleep_until(began + Duration::from_millis(arrives)).await;
+            let mono_ms = began_ms + arrives;
+            vehicle.publish_epoch(epoch(DataSource::Iap2Location, i * 600, mono_ms));
+        }
+    }
+
+    /// Starts the even feed of `hz` positions per second without an app.
+    fn even_feed(vehicle: &VehicleBus, hz: u8) -> (JoinSet<()>, watch::Receiver<Option<Motion>>) {
+        let (fixes, seen) = watch::channel(None);
+        let output = Output {
+            feed: None,
+            fixes,
+            clock: FeedClock::start(),
+        };
+        let mut parts = JoinSet::new();
+        let smooth = smoothed(hz).smooth.unwrap();
+        parts.spawn(send_evenly(vehicle.epochs(), smooth, output));
+        (parts, seen)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uneven_reports_become_even_positions() {
+        for hz in [1, 2, 5] {
+            let vehicle = VehicleBus::new(5_000);
+            let (mut parts, mut seen) = even_feed(&vehicle, hz);
+            parts.spawn(drive(vehicle, 40));
+            // Between two positions.
+            tokio::time::sleep(Duration::from_millis(5_050)).await;
+            seen.mark_unchanged();
+            let end = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut got = Vec::new();
+            while let Ok(changed) = tokio::time::timeout_at(end, seen.changed()).await {
+                changed.unwrap();
+                let fix = seen.borrow_and_update().expect("a position");
+                got.push((tokio::time::Instant::now(), metres_north(fix.lat)));
+            }
+            assert_eq!(got.len(), 10 * usize::from(hz));
+            let step = 1.0 / f64::from(hz);
+            let mut squares = 0.0;
+            for pair in got.windows(2) {
+                let passed = (pair[1].0 - pair[0].0).as_secs_f64();
+                assert!((passed - step).abs() < 0.005, "{passed}");
+                squares += (pair[1].1 - pair[0].1 - SPEED_MPS * step).powi(2);
+            }
+            let rms = (squares / (got.len() - 1) as f64).sqrt();
+            assert!(rms < 0.4, "{rms}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_reports_the_position_ends_and_is_not_repeated() {
+        let vehicle = VehicleBus::new(5_000);
+        let (_parts, mut seen) = even_feed(&vehicle, 2);
+        // The last report of this drive is 0.6 s old at its end.
+        drive(vehicle, 10).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(seen.borrow_and_update().is_some());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(*seen.borrow_and_update(), None);
+        // That there is none is still said.
+        assert!(seen.changed().await.is_ok());
+    }
+
+    /// The first `count` positions the app gets, with the time of each.
+    async fn app_lines(addr: SocketAddr, count: usize) -> Vec<(Instant, String)> {
+        let mut app = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        app.get_mut()
+            .write_all(b"?WATCH={\"enable\":true,\"json\":true}\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        while out.len() < count {
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(5), app.read_line(&mut line));
+            assert!(read.await.unwrap().unwrap() > 0);
+            if line.contains("\"lat\"") {
+                out.push((Instant::now(), line));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_slow_container_does_not_hold_up_the_app() {
+        for ready_at_once in [false, true] {
+            let host = Arc::new(SlowHost {
+                ready_at_once,
+                ..SlowHost::default()
+            });
+            let (feed, _handle) = loopback_feed();
+            until("the server listens", || feed.serving() != Serving::Down).await;
+            let Serving::On(addr) = feed.serving() else {
+                panic!("not listening");
+            };
+            let vehicle = VehicleBus::new(5_000);
+            let (_run_handle, stop) = ShutdownHandle::new();
+            // The app is not installed, so the slow shell is the route.
+            let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
+            let (bus, options) = (vehicle.clone(), smoothed(2));
+            tokio::spawn(run(host.clone(), bus, options, helper, Some(feed), stop));
+            tokio::spawn(drive(vehicle, 20));
+            let lines = app_lines(addr, 8).await;
+            for pair in lines.windows(2) {
+                let gap = pair[1].0 - pair[0].0;
+                assert!(gap < Duration::from_millis(700), "{gap:?}");
+            }
+            let last = &lines[7].1;
+            assert!(last.contains("\"speed\"") && last.contains("\"track\""));
+            // One call at a time.
+            let calls = host.located.load(Ordering::SeqCst);
+            assert_eq!(calls, usize::from(ready_at_once));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_shell_gets_one_position_a_second() {
+        for hz in 1..=5 {
+            let host = Arc::new(RecordingHost::ready());
+            let vehicle = VehicleBus::new(5_000);
+            let (_handle, stop) = ShutdownHandle::new();
+            let helper = Companion::new(MockLocationMethod::Shell, host.clone(), None);
+            let (bus, options) = (vehicle.clone(), smoothed(hz));
+            tokio::spawn(run(host.clone(), bus, options, helper, None, stop));
+            tokio::spawn(drive(vehicle, 40));
+            tokio::time::sleep(Duration::from_millis(5_050)).await;
+            let before = host.located().len();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(host.located().len() - before, 10, "{hz} positions a second");
+        }
     }
 }

@@ -4,15 +4,22 @@
 //! reachable only through one sudoers line for the `carlink` user. It takes
 //! these subcommands and re-validates every argument, because it runs as root:
 //!
-//! - `fire <waze|gmaps> <uri>`: `am start` of a navigation intent, then a check
-//!   that the app is the resumed activity (one retry after 2 s)
+//! - `fire <waze|gmaps> <uri>`: sends a navigation intent, once. An app that does
+//!   not run is started first. Prints `opened`, or `opening` when the app was not
+//!   seen in front within 24 s
 //! - `open <package>`: brings an installed app to the front of the one Android
 //!   window; prints `opened` or `absent`
+//! - for Waze both add `pid=<n>` (empty when it did not run) and `ended=...`, how
+//!   Android says its last process ended
 //! - `store <package>`: the page of an app in Google Play
 //! - `stop <package>`: `am force-stop`
 //! - `type`: reads one line from stdin and types it with `input text`
 //! - `key <enter|backspace>`: `input keyevent`
-//! - `area <width> <height>`: the size of Android's picture in its window
+//! - `area <width> <height> <percent>`: the size of Android's picture in its
+//!   window, and how large it draws; prints `session=<width>x<height>`, the size of
+//!   the window
+//! - `keep`: lets Waze and Spotify (and no other app) run on while another app is
+//!   in front; prints `kept`
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
@@ -31,8 +38,8 @@
 //! No shell is ever given caller text: the only script sent to
 //! `waydroid shell` is built from values that passed the checks below. Each
 //! `waydroid shell` call has a 10 s deadline and is killed, with everything it
-//! started, when it expires; a whole `fire` (two `am start` and two `dumpsys` at most) finishes within
-//! 15 s, which is below the 20 s the daemon waits for this helper.
+//! started, when it expires; a whole `fire` finishes within 24 s, which is below
+//! the 27 s the daemon waits for this helper.
 //!
 //! The helper keeps one marker file (the mock GPS provider exists). It lives
 //! in `/run/carlink-intent`, a directory only root can write: the daemon's
@@ -71,20 +78,28 @@ const MAX_ARG_BYTES: usize = 2048;
 const WAZE_PACKAGE: &str = "com.waze";
 /// Package of Google Maps.
 const GMAPS_PACKAGE: &str = "com.google.android.apps.maps";
-/// `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP`.
-const LAUNCH_FLAGS: &str = "0x14000000";
+/// Package of Spotify.
+const SPOTIFY_PACKAGE: &str = "com.spotify.music";
+/// `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP | FLAG_ACTIVITY_SINGLE_TOP`:
+/// an app that runs gets the link in the screen it has.
+const LAUNCH_FLAGS: &str = "0x34000000";
 /// Every `waydroid shell` call is killed after this long.
 const SHELL_DEADLINE: Duration = Duration::from_secs(10);
-/// Pause before the one retry of a destination intent.
-const RETRY_PAUSE: Duration = Duration::from_secs(2);
+/// Pause between two looks whether an app is in front.
+const POLL: Duration = Duration::from_millis(500);
+/// Looks in one call of the shell, [`POLL`] apart: about 4 s.
+const LOOKS: u32 = 6;
 /// After `waydroid` ended its output has to end within this long.
 const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 /// Largest shell output kept.
 const SHELL_CAPTURE: u64 = 64 * 1024;
 /// A whole `fire` call finishes within this long.
-const FIRE_BUDGET: Duration = Duration::from_secs(15);
-/// The retry of a destination intent is skipped when less than this remains.
-const RETRY_MIN_LEFT: Duration = Duration::from_secs(5);
+const FIRE_BUDGET: Duration = Duration::from_secs(24);
+/// The look at the app before a `fire` takes no longer than this.
+const STATE_LIMIT: Duration = Duration::from_secs(4);
+/// What is kept of [`FIRE_BUDGET`] for the link itself. An app that is not in
+/// front by then gets it all the same.
+const LINK_RESERVE: Duration = Duration::from_secs(8);
 /// Our accessibility service, as Android writes it in its settings.
 const SCREEN_SERVICE: &str = "org.fordpilink.location/org.fordpilink.location.ScreenService";
 /// Root-only directory for the helper's own state. Never inside the daemon's
@@ -136,20 +151,20 @@ fn run(args: &[String]) -> Result<Option<String>> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["fire", tag, uri] => fire(tag, uri).map(|()| None),
+        ["fire", tag, uri] => fire(tag, uri).map(Some),
         ["open", package] => open(package).map(Some),
         ["store", package] => store(package).map(|()| None),
         ["stop", package] => stop(package).map(|()| None),
         ["type"] => type_from_stdin().map(|()| None),
         ["key", name] => key(name).map(|()| None),
-        ["area", width, height] => area(width, height).map(|()| None),
-        ["zoom", percent] => zoom(percent).map(|()| None),
+        ["area", width, height, percent] => area(width, height, percent).map(Some),
+        ["keep"] => keep().map(Some),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
         ["companion-off"] => companion_off().map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> | zoom <percent> | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> <percent> | keep | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
         ),
     }
 }
@@ -163,50 +178,235 @@ fn app_of(tag: &str) -> Result<(NavApp, &'static str)> {
     }
 }
 
-fn fire(tag: &str, uri: &str) -> Result<()> {
+/// What `fire` needs of the container and of the clock.
+trait Android {
+    fn shell(&mut self, script: &str, deadline: Instant) -> Result<ShellOutput>;
+    fn now(&self) -> Instant;
+    fn pause(&mut self, time: Duration);
+    /// The daemon still waits for this call.
+    fn wanted(&self) -> bool;
+}
+
+/// The real one.
+struct Container {
+    #[cfg(target_os = "linux")]
+    parent: Option<rustix::process::Pid>,
+}
+
+impl Container {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            parent: rustix::process::getppid(),
+        }
+    }
+}
+
+impl Android for Container {
+    fn shell(&mut self, script: &str, deadline: Instant) -> Result<ShellOutput> {
+        shell(script, deadline)
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        thread::sleep(time);
+    }
+
+    /// When the daemon gives up it closes the pipe for our answer: the driver may
+    /// have chosen another destination by then. It cannot end `sudo`, which is root.
+    fn wanted(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return rustix::process::getppid() == self.parent && is_read(std::io::stdout());
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+}
+
+/// `false` when nobody holds the other end of this pipe any more.
+#[cfg(target_os = "linux")]
+fn is_read(pipe: impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(&pipe, PollFlags::empty())];
+    let at_once = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // An error is told without being asked for.
+    !matches!(poll(&mut fds, Some(&at_once)), Ok(n) if n > 0)
+}
+
+fn fire(tag: &str, uri: &str) -> Result<String> {
     let (app, package) = app_of(tag)?;
     check_fire(app, uri).context("the destination link was refused")?;
-    // The charset gate in `check_fire` excludes quotes, spaces and shell
-    // metacharacters, so single-quoting the URI is safe.
-    let script = format!(
-        "am start -W -a android.intent.action.VIEW -d '{uri}' -p {package} -f {LAUNCH_FLAGS}\nexit\n"
-    );
-    let deadline = Instant::now() + FIRE_BUDGET;
-    if !start_accepted(&script, deadline)? {
-        bail!("Android did not accept the destination");
-    }
-    if is_resumed(package, deadline)? {
-        return Ok(());
-    }
-    // The activity was accepted but is not on top yet: one more try, when
-    // the budget still allows a full one.
-    if !retry_allowed(deadline.saturating_duration_since(Instant::now())) {
-        bail!("{package} did not come to the front in time");
-    }
-    thread::sleep(RETRY_PAUSE);
-    if !start_accepted(&script, deadline)? || !is_resumed(package, deadline)? {
-        bail!("{package} did not come to the front");
-    }
-    Ok(())
+    fire_in(&mut Container::new(), package, uri)
 }
 
-/// `true` when enough of the budget is left for the pause and another try.
-fn retry_allowed(left: Duration) -> bool {
-    left >= RETRY_MIN_LEFT
+/// Sends the link once and never again: Waze would ask about a second drive.
+fn fire_in(android: &mut dyn Android, package: &str, uri: &str) -> Result<String> {
+    let start = android.now();
+    let deadline = start + FIRE_BUDGET;
+    let state = android.shell(&state_script(package), start + STATE_LIMIT);
+    let state = state.unwrap_or_default().stdout;
+    if !state.lines().any(|l| l.trim() == "running") {
+        // An app that is only just starting may lose the link.
+        if let Ok(out) = android.shell(&open_script(package)?, deadline)
+            && open_answer(&out.stdout, &out.stderr) == Some("absent\n")
+        {
+            bail!("{package} is not installed");
+        }
+        wait_resumed(android, package, deadline - LINK_RESERVE);
+    }
+    if !android.wanted() {
+        bail!("nobody waits for this destination any more");
+    }
+    let (mut taken, mut resumed) = (true, false);
+    match android.shell(&link_script(package, uri), deadline) {
+        Ok(out) if start_refused(&out.stdout, &out.stderr) => bail!(
+            "Android did not accept the destination: {}",
+            refusal(&out.stdout, &out.stderr)
+        ),
+        Ok(out) => resumed = says_resumed(&out),
+        // It may have arrived all the same.
+        Err(e) if e.is::<NoAnswer>() => taken = false,
+        Err(e) => return Err(e),
+    }
+    if !resumed {
+        resumed = wait_resumed(android, package, deadline);
+    }
+    let answer = if taken && resumed {
+        "opened"
+    } else {
+        "opening"
+    };
+    Ok(format!("{answer}\n{}", process_note(&state)))
 }
 
-/// `true` when `am start` reported success.
-fn start_accepted(script: &str, deadline: Instant) -> Result<bool> {
-    Ok(shell(script, deadline)?.stdout.contains("Status: ok"))
+/// Waits until the app is in front. `false` when it was not until then.
+fn wait_resumed(android: &mut dyn Android, package: &str, until: Instant) -> bool {
+    let script = format!("{}exit\n", wait_lines(package));
+    while android.now() < until {
+        let asked = android.now();
+        if android
+            .shell(&script, until)
+            .is_ok_and(|o| says_resumed(&o))
+        {
+            return true;
+        }
+        if android.now().duration_since(asked) < POLL {
+            android.pause(POLL);
+        }
+    }
+    false
 }
 
-/// `true` when `package` is the resumed (top) activity.
-fn is_resumed(package: &str, deadline: Instant) -> Result<bool> {
-    let out = shell(
-        "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'\nexit\n",
-        deadline,
-    )?;
-    Ok(out.stdout.contains(package))
+fn says_resumed(out: &ShellOutput) -> bool {
+    out.stdout.lines().any(|l| l.trim() == "resumed")
+}
+
+/// Prints `resumed` as soon as the app is the one in front. The looks are made
+/// inside Android: each start of `waydroid shell` costs the Pi much more.
+fn wait_lines(package: &str) -> String {
+    format!(
+        "n=0\n\
+         while [ $n -lt {LOOKS} ]; do\n\
+         if dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | grep -F ' {package}/' >/dev/null; then\n\
+         echo resumed; break\n\
+         fi\n\
+         sleep 0.5\n\
+         n=$((n + 1))\n\
+         done\n"
+    )
+}
+
+/// The charset gate in `check_fire` excludes quotes, spaces and shell
+/// metacharacters, so single-quoting the URI is safe.
+fn link_script(package: &str, uri: &str) -> String {
+    format!(
+        "{ONE_WINDOW}\
+         am start -a android.intent.action.VIEW -d '{uri}' -p {package} -f {LAUNCH_FLAGS}\n\
+         {}exit\n",
+        wait_lines(package)
+    )
+}
+
+/// Prints `running` when the app has a process and a screen.
+fn state_script(package: &str) -> String {
+    format!(
+        "{}\
+         if [ -n \"$(pidof {package})\" ] && dumpsys activity activities | grep 'ActivityRecord{{' | grep -F ' {package}/' >/dev/null; then\n\
+         echo running\n\
+         fi\nexit\n",
+        process_lines(package)
+    )
+}
+
+/// Which process Waze has and how its last one ended. Nothing for other apps.
+fn process_lines(package: &str) -> String {
+    pid_line(package) + &exit_lines(package)
+}
+
+fn pid_line(package: &str) -> String {
+    if package != WAZE_PACKAGE {
+        return String::new();
+    }
+    format!("echo \"pid=$(pidof {package})\"\n")
+}
+
+fn exit_lines(package: &str) -> String {
+    if package != WAZE_PACKAGE {
+        return String::new();
+    }
+    format!(
+        "dumpsys activity exit-info {package} | grep -E -m 2 'timestamp=|reason=' | sed 's/^ */exit: /'\n"
+    )
+}
+
+/// What [`process_lines`] printed, in two lines for the daemon. Only the time,
+/// the process number and Android's reason: nothing an app has written.
+fn process_note(stdout: &str) -> String {
+    let mut lines = stdout.lines().map(str::trim);
+    let Some(pid) = lines.find_map(|l| l.strip_prefix("pid=")) else {
+        return String::new();
+    };
+    let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
+    let part = |from: &str, to: &str| {
+        let exits = stdout.lines().filter(|l| l.starts_with("exit: "));
+        let line = exits
+            .filter_map(|l| l.find(from).map(|at| &l[at..]))
+            .next()?;
+        let end = line.find(to).unwrap_or(line.len());
+        let plain = |c: &char| c.is_ascii_alphanumeric() || " =()-:._".contains(*c);
+        let text: String = line[..end].chars().filter(plain).take(80).collect();
+        Some(text)
+    };
+    let mut note = format!("pid={pid}\n");
+    if let (Some(at), Some(why)) = (part("timestamp=", " realUid="), part("reason=", " status=")) {
+        let at = at.trim_start_matches("timestamp=");
+        note.push_str(&format!("ended={at} {why}\n"));
+    }
+    note
+}
+
+/// What `am start` said itself, without the line that repeats the intent: a
+/// destination may be called "Error".
+fn said(stdout: &str) -> String {
+    let ours = ["Starting:", "exit: ", "pid=", "resumed"];
+    let own = |l: &&str| !ours.iter().any(|o| l.trim_start().starts_with(o));
+    stdout.lines().filter(own).collect::<Vec<_>>().join("\n")
+}
+
+/// `true` when `am start` did not start anything.
+fn start_refused(stdout: &str, stderr: &str) -> bool {
+    !stdout.contains("Starting:") || location_refused(&said(stdout), stderr)
+}
+
+/// Android's words about it, for the log: without the destination.
+fn refusal(stdout: &str, stderr: &str) -> String {
+    let words = reply_detail(&said(stdout), stderr);
+    words.split(" { ").next().unwrap_or_default().to_owned()
 }
 
 /// The deadline of a single-command call.
@@ -226,12 +426,13 @@ const ONE_WINDOW: &str = "setprop waydroid.active_apps Waydroid\n\
 fn open(package: &str) -> Result<String> {
     let out = shell(&open_script(package)?, one_call())?;
     let answer = open_answer(&out.stdout, &out.stderr);
-    answer.map(str::to_owned).with_context(|| {
+    let answer = answer.with_context(|| {
         format!(
             "Android did not open the app: {}",
-            reply_detail(&out.stdout, &out.stderr)
+            reply_detail(&said(&out.stdout), &out.stderr)
         )
-    })
+    })?;
+    Ok(format!("{answer}{}", process_note(&out.stdout)))
 }
 
 fn open_script(package: &str) -> Result<String> {
@@ -240,12 +441,15 @@ fn open_script(package: &str) -> Result<String> {
     }
     let start = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER";
     Ok(format!(
-        "{ONE_WINDOW}\
+        "{}{ONE_WINDOW}\
          c=$(cmd package resolve-activity --brief {start} {package} | tail -n 1)\n\
          case \"$c\" in\n\
          {package}/*) am start {start} -f 0x10200000 -n \"$c\";;\n\
          *) echo \"none: $c\";;\n\
-         esac\nexit\n"
+         esac\n{}exit\n",
+        pid_line(package),
+        // Last: the driver waits for the app.
+        exit_lines(package)
     ))
 }
 
@@ -253,7 +457,7 @@ fn open_script(package: &str) -> Result<String> {
 fn open_answer(stdout: &str, stderr: &str) -> Option<&'static str> {
     if stdout.contains("none: No activity found") {
         Some("absent\n")
-    } else if stdout.contains("Starting:") && !location_refused(stdout, stderr) {
+    } else if !start_refused(stdout, stderr) {
         Some("opened\n")
     } else {
         None
@@ -325,12 +529,26 @@ fn typing_script(text: &str) -> String {
 const ANY_SHAPE: &str = "wm set-ignore-orientation-request true\n\
                          settings put global force_resizable_activities 1\n";
 
-fn area(width: &str, height: &str) -> Result<()> {
-    shell(&area_script(width, height)?, one_call())?;
-    Ok(())
+fn area(width: &str, height: &str, percent: &str) -> Result<String> {
+    let out = shell(&area_script(width, height, percent)?, one_call())?;
+    area_answer(&out.stdout, width, height).with_context(|| {
+        format!(
+            "Android did not take the size: {}",
+            reply_detail(&out.stdout, &out.stderr)
+        )
+    })
 }
 
-fn area_script(width: &str, height: &str) -> Result<String> {
+/// `None` when Android has another size than it was told: while it starts it
+/// takes none, and the script ends well all the same.
+fn area_answer(stdout: &str, width: &str, height: &str) -> Option<String> {
+    let mut lines = stdout.lines().map(str::trim);
+    let session = lines.find(|l| l.starts_with("session="))?;
+    let now = lines.find_map(|l| l.strip_prefix("area="))?;
+    (now == format!("{width}x{height}")).then(|| format!("{session}\n"))
+}
+
+fn area_script(width: &str, height: &str, percent: &str) -> Result<String> {
     let edge = |text: &str| -> Result<u32> {
         let size = text.parse().context("not a size")?;
         if !(200..=4096).contains(&size) {
@@ -339,36 +557,62 @@ fn area_script(width: &str, height: &str) -> Result<String> {
         Ok(size)
     };
     let (width, height) = (edge(width)?, edge(height)?);
-    Ok(format!("{ANY_SHAPE}wm size {width}x{height}\nexit\n"))
+    let density = density_lines(percent)?;
+    // The first line of `wm size` is "Physical size: 1920x882".
+    Ok(format!(
+        "{ANY_SHAPE}wm size {width}x{height}\n{density}\
+         echo \"session=$(wm size | head -n 1 | tr -dc '0-9x')\"\n\
+         echo \"area=$(wm size | tail -n 1 | tr -dc '0-9x')\"\nexit\n"
+    ))
 }
 
-/// Everything Android draws, larger or smaller than usual. The usual density
-/// follows from the size of Android's picture (see [`zoom_script`]).
-fn zoom(percent: &str) -> Result<()> {
-    shell(&zoom_script(percent)?, one_call())?;
-    Ok(())
-}
-
-/// 200 dpi on a picture 882 px high, less on a lower one, so that a prompt
+/// Sets how large Android draws, in per cent of what suits its picture:
+/// 270 dpi on a picture 882 px high, less on a lower one, so that a prompt
 /// has room for its buttons; never below 140, where text gets too small. And no
 /// more than 1187 dp wide: above that Google Play squeezes the page of an app
 /// until its Install button is gone.
-fn zoom_script(percent: &str) -> Result<String> {
+fn density_lines(percent: &str) -> Result<String> {
     let percent: u32 = percent.parse().context("not a number")?;
     if !(50..=200).contains(&percent) {
         bail!("not a useful zoom");
     }
-    // The last line of `wm size` is "Override size: 1218x882", or "Physical size: ...".
+    // The last line of `wm size` is "Override size: 1186x882", or "Physical size: ...".
     Ok(format!(
         "set -- $(wm size | tail -n 1 | tr x ' ')\n\
          w=$3 h=$4\n\
-         d=$(( h * 200 / 882 ))\n\
-         [ $d -gt 200 ] && d=200\n\
+         d=$(( h * 270 / 882 ))\n\
+         [ $d -gt 270 ] && d=270\n\
          [ $d -lt 140 ] && d=140\n\
          m=$(( (w * 160 + 1186) / 1187 ))\n\
          [ $d -lt $m ] && d=$m\n\
-         wm density $(( d * {percent} / 100 ))\nexit\n"
+         wm density $(( d * {percent} / 100 ))\n"
     ))
+}
+
+/// The apps that go on behind another one. Fixed: a caller must not be able to
+/// lift Android's limits for other apps.
+fn keep() -> Result<String> {
+    let out = shell(&keep_script(), one_call())?;
+    if out.stdout.lines().any(|l| l.trim() == "kept") {
+        return Ok("kept\n".to_owned());
+    }
+    bail!(
+        "Android does not take the settings yet: {}",
+        reply_detail(&out.stdout, &out.stderr)
+    )
+}
+
+/// Not asleep, not restricted, and not put aside as unused.
+fn keep_script() -> String {
+    format!(
+        "pm path android >/dev/null || exit\n\
+         for p in {WAZE_PACKAGE} {SPOTIFY_PACKAGE}; do\n\
+         pm path $p >/dev/null || continue\n\
+         cmd deviceidle whitelist +$p >/dev/null\n\
+         cmd appops set $p RUN_ANY_IN_BACKGROUND allow\n\
+         am set-standby-bucket $p active\n\
+         done\necho kept\nexit\n"
+    )
 }
 
 fn key(name: &str) -> Result<()> {
@@ -703,6 +947,11 @@ struct ShellOutput {
     stderr: String,
 }
 
+/// A script was ended before it had answered: what it did is not known.
+#[derive(Debug, thiserror::Error)]
+#[error("waydroid shell did not answer in time")]
+struct NoAnswer;
+
 /// Runs a fixed script inside the container and returns both output streams.
 /// The call is killed at `deadline`, and never runs longer than
 /// [`SHELL_DEADLINE`].
@@ -743,7 +992,7 @@ fn run_script(mut command: Command, script: &str, deadline: Instant) -> Result<S
         }
         if Instant::now() >= deadline {
             end(&mut child);
-            bail!("waydroid shell did not answer in time");
+            bail!(NoAnswer);
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -816,10 +1065,14 @@ mod tests {
     #[test]
     fn an_app_opens_in_the_one_window() {
         let script = open_script("com.waze").unwrap();
-        assert!(script.starts_with("setprop waydroid.active_apps Waydroid\nsettings put "));
+        assert!(script.contains("\nsetprop waydroid.active_apps Waydroid\nsettings put "));
         assert!(script.contains("LAUNCHER com.waze | tail"));
         assert!(script.contains("\ncom.waze/*) am start "));
-        assert!(script.ends_with("\nesac\nexit\n"));
+        let start = script.find("am start ").unwrap();
+        assert!(script.find("echo \"pid=").unwrap() < start);
+        // Nothing slow comes before the app.
+        assert!(script.find("exit-info").unwrap() > start);
+        assert!(open_script("a.b").unwrap().ends_with("\nesac\nexit\n"));
         let store = store_script("com.waze").unwrap();
         assert!(store.contains("'market://details?id=com.waze' -p"));
         for bad in ["waze", "com.waze;id", "com.$(id)", ""] {
@@ -841,11 +1094,33 @@ mod tests {
     }
 
     #[test]
+    fn a_size_that_android_did_not_take_is_a_failure() {
+        let answer = |text: &str| area_answer(text, "1186", "882");
+        assert_eq!(
+            answer("session=1920x882\narea=1186x882\n").as_deref(),
+            Some("session=1920x882\n")
+        );
+        // Android still starts, or kept the size it had.
+        for text in ["session=\narea=\n", "session=1920x882\narea=1920x882\n", ""] {
+            assert_eq!(answer(text), None, "{text}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_that_was_let_go_is_seen() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(is_read(&writer));
+        drop(reader);
+        assert!(!is_read(&writer));
+    }
+
+    #[test]
     fn the_zoom_is_a_plain_percentage() {
-        assert!(zoom_script("100").unwrap().contains("d * 100 / 100"));
-        assert!(zoom_script("75").unwrap().contains("d * 75 / 100"));
+        assert!(density_lines("100").unwrap().contains("d * 100 / 100"));
+        assert!(density_lines("75").unwrap().contains("d * 75 / 100"));
         for bad in ["", "10", "400", "75; reboot", "-1"] {
-            assert!(zoom_script(bad).is_err(), "{bad}");
+            assert!(density_lines(bad).is_err(), "{bad}");
         }
     }
 
@@ -878,10 +1153,17 @@ mod tests {
         // Rejections happen before any container is touched, so these are safe in tests.
         assert!(valid_typed_text("hello world"));
         assert_eq!(
-            area_script("1804", "720").unwrap(),
-            format!("{ANY_SHAPE}wm size 1804x720\nexit\n")
+            area_script("1804", "720", "100").unwrap(),
+            format!(
+                "{ANY_SHAPE}wm size 1804x720\n{}\
+                 echo \"session=$(wm size | head -n 1 | tr -dc '0-9x')\"\n\
+                 echo \"area=$(wm size | tail -n 1 | tr -dc '0-9x')\"\nexit\n",
+                density_lines("100").unwrap()
+            )
         );
-        assert!(area_script("1;reboot", "720").is_err() && area_script("5", "720").is_err());
+        for (width, percent) in [("1;reboot", "100"), ("5", "100"), ("1804", "1;id")] {
+            assert!(area_script(width, "720", percent).is_err());
+        }
         assert_eq!(typing_script("a b"), "input text 'a%sb'\nexit\n");
         assert_eq!(
             typing_script("';reboot $(x)`"),
@@ -909,7 +1191,7 @@ mod tests {
     #[test]
     fn the_density_follows_the_size_of_the_picture() {
         let density = |size: &str, percent: &str| {
-            let script = zoom_script(percent).unwrap();
+            let script = density_lines(percent).unwrap() + "exit\n";
             let wm = format!(
                 "wm() {{ if [ $1 = size ]; then echo 'Physical size: 9x9'; \
                  echo 'Override size: {size}'; else echo $2; fi; }}\n"
@@ -918,10 +1200,12 @@ mod tests {
             let out = run_script(Command::new("/bin/sh"), &(wm + &script), deadline).unwrap();
             out.stdout.trim().to_owned()
         };
-        assert_eq!(density("1218x882", "100"), "200");
-        assert_eq!(density("1218x882", "125"), "250");
-        assert_eq!(density("684x480", "100"), "140");
-        assert_eq!(density("1781x882", "100"), "241");
+        assert_eq!(density("1186x882", "100"), "270");
+        assert_eq!(density("1772x882", "100"), "270");
+        assert_eq!(density("1186x882", "125"), "337");
+        assert_eq!(density("684x480", "100"), "146");
+        assert_eq!(density("600x300", "100"), "140");
+        assert_eq!(density("2100x882", "100"), "284");
     }
 
     #[cfg(target_os = "linux")]
@@ -1159,12 +1443,231 @@ mod tests {
         assert_ne!(MARKER_DIR, "/run/carlink");
     }
 
+    /// Android with one app, and a clock that only its calls move.
+    struct Phone {
+        base: Instant,
+        clock: Duration,
+        /// It has a process and a screen.
+        running: bool,
+        /// How long after its start it is in front; `None` never.
+        slow: Option<Duration>,
+        front_at: Option<Duration>,
+        /// What a link gets for an answer; `None` none at all.
+        link: Option<&'static str>,
+        /// The daemon gives up after this long.
+        given_up: Duration,
+        /// "main" and "link", with the second each was sent.
+        sent: Vec<(&'static str, u64)>,
+    }
+
+    impl Phone {
+        fn new(running: bool, slow: Option<u64>) -> Self {
+            Self {
+                base: Instant::now(),
+                clock: Duration::ZERO,
+                running,
+                slow: slow.map(Duration::from_secs),
+                front_at: None,
+                link: Some("Starting: Intent { dat=https://waze.com/... pkg=com.waze }\n"),
+                given_up: Duration::MAX,
+                sent: Vec::new(),
+            }
+        }
+
+        fn fire(&mut self) -> Result<String> {
+            let answer = fire_in(self, "com.waze", "https://waze.com/ul?ll=1%2C2");
+            assert!(self.clock <= FIRE_BUDGET + POLL, "{:?}", self.clock);
+            answer
+        }
+
+        fn sends(&mut self, what: &'static str) {
+            self.sent.push((what, self.clock.as_secs()));
+            if self.front_at.is_none() {
+                self.front_at = self.slow.map(|s| self.clock + s);
+            }
+        }
+
+        fn count(&self, what: &str) -> usize {
+            self.sent.iter().filter(|(w, _)| *w == what).count()
+        }
+    }
+
+    impl Android for Phone {
+        fn shell(&mut self, script: &str, deadline: Instant) -> Result<ShellOutput> {
+            assert!(self.now() < deadline, "no time left");
+            let limit = deadline - self.base;
+            self.clock += Duration::from_millis(300);
+            let mut stdout = String::new();
+            if script.contains("action.MAIN") {
+                self.sends("main");
+                stdout.push_str("Starting: Intent { act=android.intent.action.MAIN }\n");
+            } else if script.contains("action.VIEW") {
+                self.sends("link");
+                let Some(answer) = self.link else {
+                    self.clock = limit.min(self.clock + SHELL_DEADLINE);
+                    bail!(NoAnswer);
+                };
+                stdout.push_str(answer);
+            } else if script.contains("echo running") {
+                stdout.push_str("pid=812\n");
+                if self.running {
+                    stdout.push_str("running\n");
+                }
+            }
+            if script.contains("echo resumed") {
+                let looked = self.clock;
+                self.clock = limit.min(looked + POLL * LOOKS);
+                if let Some(at) = self.front_at.filter(|at| *at <= self.clock) {
+                    self.clock = at.max(looked);
+                    stdout.push_str("resumed\n");
+                }
+            }
+            Ok(ShellOutput {
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn now(&self) -> Instant {
+            self.base + self.clock
+        }
+
+        fn pause(&mut self, time: Duration) {
+            self.clock += time;
+        }
+
+        fn wanted(&self) -> bool {
+            self.clock < self.given_up
+        }
+    }
+
     #[test]
-    fn retry_needs_five_seconds_of_budget() {
-        assert!(retry_allowed(Duration::from_secs(5)));
-        assert!(retry_allowed(FIRE_BUDGET));
-        assert!(!retry_allowed(Duration::from_millis(4_999)));
-        assert!(FIRE_BUDGET < Duration::from_secs(20));
+    fn an_app_that_runs_gets_the_link_at_once() {
+        let mut phone = Phone::new(true, Some(0));
+        assert_eq!(phone.fire().unwrap(), "opened\npid=812\n");
+        assert_eq!(phone.sent, [("link", 0)]);
+        assert!(phone.clock < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_app_that_starts_gets_the_link_once_when_it_is_there() {
+        let mut phone = Phone::new(false, Some(11));
+        assert!(phone.fire().unwrap().starts_with("opened\n"));
+        assert_eq!(phone.sent.len(), 2);
+        assert_eq!(phone.sent[0].0, "main");
+        assert!(phone.sent[1].0 == "link" && phone.sent[1].1 >= 11);
+
+        // Later than the link can wait, but in time to be seen.
+        let mut phone = Phone::new(false, Some(20));
+        assert!(phone.fire().unwrap().starts_with("opened\n"));
+        assert_eq!(phone.count("link"), 1);
+
+        // Never seen in front: that is no failure, and no second link.
+        for running in [true, false] {
+            let mut phone = Phone::new(running, None);
+            assert!(phone.fire().unwrap().starts_with("opening\n"));
+            assert_eq!(phone.count("link"), 1);
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_refused_or_not_answered_is_not_sent_again() {
+        let mut phone = Phone::new(true, Some(0));
+        phone.link = Some(
+            "Starting: Intent { }\n\
+             Error: Activity not started, unable to resolve Intent { dat=waze://?q=home }\n",
+        );
+        let error = phone.fire().unwrap_err().to_string();
+        assert!(error.contains("unable to resolve") && !error.contains("home"));
+        assert_eq!(phone.count("link"), 1);
+        phone.sent.clear();
+        phone.link = None;
+        assert!(phone.fire().unwrap().starts_with("opening\n"));
+        assert_eq!(phone.count("link"), 1);
+    }
+
+    #[test]
+    fn a_link_nobody_waits_for_any_more_is_not_sent() {
+        let mut phone = Phone::new(false, Some(6));
+        phone.given_up = Duration::from_secs(5);
+        assert!(phone.fire().is_err());
+        assert_eq!(phone.count("link"), 0);
+    }
+
+    #[test]
+    fn the_link_script_opens_the_one_window_and_keeps_the_screen_of_the_app() {
+        let script = link_script("com.waze", "waze://?ll=1,2");
+        assert!(script.starts_with(ONE_WINDOW));
+        let start = "\nam start -a android.intent.action.VIEW -d 'waze://?ll=1,2' \
+                     -p com.waze -f 0x34000000\n";
+        assert!(script.contains(start) && !script.contains(" -W"));
+        assert!(!start_refused(
+            "Starting: Intent { dat=geo:0,0?q=Error }",
+            ""
+        ));
+        assert!(start_refused("", "") && start_refused("Starting: x", "Exception"));
+    }
+
+    #[test]
+    fn the_end_of_a_process_is_told_without_other_text() {
+        let seen = "pid=\nexit: timestamp=2026-01-02 10:11:12.345 pid=700 realUid=1\n\
+                    exit: process=com.waze reason=3 (LOW MEMORY) subreason=0 (UNKNOWN) \
+                    status=0 description=secret\n";
+        assert_eq!(
+            process_note(seen),
+            "pid=\nended=2026-01-02 10:11:12.345 pid=700 \
+             reason=3 (LOW MEMORY) subreason=0 (UNKNOWN)\n"
+        );
+        assert_eq!(process_note("pid=12 13\n"), "pid=12\n");
+        assert_eq!(process_note("Starting: Intent"), "");
+        assert!(process_lines("com.spotify.music").is_empty());
+    }
+
+    /// The scripts against a pretended Android.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_scripts_find_a_running_app_and_the_one_in_front() {
+        let run = |front: &str, pid: &str, script: &str| {
+            let fakes = format!(
+                "dumpsys() {{ if [ $2 = exit-info ]; then\n\
+                 echo '   timestamp=2026-01-02 10:11:12 pid=7 realUid=1'\n\
+                 echo '   process=com.waze reason=4 (CRASH) subreason=0 (UNKNOWN) status=0'\n\
+                 else echo ' * Hist  #0: ActivityRecord{{1 u0 com.waze/.Main t5}}'\n\
+                 echo ' topResumedActivity=ActivityRecord{{1 u0 {front}/.Main t5}}'; fi; }}\n\
+                 pidof() {{ echo '{pid}'; }}\n\
+                 sleep() {{ :; }}\n"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let script = fakes + script;
+            run_script(Command::new("/bin/sh"), &script, deadline)
+                .unwrap()
+                .stdout
+        };
+        let state = state_script("com.waze");
+        let seen = run("com.waze", "812", &state);
+        assert!(seen.ends_with("\nrunning\n"), "{seen}");
+        assert_eq!(
+            process_note(&seen),
+            "pid=812\nended=2026-01-02 10:11:12 pid=7 reason=4 (CRASH) subreason=0 (UNKNOWN)\n"
+        );
+        assert!(!run("com.waze", "", &state).contains("running"));
+        let wait = format!("{}exit\n", wait_lines("com.waze"));
+        assert_eq!(run("com.waze", "812", &wait), "resumed\n");
+        assert_eq!(run("com.waze.other", "812", &wait), "");
+    }
+
+    #[test]
+    fn only_two_apps_may_go_on_behind_another() {
+        let script = keep_script();
+        assert!(script.contains("for p in com.waze com.spotify.music; do\n"));
+        for part in [
+            "cmd deviceidle whitelist +$p",
+            "RUN_ANY_IN_BACKGROUND allow",
+            "am set-standby-bucket $p active",
+        ] {
+            assert!(script.contains(part), "{part}");
+        }
+        assert!(run(&["keep".into(), "org.example.other".into()]).is_err());
     }
 
     #[test]

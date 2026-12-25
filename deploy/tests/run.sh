@@ -179,7 +179,14 @@ check "no splash screen" 0 "$(grep -cw splash "$root/boot/firmware/cmdline.txt" 
 order=$(grep -oE 'disable --now cups\.(socket|path|service)' "$work/log1" | sed 's/.*cups\.//' | tr '\n' ' ')
 check "cups.service goes last, so all three are remembered" "socket path service " "$order"
 check "dock width" 1 "$(grep -c 'margin left="120"' "$root/etc/carlink/labwc/rc.xml")"
-check "no placeholder left" "" "$(grep -rlE '@(UID|DOCK)@' "$root" || true)"
+android_x() { grep -o 'MoveTo" x="[-0-9]*" y="0"' "$root/etc/carlink/labwc/rc.xml" | cut -d'"' -f3 | tr '\n' ' '; }
+check "places of Android's window: two keys, the shell, a new window" "60 -233 0 60 " "$(android_x)"
+check "no placeholder left" "" "$(grep -rlE '@[A-Z_]+@' "$root/etc" || true)"
+for s in system user; do
+    check "$s.slice goes before Android" $'[Slice]\nCPUWeight=400' "$(grep -v '^#' "$root/etc/systemd/system/$s.slice.d/50-carlink.conf")"
+done
+check "the encoder may go before the apps" 1 "$(grep -c '^LimitNICE=-5$' "$root/etc/systemd/system/carlinkd.service")"
+check "dock width that differs from the settings is told" 1 "$(grep -c 'dock_px under .* is 148, but the dock is 120 wide' "$work/log1")"
 check "sudoers has one rule" 'carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent' "$(grep NOPASSWD "$root/etc/sudoers.d/carlink-intent")"
 check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes)"
 for d in system/bluetooth system/avahi-daemon user/pipewire user/pipewire-pulse user/wireplumber; do
@@ -188,6 +195,15 @@ done
 check "only carlink takes the phone" 1 "$(grep -c 'hardware.bluetooth = disabled' "$root/etc/wireplumber/wireplumber.conf.d/50-carlink.conf")"
 check "carlink takes calls and music" 1 "$(grep -c 'hfp_hf a2dp_sink' "$root/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf")"
 check "nothing reboots" "" "$(grep -E 'would run: .*(reboot|poweroff|overlayfs|overlayroot)' "$work/log1" "$work/log2" || true)"
+
+# The default of earlier versions was stored as if it had been chosen.
+cp "$root/var/lib/fordpilink-install/options" "$work/options"
+sed -i 's/^DOCK_WIDTH=.*/DOCK_WIDTH=116/' "$root/var/lib/fordpilink-install/options"
+bash install.sh --steps compositor >"$work/log4" 2>&1
+check "the old default dock width is replaced" "74 -219 0 74 " "$(android_x)"
+check "a dock width as in the settings is no warning" "" "$(grep dock_px "$work/log4" || true)"
+check "the default dock width is not stored" 0 "$(grep -c '^DOCK_WIDTH=' "$root/var/lib/fordpilink-install/options" || true)"
+cp "$work/options" "$root/var/lib/fordpilink-install/options"
 
 printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"
 bash install.sh --steps modules >/dev/null

@@ -8,11 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use carlink_core::config::link::{CarPlayConfig, SecurityProfile};
+use carlink_core::error::{ServiceError, ServiceResult};
 use carlink_core::event::{CoreEvent, LinkPhase, LinkStatus};
 use carlink_core::input::{Button, InputEvent, SiriAction, VoiceTrigger};
 use carlink_core::media::{AudioStreamKind, DisplayInfo, EncodedVideo, Rect, VideoRequest};
@@ -25,7 +26,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
 
 use crate::audio::{AudioFormatEntry, parse_audio_formats};
 use crate::audio_task::{
@@ -34,7 +35,7 @@ use crate::audio_task::{
 use crate::bplist::Value;
 use crate::channel::{
     CAR_EVENT_QUEUE, CarCommands, CarEvent, Control, EventChannel, PAIRING, Peek, Pending,
-    command_request, decode_body, plist_request, report,
+    command_request, decode_body, indices, plist_request, report,
 };
 use crate::discovery::{DialTarget, mac_text};
 use crate::first_contact::{self, FirstContact};
@@ -45,10 +46,10 @@ use crate::pairing::{
     control_keys, data_stream_keys, event_keys, hex, pair_setup_m1, tlv_decode, tlv_error,
 };
 use crate::rtsp::{Request, Response};
-use crate::screen::{ScreenCipher, ScreenPacketizer, keepalive_packet};
+use crate::screen::{ScreenCipher, ScreenPacketizer, keepalive_packet, opcode};
 use crate::timing;
 use crate::voice::VoiceButton;
-use crate::{AirPlayError, Command, Ports};
+use crate::{AirPlayError, Command, Ports, VIEW_AREA_LIMIT};
 
 /// Screen stream type in the `streams` descriptor (spec 03 §7.4).
 const STREAM_TYPE_SCREEN: i64 = 110;
@@ -165,9 +166,7 @@ where
 pub(crate) struct InfoDigest {
     /// Our screen, in the view area the car starts with.
     pub(crate) display: DisplayInfo,
-    /// The whole stream.
-    whole: DisplayInfo,
-    areas: Vec<Option<ViewArea>>,
+    views: ViewAreas,
     pub(crate) display_uuid: String,
     pub(crate) car: CarInfo,
     pub(crate) formats: Vec<AudioFormatEntry>,
@@ -228,26 +227,35 @@ fn rect_of(area: &Value) -> Option<Rect> {
 pub(crate) struct ViewArea {
     rect: Rect,
     safe: Option<Rect>,
+    /// `viewAreaTransitionControl`: the driver may leave this area on our screen. Without
+    /// the key `adjacentViewAreas` alone decides.
+    transition: Option<bool>,
 }
 
-/// Our screen when the car shows it in `area` of the stream `whole`.
-fn display_in(whole: DisplayInfo, area: ViewArea) -> DisplayInfo {
+fn inside(r: &Rect, outer: &Rect) -> bool {
+    r.x >= outer.x
+        && r.y >= outer.y
+        && r.x.saturating_add(r.width) <= outer.x.saturating_add(outer.width)
+        && r.y.saturating_add(r.height) <= outer.y.saturating_add(outer.height)
+}
+
+/// The even part of the stream `whole` that `area` covers, when we can use it.
+fn usable_rect(whole: &DisplayInfo, area: &ViewArea) -> Option<Rect> {
     let rect = Rect {
         x: area.rect.x & !1,
         y: area.rect.y & !1,
         width: area.rect.width & !1,
         height: area.rect.height & !1,
     };
-    let inside = |r: &Rect, outer: &Rect| {
-        r.x >= outer.x
-            && r.y >= outer.y
-            && r.x.saturating_add(r.width) <= outer.x.saturating_add(outer.width)
-            && r.y.saturating_add(r.height) <= outer.y.saturating_add(outer.height)
-    };
-    if rect.width == 0 || rect.height == 0 || !inside(&rect, &whole.safe_area) {
+    (rect.width > 0 && rect.height > 0 && inside(&rect, &whole.safe_area)).then_some(rect)
+}
+
+/// Our screen when the car shows it in `area` of the stream `whole`.
+fn display_in(whole: DisplayInfo, area: ViewArea) -> DisplayInfo {
+    let Some(rect) = usable_rect(&whole, &area) else {
         tracing::warn!(?area, "unusable view area");
         return whole;
-    }
+    };
     let mut display = DisplayInfo::new(rect.width, rect.height, whole.max_fps);
     let part =
         |mm: u32, of: u32, all: u32| (u64::from(mm) * u64::from(of) / u64::from(all.max(1))) as u32;
@@ -271,23 +279,90 @@ fn display_in(whole: DisplayInfo, area: ViewArea) -> DisplayInfo {
     display
 }
 
-/// The part of the stream our screen fills; `None` when it is the whole stream.
-fn area_in_stream(display: &DisplayInfo) -> Option<Rect> {
-    display.stream.map(|stream| Rect {
-        x: stream.x,
-        y: stream.y,
-        width: display.width_px,
-        height: display.height_px,
-    })
+/// The parts of the stream the car may show our screen in, and the one it shows now.
+#[derive(Debug, Clone, PartialEq)]
+struct ViewAreas {
+    /// The whole stream.
+    whole: DisplayInfo,
+    areas: Vec<Option<ViewArea>>,
+    current: usize,
+    /// `adjacentViewAreas`: where the driver may switch to.
+    adjacent: Vec<usize>,
+    /// We asked for view areas and the car named some.
+    negotiated: bool,
 }
 
-/// Failed sessions in a row in which we asked for view areas.
-static AREA_FAILURES: AtomicU32 = AtomicU32::new(0);
+impl ViewAreas {
+    fn area(&self, index: usize) -> Option<ViewArea> {
+        self.areas.get(index).copied().flatten()
+    }
+
+    fn rect(&self, index: usize) -> Option<Rect> {
+        usable_rect(&self.whole, &self.area(index)?)
+    }
+
+    /// Our screen in the current area.
+    fn display(&self) -> DisplayInfo {
+        let mut display = match self.area(self.current) {
+            Some(area) => display_in(self.whole, area),
+            None => self.whole,
+        };
+        display.largest = (0..self.areas.len())
+            .filter_map(|i| self.rect(i))
+            .map(|r| (r.width, r.height))
+            .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h));
+        display.other_area = self.other().and_then(|i| u8::try_from(i).ok());
+        display
+    }
+
+    /// The area the driver may switch to.
+    fn other(&self) -> Option<usize> {
+        let here = self.area(self.current)?;
+        if !self.negotiated || here.transition == Some(false) {
+            return None;
+        }
+        self.adjacent
+            .iter()
+            .copied()
+            .find(|i| *i != self.current && self.rect(*i).is_some())
+    }
+
+    /// The car shows the area `index` from now on. `false` when it named no such area.
+    fn switch(&mut self, index: usize, adjacent: Option<Vec<usize>>) -> bool {
+        if self.area(index).is_none() {
+            return false;
+        }
+        match adjacent {
+            Some(list) => self.adjacent = list,
+            // Without a new list the way that was open is open in the other direction.
+            None => {
+                if let Some(way) = self.adjacent.iter_mut().find(|i| **i == index) {
+                    *way = self.current;
+                }
+            }
+        }
+        self.current = index;
+        true
+    }
+
+    /// The part of the stream our screen fills, for the VideoConfig. Once view areas are
+    /// negotiated the car needs it also when it is the whole stream.
+    fn in_stream(&self, display: &DisplayInfo) -> Option<Rect> {
+        if display.stream.is_none() && !self.negotiated {
+            return None;
+        }
+        let (x, y) = display.stream_corner();
+        Some(Rect {
+            x,
+            y,
+            width: display.width_px,
+            height: display.height_px,
+        })
+    }
+}
+
+/// After this many failed sessions in a row we do without view areas.
 const MAX_AREA_FAILURES: u32 = 2;
-
-fn wants_view_areas(cfg: &CarPlayConfig) -> bool {
-    cfg.view_areas && AREA_FAILURES.load(Ordering::Relaxed) < MAX_AREA_FAILURES
-}
 
 /// A plist value as short text for `CarInfo.extra`.
 fn text_of(value: &Value) -> String {
@@ -303,8 +378,13 @@ fn text_of(value: &Value) -> String {
 }
 
 /// Reads `/info`. Tolerant of string-typed numbers and missing optional keys;
-/// only a missing usable display is an error.
-pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDigest, AirPlayError> {
+/// only a missing usable display is an error. `asked`: we offered the feature
+/// `viewAreas` in this session.
+pub(crate) fn digest_info(
+    info: &Value,
+    cfg: &CarPlayConfig,
+    asked: bool,
+) -> Result<InfoDigest, AirPlayError> {
     let displays = info.dict_array("displays").unwrap_or(&[]);
     let chosen = choose_display(displays).ok_or(AirPlayError::Protocol(
         "car offered no usable display".into(),
@@ -331,26 +411,26 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
     }
     let car_fps = dim(chosen.dict_i64("maxFPS")).unwrap_or(30);
     let fps = car_fps.min(cfg.video.max_fps.max(1)).clamp(1, 120);
-    let mut display = DisplayInfo::new(width, height, fps);
+    let mut whole = DisplayInfo::new(width, height, fps);
     if let Some(mm) = dim(chosen.dict_i64("widthPhysical")) {
-        display.width_mm = mm;
+        whole.width_mm = mm;
     }
     if let Some(mm) = dim(chosen.dict_i64("heightPhysical")) {
-        display.height_mm = mm;
+        whole.height_mm = mm;
     }
     // We draw in the view area the car shows, important controls in its safe area. An
     // entry we cannot read keeps its place, because the car names them by index.
-    let whole = display;
     let forced = (width, height) != (offered_w & !1, offered_h & !1);
-    let areas: Vec<Option<ViewArea>> = chosen
-        .dict_array("viewAreas")
-        .filter(|_| !forced)
-        .unwrap_or(&[])
+    let named = chosen.dict_array("viewAreas").unwrap_or(&[]);
+    let transition = chosen.dict_bool("viewAreaTransitionControl");
+    let areas: Vec<Option<ViewArea>> = named
         .iter()
+        .filter(|_| !forced)
         .map(|area| {
             Some(ViewArea {
                 rect: rect_of(area)?,
                 safe: area.get("safeArea").and_then(rect_of),
+                transition: area.dict_bool("viewAreaTransitionControl").or(transition),
             })
         })
         .collect();
@@ -358,15 +438,15 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
         .dict_i64("initialViewArea")
         .and_then(|i| usize::try_from(i).ok())
         .unwrap_or(0);
-    if let Some(area) = areas
-        .get(index)
-        .or_else(|| areas.first())
-        .copied()
-        .flatten()
-    {
-        display = display_in(whole, area);
-    }
-    tracing::info!(width, height, ?areas, index, "screen of the car");
+    let adjacent = chosen.dict_array("adjacentViewAreas").map(indices);
+    tracing::info!(width, height, ?areas, index, ?adjacent, "screen of the car");
+    let views = ViewAreas {
+        whole,
+        current: if index < areas.len() { index } else { 0 },
+        areas,
+        adjacent: adjacent.unwrap_or_default(),
+        negotiated: asked && !named.is_empty(),
+    };
     let display_uuid = match chosen.dict_str("uuid") {
         Some(uuid) => uuid.to_owned(),
         None => {
@@ -428,9 +508,8 @@ pub(crate) fn digest_info(info: &Value, cfg: &CarPlayConfig) -> Result<InfoDiges
         })
         .collect();
     Ok(InfoDigest {
-        display,
-        whole,
-        areas,
+        display: views.display(),
+        views,
         display_uuid,
         car,
         formats: parse_audio_formats(info.dict_array("audioFormats")),
@@ -547,9 +626,46 @@ struct Live<'a> {
     feedback_slow: bool,
     screen_paused: bool,
     display: DisplayInfo,
-    /// The whole stream, and the parts the car may show us in.
-    whole: DisplayInfo,
-    areas: Vec<Option<ViewArea>>,
+    views: ViewAreas,
+    view_request: Option<ViewRequest>,
+    /// The header of the first VideoConfig is in the log.
+    header_logged: bool,
+}
+
+/// A `requestViewArea` the car has not followed yet.
+struct ViewRequest {
+    area: u8,
+    /// Its reply, until that is here.
+    answer: Option<Pending>,
+    /// The car follows until then or not at all.
+    until: Instant,
+    /// Who asked.
+    reply: oneshot::Sender<ServiceResult<()>>,
+}
+
+/// What came of a [`ViewRequest`].
+enum ViewNews {
+    Answer(Response),
+    /// The time is over.
+    Silence,
+    /// The connection is gone.
+    Closed,
+}
+
+/// The next news of the request, never without one. Safe to cancel.
+async fn view_news(request: &mut Option<ViewRequest>) -> ViewNews {
+    let Some(request) = request else {
+        return std::future::pending().await;
+    };
+    let Some(answer) = &mut request.answer else {
+        sleep_until(request.until).await;
+        return ViewNews::Silence;
+    };
+    match timeout_at(request.until, answer.reply()).await {
+        Ok(Some(reply)) => ViewNews::Answer(reply),
+        Ok(None) => ViewNews::Closed,
+        Err(_) => ViewNews::Silence,
+    }
 }
 
 /// Runs one session towards `target`. Returns when it ends for any reason.
@@ -650,9 +766,9 @@ pub(crate) async fn run(
         log.failed(&error.to_string());
     }
     match (&finished.end, finished.streamed) {
-        (_, true) => AREA_FAILURES.store(0, Ordering::Relaxed),
+        (_, true) => shared.area_failures.store(0, Ordering::Relaxed),
         (End::Failed(_), false) => {
-            AREA_FAILURES.fetch_add(1, Ordering::Relaxed);
+            shared.area_failures.fetch_add(1, Ordering::Relaxed);
         }
         _ => {}
     }
@@ -673,6 +789,11 @@ impl<'a> Boot<'a> {
             detail,
             attempt: self.attempt,
         }));
+    }
+
+    fn wants_view_areas(&self) -> bool {
+        let failures = self.ports.shared.area_failures.load(Ordering::Relaxed);
+        self.cfg.view_areas && failures < MAX_AREA_FAILURES
     }
 
     async fn connect(&self) -> Result<Conn, AirPlayError> {
@@ -797,7 +918,7 @@ impl<'a> Boot<'a> {
             ("isScreenMirroringSession", Value::Bool(false)),
             (
                 "features",
-                Value::Array(if wants_view_areas(&self.cfg) {
+                Value::Array(if self.wants_view_areas() {
                     vec![Value::text("viewAreas")]
                 } else {
                     Vec::new()
@@ -1081,7 +1202,7 @@ impl<'a> Boot<'a> {
             .await?;
         self.first.plist("/info", &info);
         self.first.step("GET /info");
-        let digest = digest_info(&info, &self.cfg)?;
+        let digest = digest_info(&info, &self.cfg, self.wants_view_areas())?;
         for entry in &digest.formats {
             tracing::info!(
                 stream_type = entry.stream_type,
@@ -1241,7 +1362,7 @@ impl<'a> Boot<'a> {
         let (width, height) = display.stream_size();
         let mut packetizer =
             ScreenPacketizer::new(width, height, profile.screen_cipher(sid), extended);
-        packetizer.set_view_area(area_in_stream(&display));
+        packetizer.set_view_area(digest.views.in_stream(&display));
         packetizer.request_keyframe();
 
         // 13. Audio, on its own task: it can never stall video.
@@ -1307,8 +1428,9 @@ impl<'a> Boot<'a> {
             feedback_slow: false,
             screen_paused: false,
             display,
-            whole: digest.whole,
-            areas: digest.areas,
+            views: digest.views,
+            view_request: None,
+            header_logged: false,
         })
     }
 
@@ -1375,6 +1497,7 @@ impl Live<'_> {
                     Some(cmd) => self.on_command(cmd),
                     None => return End::Shutdown,
                 },
+                news = view_news(&mut self.view_request) => self.on_view_news(news),
                 _ = feedback.tick() => {
                     if let Err(error) = self.feedback_tick() {
                         return End::Failed(error);
@@ -1524,6 +1647,11 @@ impl Live<'_> {
         }
         let mut lost = false;
         for packet in self.packetizer.push(frame) {
+            if !self.header_logged && packet.get(4) == Some(&opcode::VIDEO_CONFIG) {
+                self.header_logged = true;
+                let sizes = packet.get(16..48).map(hex);
+                tracing::info!(bytes_16_to_48 = ?sizes, "header of the VideoConfig");
+            }
             lost |= screen.tx.try_send(packet).is_err();
         }
         if lost {
@@ -1633,21 +1761,40 @@ impl Live<'_> {
             CarEvent::NightMode(on) => {
                 self.ports.events.publish(CoreEvent::NightMode(on));
             }
-            CarEvent::ViewArea(index) => self.use_area(index),
+            CarEvent::ViewArea { index, adjacent } => self.use_area(index, adjacent),
         }
     }
 
-    /// The car shows our screen in another part of the stream.
-    fn use_area(&mut self, index: usize) {
-        let Some(area) = self.areas.get(index).copied().flatten() else {
-            return;
-        };
-        let display = display_in(self.whole, area);
-        if display == self.display {
+    /// The car shows our screen in this part of the stream.
+    fn use_area(&mut self, index: usize, adjacent: Option<Vec<usize>>) {
+        if !self.views.switch(index, adjacent) {
+            tracing::info!(index, "the car named no such view area");
             return;
         }
-        self.display = display;
-        tracing::info!(index, screen = ?self.display, "the car changed the size of our screen");
+        self.show_area();
+        // Told last, so that who asked finds the new size.
+        if let Some(request) = self.view_request.take() {
+            let _ = request.reply.send(Ok(()));
+        }
+    }
+
+    fn show_area(&mut self) {
+        let display = self.views.display();
+        let old = std::mem::replace(&mut self.display, display);
+        let same_place = DisplayInfo {
+            other_area: old.other_area,
+            ..display
+        } == old;
+        if same_place {
+            if display != old {
+                self.ports.shared.set_display(Some(display));
+                self.ports.events.publish(CoreEvent::Display(display));
+            }
+            // The car waits for a VideoConfig after every update.
+            self.force_keyframe();
+            return;
+        }
+        tracing::info!(area = self.views.current, screen = ?self.display, "the car changed the size of our screen");
         // A finger that is down belongs to the old layout.
         let held = lock(&self.hid).release_all(mono_ms());
         self.on_car_event(CarEvent::Input(held));
@@ -1658,8 +1805,75 @@ impl Live<'_> {
         if self.screen_paused {
             self.video_request(VideoRequest::Pause);
         }
-        self.packetizer.set_view_area(area_in_stream(&display));
+        self.packetizer
+            .set_view_area(self.views.in_stream(&display));
         self.packetizer.request_keyframe();
+    }
+
+    /// Asks the car for the other view area. Nothing changes here before its
+    /// `updateViewArea`.
+    fn request_area(&mut self, reply: oneshot::Sender<ServiceResult<()>>) {
+        if self.view_request.is_some() {
+            // The same tap twice.
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        let Some(area) = self.display.other_area else {
+            let error = ServiceError::unavailable("the car offers no other size");
+            let _ = reply.send(Err(error));
+            return;
+        };
+        let params = Value::dict([
+            ("uuid", Value::text(self.display_uuid.clone())),
+            ("viewAreaIndex", Value::Int(i64::from(area))),
+        ]);
+        let envelope = Value::dict([("type", Value::text("requestViewArea")), ("params", params)]);
+        match command_request(&envelope).and_then(|request| self.ctl.send(request)) {
+            Ok(answer) => {
+                tracing::info!(area, "requestViewArea");
+                self.view_request = Some(ViewRequest {
+                    area,
+                    answer: Some(answer),
+                    until: Instant::now() + VIEW_AREA_LIMIT,
+                    reply,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "requestViewArea not sent");
+                let _ = reply.send(Err(ServiceError::unavailable("the car is not reachable")));
+            }
+        }
+    }
+
+    fn on_view_news(&mut self, news: ViewNews) {
+        let Some(mut request) = self.view_request.take() else {
+            return;
+        };
+        let area = request.area;
+        let error = match news {
+            ViewNews::Answer(reply) => {
+                let status = decode_body(&reply).ok().and_then(|b| b.dict_i64("status"));
+                tracing::info!(
+                    area,
+                    code = reply.status,
+                    ?status,
+                    "requestViewArea answered"
+                );
+                if reply.is_success() && status.unwrap_or(0) == 0 {
+                    // Accepted; the update itself comes on the event channel.
+                    request.answer = None;
+                    self.view_request = Some(request);
+                    return;
+                }
+                ServiceError::denied("the car refused")
+            }
+            ViewNews::Silence => {
+                tracing::warn!(area, "no updateViewArea after requestViewArea");
+                ServiceError::timeout("the car did not answer")
+            }
+            ViewNews::Closed => ServiceError::unavailable("the car is not reachable"),
+        };
+        let _ = request.reply.send(Err(error));
     }
 
     /// The screen is ours again: fresh VideoConfig and IDR (spec 03 §9.4).
@@ -1706,6 +1920,7 @@ impl Live<'_> {
             Command::TurnByTurn(active) => {
                 self.post_modes(|a| Some(a.set_turn_by_turn(active)));
             }
+            Command::RequestViewArea { reply } => self.request_area(reply),
         }
     }
 
@@ -1876,15 +2091,17 @@ mod tests {
         ]);
         let info = |displays: Vec<Value>| Value::dict([("displays", Value::Array(displays))]);
         // The first non-secondary display, even when a cluster is listed first.
-        let d = digest_info(&info(vec![cluster.clone(), small.clone()]), &cfg()).expect("digest");
+        let d =
+            digest_info(&info(vec![cluster.clone(), small.clone()]), &cfg(), true).expect("digest");
         assert_eq!(d.display_uuid, "small");
         // Several: the largest; maxFPS is capped by our own limit.
-        let d = digest_info(&info(vec![small.clone(), large.clone()]), &cfg()).expect("digest");
+        let d =
+            digest_info(&info(vec![small.clone(), large.clone()]), &cfg(), true).expect("digest");
         assert_eq!(d.display_uuid, "large");
         assert_eq!((d.display.width_px, d.display.height_px), (1200, 512));
         assert_eq!(d.display.max_fps, 30);
         // Several and one has view areas: that one, in the area it starts with.
-        let d = digest_info(&info(vec![large, with_areas, small]), &cfg()).expect("digest");
+        let d = digest_info(&info(vec![large, with_areas, small]), &cfg(), true).expect("digest");
         assert_eq!(d.display_uuid, "areas");
         assert_eq!(
             d.display.safe_area,
@@ -1898,11 +2115,129 @@ mod tests {
         assert_eq!((d.display.width_px, d.display.height_px), (800, 500));
         assert_eq!(d.display.stream_size(), (900, 500));
         assert_eq!(d.display.stream_corner(), (100, 0));
-        let wide = display_in(d.whole, d.areas[0].expect("the first area"));
-        assert_eq!(wide, d.whole);
+        assert_eq!(d.display.largest, Some((900, 500)));
+        assert_eq!(d.display.other_area, None, "the car names no way back");
+        let mut views = d.views;
+        assert!(views.switch(0, None));
+        assert_eq!(
+            views.display(),
+            DisplayInfo {
+                largest: Some((900, 500)),
+                ..views.whole
+            }
+        );
+        assert!(!views.switch(2, None));
         // Only a cluster display, or none: an error, not a panic.
-        assert!(digest_info(&info(vec![cluster]), &cfg()).is_err());
-        assert!(digest_info(&Value::dict(Vec::<(String, Value)>::new()), &cfg()).is_err());
+        assert!(digest_info(&info(vec![cluster]), &cfg(), true).is_err());
+        assert!(digest_info(&Value::dict(Vec::<(String, Value)>::new()), &cfg(), true).is_err());
+    }
+
+    /// A display 1920x886 with the two areas of a wide car; `keys` go beside them.
+    fn two_areas(transition: [Option<bool>; 2], keys: Vec<(&str, Value)>) -> Value {
+        let area = |(width, transition): (i64, Option<bool>)| {
+            let mut area = vec![
+                ("originXPixels", Value::Int(0)),
+                ("originYPixels", Value::Int(2)),
+                ("widthPixels", Value::Int(width)),
+                ("heightPixels", Value::Int(882)),
+            ];
+            area.extend(transition.map(|on| ("viewAreaTransitionControl", Value::Bool(on))));
+            Value::dict(area)
+        };
+        let areas = [1334, 1920].into_iter().zip(transition).map(area).collect();
+        let mut screen = vec![
+            ("widthPixels", Value::Int(1920)),
+            ("heightPixels", Value::Int(886)),
+            ("viewAreas", Value::Array(areas)),
+        ];
+        screen.extend(keys);
+        Value::dict([("displays", Value::Array(vec![Value::dict(screen)]))])
+    }
+
+    fn adjacent(list: &[i64]) -> (&'static str, Value) {
+        let list = list.iter().copied().map(Value::Int).collect();
+        ("adjacentViewAreas", Value::Array(list))
+    }
+
+    #[test]
+    fn the_other_area_is_offered_only_when_the_car_allows_it() {
+        let offered = |transition, keys: Vec<(&str, Value)>| {
+            let info = two_areas(transition, keys);
+            digest_info(&info, &cfg(), true).expect("digest").display
+        };
+        let yes = [Some(true); 2];
+        let display = offered(yes, vec![adjacent(&[1])]);
+        assert_eq!(display.other_area, Some(1));
+        assert_eq!((display.width_px, display.height_px), (1334, 882));
+        assert_eq!(display.largest, Some((1920, 882)));
+        // An older car leaves the permission out; the list alone counts.
+        assert_eq!(offered([None; 2], vec![adjacent(&[1])]).other_area, Some(1));
+        // The key may also stand at the display.
+        let no = ("viewAreaTransitionControl", Value::Bool(false));
+        for (transition, keys) in [
+            (yes, vec![]),
+            (yes, vec![adjacent(&[])]),
+            (yes, vec![adjacent(&[0, 7])]),
+            ([Some(false), Some(true)], vec![adjacent(&[1])]),
+            ([None; 2], vec![adjacent(&[1]), no]),
+        ] {
+            assert_eq!(
+                offered(transition, keys.clone()).other_area,
+                None,
+                "{keys:?}"
+            );
+        }
+        // A session that did not ask for view areas offers nothing.
+        let info = two_areas(yes, vec![adjacent(&[1])]);
+        let d = digest_info(&info, &cfg(), false).expect("digest");
+        assert_eq!(d.display.other_area, None);
+    }
+
+    #[test]
+    fn every_update_renews_the_way_to_the_other_area() {
+        let info = two_areas([Some(true); 2], vec![adjacent(&[1])]);
+        let mut views = digest_info(&info, &cfg(), true).expect("digest").views;
+        // Without a list the way back stays open.
+        assert!(views.switch(1, None));
+        assert_eq!(views.display().other_area, Some(0));
+        assert!(views.switch(0, Some(vec![])));
+        assert_eq!(views.display().other_area, None);
+        assert!(views.switch(1, Some(vec![0])));
+        assert_eq!(views.display().other_area, Some(0));
+        assert!(views.switch(1, None), "the same area again");
+        assert_eq!(views.display().other_area, Some(0));
+    }
+
+    #[test]
+    fn an_area_as_large_as_the_stream_is_named_once_negotiated() {
+        let info = Value::dict([(
+            "displays",
+            Value::Array(vec![display(vec![
+                ("widthPixels", Value::Int(1920)),
+                ("heightPixels", Value::Int(882)),
+                (
+                    "viewAreas",
+                    Value::Array(vec![Value::dict([
+                        ("originXPixels", Value::Int(0)),
+                        ("originYPixels", Value::Int(0)),
+                        ("widthPixels", Value::Int(1920)),
+                        ("heightPixels", Value::Int(882)),
+                    ])]),
+                ),
+            ])]),
+        )]);
+        let part = |asked| {
+            let d = digest_info(&info, &cfg(), asked).expect("digest");
+            d.views.in_stream(&d.display)
+        };
+        let all = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 882,
+        };
+        assert_eq!(part(true), Some(all));
+        assert_eq!(part(false), None);
     }
 
     #[test]
@@ -1916,13 +2251,13 @@ mod tests {
                 ("uuid", Value::text("d")),
             ])]),
         )]);
-        let d = digest_info(&info, &cfg()).expect("digest");
+        let d = digest_info(&info, &cfg(), true).expect("digest");
         assert_eq!((d.display.width_px, d.display.height_px), (1280, 720));
         assert_eq!(d.display.max_fps, 24);
         let mut forced = cfg();
         forced.video.force_width = Some(800);
         forced.video.force_height = Some(480);
-        let d = digest_info(&info, &forced).expect("digest");
+        let d = digest_info(&info, &forced, true).expect("digest");
         assert_eq!((d.display.width_px, d.display.height_px), (800, 480));
     }
 
@@ -1981,7 +2316,7 @@ mod tests {
                 ])]),
             ),
         ]);
-        let d = digest_info(&info, &cfg()).expect("digest");
+        let d = digest_info(&info, &cfg(), true).expect("digest");
         assert_eq!(d.car.manufacturer.as_deref(), Some("Ford"));
         assert_eq!(d.car.firmware.as_deref(), Some("1.2.3"));
         assert_eq!(d.car.hardware.as_deref(), Some("B"));
@@ -2052,7 +2387,7 @@ mod tests {
                 ])]),
             ),
         ]);
-        let d = digest_info(&info, &cfg()).expect("digest");
+        let d = digest_info(&info, &cfg(), true).expect("digest");
         assert_eq!(
             d.car.extra.get("features").map(String::as_str),
             Some("9223372036854775810")

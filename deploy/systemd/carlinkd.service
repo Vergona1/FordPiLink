@@ -43,6 +43,8 @@ WatchdogSec=30
 WatchdogSignal=SIGKILL
 NotifyAccess=main
 LimitCORE=0
+# Lets the picture encoder go a little before the apps (nice -5).
+LimitNICE=-5
 # The privileges are file capabilities on the binary (install.sh), not
 # AmbientCapabilities: Chromium, Waydroid and the pw-* tools started by the
 # daemon must not inherit them. For the same reason there is no sandboxing here:

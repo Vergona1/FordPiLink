@@ -1,9 +1,9 @@
 //! Destination search (our keyboard and autocomplete) and fuel stops.
 
-use egui::{Align2, Rect, Ui, pos2, vec2};
+use egui::{Align2, Ui};
 
 use carlink_core::ipc::DestinationInput;
-use carlink_core::{Destination, Place, ShellCommand};
+use carlink_core::{Destination, Place, ShellCommand, ToastLevel};
 
 use crate::app::{ShellApp, UiAction};
 use crate::dictation::Target;
@@ -11,11 +11,19 @@ use crate::format;
 use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::screen::Screen;
+use crate::screen::grid::{EDGE, Pen, area, letters};
+use crate::sizes::phone::ROW as PLACE_ROW;
+use crate::sizes::settings::RIGHT;
+use crate::sizes::{BODY, CONTROL, MAIN_TOUCH, SMALL_TEXT, phone};
 use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
 
 /// Recent destinations shown as chips next to the fixed chips.
 pub const RECENT_CHIPS: usize = 5;
+/// Narrowest and widest chip.
+const CHIP_WIDTH: [f32; 2] = [200.0, 440.0];
+/// The icon of a chip and the room around its words.
+const CHIP_ROOM: f32 = 130.0;
 
 /// The line shown at the top of the results while there is no internet (spec 09
 /// section 4.3 step 6: recents and favourites only).
@@ -104,6 +112,24 @@ impl ShellApp {
         chips
     }
 
+    /// Sends a destination to the navigation app and says so at once: an app that has
+    /// to start first takes a while. More taps on it do not send it again.
+    fn go(&mut self, input: DestinationInput) {
+        let now_ms = self.now_ms();
+        if self.search.ask(&input, now_ms) {
+            self.navigate_input(input, None);
+            let text = "Starting the navigation…".to_owned();
+            self.state.push_toast(ToastLevel::Info, text, now_ms);
+        }
+    }
+
+    /// An answer, or a failure, ends the wait for it.
+    fn watch_go(&mut self) {
+        if let Some(toast) = self.state.toasts.back() {
+            self.search.told(toast.at_ms);
+        }
+    }
+
     /// The destination search screen.
     pub(crate) fn draw_search(
         &mut self,
@@ -113,39 +139,21 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
+        self.watch_go();
+        let pen = &Pen::new(ui, l, p);
         let mut geometry = l.search(l.content_rect());
         let text = self.search.text().to_owned();
-        let painter = ui.painter().clone();
         self.draw_mic(ui, l, p, &mut geometry.field, Target::Search, &text, now_ms);
 
         // Field, with a clear button at its right end.
-        widgets::text_field(
-            &painter,
-            geometry.field,
-            &text,
-            "Where to?",
-            p,
-            l.body_text * 1.2,
-            true,
-        );
+        let size = pen.g.text(CONTROL);
+        let place = geometry.field;
+        widgets::text_field(&pen.painter, place, &text, "Where to?", p, size, true);
         if !text.is_empty() {
-            let clear = Rect::from_min_size(
-                pos2(
-                    geometry.field.right() - geometry.field.height(),
-                    geometry.field.top(),
-                ),
-                vec2(geometry.field.height(), geometry.field.height()),
-            );
-            if widgets::button(
-                ui,
-                clear,
-                "",
-                Some(IconKind::Close),
-                Look::Ghost,
-                true,
-                p,
-                l.body_text,
-            ) {
+            let field = pen.g.back(geometry.field);
+            let side = field.height();
+            let clear = area(field.right() - side, field.top(), side, side);
+            if pen.button(clear, "", Some(IconKind::Close), Look::Ghost, true) {
                 self.search.clear(now_ms);
             }
         }
@@ -153,37 +161,35 @@ impl ShellApp {
         // Chips: Fuel, Home, Work, then recent destinations. A chip that
         // does not fit the row is left out, and so is the whole row when the layout
         // had to drop it to keep a result row.
-        let chip_h = geometry.chips.height();
-        let chip_w = (geometry.chips.width() / 4.0).min(l.touch_px * 3.4);
         let chips = if geometry.has_chips() {
             self.search_chips()
         } else {
             Vec::new()
         };
-        for (i, chip) in chips.into_iter().enumerate() {
-            let x = geometry.chips.left() + (chip_w + l.gap) * i as f32;
-            if x + chip_w > geometry.chips.right() {
+        let row = pen.g.back(geometry.chips);
+        let mut left = row.left();
+        for chip in chips {
+            let (label, icon) = match &chip {
+                Chip::Fuel => ("Fuel", IconKind::Fuel),
+                Chip::Home(_) => ("Home", IconKind::Home),
+                Chip::Work(_) => ("Work", IconKind::Pin),
+                Chip::Recent(destination) => (destination.label.as_str(), IconKind::Clock),
+            };
+            let width = pen.width(label, CONTROL) + CHIP_ROOM;
+            let width = width.clamp(CHIP_WIDTH[0], CHIP_WIDTH[1]);
+            let r = area(left, row.top(), width, row.height());
+            if r.right() > row.right() + 0.5 {
                 break;
             }
-            let rect = Rect::from_min_size(pos2(x, geometry.chips.top()), vec2(chip_w, chip_h));
-            let (label, icon, size) = match &chip {
-                Chip::Fuel => ("Fuel".to_owned(), IconKind::Fuel, l.body_text),
-                Chip::Home(_) => ("Home".to_owned(), IconKind::Home, l.body_text),
-                Chip::Work(_) => ("Work".to_owned(), IconKind::Pin, l.body_text),
-                Chip::Recent(dest) => (
-                    widgets::truncate(&dest.label, 18),
-                    IconKind::Clock,
-                    l.body_text * 0.9,
-                ),
-            };
-            if widgets::button(ui, rect, &label, Some(icon), Look::Normal, true, p, size) {
+            left = r.right() + EDGE;
+            if pen.button(r, label, Some(icon), Look::Normal, true) {
                 match chip {
                     Chip::Fuel => a.push(UiAction::Open(Screen::Fuel)),
                     Chip::Home(address) | Chip::Work(address) => {
-                        self.navigate_input(DestinationInput::Text { text: address }, None)
+                        self.go(DestinationInput::Text { text: address })
                     }
                     Chip::Recent(destination) => {
-                        self.navigate_input(DestinationInput::Known { destination }, None);
+                        self.go(DestinationInput::Known { destination });
                     }
                 }
             }
@@ -191,7 +197,7 @@ impl ShellApp {
 
         // Rows: the choices of an ambiguous navigation first, then autocomplete for
         // typed text, and recents when the field is empty.
-        let mut area = geometry.suggestions;
+        let mut place = geometry.suggestions;
         let offline = self.state.settings.as_ref().is_some_and(|s| !s.online);
         let shows = result_rows(
             !self.nav_choices.is_empty(),
@@ -201,70 +207,65 @@ impl ShellApp {
         );
         // No internet: one notice line at the top of the results, recents under it.
         if offline && shows != ResultRows::Choices {
-            let notice_h = l.body_text * 1.5;
-            if area.height() >= notice_h {
-                let chars = (area.width() / (l.body_text * 0.9 * 0.55)).max(8.0) as usize;
-                widgets::text(
-                    &painter,
-                    pos2(area.left() + l.gap, area.top() + notice_h / 2.0),
-                    Align2::LEFT_CENTER,
-                    &widgets::truncate(OFFLINE_NOTICE, chars),
-                    l.body_text * 0.9,
-                    p.warning,
-                );
-                area.min.y += notice_h;
+            let notice_h = pen.g.text(SMALL_TEXT) * 1.5;
+            if place.height() >= notice_h {
+                let r = pen.g.back(place);
+                let cy = r.top()
+                    + pen
+                        .g
+                        .back(place.with_max_y(place.top() + notice_h))
+                        .height()
+                        / 2.0;
+                let (x, left) = (r.left() + 28.0, Align2::LEFT_CENTER);
+                let room = r.width() - 56.0;
+                pen.text(x, cy, left, OFFLINE_NOTICE, SMALL_TEXT, p.warning, room);
+                place.min.y += notice_h;
             }
         }
-        let rows_fit = geometry.rows_in(area);
-        let row_rect = |i: usize| geometry.row_rect(area, i, l.gap);
+        let rows_fit = geometry.rows_in(place);
+        let words = pen.g.back(place);
+        let row_h = pen
+            .g
+            .back(place.with_max_y(place.top() + geometry.row_h))
+            .height();
+        let row = |i: usize, title: &str, detail: Option<&str>| {
+            let r = area(
+                words.left(),
+                words.top() + row_h * i as f32,
+                words.width(),
+                row_h,
+            );
+            pen.row(r, title, detail, p.text, ("row", i, title))
+        };
         if shows == ResultRows::Choices {
             let choices: Vec<Place> = self.nav_choices.iter().take(rows_fit).cloned().collect();
             for (i, place) in choices.iter().enumerate() {
-                let rect = row_rect(i);
-                let detail = place.address.clone();
-                if row(ui, &painter, p, l, rect, &place.name, detail.as_deref(), i) {
+                if row(i, &place.name, place.address.as_deref()) {
                     self.nav_choices.clear();
-                    self.navigate_input(
-                        DestinationInput::Place {
-                            place: place.clone(),
-                        },
-                        None,
-                    );
+                    self.go(DestinationInput::Place {
+                        place: place.clone(),
+                    });
                     break;
                 }
             }
         } else if shows == ResultRows::Recents {
             if self.state.recents.is_empty() && !offline && rows_fit > 0 {
-                widgets::paragraph(
-                    &painter,
-                    area,
-                    "Type a place, or pick a recent one. Go uses the text as typed.",
-                    l.body_text,
-                    p.text_dim,
-                );
+                let text = "Type a place, or pick a recent one. Go uses the text as typed.";
+                pen.paragraph(words, text, BODY, p.text_dim);
             }
             let recent_rows: Vec<Destination> =
                 self.state.recents.iter().take(rows_fit).cloned().collect();
             for (i, dest) in recent_rows.iter().enumerate() {
-                let rect = row_rect(i);
-                if row(ui, &painter, p, l, rect, &dest.label, None, i) {
-                    self.navigate_input(
-                        DestinationInput::Known {
-                            destination: dest.clone(),
-                        },
-                        None,
-                    );
+                if row(i, &dest.label, None) {
+                    self.go(DestinationInput::Known {
+                        destination: dest.clone(),
+                    });
                 }
             }
         } else if shows == ResultRows::Hint {
             if rows_fit > 0 {
-                widgets::paragraph(
-                    &painter,
-                    area,
-                    "Keep typing, or press Go to use the text as typed.",
-                    l.body_text,
-                    p.text_dim,
-                );
+                let text = "Keep typing, or press Go to use the text as typed.";
+                pen.paragraph(words, text, BODY, p.text_dim);
             }
         } else if shows == ResultRows::Suggestions {
             let rows: Vec<(String, Option<String>, Option<f64>)> = self
@@ -275,19 +276,11 @@ impl ShellApp {
                 .map(|r| (r.title.clone(), r.subtitle.clone(), r.distance_m))
                 .collect();
             for (i, (title, subtitle, distance)) in rows.iter().enumerate() {
-                let rect = row_rect(i);
-                let detail = match (subtitle, distance) {
-                    (Some(s), Some(d)) => {
-                        Some(format!("{s} · {}", format::distance(*d, self.imperial())))
-                    }
-                    (Some(s), None) => Some(s.clone()),
-                    (None, Some(d)) => Some(format::distance(*d, self.imperial())),
-                    (None, None) => None,
-                };
-                if row(ui, &painter, p, l, rect, title, detail.as_deref(), i)
+                let detail = place_detail(subtitle.as_deref(), *distance, self.imperial());
+                if row(i, title, detail.as_deref())
                     && let Some(input) = self.search.pick(i)
                 {
-                    self.navigate_input(input, None);
+                    self.go(input);
                 }
             }
         }
@@ -297,7 +290,7 @@ impl ShellApp {
         let out = widgets::gated_keyboard(
             ui,
             geometry.keyboard,
-            l,
+            &letters(l),
             p,
             self.state.gates.keyboard_allowed,
             &mut self.keyboard,
@@ -311,7 +304,7 @@ impl ShellApp {
         if out.submit
             && let Some(input) = self.search.submit()
         {
-            self.navigate_input(input, None);
+            self.go(input);
         }
     }
 
@@ -323,158 +316,57 @@ impl ShellApp {
         p: &Palette,
         a: &mut Vec<UiAction>,
     ) {
-        let content = l.content_rect();
-        let painter = ui.painter().clone();
-        let header = Rect::from_min_size(content.left_top(), vec2(content.width(), l.touch_px));
-        let refresh = Rect::from_min_size(
-            pos2(header.right() - l.touch_px * 2.6, header.top()),
-            vec2(l.touch_px * 2.6, l.touch_px),
-        );
-        widgets::text(
-            &painter,
-            pos2(header.left() + l.gap, header.center().y),
-            Align2::LEFT_CENTER,
-            "Fuel stops",
-            l.title_text,
-            p.text,
-        );
-        if widgets::button(
-            ui,
-            refresh,
-            "Refresh",
-            Some(IconKind::Refresh),
-            Look::Normal,
-            true,
-            p,
-            l.body_text,
-        ) {
+        self.watch_go();
+        let pen = &Pen::new(ui, l, p);
+        if pen.back_circle() {
+            a.push(UiAction::Back);
+        }
+        let refresh = area(pen.g.width - EDGE - 270.0, 14.0, 270.0, MAIN_TOUCH);
+        pen.title("Fuel stops", true, refresh.left() - 20.0);
+        let icon = Some(IconKind::Refresh);
+        if pen.button(refresh, "Refresh", icon, Look::Normal, true) {
             let request_id = self.request_id();
             a.push(UiAction::Send(ShellCommand::FindFuel { request_id }));
         }
 
-        let list_top = header.bottom() + l.gap;
-        let row_h = l.touch_px * 1.05;
-        let capacity = (((content.bottom() - list_top) / row_h).floor().max(1.0)) as usize;
+        let (left, top) = (phone::LEFT, 140.0);
+        let capacity = (((pen.g.height - top) / PLACE_ROW).floor().max(1.0)) as usize;
         let places = self.state.places.clone();
+        let width = pen.list_right(places.len() <= capacity) - left;
         if places.is_empty() {
-            widgets::paragraph(
-                &painter,
-                Rect::from_min_size(pos2(content.left(), list_top), vec2(content.width(), row_h)),
-                "No fuel stops yet. Refresh to search near the car.",
-                l.body_text,
-                p.text_dim,
-            );
-            return;
+            let text = "No fuel stops yet. Refresh to search near the car.";
+            let r = area(left + 40.0, top + 10.0, width - RIGHT, 200.0);
+            return pen.paragraph(r, text, BODY, p.text_dim);
         }
-        let range = widgets::window(
-            self.list_offset,
-            places.len(),
-            capacity.saturating_sub(1).max(1),
-        );
+        let range = widgets::window(self.list_offset, places.len(), capacity);
         let imperial = self.imperial();
         for (slot, index) in range.clone().enumerate() {
             let place = &places[index];
-            let rect = Rect::from_min_size(
-                pos2(content.left(), list_top + row_h * slot as f32),
-                vec2(content.width(), row_h - l.gap),
-            );
-            let detail = match place.distance_m {
-                Some(d) => format!(
-                    "{} · {}",
-                    place.address.clone().unwrap_or_default(),
-                    format::distance(d, imperial)
-                ),
-                None => place.address.clone().unwrap_or_default(),
-            };
-            if row(ui, &painter, p, l, rect, &place.name, Some(&detail), index) {
-                let request_id = self.request_id();
-                a.push(UiAction::Send(ShellCommand::Navigate {
-                    request_id,
-                    input: DestinationInput::Place {
-                        place: place.clone(),
-                    },
-                    app: None,
-                    action: carlink_core::NavAction::Navigate,
-                }));
+            let r = area(left, top + PLACE_ROW * slot as f32, width, PLACE_ROW);
+            let detail = place_detail(place.address.as_deref(), place.distance_m, imperial);
+            let salt = ("row", index, &place.name);
+            if pen.row(r, &place.name, detail.as_deref(), p.text, salt) {
+                self.go(DestinationInput::Place {
+                    place: place.clone(),
+                });
             }
         }
-        let pager_rect = Rect::from_min_size(
-            pos2(
-                content.right() - l.touch_px * 3.0,
-                content.bottom() - l.touch_px,
-            ),
-            vec2(l.touch_px * 3.0, l.touch_px),
-        );
-        widgets::pager(
-            ui,
-            pager_rect,
-            &mut self.list_offset,
-            places.len(),
-            capacity.saturating_sub(1).max(1),
-            p,
-            l.body_text,
-        );
+        match pen.arrows(range.start > 0, range.end < places.len()) {
+            0 => {}
+            1 => self.list_offset = range.end,
+            _ => self.list_offset = range.start.saturating_sub(capacity),
+        }
     }
 }
 
-/// One tappable row with a title and an optional detail line. Returns `true` when tapped.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn row(
-    ui: &Ui,
-    painter: &egui::Painter,
-    p: &Palette,
-    l: &Layout,
-    rect: Rect,
-    title: &str,
-    detail: Option<&str>,
-    index: usize,
-) -> bool {
-    // The gap to the next row belongs to the target.
-    let target = rect.expand2(vec2(0.0, l.gap / 2.0));
-    let response = widgets::hit(ui, target, ("row", index, title));
-    let fill = if response.is_pointer_button_down_on() {
-        p.surface_hi
-    } else {
-        p.surface
-    };
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same((l.touch_px * 0.2) as u8),
-        fill,
-    );
-    let x = rect.left() + l.gap * 1.5;
-    let room = rect.right() - l.gap - x;
-    match detail {
-        Some(d) => {
-            widgets::text(
-                painter,
-                pos2(x, rect.top() + rect.height() * 0.35),
-                Align2::LEFT_CENTER,
-                &widgets::fit_text(painter, title, l.body_text, room),
-                l.body_text,
-                p.text,
-            );
-            widgets::text(
-                painter,
-                pos2(x, rect.top() + rect.height() * 0.75),
-                Align2::LEFT_CENTER,
-                &widgets::fit_text(painter, d, l.body_text * 0.8, room),
-                l.body_text * 0.8,
-                p.text_dim,
-            );
-        }
-        None => {
-            widgets::text(
-                painter,
-                pos2(x, rect.center().y),
-                Align2::LEFT_CENTER,
-                &widgets::fit_text(painter, title, l.body_text, room),
-                l.body_text,
-                p.text,
-            );
-        }
+/// The second line of a place: how far it is, then its address, which may be cut.
+fn place_detail(address: Option<&str>, distance: Option<f64>, imperial: bool) -> Option<String> {
+    let far = distance.map(|d| format::distance(d, imperial));
+    let address = address.filter(|a| !a.trim().is_empty());
+    match (far, address) {
+        (Some(far), Some(address)) => Some(format!("{far} · {address}")),
+        (far, address) => far.or_else(|| address.map(str::to_owned)),
     }
-    response.clicked()
 }
 
 #[cfg(test)]
@@ -504,6 +396,39 @@ mod tests {
         // The choices of an ambiguous navigation come first in every case.
         assert_eq!(result_rows(true, false, true, true), ResultRows::Choices);
         assert_eq!(result_rows(true, true, false, false), ResultRows::Choices);
+    }
+
+    #[test]
+    fn the_distance_of_a_place_is_never_cut_with_its_address() {
+        let both = place_detail(Some("100 Main St"), Some(1_000.0), false);
+        let far = format::distance(1_000.0, false);
+        assert_eq!(both, Some(format!("{far} · 100 Main St")));
+        assert_eq!(place_detail(None, Some(1_000.0), false), Some(far));
+        assert_eq!(place_detail(Some(" "), None, false), None);
+    }
+
+    #[test]
+    fn a_place_tapped_twice_is_sent_once_until_the_driver_was_told_something() {
+        let mut app = crate::ui::testing::demo();
+        let l = app.layout(1334, 882);
+        let palette = app.palette();
+        app.open(Screen::Fuel);
+        app.pump(0);
+        let tap = |app: &mut ShellApp| {
+            let row = egui::pos2(600.0, 190.0);
+            crate::ui::testing::tap(&l, row, |ui, a| app.draw_fuel(ui, &l, &palette, a));
+            let sent = app.sent.iter();
+            sent.filter(|c| matches!(c, ShellCommand::Navigate { .. }))
+                .count()
+        };
+        assert_eq!(tap(&mut app), 1);
+        assert_eq!(app.state.toasts.len(), 1, "it is told at once");
+        assert_eq!(tap(&mut app), 1);
+        let later = app.now_ms() + 1;
+        let text = "No route".to_owned();
+        app.state.push_toast(ToastLevel::Error, text, later);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(tap(&mut app), 2);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub mod testing;
 pub mod timing;
 pub mod voice;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +51,9 @@ const AFTER_PAIRING_PAUSE_MS: u64 = 60_000;
 
 /// Longest wait for a session to take a command of the handle.
 const COMMAND_WAIT: Duration = Duration::from_secs(2);
+
+/// The car has this long to show our screen in another view area.
+const VIEW_AREA_LIMIT: Duration = Duration::from_secs(2);
 
 /// Errors of the CarPlay session. Carries no key material.
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +97,10 @@ pub(crate) enum Command {
     PhoneCall(bool),
     /// Turn-by-turn guidance started or ended.
     TurnByTurn(bool),
+    /// Ask the car for the other view area. The reply comes with the car's answer.
+    RequestViewArea {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
 }
 
 /// Live state the handle reads without asking the session.
@@ -108,6 +115,8 @@ pub(crate) struct Shared {
     /// The car lists a usable duplex format for the assistant / for calls.
     pub(crate) speech_ok: AtomicBool,
     pub(crate) telephony_ok: AtomicBool,
+    /// Failed sessions in a row in which we asked for view areas.
+    pub(crate) area_failures: AtomicU32,
     /// Pauses between refused pair-setups.
     pairing: Mutex<pairing::PairingGate>,
     /// The audio task of the live session.
@@ -499,6 +508,21 @@ impl CarPlayHandle {
         match tokio::time::timeout(COMMAND_WAIT, reply_rx).await {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => Err(ServiceError::unavailable("no CarPlay screen to take back")),
+            Ok(Err(_)) => Err(ServiceError::unavailable("CarPlay session ended")),
+            Err(_) => Err(ServiceError::timeout("the CarPlay session did not answer")),
+        }
+    }
+
+    /// Asks the car to show our screen in the other view area
+    /// (`DisplayInfo::other_area`). The size changes only when the car says so, with a
+    /// [`CoreEvent::Display`]; an error means that everything stays as it is. While one
+    /// request is on its way another one does nothing.
+    pub async fn request_view_area(&self) -> ServiceResult<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.command(Command::RequestViewArea { reply: reply_tx })?;
+        // The session answers in time; the rest is for a command that finds nobody.
+        match tokio::time::timeout(VIEW_AREA_LIMIT + COMMAND_WAIT, reply_rx).await {
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ServiceError::unavailable("CarPlay session ended")),
             Err(_) => Err(ServiceError::timeout("the CarPlay session did not answer")),
         }

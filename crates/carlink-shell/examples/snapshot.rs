@@ -2,10 +2,11 @@
 //!
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
-//! The screen is `home`, `arrange`, `opening`, `setup` (the phone setup sheet),
-//! `setup-expired`, `call-` with a word of [`call`] or a name `--screen` knows; the
-//! colours are `day` or `night`. Tilted edges look rougher than on the car's
-//! screen, and colours are blended a little differently.
+//! The screen is `app` (Waze, which draws the rest itself), `home`, `arrange`, `opening`, `assistant`, `arrival`, `badge` (a
+//! missed call), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
+//! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
+//! screen, and colours are blended a little differently. Where the package
+//! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,10 @@ use anyhow::{Context as _, bail};
 use carlink_core::config::{Config, ThemeMode};
 use carlink_core::ipc::PairingCommand;
 use carlink_core::ipc::ShellEvent;
-use carlink_core::{AppId, CallState, CallStatus, ShellCommand, WaitingCall};
+use carlink_core::{
+    AppId, CallState, CallStatus, Destination, DestinationSource, GeoPoint, ShellCommand,
+    WaitingCall,
+};
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
 use eframe::App as _;
@@ -44,8 +48,9 @@ fn main() -> anyhow::Result<()> {
         argv.extend(["--screen", "settings"]);
     } else if !matches!(
         screen.as_str(),
-        "home" | "home-phone" | "arrange" | "opening"
-    ) && call(screen).is_none()
+        "app" | "home" | "home-phone" | "arrange" | "opening" | "assistant" | "arrival" | "badge"
+    ) && !PAGES.contains(&screen.as_str())
+        && call(screen).is_none()
     {
         let name = if screen.starts_with("music") {
             "now-playing"
@@ -62,7 +67,10 @@ fn main() -> anyhow::Result<()> {
     });
 
     let ctx = egui::Context::default();
-    carlink_shell::theme::install_fonts(&ctx);
+    match std::env::var_os("SNAPSHOT_INTER") {
+        Some(file) => ctx.set_fonts(inter(std::fs::read(file).context("SNAPSHOT_INTER")?)),
+        None => carlink_shell::theme::install_fonts(&ctx),
+    }
     let mut frame = eframe::Frame::_new_kittest();
     let mut textures: HashMap<TextureId, Texture> = HashMap::new();
     let mut shapes = Vec::new();
@@ -87,13 +95,27 @@ fn main() -> anyhow::Result<()> {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        if screen == "opening" && i == 5 {
-            app.apply(UiAction::OpenApp {
-                app: AppId::Settings,
-                from: None,
-            });
+        // Late, so that the last picture is still the one of the app that opens.
+        if screen == "opening" && i == 14 {
+            app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+        }
+        if screen == "app" && i == 2 {
+            app.show_event(ShellEvent::Foreground { app: AppId::Waze });
         }
         if i == 2 {
+            app.show_page(screen);
+            if let Some(event) = over_home(screen)? {
+                app.show_event(event);
+            }
+            if screen == "badge" {
+                let ringing = |status| CallState {
+                    phone_connected: true,
+                    status,
+                    ..CallState::default()
+                };
+                app.show_event(ShellEvent::Call(ringing(CallStatus::Incoming)));
+                app.show_event(ShellEvent::Call(ringing(CallStatus::Idle)));
+            }
             match screen.as_str() {
                 "music-home" | "music-home-phone" => {
                     app.open_music_page(carlink_core::MusicPage::HOME)
@@ -126,7 +148,7 @@ fn main() -> anyhow::Result<()> {
             if i == 5 && screen == "call-home" {
                 app.apply(UiAction::Home);
             }
-            let keypad = pos2(w as f32 * 0.31, h as f32 * 0.797);
+            let keypad = pos2(w as f32 * 0.47, h as f32 * 0.70);
             if screen == "call-keypad" && matches!(i, 6 | 7) {
                 events.push(Event::PointerMoved(keypad));
                 events.push(Event::PointerButton {
@@ -197,6 +219,56 @@ fn main() -> anyhow::Result<()> {
     file.extend(picture.iter().flatten().map(|v| v.clamp(0.0, 255.0) as u8));
     std::fs::write(out, file)?;
     Ok(())
+}
+
+/// The letters of the car from one variable font: medium, and bold.
+fn inter(file: Vec<u8>) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let usual = fonts.families[&egui::FontFamily::Proportional].clone();
+    let bold = egui::FontFamily::Name(carlink_shell::theme::BOLD.into());
+    for (family, name, weight) in [
+        (egui::FontFamily::Proportional, "medium", 500.0),
+        (bold, "bold", 700.0),
+    ] {
+        let mut data = egui::FontData::from_owned(file.clone());
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        let names = std::iter::once(name.to_owned()).chain(usual.iter().cloned());
+        fonts.families.insert(family, names.collect());
+    }
+    fonts
+}
+
+/// The pages that `ShellApp::show_page` knows.
+const PAGES: [&str; 7] = [
+    "driving",
+    "spotify",
+    "vehicle",
+    "about",
+    "phone-keypad",
+    "phone-filter",
+    "music-results",
+];
+
+/// What the daemon says for the cards over the home screen.
+fn over_home(screen: &str) -> anyhow::Result<Option<ShellEvent>> {
+    Ok(match screen {
+        "assistant" => Some(ShellEvent::Assistant(serde_json::from_value(
+            serde_json::json!({
+                "phase": "speaking",
+                "assistant_text": "Starting the route to Lakeside Park. It takes about twelve minutes.",
+            }),
+        )?)),
+        "arrival" => Some(ShellEvent::Arrival {
+            destination: Destination::from_coords(
+                "Lakeside Park",
+                GeoPoint::new(30.26, -97.75),
+                DestinationSource::Shortcut,
+            ),
+            timeout_s: 20,
+        }),
+        _ => None,
+    })
 }
 
 /// The call of a `call-` screen, and whether a map is in front beside it.

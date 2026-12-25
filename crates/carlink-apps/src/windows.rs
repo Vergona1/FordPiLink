@@ -11,10 +11,10 @@
 //! window matches, the ones that exist are logged.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -54,6 +54,14 @@ impl Window {
         }
     }
 
+    /// Whether a page in this window may have filled the screen: then it has to make
+    /// room for the side bar again. Android's windows keep the size they have.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn may_fill(app_id: &str) -> bool {
+        let id = app_id.to_ascii_lowercase();
+        id != "carlink-shell" && !id.starts_with("waydroid")
+    }
+
     /// `true` when a window with this `app_id` and title is the one meant.
     ///
     /// Chromium names an `--app=` window after the host of its page
@@ -78,14 +86,58 @@ impl Window {
     }
 }
 
+/// Where Android's window lies. Android centres the picture of its apps in the
+/// window, so the window is moved until that picture is beside the dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidPlace {
+    /// The window is as wide as the screen: half a dock to the right.
+    Usual,
+    /// The car shows the smaller part of its screen, and the window is as wide as
+    /// the larger one: it begins left of the screen.
+    Left,
+}
+
+/// How much further left [`AndroidPlace::Left`] is: half of what the two parts of
+/// the car's screen differ, 1920 and 1334 px (`SMALL_X` in `deploy/lib/common.sh`).
+const LEFT_BY: i64 = 293;
+
+impl AndroidPlace {
+    /// The place for a window and an app of these widths.
+    pub fn of(dock: u32, window: u32, app: u32) -> Self {
+        let x = window_x(dock, window, app);
+        let usual = i64::from(dock / 2);
+        let (place, at) = if (x - usual).abs() <= (x - usual + LEFT_BY).abs() {
+            (Self::Usual, usual)
+        } else {
+            (Self::Left, usual - LEFT_BY)
+        };
+        if (x - at).abs() > 1 {
+            tracing::warn!(x, at, "Android's window has no place that fits this screen");
+        }
+        place
+    }
+
+    /// The key that moves it there, with Super and Ctrl (`deploy/labwc/rc.xml`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Usual => "m",
+            Self::Left => "n",
+        }
+    }
+}
+
+/// The left edge of a window with the app in its middle beside the dock.
+fn window_x(dock: u32, window: u32, app: u32) -> i64 {
+    i64::from(dock) - (i64::from(window) - i64::from(app)) / 2
+}
+
 /// Raises windows. [`Compositor`] is the real one; tests record the calls.
 #[async_trait]
 pub trait WindowRaiser: Send + Sync + std::fmt::Debug {
     /// Brings `window` to the front. `false` when it was not found or the
     /// compositor cannot do it; never an error, the window may still be on top.
     async fn raise(&self, window: Window) -> bool;
-    /// Gives the external windows the whole screen, or room for the dock.
-    async fn full_screen(&self, _on: bool) {}
 }
 
 /// How long the compositor may take to answer.
@@ -106,8 +158,8 @@ pub struct Compositor {
     runtime_dir: Option<PathBuf>,
     /// A request is still with the compositor.
     busy: Arc<AtomicBool>,
-    /// The external windows fill the screen.
-    full: Arc<AtomicBool>,
+    /// Where Android's window belongs, and whether it still has to go there.
+    android: Arc<Mutex<(Option<AndroidPlace>, bool)>>,
     env: ChildEnv,
 }
 
@@ -118,7 +170,7 @@ impl Compositor {
             display: media.wayland_display.clone(),
             runtime_dir: media.xdg_runtime_dir.clone(),
             busy: Arc::default(),
-            full: Arc::default(),
+            android: Arc::default(),
             env: ChildEnv::session(media),
         }
     }
@@ -138,44 +190,63 @@ impl Compositor {
 impl WindowRaiser for Compositor {
     #[cfg(target_os = "linux")]
     async fn raise(&self, window: Window) -> bool {
-        self.request(Some(window)).await
+        let android = matches!(window, Window::Android(_));
+        let raised = self.request(window).await;
+        // Only now there surely is a window to move.
+        if android
+            && raised
+            && let Some(place) = self.place_to_take()
+            && !self.move_android(place).await
+        {
+            // Tried again the next time.
+            self.android
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1 = true;
+        }
+        raised
     }
 
     #[cfg(not(target_os = "linux"))]
     async fn raise(&self, _window: Window) -> bool {
         false
     }
+}
 
-    async fn full_screen(&self, on: bool) {
-        self.full.store(on, std::sync::atomic::Ordering::Release);
+impl Compositor {
+    /// Moves Android's window, now and again when it is next raised: it may not
+    /// be there yet.
+    pub async fn place_android(&self, place: AndroidPlace) {
+        *self.android.lock().unwrap_or_else(PoisonError::into_inner) = (Some(place), true);
         #[cfg(target_os = "linux")]
-        for _ in 0..RAISE_TRIES {
-            if self.request(None).await {
-                if !on {
-                    self.put_android_back().await;
-                }
-                return;
-            }
-            tokio::time::sleep(RAISE_PAUSE).await;
-        }
+        self.move_android(place).await;
+    }
+
+    /// The place a window that was just raised has to take. A new one always
+    /// opens at the usual place.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn place_to_take(&self) -> Option<AndroidPlace> {
+        let mut android = self.android.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = std::mem::take(&mut android.1);
+        android.0.filter(|p| due || *p == AndroidPlace::Left)
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Compositor {
-    /// labwc puts a window that was full screen beside the dock, but Android's
-    /// belongs half under it. Only a key binding of `deploy/labwc/rc.xml` can
-    /// move it there.
-    async fn put_android_back(&self) {
-        let args = ["keyboard", "type", "m", "modifiers", "SUPER,CTRL"];
+    /// Only a key binding of `deploy/labwc/rc.xml` can move a window.
+    async fn move_android(&self, place: AndroidPlace) -> bool {
+        let args = ["keyboard", "type", place.key(), "modifiers", "SUPER,CTRL"];
         let moved = process::run("wlrctl", &args, &self.env, None, RAISE_BUDGET).await;
-        if !moved.as_ref().is_ok_and(|out| out.success) {
-            tracing::warn!("Android's window could not be moved back");
+        let moved = moved.is_ok_and(|out| out.success);
+        if !moved {
+            tracing::warn!(?place, "Android's window could not be moved");
         }
+        moved
     }
 
-    /// Gives the windows their size and raises one of them.
-    async fn request(&self, window: Option<Window>) -> bool {
+    /// Raises a window. The browser gives up the whole screen.
+    async fn request(&self, window: Window) -> bool {
         let Some(socket) = self.socket() else {
             tracing::warn!("no XDG_RUNTIME_DIR: windows cannot be raised");
             return false;
@@ -189,11 +260,10 @@ impl Compositor {
         }
         let busy = Busy(self.busy.clone());
         let (answer, work) = tokio::sync::oneshot::channel();
-        let full = self.full.load(Ordering::Acquire);
         let started = std::thread::Builder::new()
             .name("raise-window".into())
             .spawn(move || {
-                let raised = toplevel::activate(&socket, window, full);
+                let raised = toplevel::activate(&socket, window);
                 drop(busy);
                 let _ = answer.send(raised);
             });
@@ -258,13 +328,8 @@ mod toplevel {
         toplevels: Vec<Toplevel>,
     }
 
-    /// Gives the external windows the whole screen or room for the dock, and
-    /// activates the first one that matches `window`; `Ok(false)` when none does.
-    pub(super) fn activate(
-        socket: &Path,
-        window: Option<Window>,
-        full: bool,
-    ) -> Result<bool, String> {
+    /// Activates the first window that matches `window`; `Ok(false)` when none does.
+    pub(super) fn activate(socket: &Path, window: Window) -> Result<bool, String> {
         let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
         let conn = Connection::from_socket(stream).map_err(|e| e.to_string())?;
         let (globals, mut queue) =
@@ -282,18 +347,10 @@ mod toplevel {
             queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         }
         for t in &state.toplevels {
-            if t.full != full && !Window::Shell.matches(&t.app_id, &t.title) {
-                if full {
-                    t.handle.set_fullscreen(None);
-                } else {
-                    t.handle.unset_fullscreen();
-                }
+            if t.full && Window::may_fill(&t.app_id) {
+                t.handle.unset_fullscreen();
             }
         }
-        let Some(window) = window else {
-            queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
-            return Ok(true);
-        };
         let Some(found) = state
             .toplevels
             .iter()
@@ -384,7 +441,7 @@ mod toplevel {
                 Event::Title { title } => entry.title = title,
                 // A list of numbers of four bytes each; 3 is full screen.
                 Event::State { state } => {
-                    entry.full = state.chunks_exact(4).any(|n| n == 3u32.to_ne_bytes());
+                    entry.full = state.as_chunks().0.contains(&3u32.to_ne_bytes());
                 }
                 _ => {}
             }
@@ -430,6 +487,42 @@ mod tests {
         let again = std::time::Instant::now();
         assert!(!compositor.raise(Window::Shell).await);
         assert!(again.elapsed() < RAISE_BUDGET);
+    }
+
+    #[test]
+    fn androids_window_lies_so_that_the_app_is_beside_the_dock() {
+        // Dock, window and app; where the window begins, and its place.
+        for (window, app, x, place) in [
+            (1334, 1186, 74, AndroidPlace::Usual),
+            (1920, 1772, 74, AndroidPlace::Usual),
+            (1920, 1186, -219, AndroidPlace::Left),
+        ] {
+            assert_eq!(window_x(148, window, app), x);
+            assert_eq!(AndroidPlace::of(148, window, app), place);
+        }
+        assert_ne!(AndroidPlace::Usual.key(), AndroidPlace::Left.key());
+    }
+
+    #[tokio::test]
+    async fn a_window_takes_its_place_when_it_is_there() {
+        let compositor = Compositor::new(&MediaConfig::default());
+        assert_eq!(compositor.place_to_take(), None);
+        compositor.place_android(AndroidPlace::Usual).await;
+        assert_eq!(compositor.place_to_take(), Some(AndroidPlace::Usual));
+        assert_eq!(compositor.place_to_take(), None);
+        // A window that is opened anew would be at the usual place again.
+        compositor.place_android(AndroidPlace::Left).await;
+        for _ in 0..2 {
+            assert_eq!(compositor.place_to_take(), Some(AndroidPlace::Left));
+        }
+    }
+
+    #[test]
+    fn only_the_browser_gives_up_the_whole_screen() {
+        assert!(Window::may_fill("chrome-www.youtube.com__-Default"));
+        for id in ["Waydroid", "waydroid.com.waze", "carlink-shell"] {
+            assert!(!Window::may_fill(id), "{id}");
+        }
     }
 
     #[test]

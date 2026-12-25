@@ -1,6 +1,5 @@
-//! Colours of the two themes and of the app icons. The values are those of
-//! `docs/design/tokens.json`. The car's night signal selects the theme when
-//! `shell.theme = "auto"`.
+//! Colours of the two themes and of the app icons. The car's night signal selects
+//! the theme when `shell.theme = "auto"`.
 
 use egui::Color32;
 
@@ -32,19 +31,30 @@ pub struct Palette {
     pub danger: Color32,
     /// Healthy connection.
     pub ok: Color32,
-    /// Top of the landscape's sky.
-    pub sky_top: Color32,
-    /// Bottom of the sky.
-    pub sky_bottom: Color32,
-    /// The ridges, far to near.
-    pub ridge_far: Color32,
-    /// See `ridge_far`.
-    pub ridge_mid: Color32,
-    /// See `ridge_far`.
-    pub ridge_near: Color32,
-    /// Sun or moon.
-    pub celestial: Color32,
+    /// The assistant while it listens or speaks, on the clock's pill.
+    pub amber: Color32,
+    /// Numbers and dots for news; white text goes on it.
+    pub badge: Color32,
+    /// A tile or pill on any background.
+    pub raised: Color32,
+    /// Lies over a control under the finger.
+    pub pressed: Color32,
+    /// The panel of the side bar.
+    pub glass: Color32,
+    /// Its edge.
+    pub glass_edge: Color32,
+    /// Behind the name of an app on the home picture.
+    pub name_pill: Color32,
+    /// The curves of the home picture.
+    pub curves: [Color32; 3],
+    /// The thin line along them.
+    pub curve_line: Color32,
 }
+
+const AMBER: Color32 = Color32::from_rgb(0xF7, 0xB7, 0x31);
+
+/// Buttons that take a call, and the phone's icon. White signs go on it.
+pub const CALL: Color32 = Color32::from_rgb(0x1F, 0x9D, 0x46);
 
 /// How long day turns into night, ms.
 pub const FADE_MS: u64 = 400;
@@ -58,7 +68,7 @@ pub fn app_colours(app: &AppId) -> (Color32, Color32) {
         AppId::GoogleMaps => (Color32::WHITE, rgb(0x42, 0x85, 0xF4)),
         AppId::Spotify | AppId::NowPlaying => (rgb(0x1E, 0xD7, 0x60), rgb(0x08, 0x14, 0x0C)),
         AppId::YouTube => (rgb(0xFF, 0x00, 0x33), Color32::WHITE),
-        AppId::Phone => (rgb(0x12, 0x80, 0x3F), Color32::WHITE),
+        AppId::Phone => (CALL, Color32::WHITE),
         AppId::Assistant => (rgb(0x4B, 0x3B, 0x8F), Color32::WHITE),
         AppId::Settings => (rgb(0x5B, 0x6B, 0x73), Color32::WHITE),
         AppId::Home | AppId::Browser | AppId::Android(_) => (rgb(0x2D, 0x55, 0x65), Color32::WHITE),
@@ -82,55 +92,72 @@ impl Palette {
             warning: m(self.warning, to.warning),
             danger: m(self.danger, to.danger),
             ok: m(self.ok, to.ok),
-            sky_top: m(self.sky_top, to.sky_top),
-            sky_bottom: m(self.sky_bottom, to.sky_bottom),
-            ridge_far: m(self.ridge_far, to.ridge_far),
-            ridge_mid: m(self.ridge_mid, to.ridge_mid),
-            ridge_near: m(self.ridge_near, to.ridge_near),
-            celestial: m(self.celestial, to.celestial),
+            amber: m(self.amber, to.amber),
+            badge: m(self.badge, to.badge),
+            raised: m(self.raised, to.raised),
+            pressed: m(self.pressed, to.pressed),
+            glass: m(self.glass, to.glass),
+            glass_edge: m(self.glass_edge, to.glass_edge),
+            name_pill: m(self.name_pill, to.name_pill),
+            curves: std::array::from_fn(|i| m(self.curves[i], to.curves[i])),
+            curve_line: m(self.curve_line, to.curve_line),
         }
     }
 
     /// Night.
     pub const DARK: Palette = Palette {
-        background: Color32::from_rgb(9, 26, 36),
-        dock: Color32::from_rgb(11, 27, 36),
-        surface: Color32::from_rgb(29, 58, 71),
-        surface_hi: Color32::from_rgb(45, 85, 101),
-        text: Color32::from_rgb(242, 247, 248),
-        text_dim: Color32::from_rgb(169, 192, 200),
-        accent: Color32::from_rgb(255, 138, 76),
-        on_accent: Color32::from_rgb(36, 16, 10),
-        warning: Color32::from_rgb(255, 210, 94),
-        danger: Color32::from_rgb(255, 111, 145),
-        ok: Color32::from_rgb(111, 221, 160),
-        sky_top: Color32::from_rgb(9, 26, 36),
-        sky_bottom: Color32::from_rgb(27, 60, 74),
-        ridge_far: Color32::from_rgb(29, 61, 74),
-        ridge_mid: Color32::from_rgb(22, 49, 61),
-        ridge_near: Color32::from_rgb(15, 37, 48),
-        celestial: Color32::from_rgb(111, 141, 152),
+        background: Color32::from_rgb(0x0B, 0x0B, 0x14),
+        dock: Color32::from_rgb(0x0B, 0x0B, 0x14),
+        surface: Color32::from_rgb(0x1C, 0x1C, 0x24),
+        surface_hi: Color32::from_rgb(0x41, 0x41, 0x48),
+        text: Color32::WHITE,
+        text_dim: Color32::from_rgb(0xB0, 0xB0, 0xB3),
+        accent: Color32::from_rgb(0x5E, 0x8B, 0xFF),
+        on_accent: Color32::from_rgb(0x0B, 0x0B, 0x14),
+        warning: AMBER,
+        danger: Color32::from_rgb(0xFF, 0x3B, 0x30),
+        ok: Color32::from_rgb(0x34, 0xC7, 0x59),
+        amber: AMBER,
+        badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
+        raised: Color32::from_rgba_premultiplied(31, 31, 31, 31),
+        pressed: Color32::from_rgba_premultiplied(31, 31, 31, 31),
+        glass: Color32::from_rgba_premultiplied(32, 32, 48, 190),
+        glass_edge: Color32::from_rgba_premultiplied(46, 46, 46, 46),
+        name_pill: Color32::from_black_alpha(89),
+        curves: [
+            Color32::from_rgb(0x2A, 0x1E, 0x6E),
+            Color32::from_rgb(0x4B, 0x3F, 0xD1),
+            Color32::from_rgb(0x1B, 0x2B, 0x7A),
+        ],
+        curve_line: Color32::from_rgb(0xA9, 0xA2, 0xF0),
     };
 
-    /// Day.
+    /// Day. The accents are darker here, because they carry text and signs too.
     pub const LIGHT: Palette = Palette {
-        background: Color32::from_rgb(237, 244, 242),
-        dock: Color32::from_rgb(228, 239, 240),
-        surface: Color32::from_rgb(255, 255, 255),
-        surface_hi: Color32::from_rgb(213, 229, 232),
-        text: Color32::from_rgb(16, 36, 44),
-        text_dim: Color32::from_rgb(69, 96, 106),
-        accent: Color32::from_rgb(179, 63, 12),
-        on_accent: Color32::from_rgb(255, 255, 255),
-        warning: Color32::from_rgb(122, 82, 0),
-        danger: Color32::from_rgb(168, 18, 74),
-        ok: Color32::from_rgb(27, 110, 67),
-        sky_top: Color32::from_rgb(183, 213, 220),
-        sky_bottom: Color32::from_rgb(237, 244, 242),
-        ridge_far: Color32::from_rgb(195, 218, 221),
-        ridge_mid: Color32::from_rgb(173, 203, 207),
-        ridge_near: Color32::from_rgb(150, 186, 191),
-        celestial: Color32::from_rgb(255, 246, 220),
+        background: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+        dock: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+        surface: Color32::WHITE,
+        surface_hi: Color32::from_rgb(0xDA, 0xDA, 0xE2),
+        text: Color32::BLACK,
+        text_dim: Color32::from_rgb(0x59, 0x59, 0x5C),
+        accent: Color32::from_rgb(0x2A, 0x5B, 0xE0),
+        on_accent: Color32::WHITE,
+        warning: Color32::from_rgb(0x8A, 0x5A, 0x00),
+        danger: Color32::from_rgb(0xC8, 0x1E, 0x14),
+        ok: Color32::from_rgb(0x1B, 0x7A, 0x36),
+        amber: AMBER,
+        badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
+        raised: Color32::from_black_alpha(20),
+        pressed: Color32::from_black_alpha(31),
+        glass: Color32::from_rgba_premultiplied(184, 184, 190, 190),
+        glass_edge: Color32::from_black_alpha(30),
+        name_pill: Color32::from_rgba_premultiplied(170, 170, 170, 170),
+        curves: [
+            Color32::from_rgb(0xC6, 0xC0, 0xF3),
+            Color32::from_rgb(0xAF, 0xA8, 0xF0),
+            Color32::from_rgb(0xBE, 0xD2, 0xF8),
+        ],
+        curve_line: Color32::WHITE,
     };
 
     /// The palette for a theme choice and the car's night flag.
@@ -238,14 +265,20 @@ mod tests {
             assert!(contrast(p.text, p.dock) >= 7.0, "text on dock");
             assert!(contrast(p.text_dim, p.dock) >= 4.5, "dim text on dock");
             assert!(contrast(p.text_dim, p.background) >= 4.5, "dim text");
-            for behind in [
-                p.sky_top,
-                p.sky_bottom,
-                p.ridge_far,
-                p.ridge_mid,
-                p.ridge_near,
-            ] {
-                assert!(contrast(p.text, behind) >= 7.0, "labels on the landscape");
+            for behind in p.curves.into_iter().chain([p.background]) {
+                let pill = behind.blend(p.name_pill);
+                assert!(contrast(p.text, pill) >= 7.0, "names on the home picture");
+                let glass = behind.blend(p.glass);
+                assert!(contrast(p.text, glass) >= 4.5, "signs in the side bar");
+            }
+            assert!(
+                contrast(Color32::WHITE, p.badge) >= 4.5,
+                "numbers on a badge"
+            );
+            assert!(contrast(Color32::BLACK, p.amber) >= 7.0, "the microphone");
+            // Large signs and words of 38 px.
+            for fill in [p.danger, CALL] {
+                assert!(contrast(Color32::WHITE, fill) >= 3.0, "call buttons");
             }
             for status in [p.warning, p.danger, p.ok, p.accent] {
                 assert!(contrast(status, p.surface) >= 4.5, "status on surface");

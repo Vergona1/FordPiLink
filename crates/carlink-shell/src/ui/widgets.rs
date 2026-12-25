@@ -14,7 +14,7 @@ use egui::{
 use crate::icons::{self, IconKind};
 use crate::keyboard::{Key, KeyOutcome, KeyRepeat, Keyboard};
 use crate::layout::Layout;
-use crate::theme::Palette;
+use crate::theme::{CALL, Palette};
 
 /// Visual role of a button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +62,8 @@ pub(crate) fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
         Look::Normal => (p.surface, p.text),
         Look::Primary => (p.accent, p.on_accent),
         Look::Selected => (p.accent, p.on_accent),
-        Look::Danger => (p.danger, p.on_accent),
-        Look::Ok => (p.ok, p.on_accent),
+        Look::Danger => (p.danger, Color32::WHITE),
+        Look::Ok => (CALL, Color32::WHITE),
         // Unlike a letter key, and never the colour of the screen behind it.
         Look::Ghost => (p.surface_hi, p.text),
     }
@@ -88,20 +88,28 @@ pub fn paint_button(
     pressed: bool,
 ) {
     let (mut fill, mut fg) = colours(look, p);
-    if pressed && enabled {
-        let down = if look == Look::Ghost {
-            p.surface
-        } else {
-            p.surface_hi
-        };
-        (fill, fg) = (down, p.text);
-    }
     if !enabled {
         // Greyed out whatever its colour was: a pale green still looks like "go".
         (fill, fg) = (p.surface.gamma_multiply(0.6), p.text_dim);
     }
     painter.rect_filled(rect, corner(rect.height()), fill);
-    let icon_size = (rect.height() * 0.5).min(text_size * 1.6);
+    paint_label(painter, rect, label, icon, text_size, fg);
+    if pressed && enabled {
+        painter.rect_filled(rect, corner(rect.height()), p.pressed);
+    }
+}
+
+/// The sign and the words of a button, in its middle. Words that do not fit are
+/// cut, never made smaller.
+fn paint_label(
+    painter: &Painter,
+    rect: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    text_size: f32,
+    fg: Color32,
+) {
+    let icon_size = (rect.height() * 0.5).min(text_size * 1.3);
     match (icon, label.is_empty()) {
         (Some(kind), true) => {
             let s = (rect.width().min(rect.height()) * 0.5).max(8.0);
@@ -116,8 +124,8 @@ pub fn paint_button(
             // The icon stands beside its words, and both together in the middle.
             let space = rect.height() * 0.2;
             let room = rect.width() - rect.height() * 0.4 - icon_size - space;
-            let text_size = fit_size(painter, label, text_size, room);
-            let words = width_of(painter, label, text_size).min(room.max(0.0));
+            let label = fit_text(painter, label, text_size, room);
+            let words = width_of(painter, &label, text_size).min(room.max(0.0));
             let left = rect.center().x - (icon_size + space + words) / 2.0;
             let icon_rect = Rect::from_center_size(
                 pos2(left + icon_size / 2.0, rect.center().y),
@@ -134,7 +142,7 @@ pub fn paint_button(
         }
         (None, _) => {
             let room = rect.width() - rect.height() * 0.2;
-            let text_size = fit_size(painter, label, text_size, room);
+            let label = fit_text(painter, label, text_size, room);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -144,6 +152,33 @@ pub fn paint_button(
             );
         }
     }
+}
+
+/// A tappable button with round ends. Returns `true` on the frame it is clicked.
+pub fn pill(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    look: Look,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
+    let response = hit(ui, rect, ("pill", label));
+    let painter = ui.painter();
+    let (fill, fg) = colours(look, p);
+    let fill = if look == Look::Normal {
+        p.surface_hi
+    } else {
+        fill
+    };
+    let round = CornerRadius::same((rect.height() / 2.0).min(255.0) as u8);
+    painter.rect_filled(rect, round, fill);
+    paint_label(painter, rect, label, icon, text_size, fg);
+    if response.is_pointer_button_down_on() {
+        painter.rect_filled(rect, round, p.pressed);
+    }
+    response.clicked()
 }
 
 /// A tappable button. Returns `true` on the frame it is clicked.
@@ -216,8 +251,10 @@ pub fn setting_row(
     let response = hit(ui, rect, salt);
     let pressed = enabled && response.is_pointer_button_down_on();
     let painter = ui.painter();
-    let fill = if pressed { p.surface_hi } else { p.surface };
-    painter.rect_filled(rect, corner(rect.height()), fill);
+    painter.rect_filled(rect, corner(rect.height()), p.surface);
+    if pressed {
+        painter.rect_filled(rect, corner(rect.height()), p.pressed);
+    }
     let quiet = if pressed { p.text } else { p.text_dim };
     let inset = rect.height() * 0.3;
     let y = rect.center().y;
@@ -244,16 +281,15 @@ pub fn setting_row(
         }
         RowEnd::Value(value) => {
             let room = rect.width() * 0.5;
-            let size = fit_size(painter, value, text_size, room);
-            let shown = fit_text(painter, value, size, room);
+            let shown = fit_text(painter, value, text_size, room);
             let at = pos2(rect.right() - inset, y);
-            text(painter, at, Align2::RIGHT_CENTER, &shown, size, quiet);
-            at.x - width_of(painter, &shown, size)
+            text(painter, at, Align2::RIGHT_CENTER, &shown, text_size, quiet);
+            at.x - width_of(painter, &shown, text_size)
         }
     };
     let at = pos2(rect.left() + inset, y);
-    let size = fit_size(painter, label, text_size, left - inset * 0.5 - at.x);
-    text(painter, at, Align2::LEFT_CENTER, label, size, p.text);
+    let label = fit_text(painter, label, text_size, left - inset * 0.5 - at.x);
+    text(painter, at, Align2::LEFT_CENTER, &label, text_size, p.text);
     enabled && response.clicked()
 }
 
@@ -538,7 +574,7 @@ pub fn keyboard(
     let cells: Vec<_> = kb.rows().concat();
     let keys = layout.keyboard_keys(rect, &cells);
     let mut out = KeyboardOutput::default();
-    let size = layout.body_text;
+    let size = layout.text(crate::sizes::search::LETTER);
 
     // Keys fire when the finger lifts over the key it went down on, however far it
     // moved inside the key and however long it stayed: in a moving car a press is
@@ -690,6 +726,22 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// The last `count` lines of a text that is wrapped at `width`.
+pub fn last_lines(
+    painter: &Painter,
+    value: &str,
+    size: f32,
+    width: f32,
+    count: usize,
+) -> Vec<String> {
+    let words = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let font = FontId::proportional(size.max(1.0));
+    let galley = painter.layout(words, font, Color32::PLACEHOLDER, width.max(1.0));
+    let skip = galley.rows.len().saturating_sub(count);
+    let rows = galley.rows.iter().skip(skip);
+    rows.map(|row| row.text().trim().to_owned()).collect()
 }
 
 /// Draws wrapped text inside `rect`, top-down, at most as many lines as fit.
@@ -861,9 +913,13 @@ mod tests {
                 Look::Ghost,
             ] {
                 let (fill, text) = colours(look, &p);
-                assert!(crate::theme::contrast(text, fill) >= 4.5, "{look:?}");
+                // The buttons of a call are large and white, as people know them.
+                let call = matches!(look, Look::Danger | Look::Ok);
+                let least = if call { 3.0 } else { 4.5 };
+                assert!(crate::theme::contrast(text, fill) >= least, "{look:?}");
             }
             assert!(crate::theme::contrast(p.text, p.surface_hi) >= 4.5);
+            assert!(crate::theme::contrast(p.text, p.surface.blend(p.pressed)) >= 4.5);
         }
     }
 
@@ -890,6 +946,23 @@ mod tests {
             }
             assert_eq!(fit_text(painter, "Sam", 20.0, 100.0), "Sam");
             assert_eq!(fit_text(painter, "a\nb", 20.0, 100.0), "a b");
+        });
+        full.textures_delta.clear();
+    }
+
+    #[test]
+    fn of_a_long_answer_the_last_lines_are_shown() {
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_ui(RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let long = "one two three four five six seven eight nine ten".repeat(30);
+            let lines = last_lines(painter, &long, 36.0, 400.0, 2);
+            assert_eq!(lines.len(), 2);
+            assert!(lines.join(" ").ends_with("eight nine ten"), "{lines:?}");
+            for line in &lines {
+                assert!(width_of(painter, line, 36.0) <= 401.0, "{line}");
+            }
+            assert_eq!(last_lines(painter, "Yes", 36.0, 400.0, 2), ["Yes"]);
         });
         full.textures_delta.clear();
     }

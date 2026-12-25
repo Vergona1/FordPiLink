@@ -505,6 +505,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         video: apps.video,
         launcher: apps.launcher,
         telephony: phone.telephony,
+        carplay: carplay.clone(),
         router: apps.router,
         pairing: apps.pairing,
         bluetooth: phone.bluetooth,

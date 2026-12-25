@@ -24,19 +24,19 @@ use carlink_core::{
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
 use crate::arrange;
-use crate::background;
 use crate::demo::FakeDaemon;
-use crate::dictation::Target;
 use crate::inbox::{self, SharedInbox};
 use crate::ipc_client::{self, Wake};
 use crate::keyboard::{KeyRepeat, Keyboard};
 use crate::layout::{Layout, TAP_MAX_S};
-use crate::screen::{Screen, ScreenStack};
+use crate::screen::{PhoneTab, Screen, ScreenStack, SettingsPage};
 use crate::search::SearchModel;
-use crate::state::{Gates, ShellInput, ShellState};
+use crate::state::{Gates, ShellInput, ShellState, TOAST_TTL_MS};
 use crate::theme::{self, Palette};
-use crate::tiles::{self, TileAction};
+use crate::tiles::{self, Recents, TileAction};
+use crate::ui::dock::HomePress;
 use crate::ui::home::{HomeView, Opening};
+use crate::ui::overlay::assistant_active;
 
 /// Where a finger is lifted that must not tap anything.
 const NOWHERE: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
@@ -48,10 +48,17 @@ const SIZE_GRACE_FRAMES: u32 = 3;
 const SIZE_RETRY_MS: u64 = 1_000;
 /// Interval of the demo daemon's clock.
 const DEMO_TICK: Duration = Duration::from_secs(1);
-/// How long the assistant panel stays after a turn the user did not open, ms.
+/// How long the assistant's card stays after a turn the user did not open, ms.
 pub const ASSISTANT_LINGER_MS: u64 = 4_000;
-/// Redraw interval when nothing changes but the clock, ms.
+/// Redraw interval of a screen that may count something, ms.
 const IDLE_REPAINT_MS: u64 = 1_000;
+/// Time between two minutes on the clock, ms.
+const MINUTE_MS: u64 = 60_000;
+/// How long the picture of an app that opens stays once the app is in front, ms.
+/// Until then the compositor may still show the window that was there before.
+pub(crate) const OPENING_HOLD_MS: u64 = 250;
+/// How long the arrows wait for the car to give the picture another size, ms.
+const SIZE_SWITCH_MS: u64 = 2_000;
 /// How long the dock stays over a fullscreen video, ms.
 const DOCK_LINGER_MS: u64 = 5_000;
 /// Redraw interval while a toast, a countdown, the assistant or playback is on screen, ms.
@@ -125,10 +132,10 @@ pub enum UiAction {
     Back,
     /// Return to the launcher (and leave any external app in front).
     Home,
-    /// Put the dock away (`true`), or show it again.
-    FullScreen(bool),
-    /// The next size for what the app in front draws.
-    Zoom,
+    /// Ask the car for the other size of the picture.
+    SwitchSize,
+    /// How large the Android apps draw, per cent.
+    Zoom(u16),
     /// Open (`true`) or close the assistant overlay.
     Assistant(bool),
     /// Answer the arrival banner: Go (`true`) or Dismiss (`false`).
@@ -139,14 +146,7 @@ pub enum UiAction {
     /// Open (`true`) or close the type-into-app sheet.
     TypeSheet(bool),
     /// An app's icon was tapped.
-    OpenApp {
-        /// The app.
-        app: AppId,
-        /// What was tapped, for the app to grow from.
-        from: Option<egui::Rect>,
-    },
-    /// The dock's microphone: speak into the app in front.
-    Dictate,
+    OpenApp(AppId),
     /// Open (`true`) or close "Set up with your phone". Open again: a new code.
     PhoneSetup(bool),
     /// Take an app out of the dock.
@@ -208,24 +208,27 @@ pub struct ShellApp {
     pub(crate) nav_choices: Vec<Place>,
     pub(crate) list_offset: usize,
     pub(crate) started: Instant,
-    /// The launcher's pages, gestures and landscape.
+    /// The launcher's pages, gestures and picture.
     pub(crate) home: HomeView,
-    /// An app that was started and is not in front yet.
+    /// An app that was started, until it is in front.
     pub(crate) opening: Option<Opening>,
+    /// An external app was in front as of the last pump.
+    seen_external: bool,
+    /// The apps in the side bar.
+    pub(crate) recents: Recents,
+    /// The app that was noted there last.
+    seen_app: Option<AppId>,
+    /// The finger on Home.
+    pub(crate) home_press: HomePress,
     /// The colours a fade started from, the ones it goes to, and since when.
     fade: (Palette, Palette, u64),
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
-    /// Only the handle is left of it.
-    window_handle: bool,
     /// Until when the dock stays over a fullscreen video, ms; `None` without one.
     dock_until: Option<u64>,
-    /// The owner put the dock away, and what the daemon knows of it.
-    dock_away: bool,
-    /// How large the apps draw, per cent.
-    zoom: u16,
-    dock_away_sent: bool,
+    /// Until when the arrows wait for the car, ms.
+    switching_until: u64,
     /// The window has not got the size it was asked to take.
     size_miss: Option<SizeMiss>,
     /// The fullscreen request of `--fullscreen`, sent once.
@@ -294,14 +297,15 @@ impl ShellApp {
             started: Instant::now(),
             home: HomeView::default(),
             opening: None,
+            seen_external: false,
+            recents: Recents::default(),
+            seen_app: None,
+            home_press: HomePress::Up,
             fade: (Palette::DARK, Palette::DARK, 0),
             external_mode: options.external_mode,
             window_external: false,
-            window_handle: false,
             dock_until: None,
-            dock_away: false,
-            zoom: 100,
-            dock_away_sent: false,
+            switching_until: 0,
             size_miss: None,
             fullscreen: options.fullscreen,
             fullscreen_pending: options.fullscreen,
@@ -360,39 +364,35 @@ impl ShellApp {
             Some(display) => (display.width_mm, Some(display.safe_area)),
             None => (0, None),
         };
-        let mut layout = Layout::new(
+        let layout = Layout::new(
             window_w,
             window_h,
             mm,
             shell.min_touch_target_mm,
             shell.scale,
         );
-        if self.full_screen() {
-            layout.dock_w = layout.handle_size().x;
-        }
         match safe {
             Some(area) => layout.with_safe_area(area),
             None => layout,
         }
     }
 
-    /// Whether the dock is away. The launcher always has it, and during a call it is
-    /// there to show the call and to end it.
-    pub(crate) fn full_screen(&self) -> bool {
-        let launcher = self.stack.current() == Screen::Home && !self.state.external_foreground();
-        self.dock_away && !launcher && !self.state.in_call()
+    /// The layout for the window as it is now, `size` large. One that is only as wide
+    /// as the side bar, also for the moment until it has grown again, keeps the layout
+    /// of the full size: the bar must not follow the width of the window.
+    fn window_layout(&self, size: egui::Vec2) -> Layout {
+        if self.window_external || size.x < self.small_size().x + 1.0 {
+            let (w, h) = self.full_size();
+            self.layout(w, h)
+        } else {
+            self.layout(size.x.round() as u32, size.y.round() as u32)
+        }
     }
 
-    /// The size of the window while an external app is in front: the dock, or
-    /// only the handle that brings it back.
+    /// The size of the window while an external app is in front: the side bar.
     fn small_size(&self) -> egui::Vec2 {
         let (w, h) = self.full_size();
-        let layout = self.layout(w, h);
-        if self.full_screen() {
-            layout.handle_size()
-        } else {
-            egui::vec2(layout.dock_w, h as f32)
-        }
+        egui::vec2(self.layout(w, h).dock_w, h as f32)
     }
 
     /// The window size we want: the car's display once known, else the bench size.
@@ -420,6 +420,7 @@ impl ShellApp {
             return None;
         }
         self.last_display = reported;
+        self.switching_until = 0;
         let d = self.state.display?;
         if self.usable_display().is_none() {
             tracing::warn!(
@@ -472,11 +473,11 @@ impl ShellApp {
     }
 
     /// Starts an app from its icon.
-    fn open_app(&mut self, app: AppId, from: Option<egui::Rect>) {
+    fn open_app(&mut self, app: AppId) {
         match tiles::action_for(&app) {
             TileAction::Assistant => {
-                let open = !self.assistant_open;
-                self.apply(UiAction::Assistant(open));
+                let start = !assistant_active(self.state.assistant.phase);
+                self.apply(UiAction::Assistant(start));
             }
             TileAction::Open(screen) => {
                 if self.stack.current() != screen || self.state.external_foreground() {
@@ -490,10 +491,10 @@ impl ShellApp {
                 if self.centre_is_ours() {
                     self.opening = Some(Opening {
                         app: app.clone(),
-                        from,
                         since: self.now_ms(),
                         screen: self.stack.current(),
                         failures: self.state.launch_failures,
+                        there: None,
                     });
                 }
                 self.send(ShellCommand::Launch { app });
@@ -501,17 +502,64 @@ impl ShellApp {
         }
     }
 
-    /// Ends the opening picture when the app is there, or will not come.
-    fn watch_opening(&mut self) {
+    /// Shows the picture of an app that comes to the front in place of our own
+    /// screen, tapped or not, and ends it when the app is there or will not come.
+    fn watch_opening(&mut self, now_ms: u64) {
+        let external = self.state.external_foreground();
+        let came = external && !std::mem::replace(&mut self.seen_external, external);
+        if came && let Some(app) = self.state.foreground.clone() {
+            let since = match &self.opening {
+                Some(opening) if opening.app == app => opening.since,
+                _ => now_ms,
+            };
+            self.opening = Some(Opening {
+                app,
+                since,
+                screen: self.stack.current(),
+                failures: self.state.launch_failures,
+                there: Some(now_ms),
+            });
+        }
         let over = self.opening.as_ref().is_some_and(|o| {
-            self.state.external_foreground()
-                || !self.state.connected
-                || self.state.launch_failures != o.failures
-                || self.stack.current() != o.screen
+            !self.state.connected
+                || match o.there {
+                    Some(there) => !external || now_ms.saturating_sub(there) >= OPENING_HOLD_MS,
+                    None => {
+                        self.state.launch_failures != o.failures || self.stack.current() != o.screen
+                    }
+                }
         });
         if over {
             self.opening = None;
         }
+    }
+
+    /// Keeps the side bar's list of the apps used last.
+    fn watch_recents(&mut self) {
+        let app = if self.state.external_foreground() {
+            self.state.foreground.clone()
+        } else {
+            self.stack.current().app_id()
+        };
+        if app == Some(AppId::Phone) && std::mem::take(&mut self.state.missed_calls) > 0 {
+            self.stack.phone = PhoneTab::Recents;
+        }
+        if app != self.seen_app {
+            self.seen_app.clone_from(&app);
+            if let Some(app) = app {
+                self.note_app(&app);
+            }
+        }
+    }
+
+    /// `app` was used just now.
+    fn note_app(&mut self, app: &AppId) {
+        let app = match app {
+            AppId::NowPlaying => &AppId::Spotify,
+            app => app,
+        };
+        let pins = self.look().home.pins;
+        self.recents.opened(app, &pins);
     }
 
     /// Ends arranging when it was left alone or something else needs the screen.
@@ -552,6 +600,10 @@ impl ShellApp {
         };
         self.home.let_go();
         if let Some(home) = arranging.finish() {
+            if home.pins != self.look().home.pins {
+                // The new choice is what the side bar shows now.
+                self.recents.forget();
+            }
             if let Some(settings) = &mut self.state.settings {
                 settings.look.home = home.clone();
             }
@@ -570,9 +622,15 @@ impl ShellApp {
         self.transport.send(command);
     }
 
-    /// Records the request id of a list request, so only its answer is kept.
+    /// Records the request id of a list request, so only its answer is kept, and a
+    /// call that is declined.
     fn note_expected(&mut self, command: &ShellCommand) {
         match command {
+            ShellCommand::Call(CallCommand::HangUp)
+                if self.state.call.status == CallStatus::Incoming =>
+            {
+                self.state.declined = true;
+            }
             ShellCommand::FindFuel { request_id } => {
                 self.state.expected.places = Some(*request_id);
             }
@@ -602,9 +660,10 @@ impl ShellApp {
     /// Opens a screen, running its entry commands. Over an external app the
     /// launcher comes back first, so the screen is not hidden behind it.
     pub fn open(&mut self, screen: Screen) {
+        let opening = self.opening.take().is_some();
         if self.state.external_foreground() {
             self.leave_external();
-        } else if self.opening.take().is_some() {
+        } else if opening {
             // An app that is still starting must not cover this screen later.
             self.send(ShellCommand::GoHome);
         }
@@ -679,7 +738,8 @@ impl ShellApp {
             UiAction::Send(command) => self.send(command),
             UiAction::Open(screen) => self.open(screen),
             UiAction::Back => {
-                if self.assistant_open {
+                // Over an app its sign is in the side bar, and Back is the app's.
+                if self.assistant_open && self.centre_is_ours() {
                     self.stop_assistant_turn();
                     self.close_assistant();
                 } else if self.setup.is_some() {
@@ -697,22 +757,24 @@ impl ShellApp {
                 }
                 self.list_offset = 0;
             }
-            UiAction::FullScreen(on) => self.dock_away = on,
-            UiAction::Zoom => {
-                // Smaller first: what does not fit is why one looks for this button.
-                self.zoom = match self.zoom {
-                    100 => 75,
-                    75 => 60,
-                    60 => 150,
-                    150 => 125,
-                    _ => 100,
-                };
-                self.send(ShellCommand::Zoom { percent: self.zoom });
+            UiAction::SwitchSize => {
+                let now_ms = self.now_ms();
+                if now_ms >= self.switching_until {
+                    self.switching_until = now_ms + SIZE_SWITCH_MS;
+                    self.send(ShellCommand::SwitchScreenSize);
+                }
+            }
+            UiAction::Zoom(percent) => {
+                if self.look().app_size_pct != percent {
+                    if let Some(settings) = &mut self.state.settings {
+                        settings.look.app_size_pct = percent;
+                    }
+                    self.send(ShellCommand::Zoom { percent });
+                }
             }
             UiAction::Home => {
-                self.dock_away = false;
                 self.finish_arranging();
-                if self.opening.take().is_some() {
+                if self.opening.take().is_some() && !self.state.external_foreground() {
                     // It may still come up: ask for the launcher once more.
                     self.send(ShellCommand::GoHome);
                 }
@@ -728,6 +790,7 @@ impl ShellApp {
             UiAction::Assistant(open) => {
                 self.assistant_open = open;
                 self.assistant.auto = false;
+                self.assistant.idle_since = Some(self.now_ms());
                 self.send(ShellCommand::Assistant { start: open });
             }
             UiAction::ResolveArrival { accept } => {
@@ -748,17 +811,7 @@ impl ShellApp {
                     self.close_type_sheet();
                 }
             }
-            UiAction::OpenApp { app, from } => self.open_app(app, from),
-            UiAction::Dictate => {
-                if self.type_sheet.is_none() {
-                    self.apply(UiAction::TypeSheet(true));
-                }
-                if self.sheet_takes_speech() {
-                    let text = self.type_sheet.clone().unwrap_or_default();
-                    let now_ms = self.now_ms();
-                    self.press_mic(Target::Sheet, &text, now_ms);
-                }
-            }
+            UiAction::OpenApp(app) => self.open_app(app),
             UiAction::PhoneSetup(true) => {
                 let now_ms = self.now_ms();
                 self.open_setup(now_ms);
@@ -815,15 +868,14 @@ impl ShellApp {
     }
 
     /// Cancels a running assistant turn (listening, thinking or speaking). Called
-    /// before the panel is hidden by Home or Back: a turn must never keep running
-    /// without its indicator and its cancel button on screen (spec 08 section 7.1).
+    /// when Home or Back takes its card away.
     fn stop_assistant_turn(&mut self) {
-        if crate::ui::overlay::assistant_active(self.state.assistant.phase) {
+        if assistant_active(self.state.assistant.phase) {
             self.send(ShellCommand::Assistant { start: false });
         }
     }
 
-    /// Hides the assistant panel.
+    /// Hides the assistant's card.
     fn close_assistant(&mut self) {
         self.assistant_open = false;
         self.assistant.auto = false;
@@ -861,7 +913,9 @@ impl ShellApp {
                         // change to report.
                         self.stack.home();
                         self.last_screen_sent = Some(Screen::Home);
-                        (ToastLevel::Info, format!("Navigating with {app}"))
+                        let text = outcome.reason;
+                        let text = text.unwrap_or_else(|| format!("Navigating with {app}"));
+                        (ToastLevel::Info, text)
                     }
                     NavDelivery::PendingConfirm => (
                         ToastLevel::Info,
@@ -928,7 +982,8 @@ impl ShellApp {
         }
         self.watch_state(now_ms);
         self.watch_setup(now_ms);
-        self.watch_opening();
+        self.watch_opening(now_ms);
+        self.watch_recents();
         self.watch_arranging(now_ms);
         self.watch_page_field();
         self.watch_dictation(now_ms);
@@ -976,8 +1031,6 @@ impl ShellApp {
         let hellos = self.state.hello_count;
         if hellos != self.seen_hello_count {
             self.seen_hello_count = hellos;
-            // A new daemon starts with the dock.
-            self.dock_away_sent = false;
             if self.state.hello {
                 self.hello_at_ms = now_ms;
                 self.last_screen_sent = None;
@@ -995,7 +1048,7 @@ impl ShellApp {
         }
 
         // The daemon brought an app to the front: a shell app opens its screen, the
-        // assistant opens its panel, an external app is shown by the window itself.
+        // assistant opens its card, an external app is shown by the window itself.
         let foreground = self.state.foreground.clone();
         if foreground != self.seen_foreground {
             self.seen_foreground = foreground.clone();
@@ -1026,6 +1079,10 @@ impl ShellApp {
         if status != self.seen_call {
             let was = self.seen_call;
             self.seen_call = status;
+            if was == CallStatus::Idle || status == CallStatus::Active {
+                // One tap away, also beside a map.
+                self.note_app(&AppId::Phone);
+            }
             if matches!(was, CallStatus::Idle | CallStatus::Incoming)
                 && matches!(
                     status,
@@ -1048,8 +1105,8 @@ impl ShellApp {
         }
         self.seen_passkey = passkey;
 
-        // The assistant panel opens when a turn starts, and closes again shortly after
-        // a turn the user did not open.
+        // The assistant's card opens when a turn starts, and closes again shortly after
+        // a turn the user did not open. Over an app nobody can close it by hand.
         let phase = self.state.assistant.phase;
         if phase != self.assistant.phase {
             let was = self.assistant.phase;
@@ -1067,7 +1124,7 @@ impl ShellApp {
             AssistantPhase::Idle | AssistantPhase::Error
         );
         if self.assistant_open
-            && self.assistant.auto
+            && (self.assistant.auto || !self.centre_is_ours())
             && done
             && self
                 .assistant
@@ -1081,7 +1138,7 @@ impl ShellApp {
     /// Whether the shell paints the centre: its own screen, opaque. `false` while
     /// an external window (Waze, Maps, the YouTube window) owns it; the centre is
     /// then transparent whatever overlay is up, so the map stays visible under a
-    /// call card, the assistant bar or an arrival banner.
+    /// call card or an arrival banner.
     ///
     /// One exception, as a second line of defence for the video gate: with the
     /// YouTube window in front and video not allowed, the shell takes the centre
@@ -1091,11 +1148,12 @@ impl ShellApp {
     }
 
     /// Whether the window must be at full size (strip mode): the shell paints the
-    /// centre, or an overlay has to be drawn over an external app (incoming-call
-    /// card, assistant, type-into-app sheet, arrival banner).
+    /// centre, or something has to be drawn over an external app (incoming-call
+    /// card, type-into-app sheet, arrival banner). The assistant has its sign in the
+    /// side bar there, so the app stays visible and takes touches.
     pub fn window_needs_full(&self) -> bool {
         self.centre_is_ours()
-            || self.assistant_open
+            || self.opening.is_some()
             || ringing_call(&self.state.call).is_some()
             || self.type_sheet.is_some()
             || self.state.arrival.is_some()
@@ -1134,13 +1192,10 @@ impl ShellApp {
     /// touches; the full window comes back when the shell draws there again.
     /// Transparent mode keeps the full window and does nothing here.
     fn sync_window_mode(&mut self, ctx: &egui::Context, external: bool) {
-        let handle = external && self.full_screen();
-        if self.external_mode != ExternalMode::Strip
-            || (external, handle) == (self.window_external, self.window_handle)
-        {
+        if self.external_mode != ExternalMode::Strip || external == self.window_external {
             return;
         }
-        (self.window_external, self.window_handle) = (external, handle);
+        self.window_external = external;
         if external {
             let size = self.small_size();
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1240,9 +1295,61 @@ impl ShellApp {
         self.state.apply(ShellInput::Event(Box::new(event)), now);
     }
 
-    /// How long until the screen needs the next redraw.
+    /// Opens what no `--screen` names, for pictures of the demo. `false` when it does
+    /// not know `name` either.
+    pub fn show_page(&mut self, name: &str) -> bool {
+        let settings = match name {
+            "driving" => Some(SettingsPage::Driving),
+            "spotify" => Some(SettingsPage::Spotify),
+            "vehicle" => Some(SettingsPage::Vehicle),
+            "about" => Some(SettingsPage::About),
+            _ => None,
+        };
+        match (settings, name) {
+            (Some(page), _) => {
+                self.open(Screen::Settings);
+                self.stack.open_page(page);
+            }
+            (None, "phone-keypad") => {
+                self.open(Screen::Phone);
+                self.stack.phone = PhoneTab::Keypad;
+            }
+            (None, "phone-filter") => {
+                self.open(Screen::Phone);
+                self.contact_filter_open = true;
+            }
+            (None, "music-results") => {
+                self.open(Screen::NowPlaying);
+                self.open_music_search();
+                self.music_query = "a".into();
+                let (request_id, query) = (self.request_id(), "a".into());
+                let search = MusicCommand::Search { request_id, query };
+                self.send(ShellCommand::Music(search));
+                self.show_music_results();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// How long until the screen needs the next redraw when nothing happens: what the
+    /// daemon reports and what the user does wake the window by themselves.
     fn next_repaint(&self, now_ms: u64) -> Duration {
-        let mut wait = IDLE_REPAINT_MS;
+        let ours = self.centre_is_ours();
+        let still = matches!(self.transport, Transport::Daemon { .. })
+            && (!ours || self.stack.current() == Screen::Home)
+            && self.home.arranging.is_none()
+            && self.setup.is_none();
+        // A little after the minute, so that the clock has turned.
+        let mut wait = if still {
+            MINUTE_MS - unix_ms() % MINUTE_MS + 20
+        } else {
+            IDLE_REPAINT_MS
+        };
+        if !self.state.foreground_known {
+            // The report of our screen waits for it.
+            wait = wait.min(FOREGROUND_REPLAY_GRACE_MS);
+        }
         if self.repeat.held_key().is_some() {
             wait = wait.min(KEY_REPEAT_REPAINT_MS);
         }
@@ -1251,28 +1358,37 @@ impl ShellApp {
         }
         let playing = self.stack.current() == Screen::NowPlaying
             && self.state.now_playing.as_ref().is_some_and(|t| t.playing);
-        let animating = !self.state.toasts.is_empty()
-            || self.state.arrival.is_some()
-            || self.assistant_open
-            || playing;
+        let animating = self.state.arrival.is_some()
+            || self.mic.is_some()
+            || playing
+            // The running time of a call, which the side bar does not show.
+            || (self.state.in_call() && !still);
         if animating {
             wait = wait.min(ANIMATION_REPAINT_MS);
         }
-        if self.opening.is_some() {
-            wait = wait.min(ANIMATION_REPAINT_MS);
+        // The daemon reports what the assistant says; its card goes by itself.
+        if self.assistant_open
+            && (self.assistant.auto || !ours)
+            && let Some(since) = self.assistant.idle_since
+        {
+            let left = (since + ASSISTANT_LINGER_MS).saturating_sub(now_ms);
+            wait = wait.min(left.max(1));
         }
-        if self.home.drifting && self.stack.current() == Screen::Home && self.centre_is_ours() {
-            wait = wait.min(background::FRAME_MS);
+        for toast in &self.state.toasts {
+            let left = (toast.at_ms + TOAST_TTL_MS).saturating_sub(now_ms);
+            wait = wait.min(left.max(1));
+        }
+        if let Some(opening) = &self.opening {
+            let left = opening.there.map_or(ANIMATION_REPAINT_MS, |there| {
+                (there + OPENING_HOLD_MS).saturating_sub(now_ms)
+            });
+            wait = wait.min(left.max(1));
         }
         if self.stack.current() == Screen::NowPlaying
             && self.centre_is_ours()
             && let Some(soon) = self.music_repaint_ms()
         {
             wait = wait.min(soon);
-        }
-        // The running time of a call.
-        if self.state.in_call() {
-            wait = wait.min(ANIMATION_REPAINT_MS);
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));
@@ -1322,7 +1438,7 @@ pub fn unix_ms() -> u64 {
 
 impl eframe::App for ShellApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.state.ready() && !self.centre_is_ours() {
+        if self.state.ready() && !self.centre_is_ours() && self.opening.is_none() {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             let c = self.palette().background;
@@ -1378,7 +1494,7 @@ impl eframe::App for ShellApp {
 
         // Follow the car's resolution: resize the window when the display changes.
         if let Some((w, h)) = self.display_change() {
-            // Shrunk to the dock, the window keeps the dock's width on the new display.
+            // Shrunk to the side bar, the window keeps its width on the new display.
             let size = if self.window_external {
                 self.small_size()
             } else {
@@ -1391,20 +1507,12 @@ impl eframe::App for ShellApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         }
 
-        // In strip mode the window is only dock-wide; the layout keeps the full size so
-        // the dock width does not feed back into itself.
-        let (w, h) = if self.window_external {
-            self.full_size()
-        } else {
-            let size = ui.max_rect().size();
-            (size.x.round() as u32, size.y.round() as u32)
-        };
-        let layout = self.layout(w, h);
-        // The YouTube page is always dark, and so is the dock beside it.
-        let dock_palette = if self.youtube_page_visible() {
-            Palette::DARK
-        } else {
+        let layout = self.window_layout(ui.max_rect().size());
+        // Beside an app the side bar stands on a dark strip, by day too.
+        let dock_palette = if self.centre_is_ours() || self.opening.is_some() {
             palette
+        } else {
+            Palette::DARK
         };
         self.apply_tap_options(&ctx, &layout);
 
@@ -1426,7 +1534,7 @@ impl eframe::App for ShellApp {
         // Two separate questions: does the window need its full size (an overlay or
         // one of our screens is drawn), and is the centre ours to paint (opaque) or
         // an external app's (transparent, overlays only).
-        let ours = self.centre_is_ours();
+        let ours = self.centre_is_ours() || self.opening.is_some();
         let strip = !self.window_needs_full();
         self.sync_window_mode(&ctx, strip);
         let size_wait = self.hold_window_size(&ctx, now);
@@ -1435,14 +1543,10 @@ impl eframe::App for ShellApp {
         let mut root = ui.new_child(egui::UiBuilder::new().max_rect(layout.screen()));
         let mut actions: Vec<UiAction> = Vec::new();
 
-        let full = self.full_screen();
-        if full != self.dock_away_sent {
-            self.dock_away_sent = full;
-            self.send(ShellCommand::FullScreen { on: full });
-        }
-        if !full && !self.dock_hidden(&ctx, now) {
+        if !self.dock_hidden(&ctx, now) {
             egui::Panel::left("dock")
                 .exact_size(layout.dock_w)
+                .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(dock_palette.dock))
                 .show(&mut root, |ui| {
                     self.draw_dock(ui, &layout, &dock_palette, &mut actions);
@@ -1457,20 +1561,18 @@ impl eframe::App for ShellApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(&mut root, |ui| {
-                if !ours {
+                if self.opening.is_some() {
+                    self.draw_opening(ui, &layout, &palette, &mut actions, now);
+                } else if !ours {
                     // An external app shows through; overlays are drawn below.
                 } else if self.state.video_gate_closed() {
                     crate::ui::media::draw_video_hidden(ui.painter(), &layout, &palette);
                 } else {
                     self.draw_screen(ui, &layout, &palette, &mut actions, now);
-                    self.draw_opening(ui, &layout, &palette, &mut actions, now);
                 }
             });
 
         self.draw_overlays(&mut root, &layout, &palette, &mut actions, now);
-        if full {
-            self.draw_handle(&root, &layout, &mut actions);
-        }
 
         for action in actions {
             self.apply(action);
@@ -1494,11 +1596,6 @@ pub fn demo_app(options: &Options, config: Arc<Config>) -> ShellApp {
         app.open(screen);
     }
     app
-}
-
-/// The navigation app behind a daemon app id, for labels in the dock.
-pub fn nav_label(app: &AppId) -> Option<&'static str> {
-    app.nav_app().map(NavApp::display_name)
 }
 
 impl std::fmt::Debug for Transport {
@@ -1543,6 +1640,7 @@ mod tests {
     fn launch(app: &mut ShellApp, target: AppId) {
         app.apply(UiAction::Send(ShellCommand::Launch { app: target }));
         app.pump(0);
+        app.pump(OPENING_HOLD_MS);
     }
 
     #[test]
@@ -1591,9 +1689,7 @@ mod tests {
         let mut app = demo();
         app.pump(0);
         launch(&mut app, AppId::YouTube);
-        let has_back =
-            |app: &ShellApp| app.dock_items(6).contains(&crate::ui::dock::DockItem::Back);
-        assert!(has_back(&app));
+        assert_eq!(app.dock_slot(), Some(crate::ui::dock::Slot::Back));
         app.apply(UiAction::Back);
         assert!(app.sent.contains(&ShellCommand::Video(VideoCommand::Back)));
         assert!(
@@ -1621,6 +1717,7 @@ mod tests {
             },
         );
         app.pump(0);
+        app.pump(OPENING_HOLD_MS);
         assert!(app.state.external_foreground());
         assert!(!app.centre_is_ours() && !app.window_needs_full());
         app.apply(UiAction::Back);
@@ -1755,7 +1852,6 @@ mod tests {
                     time: Some(f64::from(i) * 0.02),
                     ..egui::RawInput::default()
                 };
-                app.home.drifting = false;
                 let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
                 out.textures_delta.clear();
                 for v in out.viewport_output.values() {
@@ -1836,21 +1932,6 @@ mod tests {
             app.pump(0);
         }
         assert_ne!(app.stack.current(), Screen::Phone);
-    }
-
-    #[test]
-    fn a_call_brings_the_dock_back_until_it_ends() {
-        let mut app = demo();
-        app.pump(0);
-        launch(&mut app, AppId::Waze);
-        app.apply(UiAction::FullScreen(true));
-        assert!(app.full_screen());
-        inject(&mut app, call_event(CallStatus::Active, "1", None));
-        app.pump(0);
-        assert!(!app.full_screen(), "the call can be seen and ended");
-        inject(&mut app, ShellEvent::Call(CallState::default()));
-        app.pump(0);
-        assert!(app.full_screen());
     }
 
     #[test]
@@ -2067,21 +2148,27 @@ mod tests {
         launch(&mut app, AppId::Waze);
         assert!(!app.window_needs_full());
 
-        // A steering-wheel voice turn: the panel opens by itself.
-        inject(
-            &mut app,
-            ShellEvent::Assistant(AssistantUiState {
-                phase: AssistantPhase::Listening,
-                ..AssistantUiState::default()
-            }),
-        );
-        app.pump(0);
-        assert!(app.assistant_open);
-        assert!(app.window_needs_full() && !app.centre_is_ours());
-        inject(&mut app, ShellEvent::Assistant(AssistantUiState::default()));
-        app.pump(10);
-        app.pump(10 + ASSISTANT_LINGER_MS);
-        assert!(!app.window_needs_full());
+        // A steering-wheel voice turn, or a tap on the clock: only the sign in the
+        // side bar. The map stays as it is and takes touches.
+        for tapped in [false, true] {
+            if tapped {
+                app.apply(UiAction::Assistant(true));
+            }
+            inject(
+                &mut app,
+                ShellEvent::Assistant(AssistantUiState {
+                    phase: AssistantPhase::Listening,
+                    ..AssistantUiState::default()
+                }),
+            );
+            app.pump(0);
+            assert!(app.assistant_open);
+            assert!(!app.window_needs_full() && !app.centre_is_ours());
+            inject(&mut app, ShellEvent::Assistant(AssistantUiState::default()));
+            app.pump(10);
+            app.pump(10 + ASSISTANT_LINGER_MS);
+            assert!(!app.assistant_open, "tapped: {tapped}");
+        }
 
         // A destination sent from the phone.
         inject(
@@ -2121,36 +2208,176 @@ mod tests {
         let mut app = demo();
         app.opening = Some(Opening {
             app: AppId::Waze,
-            from: None,
             since: 0,
             screen: Screen::Home,
             failures: 0,
+            there: None,
         });
         app.open(Screen::Phone);
         assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));
     }
 
     #[test]
-    fn the_dock_can_be_put_away_and_brought_back() {
+    fn an_app_that_comes_to_the_front_has_its_picture_until_its_window_is_there() {
+        for tapped in [true, false] {
+            let mut app = demo();
+            app.pump(0);
+            if tapped {
+                let app_id = AppId::Waze;
+                app.apply(UiAction::OpenApp(app_id));
+                assert!(app.opening.as_ref().is_some_and(|o| o.there.is_none()));
+            } else {
+                // By voice.
+                inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+            }
+            app.pump(1_000);
+            assert_eq!(app.opening.as_ref().map(|o| &o.app), Some(&AppId::Waze));
+            assert!(app.window_needs_full(), "no strip yet");
+            assert_eq!(app.clear_color(&egui::Visuals::dark())[3], 1.0);
+            assert!(app.next_repaint(1_100) <= Duration::from_millis(150));
+            app.pump(1_000 + OPENING_HOLD_MS - 1);
+            assert!(app.opening.is_some());
+            app.pump(1_000 + OPENING_HOLD_MS);
+            assert!(app.opening.is_none() && !app.window_needs_full());
+            assert_eq!(app.clear_color(&egui::Visuals::dark())[3], 0.0);
+            // From one app to the next the window stays as it is.
+            let next = AppId::GoogleMaps;
+            inject(&mut app, ShellEvent::Foreground { app: next });
+            app.pump(2_000);
+            assert!(app.opening.is_none() && !app.window_needs_full());
+        }
+    }
+
+    #[test]
+    fn home_and_back_leave_the_size_of_the_apps_alone() {
         let mut app = demo();
         app.pump(0);
-        let dock = app.layout(1920, 720).dock_w;
-        app.apply(UiAction::FullScreen(true));
-        assert!(!app.full_screen(), "the launcher keeps its dock");
-        launch(&mut app, AppId::Waze);
-        app.apply(UiAction::FullScreen(true));
-        assert!(app.full_screen() && !app.window_needs_full());
-        let handle = app.small_size();
-        assert!(handle.x < dock && handle.x >= 48.0 && handle.y < 200.0);
-        app.apply(UiAction::FullScreen(false));
-        assert!(!app.full_screen() && app.small_size().y > 400.0);
+        for leave in [UiAction::Home, UiAction::Back] {
+            launch(&mut app, AppId::Waze);
+            app.apply(leave);
+            app.pump(0);
+        }
+        assert!(app.sent.contains(&ShellCommand::GoHome));
+        let zoomed = |c: &ShellCommand| matches!(c, ShellCommand::Zoom { .. });
+        assert!(!app.sent.iter().any(zoomed));
+    }
 
-        app.apply(UiAction::FullScreen(true));
+    #[test]
+    fn the_arrows_ask_once_until_the_picture_has_its_new_size() {
+        let mut app = demo();
+        app.pump(0);
+        app.display_change();
+        let asked = |app: &ShellApp| {
+            let switch = |c: &&ShellCommand| **c == ShellCommand::SwitchScreenSize;
+            app.sent.iter().filter(switch).count()
+        };
+        app.apply(UiAction::SwitchSize);
+        app.apply(UiAction::SwitchSize);
+        assert_eq!(asked(&app), 1);
+        // The same size with another part to switch to is not the answer.
+        let mut display = DisplayInfo::new(1280, 720, 30);
+        display.other_area = Some(1);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), None);
+        app.apply(UiAction::SwitchSize);
+        assert_eq!(asked(&app), 1);
+        let display = DisplayInfo::new(1920, 720, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), Some((1920, 720)));
+        app.apply(UiAction::SwitchSize);
+        assert_eq!(asked(&app), 2);
+        // Without an answer they work again after a while.
+        app.switching_until = 0;
+        app.apply(UiAction::SwitchSize);
+        assert_eq!(asked(&app), 3);
+    }
+
+    #[test]
+    fn the_window_takes_the_new_size_of_the_picture() {
+        let mut app = demo();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut sizes = |app: &mut ShellApp| -> Vec<egui::Vec2> {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            let commands = out.viewport_output.values().flat_map(|v| &v.commands);
+            let size = |c: &egui::ViewportCommand| match c {
+                egui::ViewportCommand::InnerSize(size) => Some(*size),
+                _ => None,
+            };
+            commands.filter_map(size).collect()
+        };
+        sizes(&mut app);
+        let display = DisplayInfo::new(1334, 882, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(sizes(&mut app), [egui::vec2(1334.0, 882.0)]);
+        // Beside an app only the side bar gets the new height.
+        app.window_external = true;
+        app.state.foreground = Some(AppId::Waze);
+        app.seen_external = true;
+        let display = DisplayInfo::new(1920, 882, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(sizes(&mut app), [egui::vec2(148.0, 882.0)]);
+    }
+
+    #[test]
+    fn the_side_bar_follows_the_apps_that_are_used() {
+        let mut app = demo();
+        app.pump(0);
+        let pins = app.look().home.pins;
+        assert_eq!(app.dock_apps(), pins);
+        launch(&mut app, AppId::Waze);
+        assert_eq!(app.dock_apps()[0], AppId::Waze);
+        app.open(Screen::NowPlaying);
+        app.pump(0);
+        launch(&mut app, AppId::YouTube);
+        let all = [AppId::YouTube, AppId::Spotify, AppId::Waze];
+        assert_eq!(app.dock_apps(), all);
+        launch(&mut app, AppId::Waze);
         app.apply(UiAction::Home);
+        app.pump(0);
+        assert_eq!(app.dock_apps(), all, "every app keeps its place");
+        // Other pins are a new choice.
+        let mut arranging = arrange::Arranging::new(app.look().home, 0);
+        arranging.change(|l| l.pins = vec![AppId::Settings]);
+        app.home.arranging = Some(arranging);
+        assert_eq!(app.dock_apps(), [AppId::Settings]);
+        app.finish_arranging();
+        assert_eq!(app.dock_apps(), [AppId::Settings]);
+        // A call can be reached beside the map.
+        launch(&mut app, AppId::Waze);
+        inject(&mut app, call_event(CallStatus::Dialing, "1", None));
+        app.pump(0);
+        assert_eq!(app.dock_apps()[0], AppId::Phone);
+        assert!(!app.centre_is_ours());
+    }
+
+    #[test]
+    fn missed_calls_show_until_the_phone_was_opened() {
+        let mut app = demo();
+        app.pump(0);
+        let ring = |app: &mut ShellApp| {
+            inject(app, call_event(CallStatus::Incoming, "1", None));
+            app.pump(0);
+        };
+        let stop = |app: &mut ShellApp| {
+            let call = CallState {
+                phone_connected: true,
+                ..CallState::default()
+            };
+            inject(app, ShellEvent::Call(call));
+            app.pump(0);
+        };
+        ring(&mut app);
+        stop(&mut app);
+        assert_eq!(app.news(&AppId::Phone), 1);
+        ring(&mut app);
+        app.send(ShellCommand::Call(CallCommand::HangUp));
+        stop(&mut app);
+        assert_eq!(app.news(&AppId::Phone), 1, "that one was declined");
         app.open(Screen::Phone);
-        assert!(!app.full_screen(), "Home brings the dock back for good");
-        app.apply(UiAction::FullScreen(true));
-        assert!(app.full_screen(), "our own screens can have it all");
+        app.pump(0);
+        assert_eq!(app.news(&AppId::Phone), 0);
     }
 
     #[test]
@@ -2265,6 +2492,45 @@ mod tests {
             "the daemon just put Waze in front: {:?}",
             &app.sent[before..]
         );
+    }
+
+    #[test]
+    fn a_navigation_app_that_is_still_opening_is_called_so() {
+        let mut app = demo();
+        app.pump(0);
+        app.open(Screen::Search);
+        let mut answer = started(NavApp::Waze);
+        if let ShellEvent::NavResult {
+            result: Ok(out), ..
+        } = &mut answer
+        {
+            out.reason = Some("Waze is still opening".into());
+        }
+        inject(&mut app, answer);
+        app.pump(0);
+        let toasts = &app.state.toasts;
+        assert!(toasts.iter().any(|t| t.text == "Waze is still opening"));
+        // Nothing bare is uncovered meanwhile.
+        assert!(app.centre_is_ours());
+    }
+
+    #[test]
+    fn a_missed_call_opens_the_list_of_calls() {
+        let mut app = demo();
+        app.pump(0);
+        for status in [CallStatus::Incoming, CallStatus::Idle] {
+            let call = CallState {
+                phone_connected: true,
+                status,
+                ..CallState::default()
+            };
+            inject(&mut app, ShellEvent::Call(call));
+            app.pump(0);
+        }
+        app.open(Screen::Phone);
+        app.pump(0);
+        assert_eq!(app.stack.phone, PhoneTab::Recents);
+        assert_eq!(app.state.missed_calls, 0);
     }
 
     #[test]
@@ -2453,34 +2719,6 @@ mod tests {
         assert!(app.state.external_foreground());
         assert!(!app.centre_is_ours());
         assert_ne!(app.stack.current(), Screen::Phone);
-    }
-
-    #[test]
-    fn the_dock_offers_search_next_to_the_map() {
-        let mut app = demo();
-        app.pump(0);
-        let has_search = |app: &ShellApp| {
-            app.dock_items(6)
-                .contains(&crate::ui::dock::DockItem::App(AppId::Search))
-        };
-        assert!(has_search(&app), "pinned from the start");
-        let settings = app.state.settings.as_mut().expect("settings");
-        settings.look.home.pins.clear();
-        assert!(!has_search(&app), "not on the launcher");
-        launch(&mut app, AppId::Waze);
-        assert!(has_search(&app));
-        // One tap: the search screen opens (the launcher comes back under it).
-        app.apply(UiAction::Open(Screen::Search));
-        app.pump(0);
-        assert_eq!(app.stack.current(), Screen::Search);
-        assert!(app.sent.contains(&ShellCommand::GetRecents));
-        // While guidance runs it stays, whatever is in front.
-        app.state.nav.navigating = true;
-        assert!(has_search(&app));
-        // YouTube in front without guidance: no search button.
-        app.state.nav.navigating = false;
-        launch(&mut app, AppId::YouTube);
-        assert!(!has_search(&app));
     }
 
     #[test]
@@ -2795,8 +3033,7 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_button_knows_a_password_field() {
-        use crate::dictation::Target;
+    fn the_type_sheet_knows_a_password_field() {
         let mut app = demo();
         app.pump(0);
         app.state.foreground = Some(AppId::Browser);
@@ -2804,8 +3041,6 @@ mod tests {
         app.apply(UiAction::TypeSheet(true));
         assert_eq!(app.sheet_field, None);
         assert!(!app.sheet_takes_speech());
-        app.apply(UiAction::Dictate);
-        assert!(!app.mic_on(Target::Sheet));
         app.apply(UiAction::TypeSheet(false));
 
         // The page still reports the password field after Close.
@@ -2819,14 +3054,13 @@ mod tests {
         assert_eq!(app.type_sheet, None, "nothing opens by itself");
         app.apply(UiAction::TypeSheet(true));
         assert_eq!(app.sheet_field, Some(true), "shown as dots");
-        app.apply(UiAction::Dictate);
-        assert!(!app.mic_on(Target::Sheet));
+        assert!(!app.sheet_takes_speech());
 
         // Elsewhere speech is welcome.
         app.apply(UiAction::TypeSheet(false));
         app.state.foreground = Some(AppId::Waze);
-        app.apply(UiAction::Dictate);
-        assert!(app.mic_on(Target::Sheet));
+        app.apply(UiAction::TypeSheet(true));
+        assert!(app.sheet_takes_speech());
     }
 
     #[test]
@@ -2887,8 +3121,40 @@ mod tests {
 
     #[test]
     fn repaints_slow_down_when_nothing_moves() {
-        let app = demo();
+        let mut app = demo();
+        app.pump(0);
         assert_eq!(app.next_repaint(0), Duration::from_millis(IDLE_REPAINT_MS));
+        // With the real daemon the launcher waits for the clock.
+        let (commands, _queue) = tokio::sync::mpsc::channel(1);
+        app.transport = Transport::Daemon {
+            commands,
+            inbox: inbox::shared(),
+            _thread: std::thread::spawn(|| {}),
+        };
+        app.state.foreground_known = true;
+        let left = MINUTE_MS - unix_ms() % MINUTE_MS;
+        let wait = app.next_repaint(0).as_millis() as u64;
+        assert!(wait <= left + 20 && wait + 1_000 >= left, "{wait} {left}");
+        // The card of a turn that is over goes in time, and nothing moves on it before.
+        app.assistant_open = true;
+        assert!(app.next_repaint(0).as_millis() as u64 + 1_000 >= left);
+        app.assistant.auto = true;
+        app.assistant.idle_since = Some(1_000);
+        let wait = app.next_repaint(1_000 + ASSISTANT_LINGER_MS - 5);
+        assert_eq!(wait, Duration::from_millis(5));
+        app.assistant_open = false;
+        // A message goes away in time, a call counts where its time is shown.
+        app.state.push_toast(ToastLevel::Info, "x".into(), 0);
+        let soon = app.next_repaint(TOAST_TTL_MS - 5);
+        assert_eq!(soon, Duration::from_millis(5));
+        app.state.toasts.clear();
+        app.state.call.status = CallStatus::Active;
+        assert!(app.next_repaint(0).as_millis() as u64 + 1_000 >= left);
+        app.stack.push(Screen::Phone);
+        assert_eq!(
+            app.next_repaint(0),
+            Duration::from_millis(ANIMATION_REPAINT_MS)
+        );
     }
 
     #[test]

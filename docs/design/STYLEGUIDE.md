@@ -1,220 +1,148 @@
 # FordPiLink style guide
 
-The design contract for `carlink-shell`. Exact values are in [tokens.json](tokens.json); the
-tappable prototype is [index.html](index.html). Where this guide and the prototype differ, this
-guide wins.
+The design contract for `carlink-shell`. Exact values are in [tokens.json](tokens.json) and in
+`crates/carlink-shell/src/sizes.rs` and `theme.rs`. The prototype [index.html](index.html) shows
+another look; this guide wins.
 
-The look follows CarPlay's habits (a dock, large app icons, one task per screen) with our own
-artwork. Apple's icons, fonts and wallpapers are not used.
+The layout follows CarPlay (a side bar, large app icons, one task per screen) with our own artwork.
+Apple's icons, fonts and wallpapers are not used.
 
 ## 1. Principles
 
-1. **Read it in a glance.** One main thing per screen. Labels are one or two words.
-2. **Colour belongs to the apps.** App icons are the only strong colours on the home screen.
-   Our own accent, trail-marker orange, means "you can act on this" or "this is selected".
-3. **The land stays behind.** The ridge background never sits under small text without a card,
-   and moves slowly enough to ignore.
-4. **Every touch answers at once.** A press shows within 90 ms, even when the app is slow.
-5. **Nothing jumps.** The dock, Home and the clock stay in the same place on every screen.
+1. **Two sizes, one design.** The car's picture is 1334 or 1920 px wide and 882 px high. The side
+   bar, text and controls have the same pixels in both; only the grid and the content differ. From
+   1700 px on the wide form is used. Another height scales everything by height / 882.
+2. **Read it in a glance.** One main thing per screen. Labels are one or two words.
+3. **Every touch answers at once**, in the next frame, even when the app is slow.
+4. **Only the finger moves things.** Screens change with a cut. Nothing is drawn again while nothing
+   changes.
+5. **Nothing jumps.** The side bar, Home and the clock stay in the same place on every screen.
+6. **The app stays.** Home, another app or the assistant never close an app or change its size.
 
-## 2. Colour
+## 2. Text and controls
 
-Day is a pale high-desert morning; night is the same place after dark, not an inverted copy.
-`shell.theme = auto` follows the car's night signal. Before the car has sent one, use night.
+| Name | Size | Use |
+|---|---|---|
+| Title | 52 bold | Song, screen title, caller |
+| Heading | 40 bold | Section |
+| Control | 38 | Buttons, names in lists |
+| Body | 34 | Tabs, tiles, values, the clock in bold |
+| Small | 31 | App names, times, second lines |
+
+- No text is smaller than 28 px. If it does not fit, use fewer words, then an ellipsis.
+- No control is smaller than 87 px (its hit area; the drawing may be smaller). Main controls have 100.
+- On another height: at least 20 px for text and 48 px for controls.
+- One finger, one tap. The font is Inter, from the package `fonts-inter`.
+
+## 3. Colour
 
 | Token | Day | Night | Use |
 |---|---|---|---|
-| `sky_top` / `sky_bottom` | `#B7D5DC` / `#EDF4F2` | `#091A24` / `#1B3C4A` | Background gradient |
-| `ridge_far` / `mid` / `near` | `#C3DADD` / `#ADCBCF` / `#96BABF` | `#1D3D4A` / `#16313D` / `#0F2530` | Ridge layers |
-| `dock` | `#E4EFF0` | `#0B1B24` | Dock, opaque |
-| `surface` | `#FFFFFF` | `#1D3A47` | Cards, keys, rows |
-| `surface_hi` | `#D5E5E8` | `#2D5565` | Pressed, selected row |
-| `text` / `text_dim` | `#10242C` / `#45606A` | `#F2F7F8` / `#A9C0C8` | Main / supporting text |
-| `accent` / `on_accent` | `#B33F0C` / `#FFFFFF` | `#FF8A4C` / `#24100A` | Primary action, selection |
-| `warning` / `danger` / `ok` | `#7A5200` / `#A8124A` / `#1B6E43` | `#FFD25E` / `#FF6F91` / `#6FDDA0` | Status, always with an icon or word |
+| `background` | `#F2F2F7` | `#0B0B14` | Screens, and the strip beside an app (always the night one there) |
+| `surface` / `surface_hi` | `#FFFFFF` / `#DADAE2` | `#1C1C24` / `#414148` | Cards, chosen things |
+| `text` / `text_dim` | `#000000` / `#59595C` | `#FFFFFF` / `#B0B0B3` | Main / second line |
+| `accent` | `#2A5BE0` | `#5E8BFF` | What can be done, what is chosen |
+| `amber` | `#F7B731` | `#F7B731` | The assistant is at work |
+| `warning` / `danger` / `ok` | `#8A5A00` / `#C81E14` / `#1B7A36` | `#F7B731` / `#FF3B30` / `#34C759` | Status, always with a sign or word |
+| `badge` | `#E0261C` | `#E0261C` | News, with white numbers |
 
-Rules:
+- `text` on every plain ground: at least 7:1. `text_dim` and status colours: at least 4.5:1. Unit tests
+  enforce this.
+- Glass is a flat, see-through fill with a thin light edge. There is no live blur.
+- Status is never colour alone. Day and night cross over once, in 400 ms.
+- `shell.theme = auto` follows the car's night signal.
 
-- `text` on `surface`, `dock` and every background colour: at least 7:1. `text_dim` on `surface`
-  and `dock`: at least 4.5:1. `on_accent` on `accent`: at least 4.5:1. Unit tests enforce this.
-- `text_dim` is not used on the ridge background or on `surface_hi` (4.26:1 at night). When a row is
-  pressed or selected, its supporting text switches to `text`.
-- Status is never colour alone.
-- Theme changes cross-fade over 400 ms, once. They do not restart the screen.
-
-## 3. App icons
+## 4. App icons
 
 | App | Tile | Glyph |
 |---|---|---|
-| Destination | accent orange `#B33F0C` | white flag |
+| Destination | orange `#B33F0C` | white flag |
 | Waze | `#33CCFF` | dark |
 | Google Maps | white | its four colours |
 | Spotify | `#1ED760` | near-black |
 | YouTube | `#FF0033` | white |
-| Phone | `#12803F` | white |
+| Phone | `#1F9D46` | white |
 | Assistant | `#4B3B8F` | white |
 | Settings | `#5B6B73` | white |
 
 - App colours are the same day and night.
 - Icon source, in order: a PNG the owner put in the icon folder; the icon of the app installed in
-  Waydroid; our own drawn glyph on the app's colour. Decode off the UI thread, limit files to 1 MB
-  and 1024 px, and show the drawn glyph until the image is ready. Never download icons.
-- Shape: a square of 1.35 touch with a 0.32 touch corner radius, cropped by us so all icons match.
-- No gloss, glow or border. The white Google Maps tile gets a 1 px `surface_hi` edge by day.
-- Running apps have a short accent bar under the label. A missing app is shown at 45 % opacity
-  and a tap says what to do ("Waze isn't installed yet").
+  Waydroid; our own drawn glyph on the app's colour. Never download icons.
+- 170 px with corners of 40 on the home screen, 87 px with corners of 20 in the side bar.
+- An app that is not there says so when it is tapped ("Waze isn't available yet").
 
-## 4. Type
+## 5. Side bar
 
-**Barlow** (SIL Open Font License), whose shapes come from highway signs and number plates.
-Bundle Medium (500) and SemiBold (600) in the binary; fall back to egui's font for missing glyphs.
+148 px wide, a glass panel with everything centred at x 74. From top to bottom: the arrows for the
+other size of the picture (only when the car offers one), the clock, signal and Wi-Fi, the status dot,
+the three apps used last, End or Back, Home.
 
-| Role | Size | Weight |
-|---|---|---|
-| Clock | 0.46 touch | 600 |
-| Title | 0.54 touch | 600 |
-| Body, buttons | 0.36 touch | 500 |
-| App label | 0.30 touch | 500 |
+- The clock is the assistant's button. While the assistant works it is an amber pill with a microphone.
+- Pinned apps take the places of the apps used last. An app that is shown already keeps its place.
+- Back is there only over an external app. Our own deeper pages have a round Back at the top left.
+- Holding Home over an app opens the sheet to type into it.
+- The bar stands on the picture of the home screen or of the song, else on the plain ground.
 
-Nothing is smaller than 15 px. Use sentence case. Numbers that change use fixed-width digits.
-Long text ends in an ellipsis; it does not scroll sideways.
+## 6. Home
 
-## 5. Size and layout
-
-`touch` is `shell.min_touch_target_mm` (default 12 mm) in pixels, already computed by `Layout`.
-Every control is at least 1 touch in both directions, including its invisible margin.
-
-```
-1920x720                                              800x480
-+------+-------------------------------+-----------+  +-----+----------------------+
-| 9:41 |  [ ]   [ ]   [ ]   [ ]        | Next turn |  |9:41 | [ ]  [ ]  [ ]  [ ]   |
-| pin  |  Dest  Waze  Maps  Spotify    +-----------+  |pin  | Dest Waze Maps Spot. |
-| pin  |  [ ]   [ ]   [ ]   [ ]        | Playing   |  |pin  | [ ]  [ ]  [ ]  [ ]   |
-| pin  |  YT    Phone Asst  Settings   +-----------+  |     | YT   Phone Asst Set. |
-| Home |           page dots           | Range     |  |Home |        dots          |
-+------+-------------------------------+-----------+  +-----+----------------------+
-```
-
-- **Dock**: 1.45 touch wide, on the driver's side (left; right when the car reports right-hand
-  drive). Clock and status at the top, up to three pinned apps, Home at the bottom. On a short
-  screen drop the third pin first, then the second. Home is never dropped.
-- **Grid**: four columns by two rows. More apps make more pages; swipe sideways or tap a dot.
-- **Side column**: only when the content area is wider than 2.2 times its height. It shows
-  guidance, what is playing, and range. A card with no data is left out, not shown empty.
-- Stay inside the car's safe area. Side gaps are 0.12 touch between items, 0.3 around the edge.
-
-## 6. Tapping and arranging apps
+- 5 x 2 icons in the wide size, 4 x 2 in the small one. The name stands below in a dark pill.
+- The order is one list for both sizes. More apps make more pages; swipe, or tap a dot.
+- A badge at the top right corner counts news, "99+" at most.
+- The background is a still picture of our own: large smooth curves in violet and blue.
+- No cards beside the grid.
 
 | Gesture | Result |
 |---|---|
-| Tap an icon | Icon dims at once; the app opens from the icon |
-| Tap Home | Closes back to the grid. In arrange mode, same as Done |
+| Tap an icon | The app opens; its picture stays until its window is there |
 | Hold an icon 550 ms | Arrange mode; the held icon is already picked up |
 | Drag in the grid | Other icons move aside; drop to place |
 | Hold at a side edge 600 ms while dragging | Goes to the next page |
-| Drop on the dock | Pins the app there, replacing that pin. It also stays in the grid |
-| Tap the minus badge | Hides the app from the grid, or unpins it from the dock |
+| Drop on the side bar | Pins the app there. It also stays in the grid |
+| Tap the minus badge | Hides the app from the grid, or unpins it |
 | Tap a hidden app | Puts it back at the end |
-| Swipe sideways | Changes page |
 
-- In arrange mode, icons get an outline and a minus badge. They do not shake,
-  because shaking makes labels hard to read.
-- A top bar shows "Drag apps to arrange", Undo and Done. Leaving for 20 s ends the mode and saves.
-- Settings and Phone can be moved but not hidden.
-- Movement past the tap allowance before 550 ms is a swipe, not a hold.
-- An incoming call ends arrange mode and saves first.
-- Save the order, pins and hidden list by app id, atomically, through the daemon (the shell keeps no
-  state). Ignore unknown ids, add new apps at the end, and fall back to the default order if the
-  file is damaged. Settings has "Reset app layout".
+- A top bar shows Undo and Done. 20 s without a touch end the mode and save, a call as well.
+- Settings and Phone can be moved but not hidden. Settings has "Reset app layout".
 
-## 7. Motion
+## 7. Our screens
 
-| Moment | Time |
-|---|---|
-| Press | 90 ms, icon to 94 % and dimmed |
-| Open app | 240 ms, grows from its icon |
-| Close app | 200 ms |
-| Icons moving aside | 180 ms |
-| Overlay in or out | 180 ms |
-| Day/night fade | 400 ms |
-
-Easing is `cubic-bezier(0.2, 0.8, 0.2, 1)`. Input is accepted during every animation. A slow app
-shows its icon and "Opening Waze" after 400 ms, and "Waze is taking a while" with Close after 10 s.
-**Reduce motion** in Settings turns all of these into plain fades and stops the background.
-
-## 8. Moving background: Ridgeline
-
-Three ridge layers drift sideways at different speeds under a sun or moon. The sun or moon sits in
-the gap between the middle columns, half behind the far ridge, so it never touches an icon or label.
-
-- Modes: **On** (default) and **Off**. It moves on the home screen whether parked or driving, and keeps
-  moving in arrange mode and behind the assistant panel. There is no link to vehicle speed and no idle timeout.
-- It pauses only while an app or one of our full screens covers it, and when the Pi reports low voltage or
-  heat. While paused the shell must request no repaints.
-- It runs at 8 frames a second, because every frame costs capture, encoding, power and heat.
-- When it pauses it stays where it is; it does not snap back.
-- Draw ridges as cached meshes that are only moved, not rebuilt each frame.
-
-## 9. Parts
-
-- **Primary button**: accent fill, 1 touch high, 0.5 touch radius. At most one per screen.
-- **Button**: `surface`; pressed `surface_hi`. Destructive buttons use `danger` text and a clear verb.
-- **Row**: 1 touch high; icon, title, supporting text, one action. The whole row is the target.
-- **Choice bar**: two to four options; the selected one is filled with the accent.
-- **Card**: `surface`, 0.28 touch radius, no shadow.
-- **Slider**: 1 touch high target, 0.16 touch track. Sends the value on release and at most 5 times a second.
-- **Toast**: top of the content area, 4 s, one at a time; errors stay 8 s and offer the fix.
-- **Keyboard**: existing layout; keys use `surface`, Go uses the accent.
-- **App screens of ours** (music, video, phone) keep our surfaces and use the app's colour only on
-  their main control.
-
-## 10. Assistant
-
-A panel across the bottom third; the screen behind stays visible and is not dimmed to black.
-
-| State | Picture | Words |
-|---|---|---|
-| Listening | Bars follow the microphone level | What it has heard so far |
-| Waiting for you to finish | A line fills over the 2 seconds of quiet | "Go ahead, I'm still listening" |
-| Working | Slow three-dot step | What it is doing: "Finding fuel nearby" |
-| Speaking | Steady bars | The reply, two lines at most |
-| Problem | Warning icon | What happened and what to do |
-
-Tapping outside, Home or the voice button cancels. A call takes over at once.
-
-## Music
-
-- Dark by day too. The cover, blurred and dimmed, drifts behind everything; its brightest spot is
-  limited so that white text stays readable on a white cover.
-- **Player**, as in CarPlay: the cover on the left; title, artist and album, progress, and the buttons
-  beside it. The artist and the album are links. Below: Browse, Artist radio, Search.
-- **Pages** (start page, artist, album, playlist): songs are rows, everything else stands on shelves of
-  covers. Pages follow the finger and roll on. A page's picture, name, Play and Shuffle stay on the left.
-- Spotify's green marks Play, what is on, and the song that plays. What is on also has a dot, so it is
-  not told by colour alone.
-- Back goes through the pages one by one, then to where the music was opened from.
+- **Player**: the words, the buttons and the progress on the left, the cover on the right. Behind it the
+  cover as a large still blur, dark enough for white text. Dark by day too. Artist and album are links.
+- **Music lists**: tabs at the top left (Home, Search, Library), a small player at the top right, tiles in
+  two columns, shelves of covers, arrows at the right edge. Lists follow the finger and roll on; a touch
+  that stops a list does nothing else. Spotify's green marks what plays, with a sign beside it.
+- **Phone**: tabs Recents, Contacts and Keypad; rows of 110; round keys of 130; round buttons in a call.
+- **Settings**: one column, one level per page.
+- **Search**: a field of 100, three suggestions at most, keys at least 87 high.
 - No volume buttons: the car's own knob does that.
 
-## 11. YouTube
+## 8. Cards
+
+620 px wide, 16 or 24 px from the edge.
+
+- **Assistant**: only over our own screens; at the bottom, two lines at most, with Close.
+- **Incoming call, arrival**: at the top, with buttons of the full width. They may cover an app until
+  they are answered.
+- **Message**: one line, 4 s. Over an app only when it is a warning or an error.
+
+## 9. YouTube
 
 Tapping YouTube opens the real website in its own window, not a control screen of ours.
 
-- Always dark, day and night: the browser reports a dark colour preference. The dock uses the night
-  colours beside it.
-- The full site (`www.youtube.com`), touch enabled, scaled so controls are finger-sized: about 1200 CSS px
-  wide on the 12-inch screen and 720 on the 8-inch one. Swiping scrolls with momentum. No mouse pointer.
-- The window fills everything beside the dock. Over a fullscreen video the dock goes away after five
+- Always dark, day and night. The full site, touch enabled, scaled so controls are finger-sized.
+- The window fills everything beside the side bar. Over a fullscreen video the bar goes away after five
   seconds; a tap on the left edge brings it back for five more.
-- While YouTube is in front the dock shows **Back**, **Microphone**, **Keyboard** and **Home**. They take
-  the place of the pins, also at 800x480.
 - **Back** goes one page back and the list keeps its scroll position. In fullscreen it first leaves
   fullscreen. On the first page it goes to our home screen. Playback continues when leaving with Home.
-- Tapping a text box on the page opens the keyboard panel by itself. The page scrolls so the box stays visible.
-- The site's own voice button is hidden, because it does not work in this browser. Ours replaces it.
-- No connection: our own card, "YouTube can't load. No internet." with Try again. Never the browser's error page.
+- Tapping a text box on the page opens the keyboard by itself.
 - Sign-in is optional and is done by the owner on the page.
 
-## 12. Microphone for typing
+## 10. Android apps
+
+Waze, Google Maps and Spotify draw themselves. We only give them the room beside the side bar and a
+density of 270 dpi at a height of 882, times the size chosen in Settings.
+
+## 11. Microphone for typing
 
 - One microphone button, next to the keyboard wherever text can be typed: YouTube, Destination, contacts,
   Waze and Google Maps.
@@ -228,25 +156,13 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 - Never into a password box. The words are not logged.
 - Problems say what to do: "Can't hear you. Check the microphone.", "No internet. Use the keyboard."
 
-## 13. Words
+## 12. Words
 
 Plain, short, sentence case. Say what happened and what to do: "No internet. Starlink may still be
 starting." Never show codes; put them in Settings, under Details. Buttons keep one name throughout:
 Go, Done, Undo, Close, End call.
 
-## 14. Build notes for `carlink-shell`
+## 13. Check in the truck
 
-- `theme.rs`: replace both palettes with these tokens and add the sky, ridge and app colours. Keep
-  the contrast tests and extend them to the ridge colours.
-- `tiles.rs` and `ui/home.rs`: tiles take an ordered layout from the daemon instead of a fixed order.
-- New core pieces: a persisted `HomeLayout { order, dock, hidden }`, an IPC command to save it, an
-  event to replay it, and config keys for background on/off and reduced motion.
-- Default order: Destination, Waze, Google Maps, Spotify, YouTube, Phone, Assistant, Settings, then
-  Android apps. Default pins: Destination, Phone, Assistant.
-- Test: order round-trip, unknown and duplicate ids, drag across pages, hold against swipe, pin
-  replace, 800x480 and 1920x720, right-hand drive, and no repaint requests while the background is stopped.
-
-## 15. Check in the truck
-
-Colours in direct sun and at night, icon size at arm's length, the 550 ms hold on a rough road,
-whether the dock clears Ford's own controls, and the extra power the moving background uses.
+Colours in direct sun and at night, sizes at arm's length, the 550 ms hold on a rough road, and whether
+250 ms of the opening picture hide the change of windows.

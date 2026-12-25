@@ -156,6 +156,11 @@ impl Pending {
         }
     }
 
+    /// The reply; `None` when the connection is gone. Safe to cancel.
+    pub(crate) async fn reply(&mut self) -> Option<Response> {
+        (&mut self.rx).await.ok()
+    }
+
     /// Looks for the reply without waiting.
     pub(crate) fn peek(&mut self) -> Peek {
         match self.rx.try_recv() {
@@ -343,6 +348,13 @@ pub(crate) fn command_request(envelope: &Value) -> Result<Request, AirPlayError>
     plist_request("POST", "/command", Some(envelope))
 }
 
+/// The places of a list such as `adjacentViewAreas`.
+pub(crate) fn indices(list: &[Value]) -> Vec<usize> {
+    list.iter()
+        .filter_map(|v| usize::try_from(v.tolerant_i64()?).ok())
+        .collect()
+}
+
 /// The plist body of a reply; an empty body is an empty dict.
 pub(crate) fn decode_body(reply: &Response) -> Result<Value, AirPlayError> {
     if reply.body.is_empty() {
@@ -470,8 +482,13 @@ pub(crate) enum CarEvent {
     ForceKeyFrame,
     /// `setNightMode`.
     NightMode(bool),
-    /// `updateViewArea` with this index.
-    ViewArea(usize),
+    /// `updateViewArea`.
+    ViewArea {
+        /// Place in the car's list.
+        index: usize,
+        /// The areas the driver may switch to from there, when the car names them.
+        adjacent: Option<Vec<usize>>,
+    },
 }
 
 /// Decides the reply to each car command. Sans-IO.
@@ -580,7 +597,10 @@ impl CarCommands {
                 tracing::info!(url, "requestUI");
                 Some(CarEvent::RequestUi)
             }
-            "forceKeyFrame" => Some(CarEvent::ForceKeyFrame),
+            "forceKeyFrame" => {
+                tracing::info!("forceKeyFrame");
+                Some(CarEvent::ForceKeyFrame)
+            }
             "setNightMode" => params
                 .and_then(|p| p.dict_bool("nightMode"))
                 .or_else(|| body.dict_bool("nightMode"))
@@ -589,10 +609,14 @@ impl CarCommands {
                 let index = params
                     .and_then(|p| p.dict_i64("viewAreaIndex"))
                     .or_else(|| body.dict_i64("viewAreaIndex"));
-                tracing::info!(?index, "updateViewArea");
+                let adjacent = params
+                    .and_then(|p| p.dict_array("adjacentViewAreas"))
+                    .or_else(|| body.dict_array("adjacentViewAreas"))
+                    .map(indices);
+                tracing::info!(?index, ?adjacent, "updateViewArea");
                 index
                     .and_then(|i| usize::try_from(i).ok())
-                    .map(CarEvent::ViewArea)
+                    .map(|index| CarEvent::ViewArea { index, adjacent })
             }
             "setLimitedUI" => {
                 let limited = params.and_then(|p| p.dict_bool("limitedUI"));

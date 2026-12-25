@@ -12,8 +12,9 @@ use carlink_core::{AppId, SeekTo, ShellCommand};
 use crate::app::{ShellApp, UiAction};
 use crate::icons::IconKind;
 use crate::layout::{Layout, MIN_TOUCH_PX};
+use crate::screen::grid::{Pen, letters};
+use crate::sizes::{BODY, CONTROL};
 use crate::theme::Palette;
-use crate::ui::search::row;
 use crate::ui::widgets::{self, Look};
 
 /// Step for the volume buttons, percent.
@@ -87,7 +88,7 @@ pub struct VideoGeometry {
     pub title_y: Option<f32>,
     /// Search field.
     pub field: Rect,
-    /// "Show video" or "Open YouTube", right of the field and always there.
+    /// "Show video" or "YouTube", right of the field and always there.
     pub show: Rect,
     /// Search results.
     pub results: ResultArea,
@@ -166,9 +167,9 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let content = l.content_rect();
-        let painter = ui.painter().clone();
+        let pen = &Pen::new(ui, l, p);
         if !self.state.gates.video_allowed {
-            draw_video_hidden(&painter, l, p);
+            draw_video_hidden(&pen.painter, l, p);
             return;
         }
         let video = self.state.video.clone();
@@ -213,16 +214,7 @@ impl ShellApp {
                     pos2(bar.left() + (w + l.gap) * i as f32, bar.top()),
                     vec2(w, bar.height()),
                 );
-                if widgets::button(
-                    ui,
-                    rect,
-                    "",
-                    Some(*icon),
-                    Look::Normal,
-                    true,
-                    p,
-                    l.body_text,
-                ) {
+                if pen.button(pen.g.back(rect), "", Some(*icon), Look::Normal, true) {
                     let volume = i32::from(video.volume_pct.unwrap_or(50));
                     let command = match *label {
                         "play" => {
@@ -267,14 +259,12 @@ impl ShellApp {
             }
         }
         if let (Some(y), Some(title)) = (g.title_y, &video.title) {
-            widgets::text(
-                &painter,
-                pos2(content.left(), y),
-                Align2::LEFT_TOP,
-                &widgets::fit_text(&painter, title, l.body_text * 0.9, content.width()),
-                l.body_text * 0.9,
-                p.text_dim,
-            );
+            let r = pen.g.back(content);
+            let y = pen
+                .g
+                .back(Rect::from_min_max(pos2(content.left(), y), content.max));
+            let align = Align2::LEFT_TOP;
+            pen.text(r.left(), y.top(), align, title, BODY, p.text_dim, r.width());
         }
 
         // The picture is an external window. This opens it, or brings it back over the
@@ -282,47 +272,26 @@ impl ShellApp {
         let (label, look) = if video.open {
             ("Show video", Look::Primary)
         } else {
-            ("Open YouTube", Look::Normal)
+            ("YouTube", Look::Normal)
         };
-        if widgets::button(
-            ui,
-            g.show,
-            label,
-            Some(IconKind::Video),
-            look,
-            true,
-            p,
-            l.body_text * 0.9,
-        ) {
+        let icon = Some(IconKind::Video);
+        if pen.button(pen.g.back(g.show), label, icon, look, true) {
             a.push(UiAction::Send(ShellCommand::Launch {
                 app: AppId::YouTube,
             }));
         }
-        widgets::text_field(
-            &painter,
-            g.field,
-            &self.video_query,
-            "Search YouTube",
-            p,
-            l.body_text * 1.1,
-            true,
-        );
+        let (query, size) = (&self.video_query, pen.g.text(CONTROL));
+        let hint = "Search YouTube";
+        widgets::text_field(&pen.painter, g.field, query, hint, p, size, true);
         let items = self.state.video_results.clone();
         let (rows, pager) = g.results.split(l, items.len());
         let range = widgets::window(self.list_offset, items.len(), g.results.rows);
         for (slot, item) in items[range].iter().enumerate() {
             let rect = g.results.row(l, rows, slot);
-            let detail = item.channel.clone();
-            if row(
-                ui,
-                &painter,
-                p,
-                l,
-                rect,
-                &item.title,
-                detail.as_deref(),
-                slot,
-            ) {
+            // The gap to the next row belongs to the target.
+            let r = pen.g.back(rect.with_max_y(rect.bottom() + l.gap));
+            let salt = ("row", slot, &item.title);
+            if pen.row(r, &item.title, item.channel.as_deref(), p.text, salt) {
                 a.push(UiAction::Send(ShellCommand::Video(VideoCommand::Play {
                     target: carlink_core::VideoTarget::Id {
                         id: item.id.clone(),
@@ -346,7 +315,7 @@ impl ShellApp {
         let out = widgets::gated_keyboard(
             ui,
             g.keyboard,
-            l,
+            &letters(l),
             p,
             self.state.gates.keyboard_allowed,
             &mut self.keyboard,

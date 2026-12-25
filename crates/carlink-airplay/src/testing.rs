@@ -80,6 +80,19 @@ pub enum CarReport {
     Disconnected,
 }
 
+/// What the fake car does with a `requestViewArea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaRequests {
+    /// `/info` names no way from one area to another; a request gets 200.
+    NotOffered,
+    /// The way to every other area is open, and the car follows a request.
+    Follows,
+    /// Open in `/info`, but a request gets 501.
+    Refuses,
+    /// Open in `/info`, but nothing follows the 200.
+    Ignores,
+}
+
 /// How the fake car behaves.
 #[derive(Debug, Clone)]
 pub struct FakeCarOptions {
@@ -111,8 +124,10 @@ pub struct FakeCarOptions {
     /// Refuse a `modesChanged` that gives MainScreen to the car.
     pub refuse_screen_sync: bool,
     /// The `viewAreas` of the display as `(x, y, width, height)`; the car starts with the
-    /// first. Empty leaves them out.
+    /// first. Empty leaves them out, and so does a phone that did not ask for the feature.
     pub view_areas: Vec<(u32, u32, u32, u32)>,
+    /// The phone's way from one view area to another.
+    pub area_requests: AreaRequests,
 }
 
 impl Default for FakeCarOptions {
@@ -131,6 +146,7 @@ impl Default for FakeCarOptions {
             audio_setup_delay: Duration::ZERO,
             refuse_screen_sync: false,
             view_areas: Vec::new(),
+            area_requests: AreaRequests::NotOffered,
         }
     }
 }
@@ -182,6 +198,8 @@ pub struct Observed {
     pub user_agents: Vec<Option<String>>,
     /// Keys of the first `SETUP` body of each connection that sent one.
     pub first_setup_keys: Vec<Vec<String>>,
+    /// `features` of the newest first `SETUP`.
+    pub phone_features: Vec<String>,
     /// Every control request as `METHOD path` (commands: `POST /command
     /// <type>`), and every reply on the event channel as `event-reply
     /// <type>`, in the order the car read them.
@@ -203,6 +221,8 @@ pub struct Observed {
     pub violations: Vec<String>,
     /// The last `modesChanged` params.
     pub last_modes: Option<Value>,
+    /// The last `requestViewArea` params.
+    pub last_view_request: Option<Value>,
     /// The body of the `GET /info` request, when it had one.
     pub info_request_body: Option<Value>,
 }
@@ -876,15 +896,33 @@ impl Car {
                     self.report(CarReport::Command(kind));
                     return Ok(());
                 }
+                let params = body.as_ref().and_then(|b| b.get("params")).cloned();
+                let asked_area = params
+                    .as_ref()
+                    .filter(|_| kind == "requestViewArea")
+                    .and_then(|p| p.dict_i64("viewAreaIndex"));
                 if kind == "modesChanged" {
-                    lock(&self.observed).last_modes =
-                        body.as_ref().and_then(|b| b.get("params")).cloned();
+                    lock(&self.observed).last_modes = params;
+                } else if kind == "requestViewArea" {
+                    lock(&self.observed).last_view_request = params;
+                    if self.options.area_requests == AreaRequests::Refuses {
+                        conn.wire.reply(cseq, 501, None, &[]).await?;
+                        self.report(CarReport::Command(kind));
+                        return Ok(());
+                    }
                 }
                 // An empty dict, as the Jaguar answers.
                 conn.wire
                     .reply_plist(cseq, &Value::dict(Vec::<(String, Value)>::new()))
                     .await?;
                 self.report(CarReport::Command(kind));
+                if let Some(index) = asked_area
+                    && self.options.area_requests == AreaRequests::Follows
+                {
+                    let body = self.area_update(index);
+                    let (reply, _) = oneshot::channel();
+                    self.on_command(conn, CarCmd::Event { body, reply }).await;
+                }
                 Ok(())
             }
             ("POST", "/feedback") => {
@@ -911,7 +949,12 @@ impl Car {
                 .as_dict()
                 .map(|d| d.keys().cloned().collect())
                 .unwrap_or_default();
-            lock(&self.observed).first_setup_keys.push(keys);
+            let features = body.dict_array("features").unwrap_or(&[]).iter();
+            let mut seen = lock(&self.observed);
+            seen.first_setup_keys.push(keys);
+            seen.phone_features = features
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect();
         }
         let unpaired = conn.shared.is_none();
         let et = body.dict_i64("et");
@@ -956,6 +999,29 @@ impl Car {
         Ok(())
     }
 
+    /// The view areas a phone may switch to from `index`.
+    fn adjacent_areas(&self, index: usize) -> Value {
+        let others = (0..self.options.view_areas.len()).filter(|i| *i != index);
+        let place = |i| Value::Int(i64::try_from(i).unwrap_or(0));
+        Value::Array(others.map(place).collect())
+    }
+
+    fn area_update(&self, index: i64) -> Value {
+        let adjacent = self.adjacent_areas(usize::try_from(index).unwrap_or(0));
+        Value::dict([
+            ("type", Value::text("updateViewArea")),
+            (
+                "params",
+                Value::dict([
+                    ("uuid", Value::text(DISPLAY_UUID)),
+                    ("viewAreaIndex", Value::Int(index)),
+                    ("animationDurationMillis", Value::Int(0)),
+                    ("adjacentViewAreas", adjacent),
+                ]),
+            ),
+        ])
+    }
+
     fn info(&self) -> Value {
         let mut display = vec![
             ("widthPixels", Value::Int(i64::from(self.options.width_px))),
@@ -966,18 +1032,27 @@ impl Car {
             ("maxFPS", Value::Int(i64::from(self.options.max_fps))),
             ("uuid", Value::text(DISPLAY_UUID)),
         ];
-        if !self.options.view_areas.is_empty() {
+        let asked = lock(&self.observed)
+            .phone_features
+            .iter()
+            .any(|f| f == "viewAreas");
+        if asked && !self.options.view_areas.is_empty() {
+            let way_open = self.options.area_requests != AreaRequests::NotOffered;
             let area = |&(x, y, width, height): &(u32, u32, u32, u32)| {
                 Value::dict([
                     ("originXPixels", Value::Int(i64::from(x))),
                     ("originYPixels", Value::Int(i64::from(y))),
                     ("widthPixels", Value::Int(i64::from(width))),
                     ("heightPixels", Value::Int(i64::from(height))),
+                    ("viewAreaTransitionControl", Value::Bool(way_open)),
                 ])
             };
             let areas = self.options.view_areas.iter().map(area).collect();
             display.push(("viewAreas", Value::Array(areas)));
             display.push(("initialViewArea", Value::Int(0)));
+            if way_open {
+                display.push(("adjacentViewAreas", self.adjacent_areas(0)));
+            }
         }
         let display = Value::dict(display);
         let hid = |uuid: &str, descriptor: &[u8]| {

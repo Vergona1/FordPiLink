@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
-use carlink_airplay::testing::{FakeCar as CarPlayCar, FakeCarHandle, FakeCarOptions};
+use carlink_airplay::testing::{
+    AreaRequests, FakeCar as CarPlayCar, FakeCarHandle, FakeCarOptions,
+};
 use carlink_core::config::services::CaptureBackend;
 use carlink_core::transport::BYTE_PIPE_DEPTH;
 use carlink_core::{BytePipe, CarPlayStartHint, Config, CoreEvent, LinkPhase, NetLink, Shutdown};
@@ -93,6 +95,16 @@ pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
     }
 }
 
+/// The parts of a wide screen that the made-up car gives us: first the small one, then
+/// all of it. A smaller screen has only one size.
+fn view_areas(width_px: u32, height_px: u32) -> Vec<(u32, u32, u32, u32)> {
+    if width_px < 1700 {
+        return Vec::new();
+    }
+    let small = width_px * 1334 / 1920 / 2 * 2;
+    vec![(0, 0, small, height_px), (0, 0, width_px, height_px)]
+}
+
 /// The CarPlay half of the made-up car, on loopback.
 pub struct Car {
     carplay: FakeCarHandle,
@@ -104,6 +116,8 @@ impl Car {
         let options = FakeCarOptions {
             width_px,
             height_px,
+            view_areas: view_areas(width_px, height_px),
+            area_requests: AreaRequests::Follows,
             ..FakeCarOptions::default()
         };
         let carplay = CarPlayCar::start_with(options)

@@ -1324,7 +1324,7 @@ impl CarTools {
             "app": outcome.app.display_name(),
             "destination": outcome.destination.label,
             "candidates": candidate_names(&outcome),
-            "note": open_step(outcome.status),
+            "note": open_step(outcome.status).map(str::to_owned).or(outcome.reason),
         })))
     }
 

@@ -312,17 +312,15 @@ pub enum ShellCommand {
     },
     /// Return to the launcher.
     GoHome,
-    /// Give the apps the whole screen, or room for the dock again.
-    FullScreen {
-        /// The whole screen.
-        on: bool,
-    },
     /// How large the apps draw, in per cent: the car's screen knows one finger only,
-    /// so nobody can pinch.
+    /// so nobody can pinch. The daemon keeps it (`shell.app_size_pct`).
     Zoom {
         /// 100 is the usual size.
         percent: u16,
     },
+    /// Ask the car for the other size of our picture (`DisplayInfo::other_area`). The
+    /// layout changes only with the [`ShellEvent::Display`] that follows.
+    SwitchScreenSize,
     /// The shell switched between its own screens (the daemon keeps track of
     /// the foreground app for audio routing and the motion gates).
     ScreenChanged {
@@ -774,6 +772,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(parsed, ShellCommand::Assistant { start: true });
+        let line = encode_line(&ShellCommand::SwitchScreenSize).unwrap();
+        assert_eq!(line, "{\"cmd\":\"switch_screen_size\"}\n");
     }
 
     #[test]
@@ -785,8 +785,8 @@ mod tests {
         );
         let commands = vec![
             ShellCommand::GoHome,
-            ShellCommand::FullScreen { on: true },
             ShellCommand::Zoom { percent: 125 },
+            ShellCommand::SwitchScreenSize,
             ShellCommand::ScreenChanged { app: AppId::Search },
             ShellCommand::Suggest {
                 request_id: 1,
@@ -864,6 +864,13 @@ mod tests {
             ShellEvent::Link(LinkStatus::default()),
             ShellEvent::Display {
                 display: DisplayInfo::new(1920, 720, 30),
+            },
+            ShellEvent::Display {
+                display: DisplayInfo {
+                    largest: Some((1920, 882)),
+                    other_area: Some(1),
+                    ..DisplayInfo::new(1334, 882, 30)
+                },
             },
             ShellEvent::Vehicle {
                 state: Box::default(),

@@ -39,7 +39,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "phone.auto_connect" => cfg.phone.auto_connect = typed(key, value)?,
         "phone.play_audio" => cfg.phone.play_audio = typed(key, value)?,
         "shell.theme" => cfg.shell.theme = typed(key, value)?,
-        "shell.moving_background" => cfg.shell.moving_background = typed(key, value)?,
+        "shell.app_size_pct" => cfg.shell.app_size_pct = typed::<u16>(key, value)?.clamp(50, 200),
         "shell.reduce_motion" => cfg.shell.reduce_motion = typed(key, value)?,
         "shell.home" => cfg.shell.home = typed::<HomeLayout>(key, value)?.tidy(),
         _ => return Err(ServiceError::invalid("this setting cannot be changed here")),

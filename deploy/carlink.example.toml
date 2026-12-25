@@ -199,7 +199,6 @@ accept_hid_voice_usage = true
 wayland_display = "wayland-carlink"
 capture = "auto"
 encoder = "auto"
-encoder_core = 3
 encoder_threads = 1
 ffmpeg_path = "ffmpeg"
 x264_preset = "superfast"
@@ -227,7 +226,7 @@ dev_height = 720
 theme = "auto"
 min_touch_target_mm = 12.0
 arrival_banner_s = 20
-moving_background = true
+app_size_pct = 100
 reduce_motion = false
 
 [apps.waydroid]
@@ -235,12 +234,15 @@ enabled = true
 command = "waydroid"
 start_at_boot = false
 ready_timeout_s = 60
-dock_px = 116
+dock_px = 148
 use_am_start = true
 extra_apps = []
 mock_location = true
 mock_location_method = "auto"
 companion_package = "org.fordpilink.location"
+smooth_location = true
+location_hz = 2
+car_position_delay_ms = 800
 
 [apps.youtube]
 enabled = true

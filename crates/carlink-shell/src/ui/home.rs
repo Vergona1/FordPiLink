@@ -1,31 +1,28 @@
-//! The launcher: pages of app icons over the moving landscape, the cards beside
-//! them on a wide screen, and arranging.
+//! The launcher: pages of app icons over a still picture, and arranging them.
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use carlink_core::ipc::{MusicCommand, VideoCommand};
-use carlink_core::{AppId, HomeLayout, MediaSource, ShellCommand, ToastLevel};
+use carlink_core::{AppId, HomeLayout, ToastLevel};
 
 use crate::app::{ShellApp, UiAction};
 use crate::arrange::{self, Arranging, Finger, Gestures, Outcome, Under};
-use crate::background::Ridgeline;
-use crate::format;
+use crate::background::Wallpaper;
 use crate::icons::{self, IconKind};
-use crate::layout::{HOME_CELLS, HomeGeometry, Layout};
-use crate::power::Power;
+use crate::layout::{HomeGeometry, Layout};
 use crate::screen::Screen;
+use crate::sizes::{self, home as size};
 use crate::theme::{self, Palette};
 use crate::tiles::{self, Tile};
 use crate::ui::widgets::{self, Look, hit};
 
 /// How fast a page settles after a swipe, ms.
 const SETTLE_MS: f32 = 70.0;
+/// How often a finger that rests is looked at.
+const GESTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 /// Icons moving aside, s.
 const REORDER_S: f32 = 0.18;
 /// An app that is not there after this long gets its name on the screen, ms.
 const OPENING_LABEL_MS: u64 = 400;
-/// Growing from the icon, ms.
-const OPENING_GROW_MS: u64 = 240;
 /// After this long the user is offered a way out, ms.
 const OPENING_SLOW_MS: u64 = 10_000;
 
@@ -39,18 +36,26 @@ pub struct HomeView {
     /// The page shown, with the part of a swipe.
     pub(super) scroll: f32,
     last_ms: u64,
-    ridge: Ridgeline,
-    power: Power,
-    /// The dock's places for pinned apps, as drawn last.
+    /// Icons on a page, as drawn last.
+    per_page: usize,
+    pub(super) wallpaper: Wallpaper,
+    /// The side bar's places for pinned apps, as drawn last while arranging.
     pub(crate) pin_slots: Vec<Rect>,
-    /// The landscape moved in the last frame.
-    pub(crate) drifting: bool,
 }
 
 impl HomeView {
     /// Forgets a finger on the icons: lifting it opens and drops nothing.
     pub(crate) fn let_go(&mut self) {
         self.gestures.cancel();
+    }
+
+    /// Another size of screen has other pages: stays with the icons that were shown.
+    fn keep_page(&mut self, per_page: usize) {
+        let was = std::mem::replace(&mut self.per_page, per_page);
+        if was != 0 && was != per_page {
+            self.page = self.page * was / per_page;
+            self.scroll = self.page as f32;
+        }
     }
 }
 
@@ -59,14 +64,14 @@ impl HomeView {
 pub struct Opening {
     /// The app.
     pub app: AppId,
-    /// Its icon, from which it grows.
-    pub from: Option<Rect>,
     /// When it was tapped, ms.
     pub since: u64,
     /// The screen it was started from.
     pub screen: Screen,
     /// `ShellState::launch_failures` at that time.
     pub failures: u64,
+    /// When it came to the front, ms. The picture stays for a moment longer.
+    pub there: Option<u64>,
 }
 
 /// Draws an app's icon: its own one, or its glyph on a rounded square in the
@@ -103,10 +108,10 @@ pub(crate) fn paint_app(
     }
 }
 
-/// The badge at the top left corner of an icon.
+/// The badge at the top left corner of an icon, to take the app away or bring it back.
 pub(crate) fn paint_badge(painter: &Painter, icon: Rect, kind: IconKind, l: &Layout, p: &Palette) {
-    let centre = icon.left_top() + vec2(1.0, 1.0) * (l.touch_px * 0.05);
-    let radius = l.touch_px * 0.2;
+    let centre = icon.left_top() + vec2(1.0, 1.0) * l.px(5.0);
+    let radius = l.px(20.0);
     painter.circle(centre, radius, p.surface_hi, Stroke::new(2.0, p.surface));
     icons::paint(
         painter,
@@ -116,15 +121,33 @@ pub(crate) fn paint_badge(painter: &Painter, icon: Rect, kind: IconKind, l: &Lay
     );
 }
 
-/// The part of the screen beside the dock, up to its edges.
-fn beside_dock(l: &Layout) -> Rect {
-    let mut rect = l.screen();
-    rect.min.x += l.dock_w;
-    rect
+/// The number of news on the top right corner of an icon.
+fn paint_news(painter: &Painter, icon: Rect, count: u32, l: &Layout, p: &Palette) {
+    let text = if count > size::BADGE_MAX {
+        format!("{}+", size::BADGE_MAX)
+    } else {
+        count.to_string()
+    };
+    let text_size = l.text(sizes::BODY);
+    let height = l.px(size::BADGE_HEIGHT);
+    let width = (widgets::width_bold(painter, &text, text_size) + height * 0.6).max(height);
+    let pill = Rect::from_center_size(icon.right_top(), vec2(width, height));
+    painter.rect_filled(pill, height / 2.0, p.badge);
+    let middle = Align2::CENTER_CENTER;
+    let white = Color32::WHITE;
+    widgets::bold(
+        painter,
+        pill.center(),
+        middle,
+        &text,
+        text_size,
+        white,
+        width,
+    );
 }
 
 impl ShellApp {
-    /// The icons, their pages and the landscape behind them.
+    /// The icons, their pages and the picture behind them.
     pub(crate) fn draw_home(
         &mut self,
         ui: &mut Ui,
@@ -164,21 +187,13 @@ impl ShellApp {
             shown
         };
         let mut shown = entries(&layout);
-        let pages = shown.len().div_ceil(HOME_CELLS).max(1);
+        let g = l.home();
+        let per_page = g.per_page();
+        let pages = shown.len().div_ceil(per_page).max(1);
+        home.keep_page(per_page);
         home.page = home.page.min(pages - 1);
-        let g = l.home(l.content_rect(), editing, pages);
-
-        // The landscape. A still picture where movement is not wanted.
-        home.drifting =
-            look.moving_background && !look.reduce_motion && !home.power.strained(now_ms);
-        home.ridge.paint(
-            ui.painter(),
-            beside_dock(l),
-            g.grid.center().x,
-            p,
-            now_ms,
-            home.drifting,
-        );
+        let behind = ui.painter().with_clip_rect(l.beside_dock());
+        home.wallpaper.paint(&behind, l.screen(), p);
 
         // The finger.
         let response = ui.interact(
@@ -213,9 +228,10 @@ impl ShellApp {
             let page = (along / g.grid.width().max(1.0)).floor();
             let shift = vec2(page * g.grid.width() - scrolled, 0.0);
             let index = g.cells.iter().position(|c| c.contains(at - shift))?;
-            let app = shown.get(page.max(0.0) as usize * HOME_CELLS + index)?;
+            let app = shown.get(page.max(0.0) as usize * per_page + index)?;
             let icon = g.icon_rect(index).translate(shift);
-            let corner = Rect::from_center_size(icon.left_top(), vec2(l.touch_px, l.touch_px));
+            let side = l.touch(sizes::MIN_TOUCH);
+            let corner = Rect::from_center_size(icon.left_top(), vec2(side, side));
             Some(Under {
                 app: app.clone(),
                 badge: editing && HomeLayout::can_hide(app) && corner.contains(at),
@@ -240,11 +256,7 @@ impl ShellApp {
             Some(Outcome::Tap(app)) if !editing => {
                 if let Some(tile) = tiles.iter().find(|t| t.id == app) {
                     if tile.available {
-                        let cell = shown.iter().position(|s| *s == app).unwrap_or(0) % HOME_CELLS;
-                        a.push(UiAction::OpenApp {
-                            app,
-                            from: Some(g.icon_rect(cell)),
-                        });
+                        a.push(UiAction::OpenApp(app));
                     } else {
                         let text = format!("{} isn't available yet", tile.title);
                         self.state.push_toast(ToastLevel::Info, text, now_ms);
@@ -271,7 +283,7 @@ impl ShellApp {
             }
             Some(Outcome::Drop(app, centre)) => {
                 let slot = home.pin_slots.iter().position(|s| s.contains(centre));
-                let index = home.page * HOME_CELLS + g.nearest(centre);
+                let index = home.page * per_page + g.nearest(centre);
                 if let Some(arranging) = &mut home.arranging {
                     arranging.change(|l| match slot {
                         Some(slot) => arrange::pin(l, &app, slot),
@@ -294,7 +306,7 @@ impl ShellApp {
             && beside(drag.centre, &g)
         {
             layout.hidden.retain(|h| *h != drag.app);
-            let index = home.page * HOME_CELLS + g.nearest(drag.centre);
+            let index = home.page * per_page + g.nearest(drag.centre);
             layout.move_to(&ids, &drag.app, index);
         }
         shown = entries(&layout);
@@ -304,10 +316,8 @@ impl ShellApp {
         home.last_ms = now_ms;
         let swiped = home.gestures.swiped() / g.grid.width().max(1.0);
         if swiped != 0.0 {
-            // No page there: the grid gives way a little and comes back.
-            let wanted = home.page as f32 - swiped;
-            let kept = wanted.clamp(0.0, pages as f32 - 1.0);
-            home.scroll = kept + (wanted - kept) * 0.25;
+            // Where there is no other page nothing moves.
+            home.scroll = (home.page as f32 - swiped).clamp(0.0, pages as f32 - 1.0);
         } else {
             let left = home.page as f32 - home.scroll;
             if look.reduce_motion || left.abs() < 0.002 {
@@ -318,7 +328,8 @@ impl ShellApp {
             }
         }
         if home.gestures.active() {
-            ui.ctx().request_repaint();
+            // A finger that rests picks an icon up, or turns the page at the edge.
+            ui.ctx().request_repaint_after(GESTURE_WAIT);
         }
 
         let painter = ui.painter().with_clip_rect(
@@ -333,7 +344,7 @@ impl ShellApp {
             let Some(tile) = tiles.iter().find(|t| t.id == *app) else {
                 continue;
             };
-            let (page, cell) = (index / HOME_CELLS, index % HOME_CELLS);
+            let (page, cell) = (index / per_page, index % per_page);
             let place = g.icon_rect(cell).center() + vec2(page as f32 * g.grid.width(), 0.0);
             let id = ui.scope_id().with(("home-icon", app));
             let slide =
@@ -349,7 +360,15 @@ impl ShellApp {
             }
             let pressed = home.gestures.pressed() == Some(app);
             let hidden = layout.hidden.contains(app);
-            paint_entry(&painter, &g, tile, centre, pressed, editing, hidden, l, p);
+            let entry = Entry {
+                tile,
+                centre,
+                pressed,
+                editing,
+                hidden,
+                news: self.news(app),
+            };
+            paint_entry(&painter, &g, &entry, l, p);
         }
 
         if let Some(drag) = &held
@@ -357,7 +376,7 @@ impl ShellApp {
         {
             let size = vec2(g.icon, g.icon) * 1.08;
             let rect = Rect::from_center_size(drag.centre, size);
-            // Over everything, the dock included.
+            // Over everything, the side bar included.
             let top = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::unique("held-icon"),
@@ -370,12 +389,6 @@ impl ShellApp {
         }
         if editing {
             self.draw_arrange_bar(home, ui, g.bar, l, p, a);
-        }
-        if let Some(side) = g.side {
-            let playing = self.state.now_playing.as_ref();
-            let url = playing.and_then(|t| t.image_url.clone());
-            let cover = url.and_then(|url| self.covers.get(&url, now_ms));
-            self.draw_side(ui, side, l, p, a, cover.as_ref());
         }
     }
 
@@ -391,7 +404,7 @@ impl ShellApp {
         let painter = ui.painter().clone();
         let _ = hit(ui, bar, "arrange-bar");
         widgets::card(&painter, bar, p.surface);
-        let w = l.touch_px * 1.9;
+        let w = l.px(200.0);
         let place = |n: f32| {
             Rect::from_min_size(
                 pos2(bar.right() - (w + l.gap) * n, bar.top()),
@@ -399,17 +412,16 @@ impl ShellApp {
             )
         };
         let text_x = bar.left() + l.gap * 2.0;
-        let text = "Drag apps to arrange";
+        let text_size = l.text(sizes::CONTROL);
         let room = place(2.0).left() - l.gap - text_x;
         widgets::text(
             &painter,
             pos2(text_x, bar.center().y),
             Align2::LEFT_CENTER,
-            text,
-            widgets::fit_size(&painter, text, l.body_text, room),
+            &widgets::fit_text(&painter, "Drag apps to arrange", text_size, room),
+            text_size,
             p.text,
         );
-        let size = l.body_text;
         let can_undo = home.arranging.as_ref().is_some_and(Arranging::can_undo);
         if widgets::button(
             ui,
@@ -419,206 +431,19 @@ impl ShellApp {
             Look::Normal,
             can_undo,
             p,
-            size,
+            text_size,
         ) && let Some(arranging) = &mut home.arranging
         {
             arranging.undo();
         }
-        if widgets::button(ui, place(1.0), "Done", None, Look::Primary, true, p, size) {
+        let look = Look::Primary;
+        if widgets::pill(ui, place(1.0), "Done", None, look, p, text_size) {
             a.push(UiAction::Home);
         }
     }
 
-    /// Guidance, what is playing and the range, each only when there is something
-    /// to say.
-    fn draw_side(
-        &self,
-        ui: &mut Ui,
-        side: Rect,
-        l: &Layout,
-        p: &Palette,
-        a: &mut Vec<UiAction>,
-        cover: Option<&crate::covers::Cover>,
-    ) {
-        let navigating = self.state.nav.navigating;
-        let playing = self.state.now_playing.as_ref();
-        let imperial = self.imperial();
-        let vehicle = &self.state.vehicle;
-        let mut car: Vec<(IconKind, &str, String)> = Vec::new();
-        if let Some(range) = &vehicle.range_km {
-            let text = format::range(range.value, imperial);
-            car.push((IconKind::Gauge, "Range", text));
-        }
-        if let Some(fuel) = &vehicle.fuel_level_pct {
-            car.push((IconKind::Fuel, "Fuel", format::percent(fuel.value)));
-        }
-        if let Some(temp) = &vehicle.outside_temp_c {
-            let text = format::temperature(temp.value, imperial);
-            car.push((IconKind::Thermometer, "Outside", text));
-        }
-        let count =
-            usize::from(navigating) + usize::from(playing.is_some()) + usize::from(!car.is_empty());
-        if count == 0 {
-            return;
-        }
-        let height = ((side.height() - l.gap * 2.0) / 3.0).min(l.touch_px * 2.6);
-        let total = height * count as f32 + l.gap * (count as f32 - 1.0);
-        let mut top = side.center().y - total / 2.0;
-        let mut next = || {
-            let card = Rect::from_min_size(pos2(side.left(), top), vec2(side.width(), height));
-            top += height + l.gap;
-            card
-        };
-        let painter = ui.painter().clone();
-        let pad = l.gap * 2.0;
-        let button = vec2(l.touch_px, l.touch_px);
-        let lines = |card: Rect, app: Option<AppId>, title: &str, below: &str| {
-            // Whose card it is, at a glance.
-            let mut left = card.left() + pad;
-            if let Some(app) = app {
-                let side = l.touch_px * 0.8;
-                let at = pos2(left, card.top() + l.touch_px * 0.22);
-                let icon = Rect::from_min_size(at, vec2(side, side));
-                paint_app(&painter, &app, tiles::icon_for(&app), icon, 1.0, p);
-                left = icon.right() + pad * 0.75;
-            }
-            let room = card.right() - pad - left;
-            for (dy, text, size, colour) in [
-                (0.38, title, l.body_text, p.text),
-                (0.86, below, l.body_text * 0.86, p.text_dim),
-            ] {
-                let at = pos2(left, card.top() + l.touch_px * dy);
-                let text = widgets::fit_text(&painter, text, size, room);
-                widgets::text(&painter, at, Align2::LEFT_CENTER, &text, size, colour);
-            }
-        };
-
-        if navigating {
-            let card = next();
-            let open = hit(ui, card, "side-nav");
-            widgets::card(&painter, card, p.surface);
-            let app = self.state.nav.app;
-            let to = self.state.nav.destination.as_ref();
-            lines(
-                card,
-                app.map(AppId::from_nav_app),
-                to.map_or("On your way", |d| d.label.as_str()),
-                app.map_or("Navigating", |a| a.display_name()),
-            );
-            let stop = Rect::from_min_max(
-                card.right_bottom() - vec2(l.touch_px * 2.0 + l.gap, l.touch_px + l.gap),
-                card.right_bottom() - vec2(l.gap, l.gap),
-            );
-            if widgets::button(ui, stop, "Stop", None, Look::Normal, true, p, l.body_text) {
-                a.push(UiAction::Send(ShellCommand::CancelNavigation));
-            } else if open.clicked()
-                && let Some(app) = app
-            {
-                a.push(UiAction::OpenApp {
-                    app: AppId::from_nav_app(app),
-                    from: Some(card),
-                });
-            }
-        }
-        if let Some(track) = playing {
-            let card = next();
-            let open = hit(ui, card, "side-music");
-            widgets::card(&painter, card, p.surface);
-            let youtube = track.source == MediaSource::YouTube;
-            let app = if youtube {
-                AppId::YouTube
-            } else {
-                AppId::Spotify
-            };
-            let artist = track.artist.as_deref().unwrap_or("");
-            let from_here = track.source != MediaSource::Phone;
-            lines(card, from_here.then_some(app), &track.title, artist);
-            if let Some(cover) = cover {
-                let side = l.touch_px * 0.8;
-                let at = pos2(card.left() + pad, card.top() + l.touch_px * 0.22);
-                let place = Rect::from_min_size(at, vec2(side, side));
-                crate::covers::paint(&painter, &cover.sharp, place, side * 0.12);
-            }
-            let command = |music: MusicCommand, video: VideoCommand| {
-                UiAction::Send(if youtube {
-                    ShellCommand::Video(video)
-                } else {
-                    ShellCommand::Music(music)
-                })
-            };
-            let (icon, toggle) = if track.playing {
-                (
-                    IconKind::Pause,
-                    command(MusicCommand::Pause, VideoCommand::Pause),
-                )
-            } else {
-                (
-                    IconKind::Play,
-                    command(MusicCommand::Resume, VideoCommand::Resume),
-                )
-            };
-            let buttons = [
-                (
-                    IconKind::Next,
-                    command(MusicCommand::Next, VideoCommand::Next),
-                ),
-                (icon, toggle),
-            ];
-            let mut used = false;
-            for (i, (icon, action)) in buttons.into_iter().enumerate() {
-                let right = card.right() - l.gap - (button.x + l.gap) * i as f32;
-                let rect = Rect::from_min_size(
-                    pos2(right - button.x, card.bottom() - l.gap - button.y),
-                    button,
-                );
-                if widgets::button(ui, rect, "", Some(icon), Look::Ghost, true, p, l.body_text) {
-                    a.push(action);
-                    used = true;
-                }
-            }
-            if open.clicked() && !used {
-                a.push(UiAction::OpenApp {
-                    app: if youtube {
-                        AppId::YouTube
-                    } else {
-                        AppId::Spotify
-                    },
-                    from: Some(card),
-                });
-            }
-        }
-        if !car.is_empty() {
-            let card = next();
-            widgets::card(&painter, card, p.surface);
-            let pitch = card.height() / car.len() as f32;
-            let icon = (l.touch_px * 0.4).min(pitch * 0.8);
-            for (i, (kind, name, text)) in car.iter().enumerate() {
-                let y = card.top() + pitch * (i as f32 + 0.5);
-                let at = pos2(card.left() + pad + icon / 2.0, y);
-                let rect = Rect::from_center_size(at, vec2(icon, icon));
-                icons::paint(&painter, *kind, rect, p.text_dim);
-                widgets::text(
-                    &painter,
-                    pos2(rect.right() + pad, y),
-                    Align2::LEFT_CENTER,
-                    name,
-                    (l.body_text * 0.86).min(pitch * 0.8),
-                    p.text_dim,
-                );
-                widgets::text(
-                    &painter,
-                    pos2(card.right() - pad, y),
-                    Align2::RIGHT_CENTER,
-                    text,
-                    l.body_text.min(pitch * 0.8),
-                    p.text,
-                );
-            }
-        }
-    }
-
-    /// The picture between a tap on an app and the app itself: its colour grows
-    /// from the icon, then says what is opening.
+    /// The picture between a tap on an app and the app itself. It is there at once,
+    /// and says what is opening when that takes long.
     pub(crate) fn draw_opening(
         &self,
         ui: &mut Ui,
@@ -628,38 +453,19 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let Some(opening) = &self.opening else { return };
-        let area = beside_dock(l);
+        let area = l.beside_dock();
         let _ = hit(ui, area, "opening");
-        let age = now_ms.saturating_sub(opening.since);
-        let t = if self.look().reduce_motion {
-            1.0
-        } else {
-            let t = (age as f32 / OPENING_GROW_MS as f32).min(1.0);
-            1.0 - (1.0 - t).powi(3)
-        };
-        if t < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        let from = opening.from.unwrap_or(area);
-        let mix = |a: f32, b: f32| a + (b - a) * t;
-        let rect = Rect::from_min_max(
-            pos2(mix(from.left(), area.left()), mix(from.top(), area.top())),
-            pos2(
-                mix(from.right(), area.right()),
-                mix(from.bottom(), area.bottom()),
-            ),
-        );
         let painter = ui.painter().clone();
-        let radius = CornerRadius::same((l.touch_px * 0.32 * (1.0 - t)) as u8);
-        painter.rect_filled(rect, radius, p.background);
-        let side = l.touch_px * 1.35;
-        let middle = rect.center() - vec2(0.0, l.touch_px * 0.7 * t);
+        painter.rect_filled(area, 0.0, p.background);
+        let side = l.px(size::ICON);
+        let middle = area.center() - vec2(0.0, l.px(90.0));
         let icon = Rect::from_center_size(middle, vec2(side, side));
         let tiles = tiles::launcher_tiles(&self.state.apps);
         let tile = tiles.iter().find(|tile| tile.id == opening.app);
         let kind = tile.map_or(IconKind::App, |tile| tile.icon);
         paint_app(&painter, &opening.app, kind, icon, 1.0, p);
-        if age < OPENING_LABEL_MS {
+        let age = now_ms.saturating_sub(opening.since);
+        if age < OPENING_LABEL_MS || opening.there.is_some() {
             return;
         }
         let title = tile.map_or("the app", |tile| tile.title.as_str());
@@ -669,84 +475,87 @@ impl ShellApp {
         } else {
             format!("Opening {title}")
         };
+        let text_size = l.text(sizes::HEADING);
+        let room = area.width() - l.px(80.0);
         widgets::text(
             &painter,
-            pos2(rect.center().x, icon.bottom() + l.touch_px * 0.55),
+            pos2(area.center().x, icon.bottom() + l.px(70.0)),
             Align2::CENTER_CENTER,
-            &text,
-            l.title_text * 0.8,
+            &widgets::fit_text(&painter, &text, text_size, room),
+            text_size,
             p.text,
         );
         if slow {
             let close = Rect::from_center_size(
-                pos2(rect.center().x, icon.bottom() + l.touch_px * 1.6),
-                vec2(l.touch_px * 2.6, l.touch_px),
+                pos2(area.center().x, icon.bottom() + l.px(180.0)),
+                vec2(l.px(260.0), l.touch(sizes::MAIN_TOUCH)),
             );
-            if widgets::button(ui, close, "Close", None, Look::Normal, true, p, l.body_text) {
+            let size = l.text(sizes::CONTROL);
+            if widgets::button(ui, close, "Close", None, Look::Normal, true, p, size) {
                 a.push(UiAction::Home);
             }
         }
     }
 }
 
-/// `true` for a point over the grid rather than the dock or the cards.
+/// `true` for a point over the grid rather than the side bar.
 fn beside(at: Pos2, g: &HomeGeometry) -> bool {
     g.grid.x_range().contains(at.x)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_entry(
-    painter: &Painter,
-    g: &HomeGeometry,
-    tile: &Tile,
+/// An icon as it looks now.
+struct Entry<'a> {
+    tile: &'a Tile,
     centre: Pos2,
     pressed: bool,
     editing: bool,
     hidden: bool,
-    l: &Layout,
-    p: &Palette,
-) {
-    let side = if pressed { g.icon * 0.94 } else { g.icon };
-    let rect = Rect::from_center_size(centre, vec2(side, side));
-    let opacity = if !tile.available || hidden {
+    news: u32,
+}
+
+fn paint_entry(painter: &Painter, g: &HomeGeometry, entry: &Entry<'_>, l: &Layout, p: &Palette) {
+    let (tile, centre) = (entry.tile, entry.centre);
+    let rect = Rect::from_center_size(centre, vec2(g.icon, g.icon));
+    let radius = g.icon * size::ICON_RADIUS / size::ICON;
+    let opacity = if !tile.available || entry.hidden {
         0.45
-    } else if pressed {
-        0.8
     } else {
         1.0
     };
     paint_app(painter, &tile.id, tile.icon, rect, opacity, p);
-    if editing {
-        let radius = CornerRadius::same((side * 0.25).clamp(4.0, 90.0) as u8);
+    if entry.pressed {
+        painter.rect_filled(rect, radius, p.pressed);
+    }
+    if entry.editing {
         let line = Stroke::new(2.0, p.text.gamma_multiply(0.6));
         painter.rect_stroke(rect.expand(3.0), radius, line, egui::StrokeKind::Outside);
-        if hidden {
+        if entry.hidden {
             paint_badge(painter, rect, IconKind::Plus, l, p);
         } else if HomeLayout::can_hide(&tile.id) {
             paint_badge(painter, rect, IconKind::Minus, l, p);
         }
+    } else if entry.news > 0 {
+        paint_news(painter, rect, entry.news, l, p);
     }
-    let size = (l.touch_px * 0.30).max(15.0);
-    let y = centre.y + g.icon / 2.0 + l.touch_px * 0.25;
-    let room = g.cells.first().map_or(g.icon, Rect::width) - l.gap;
-    let title = widgets::truncate(&tile.title, 18);
-    widgets::text(
+    let text_size = l.text(sizes::SMALL_TEXT);
+    let padding = l.px(size::NAME_PADDING);
+    let title = widgets::fit_text(
         painter,
-        pos2(centre.x, y),
-        Align2::CENTER_CENTER,
-        &title,
-        widgets::fit_size(painter, &title, size, room),
-        p.text,
+        &tile.title,
+        text_size,
+        g.name_width - padding * 2.0,
     );
-    if tile.running {
-        let bar = Rect::from_center_size(
-            pos2(centre.x, y + size * 0.8),
-            vec2(l.touch_px * 0.3, (l.touch_px * 0.05).max(3.0)),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-    }
+    let width = widgets::width_of(painter, &title, text_size) + padding * 2.0;
+    let pill = Rect::from_center_size(
+        centre + vec2(0.0, l.px(size::NAME_BELOW)),
+        vec2(width, l.px(size::NAME_HEIGHT)),
+    );
+    painter.rect_filled(pill, l.px(size::NAME_RADIUS), p.name_pill);
+    let middle = Align2::CENTER_CENTER;
+    widgets::text(painter, pill.center(), middle, &title, text_size, p.text);
 }
 
+/// The dots of the pages. A tap left or right of their middle turns the page.
 fn draw_dots(
     home: &mut HomeView,
     ui: &mut Ui,
@@ -755,21 +564,28 @@ fn draw_dots(
     l: &Layout,
     p: &Palette,
 ) {
-    let pitch = l.touch_px;
-    let left = g.dots.center().x - pitch * (pages as f32 - 1.0) / 2.0;
+    let pitch = l.px(size::DOT_PITCH);
+    let half = (pitch * pages as f32 / 2.0)
+        .max(l.px(180.0))
+        .min(g.dots.width() / 2.0);
+    let strip = |from: f32, to: f32| {
+        Rect::from_x_y_ranges(g.dots_c.x + from..=g.dots_c.x + to, g.dots.y_range())
+    };
+    if hit(ui, strip(-half, 0.0), "page-before").clicked() {
+        home.page = home.page.saturating_sub(1);
+    }
+    if hit(ui, strip(0.0, half), "page-after").clicked() {
+        home.page = (home.page + 1).min(pages - 1);
+    }
+    let left = g.dots_c.x - pitch * (pages as f32 - 1.0) / 2.0;
     for page in 0..pages {
-        let centre = pos2(left + pitch * page as f32, g.dots.center().y);
-        let rect = Rect::from_center_size(centre, vec2(pitch, g.dots.height()));
-        if hit(ui, rect, ("home-dot", page)).clicked() {
-            home.page = page;
-        }
-        let here = page == home.page;
-        let radius = l.touch_px * if here { 0.11 } else { 0.08 };
-        let colour = if here {
+        let colour = if page == home.page {
             p.text
         } else {
             p.text.gamma_multiply(0.45)
         };
+        let centre = pos2(left + pitch * page as f32, g.dots_c.y);
+        let radius = l.px(size::DOT) / 2.0;
         ui.painter().circle_filled(centre, radius, colour);
     }
 }
@@ -778,6 +594,7 @@ fn draw_dots(
 mod tests {
     use super::*;
     use crate::ui::testing::demo;
+    use carlink_core::ShellCommand;
     use egui::Event;
 
     /// One frame of the dock and the launcher, with the finger at `at`.
@@ -828,7 +645,7 @@ mod tests {
         let ctx = egui::Context::default();
         let l = app.layout(1920, 720);
         app.apply_tap_options(&ctx, &l);
-        let waze = l.home(l.content_rect(), false, 1).icon_rect(1).center();
+        let waze = l.home().icon_rect(1).center();
         play(&mut app, &ctx, &l, 0, vec![Event::PointerMoved(waze)]);
         (app, ctx, l, waze)
     }
@@ -901,7 +718,7 @@ mod tests {
             play(&mut app, &ctx, &l, ms, vec![]);
         }
         assert!(app.home.gestures.drag.is_some(), "still held after 8 s");
-        let first = l.home(l.content_rect(), true, 1).icon_rect(0).center();
+        let first = l.home().icon_rect(0).center();
         let up = vec![
             Event::PointerMoved(first),
             touch(egui::TouchPhase::End, first),
@@ -922,7 +739,7 @@ mod tests {
         arranging.change(|l| l.hidden.push(AppId::Waze));
         app.home.arranging = Some(arranging);
         // The hidden app is the last of eight.
-        let at = l.home(l.content_rect(), true, 1).icon_rect(7).center();
+        let at = l.home().icon_rect(7).center();
         play(&mut app, &ctx, &l, 50, vec![]);
         play(&mut app, &ctx, &l, 100, vec![button(at, true)]);
         play(&mut app, &ctx, &l, 150, vec![button(at, false)]);
@@ -963,7 +780,7 @@ mod tests {
         let mut app = demo();
         let ctx = egui::Context::default();
         let l = app.layout(1920, 720);
-        let g = l.home(l.content_rect(), false, 1);
+        let g = l.home();
         let waze = g.icon_rect(1).center();
         frame(&mut app, &ctx, &l, 0, waze, false);
         frame(&mut app, &ctx, &l, 50, waze, true);
@@ -984,7 +801,7 @@ mod tests {
         let first = g.icon_rect(0).center();
         frame(&mut app, &ctx, &l, 1_700, first, true);
         frame(&mut app, &ctx, &l, 1_800, first, false);
-        let g = l.home(l.content_rect(), true, 1);
+        let g = l.home();
         let waze = g.icon_rect(0).center();
         frame(&mut app, &ctx, &l, 1_900, waze, true);
         frame(&mut app, &ctx, &l, 2_500, waze, true);

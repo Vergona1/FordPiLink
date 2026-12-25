@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::nav::NavApp;
 
@@ -20,7 +20,7 @@ pub struct MediaConfig {
     pub capture: CaptureBackend,
     /// H.264 encoder implementation.
     pub encoder: EncoderBackend,
-    /// Pin the encoder thread to this CPU core.
+    /// Pin the encoder thread to this CPU core; any core when `None`.
     pub encoder_core: Option<usize>,
     /// Encoder threads. Keep 1 for the lowest delay: the external encoder always
     /// writes one slice per frame, so more threads hold back whole frames.
@@ -65,7 +65,7 @@ impl Default for MediaConfig {
             xdg_runtime_dir: None,
             capture: CaptureBackend::Auto,
             encoder: EncoderBackend::Auto,
-            encoder_core: Some(3),
+            encoder_core: None,
             encoder_threads: 1,
             ffmpeg_path: PathBuf::from("ffmpeg"),
             x264_preset: "superfast".into(),
@@ -137,9 +137,10 @@ pub struct ShellConfig {
     pub min_touch_target_mm: f32,
     /// Show the arrival banner this long, s.
     pub arrival_banner_s: u32,
-    /// Let the landscape behind the home screen move.
-    pub moving_background: bool,
-    /// Plain fades in place of movement, and a still background.
+    /// How large the Android apps draw, per cent, 50 to 200.
+    #[serde(deserialize_with = "app_size_pct")]
+    pub app_size_pct: u16,
+    /// Plain cuts in place of movement.
     pub reduce_motion: bool,
     /// The arranged launcher. Not a key of the file: the daemon keeps it with the
     /// other choices made on the car screen.
@@ -152,7 +153,7 @@ impl ShellConfig {
     pub fn look(&self) -> ShellLook {
         ShellLook {
             theme: self.theme,
-            moving_background: self.moving_background,
+            app_size_pct: self.app_size_pct,
             reduce_motion: self.reduce_motion,
             home: self.home.clone(),
         }
@@ -165,8 +166,8 @@ impl ShellConfig {
 pub struct ShellLook {
     /// `shell.theme`.
     pub theme: ThemeMode,
-    /// `shell.moving_background`.
-    pub moving_background: bool,
+    /// `shell.app_size_pct`.
+    pub app_size_pct: u16,
     /// `shell.reduce_motion`.
     pub reduce_motion: bool,
     /// The arranged launcher.
@@ -192,7 +193,7 @@ impl Default for ShellConfig {
             scale: None,
             min_touch_target_mm: 12.0,
             arrival_banner_s: 20,
-            moving_background: true,
+            app_size_pct: 100,
             reduce_motion: false,
             home: crate::apps::HomeLayout::default(),
         }
@@ -236,7 +237,7 @@ pub struct WaydroidConfig {
     /// Give the container this long to become ready, s.
     pub ready_timeout_s: u32,
     /// Width of the dock beside Android, px (the dock-width option of
-    /// `install.sh`).
+    /// `install.sh`, and the side bar of the shell).
     pub dock_px: u32,
     /// Fire intents with `am start` through `waydroid shell` (true) or with
     /// `waydroid app intent` (false, no package targeting).
@@ -249,6 +250,41 @@ pub struct WaydroidConfig {
     pub mock_location_method: MockLocationMethod,
     /// Android package of the companion location service.
     pub companion_package: String,
+    /// Send Android even positions computed from the car's reports; off sends each
+    /// report as it comes.
+    pub smooth_location: bool,
+    /// Positions per second for Android while `smooth_location` is on, 1 to 5.
+    #[serde(deserialize_with = "location_hz")]
+    pub location_hz: u8,
+    /// How old a position of the car is when it reaches us, ms, 0 to 3000.
+    #[serde(deserialize_with = "car_position_delay_ms")]
+    pub car_position_delay_ms: u32,
+}
+
+fn app_size_pct<'de, D: Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
+    let percent = u16::deserialize(from)?;
+    if (50..=200).contains(&percent) {
+        return Ok(percent);
+    }
+    Err(serde::de::Error::custom("app_size_pct must be 50 to 200"))
+}
+
+fn location_hz<'de, D: Deserializer<'de>>(from: D) -> Result<u8, D::Error> {
+    let hz = u8::deserialize(from)?;
+    if (1..=5).contains(&hz) {
+        return Ok(hz);
+    }
+    Err(serde::de::Error::custom("location_hz must be 1 to 5"))
+}
+
+fn car_position_delay_ms<'de, D: Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+    let ms = u32::deserialize(from)?;
+    if ms <= 3_000 {
+        return Ok(ms);
+    }
+    Err(serde::de::Error::custom(
+        "car_position_delay_ms must be 0 to 3000",
+    ))
 }
 
 impl Default for WaydroidConfig {
@@ -258,12 +294,15 @@ impl Default for WaydroidConfig {
             command: PathBuf::from("waydroid"),
             start_at_boot: false,
             ready_timeout_s: 60,
-            dock_px: 116,
+            dock_px: 148,
             use_am_start: true,
             extra_apps: Vec::new(),
             mock_location: true,
             mock_location_method: MockLocationMethod::Auto,
             companion_package: "org.fordpilink.location".into(),
+            smooth_location: true,
+            location_hz: 2,
+            car_position_delay_ms: 800,
         }
     }
 }
@@ -874,5 +913,47 @@ impl Default for GpsdConfig {
             addr: "127.0.0.1:2947".into(),
             reconnect_s: 5,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use crate::Config;
+
+    #[test]
+    fn the_location_settings_have_limits() {
+        let waydroid = |line: &str| {
+            Config::from_toml_str(&format!("[apps.waydroid]\n{line}")).map(|c| c.apps.waydroid)
+        };
+        let usual = waydroid("").unwrap();
+        assert!(usual.smooth_location);
+        assert_eq!((usual.location_hz, usual.car_position_delay_ms), (2, 800));
+        for good in [
+            "location_hz = 1",
+            "location_hz = 5",
+            "car_position_delay_ms = 0",
+            "car_position_delay_ms = 3000",
+        ] {
+            assert!(waydroid(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "location_hz = 0",
+            "location_hz = 6",
+            "car_position_delay_ms = 3001",
+        ] {
+            assert!(waydroid(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_location_setting_costs_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carlink.toml");
+        std::fs::write(&path, "[apps.waydroid]\nlocation_hz = 9\ndock_px = 150\n").unwrap();
+        let (cfg, problems) = Config::load_forgiving(&path);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(cfg.apps.waydroid.location_hz, 2);
+        assert_eq!(cfg.apps.waydroid.dock_px, 150);
     }
 }

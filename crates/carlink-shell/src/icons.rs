@@ -76,6 +76,10 @@ pub enum IconKind {
     Zoom,
     /// Fullscreen corners.
     Fullscreen,
+    /// Two arrows that meet: a smaller picture.
+    Shrink,
+    /// Two arrows that part: a larger picture.
+    Expand,
     /// Thermometer.
     Thermometer,
     /// Gauge.
@@ -144,6 +148,8 @@ impl IconKind {
         Self::HangUp,
         Self::Zoom,
         Self::Fullscreen,
+        Self::Shrink,
+        Self::Expand,
         Self::Thermometer,
         Self::Gauge,
         Self::Battery,
@@ -197,6 +203,8 @@ impl IconKind {
             Self::HangUp => "hang up",
             Self::Zoom => "zoom",
             Self::Fullscreen => "fullscreen",
+            Self::Shrink => "shrink",
+            Self::Expand => "expand",
             Self::Thermometer => "temperature",
             Self::Gauge => "gauge",
             Self::Battery => "battery",
@@ -298,6 +306,22 @@ pub fn paint_colour_map(painter: &Painter, rect: Rect, opacity: f32) {
     painter.circle_filled(head, r * 0.16, Color32::WHITE.gamma_multiply(opacity));
 }
 
+/// Four bars that grow to the right, the first `lit` of them in `color` and the
+/// rest in `dim`.
+pub fn paint_signal(painter: &Painter, rect: Rect, lit: u8, color: Color32, dim: Color32) {
+    let pitch = rect.width() / 4.0;
+    for i in 0..4_u8 {
+        let height = rect.height() * (0.4 + 0.2 * f32::from(i));
+        let left = rect.left() + pitch * f32::from(i);
+        let bar = Rect::from_min_max(
+            pos2(left, rect.bottom() - height),
+            pos2(left + pitch * 0.68, rect.bottom()),
+        );
+        let ink = if i < lit { color } else { dim };
+        painter.rect_filled(bar, pitch * 0.2, ink);
+    }
+}
+
 /// Draws `kind` filling `rect` (a square is best) in `color`.
 pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
     let c = rect.center();
@@ -393,8 +417,8 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
         // On the hook.
         IconKind::HangUp => handset(painter, c, r, 0.0, color),
         IconKind::Assistant => {
-            // Two slim diamonds and the body between them.
-            for (x, y) in [(1.0, 0.26), (0.26, 1.0)] {
+            // Two slim diamonds.
+            for (x, y) in [(1.0, 0.34), (0.34, 1.0)] {
                 fill(vec![
                     c + vec2(-r * x, 0.0),
                     c + vec2(0.0, -r * y),
@@ -402,13 +426,6 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
                     c + vec2(0.0, r * y),
                 ]);
             }
-            let b = r * 0.3;
-            fill(vec![
-                c + vec2(-b, -b),
-                c + vec2(b, -b),
-                c + vec2(b, b),
-                c + vec2(-b, b),
-            ]);
         }
         IconKind::Mic => {
             painter.rect_filled(
@@ -650,6 +667,20 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
                 line(corner, corner + vec2(0.0, -sy * r * 0.6));
             }
         }
+        IconKind::Shrink | IconKind::Expand => {
+            for side in [-1.0, 1.0] {
+                let near = c + vec2(side, side) * r * 0.22;
+                let far = c + vec2(side, side) * r * 1.05;
+                line(near, far);
+                let (tip, back) = if kind == IconKind::Shrink {
+                    (near, side)
+                } else {
+                    (far, -side)
+                };
+                let wing = r * 0.62 * back;
+                polyline(vec![tip + vec2(wing, 0.0), tip, tip + vec2(0.0, wing)]);
+            }
+        }
         IconKind::Thermometer => {
             let mut glass = vec![c + vec2(-r * 0.27, r * 0.45)];
             glass.extend(arc(c + vec2(0.0, -r * 0.7), r * 0.27, PI, TAU, 8));
@@ -826,6 +857,6 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 48);
+        assert_eq!(total, 50);
     }
 }

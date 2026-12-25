@@ -3,7 +3,8 @@
 //!
 //! The link in the code holds a one-time secret: it is drawn, never logged.
 
-use egui::{Align2, Color32, Mesh, Rect, Shape, Ui, pos2, vec2};
+use egui::text::LayoutJob;
+use egui::{Align, Align2, Color32, Mesh, Rect, Shape, Ui, pos2, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use carlink_core::ShellCommand;
@@ -14,6 +15,8 @@ use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::screen::Screen;
+use crate::screen::grid::Pen;
+use crate::sizes::{HEADING, TITLE};
 use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
 
@@ -191,7 +194,7 @@ struct Geometry {
 
 fn geometry(l: &Layout) -> Geometry {
     let sheet = l.content_rect();
-    let inner = sheet.shrink(l.gap);
+    let inner = sheet.shrink(l.gap * 2.0);
     let close = Rect::from_min_max(
         pos2(inner.right() - l.touch_px * 1.6, inner.top()),
         pos2(inner.right(), inner.top() + l.touch_px),
@@ -272,23 +275,20 @@ impl ShellApp {
         let view = sheet.view(pairing, wifi.is_some(), now_ms);
         let g = geometry(l);
         let painter = ui.painter().clone();
-        let _ = widgets::hit(ui, g.sheet, "setup-backdrop");
-        // The corners are round: nothing of the settings may show in them.
-        painter.rect_filled(g.sheet, 0.0, p.background);
+        // Nothing of the settings may show or take taps around the sheet.
+        let mut all = l.screen();
+        all.min.x += l.dock_w;
+        let _ = widgets::hit(ui, all, "setup-backdrop");
+        painter.rect_filled(all, 0.0, p.background);
         painter.rect_filled(g.sheet, l.touch_px * 0.28, p.surface);
 
         let title = "Set up with your phone";
-        let room = g.close.left() - g.code.left() - l.gap * 2.0;
-        widgets::text(
-            &painter,
-            pos2(g.code.left() + l.gap, g.close.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            widgets::fit_size(&painter, title, l.title_text, room),
-            p.text,
-        );
+        let pen = &Pen::new(ui, l, p);
+        let (code, close) = (pen.g.back(g.code), pen.g.back(g.close));
+        let (x, cy, left) = (code.left(), close.center().y, Align2::LEFT_CENTER);
+        pen.bold(x, cy, left, title, TITLE, p.text, close.left() - x - 20.0);
         let size = l.body_text;
-        if widgets::button(ui, g.close, "Close", None, Look::Ghost, true, p, size) {
+        if pen.button(close, "Close", None, Look::Ghost, true) {
             a.push(UiAction::PhoneSetup(false));
         }
 
@@ -315,9 +315,18 @@ impl ShellApp {
                     );
                     icons::paint(&painter, IconKind::Check, mark, p.ok);
                 }
-                let room = g.code.width() - l.gap * 2.0;
-                let size = widgets::fit_size(&painter, text, l.title_text, room);
-                widgets::text(&painter, middle, Align2::CENTER_CENTER, text, size, p.text);
+                // On as many lines as it needs.
+                let size = pen.g.text(HEADING);
+                let mut job = LayoutJob::simple(
+                    text.to_owned(),
+                    widgets::bold_font(&painter, size),
+                    p.text,
+                    g.code.width() - l.gap * 4.0,
+                );
+                job.halign = Align::Center;
+                let words = painter.layout_job(job);
+                let at = middle - vec2(0.0, words.size().y / 2.0);
+                painter.galley(at, words, p.text);
             }
         }
 
@@ -370,7 +379,7 @@ impl ShellApp {
             && let (Some(url), Some(code)) = (&pairing.http_url, &pairing.http_code)
         {
             say("Or type this address and code:", p.text_dim);
-            let y = say(url, p.text);
+            let y = say(url.trim_end_matches('/'), p.text);
             widgets::text(
                 &painter,
                 pos2(g.words.left(), y),
@@ -392,7 +401,7 @@ impl ShellApp {
             }
         }
         if let Some(label) = again
-            && widgets::button(ui, g.again, label, None, Look::Primary, true, p, size)
+            && pen.button(pen.g.back(g.again), label, None, Look::Primary, true)
         {
             a.push(UiAction::PhoneSetup(true));
         }
@@ -402,7 +411,7 @@ impl ShellApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::testing::{demo, tap};
+    use crate::ui::testing::{demo, take_targets, tap};
     use carlink_core::ipc::PairedDevice;
 
     const SIZES: [(u32, u32); 3] = [(800, 480), (1280, 720), (1920, 720)];
@@ -474,11 +483,17 @@ mod tests {
             app.pump(0);
             let l = app.layout(w, h);
             let palette = app.palette();
-            let entry = crate::ui::settings::row_rect(&l, 0);
-            let actions = tap(&l, entry.center(), |ui, a| {
-                app.draw_settings(ui, &l, &palette, a)
-            });
-            assert_eq!(actions, [UiAction::PhoneSetup(true)]);
+            let mut entry = egui::Pos2::ZERO;
+            for _ in 0..2 {
+                take_targets();
+                let actions = tap(&l, entry, |ui, a| app.draw_settings(ui, &l, &palette, a));
+                if entry != egui::Pos2::ZERO {
+                    assert_eq!(actions, [UiAction::PhoneSetup(true)]);
+                }
+                let all = take_targets();
+                let row = all.iter().find(|(_, name)| name.contains("Set up with"));
+                entry = row.expect("the row").0.center();
+            }
             app.apply(UiAction::PhoneSetup(true));
             app.pump(0);
             assert_eq!(sent(&app, PairingCommand::StartHttpPairing), 1);

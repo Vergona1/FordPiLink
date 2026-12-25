@@ -1,28 +1,33 @@
-//! Things drawn over the screen: the assistant panel with its live transcript, the
-//! arrival banner (Go or Dismiss), the incoming-call card, the type-into-app sheet,
-//! toasts, and the "connecting" cover while the daemon is away.
+//! Things drawn over the screen: the assistant's card, the question about a
+//! destination from the phone, the incoming call, the sheet that types into an app,
+//! short messages, and the "connecting" cover while the daemon is away.
 //!
 //! Every overlay first registers a hit rectangle over its whole area, so a tap on
-//! it never reaches the dock or the screen underneath (both are drawn first and are
-//! interactive in the same frame).
+//! it never reaches the screen underneath (which is drawn first and is interactive
+//! in the same frame).
 //!
-//! Overlays sit above the app slot, not instead of it (spec 06 section 6.4). While
-//! an external app (Waze, Maps, the YouTube window) owns the centre, the centre
-//! stays transparent and only the overlay is painted: the incoming-call card and
-//! the arrival banner as they are, the assistant as a compact bar along the
-//! bottom, so the map stays visible during a voice turn.
+//! Over an external app (Waze, Maps, the YouTube window) the assistant shows only
+//! in the side bar, so that the app stays visible and takes its touches. A question
+//! or a warning may cover a part of it until it is answered or gone.
 
-use egui::{Align2, Rect, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, Painter, Rect, Ui, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
 use carlink_core::{AssistantPhase, ShellCommand, ToastLevel, WaitingCall};
 
 use crate::app::{ShellApp, UiAction, ringing_call};
 use crate::dictation::Target;
-use crate::icons::IconKind;
+use crate::icons::{self, IconKind};
 use crate::layout::Layout;
+use crate::screen::Screen;
+use crate::sizes::{self, card, phone};
 use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
+
+/// Most messages drawn at once.
+pub const TOASTS_SHOWN: usize = 3;
+/// Most lines of the assistant's card.
+const ASSISTANT_LINES: usize = 2;
 
 impl ShellApp {
     /// Draws everything that sits above the current screen (not the cover).
@@ -39,20 +44,15 @@ impl ShellApp {
         if self.type_sheet.is_some() {
             self.draw_type_sheet(ui, l, p, screen, now_ms);
         }
-        if self.assistant_open {
-            if self.centre_is_ours() {
-                self.draw_assistant(ui, l, p, a, screen);
-            } else {
-                self.draw_assistant_bar(ui, l, p, a);
-            }
-        }
+        let card = (self.assistant_open && self.centre_is_ours())
+            .then(|| self.draw_assistant(ui, l, p, a));
         if self.state.arrival.is_some() {
-            self.draw_arrival(ui, l, p, a, screen, now_ms);
+            self.draw_arrival(ui, l, p, a, now_ms);
         }
         if let Some((caller, second)) = ringing_call(&self.state.call) {
-            self.draw_incoming_call(ui, l, p, a, screen, &caller, second);
+            self.draw_incoming_call(ui, l, p, a, &caller, second);
         }
-        self.draw_toasts(ui, l, p, screen, now_ms);
+        self.draw_toasts(ui, l, p, card);
     }
 
     /// The cover drawn instead of the whole UI while the daemon is away.
@@ -94,412 +94,109 @@ impl ShellApp {
         );
     }
 
-    /// The assistant over an external app: a bar along the bottom of the content
-    /// area with one status line, the last transcript line, Stop (or Speak) and
-    /// Close. The map above it stays visible and the cancel target stays on screen
-    /// for the whole turn.
-    fn draw_assistant_bar(&mut self, ui: &mut Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
-        let bar = assistant_bar_rect(l);
-        let painter = ui.painter().clone();
-        let _ = widgets::hit(ui, bar, "assistant-bar");
-        widgets::card(&painter, bar, p.surface);
-
-        let assistant = self.state.assistant.clone();
-        let active = assistant_active(assistant.phase);
-        let button_h = (bar.height() - l.gap * 2.0).min(l.touch_px);
-        let close_w = l.touch_px * 1.5;
-        let stop_w = l.touch_px * 2.2;
-        let y = bar.center().y - button_h / 2.0;
-        let close = Rect::from_min_size(
-            pos2(bar.right() - l.gap - close_w, y),
-            vec2(close_w, button_h),
-        );
-        let stop = Rect::from_min_size(
-            pos2(close.left() - l.gap - stop_w, y),
-            vec2(stop_w, button_h),
-        );
-
-        let left = bar.left() + l.gap * 2.0;
-        let text_w = (stop.left() - l.gap - left).max(0.0);
-        let mut status = phase_text(assistant.phase).to_owned();
-        if let Some(tool) = assistant.active_tool.as_deref() {
-            status = tool_words(tool).to_owned();
-        } else if let Some(detail) = assistant.detail.as_deref() {
-            status.push_str(" · ");
-            status.push_str(detail);
-        }
-        let status_size = l.body_text;
-        let line_size = l.body_text * 0.9;
-        let status_chars = (text_w / (status_size * 0.55)).max(4.0) as usize;
-        let line_chars = (text_w / (line_size * 0.55)).max(4.0) as usize;
-        widgets::text(
-            &painter,
-            pos2(left, bar.top() + bar.height() * 0.3),
-            Align2::LEFT_CENTER,
-            &widgets::truncate(&status, status_chars),
-            status_size,
-            p.text,
-        );
+    /// The assistant's card: the last words, at most two lines, and a way to close
+    /// it. Returns its place.
+    fn draw_assistant(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) -> Rect {
+        let painter = ui.painter();
+        let size = l.text(card::TEXT);
+        let close_w = l.touch(card::CLOSE_HIT);
+        let assistant = &self.state.assistant;
         // The newest words: the answer once there is one, else what was heard.
-        let (words, colour) = if assistant.assistant_text.trim().is_empty() {
+        let (words, colour) = if !assistant.assistant_text.trim().is_empty() {
+            (assistant.assistant_text.as_str(), p.text)
+        } else if !assistant.user_text.trim().is_empty() {
             (assistant.user_text.as_str(), p.text_dim)
         } else {
-            (assistant.assistant_text.as_str(), p.text)
+            let tool = assistant.active_tool.as_deref().map(tool_words);
+            (tool.unwrap_or(phase_text(assistant.phase)), p.text_dim)
         };
-        if let Some(last) = widgets::wrap_text(words, line_chars).pop() {
-            widgets::text(
-                &painter,
-                pos2(left, bar.top() + bar.height() * 0.7),
-                Align2::LEFT_CENTER,
-                &last,
-                line_size,
-                colour,
-            );
+        let left = l.px(32.0);
+        let room = card_width(l) - left - close_w;
+        let lines = widgets::last_lines(painter, words, size, room, ASSISTANT_LINES);
+        let line_h = size * 1.3;
+        let height = (line_h * lines.len() as f32 + l.px(44.0)).max(close_w);
+        let rect = bottom_card(l, height, 0.0);
+        let _ = widgets::hit(ui, rect, "assistant-card");
+        paint_card(painter, rect, l, p);
+        let top = rect.center().y - line_h * (lines.len() as f32 - 1.0) / 2.0;
+        for (i, line) in lines.iter().enumerate() {
+            let at = pos2(rect.left() + left, top + line_h * i as f32);
+            widgets::text(painter, at, Align2::LEFT_CENTER, line, size, colour);
         }
-        // Listening level along the top edge of the bar.
-        if assistant.phase == AssistantPhase::Listening {
-            let level = assistant.mic_level.clamp(0.0, 1.0);
-            let track = Rect::from_min_size(
-                pos2(left, bar.top() + 2.0),
-                vec2(text_w * level, (l.gap * 0.4).max(3.0)),
-            );
-            painter.rect_filled(track, egui::CornerRadius::same(2), p.accent);
+        let hit = Rect::from_min_max(
+            pos2(rect.right() - close_w, rect.center().y - close_w / 2.0),
+            pos2(rect.right(), rect.center().y + close_w / 2.0),
+        );
+        let response = widgets::hit(ui, hit, "assistant-close");
+        let side = l.px(60.0);
+        let button = Rect::from_center_size(hit.center(), vec2(side, side));
+        painter.circle_filled(button.center(), side / 2.0, p.raised);
+        icons::paint(painter, IconKind::Close, button.shrink(side * 0.1), p.text);
+        if response.is_pointer_button_down_on() {
+            painter.circle_filled(button.center(), side / 2.0, p.pressed);
         }
-
-        let (label, icon, look) = if active {
-            ("Stop", IconKind::Close, Look::Danger)
-        } else {
-            ("Speak", IconKind::Mic, Look::Primary)
-        };
-        if widgets::button(ui, stop, label, Some(icon), look, true, p, l.body_text) {
-            a.push(UiAction::Send(ShellCommand::Assistant { start: !active }));
-        }
-        if widgets::button(
-            ui,
-            close,
-            "Close",
-            None,
-            Look::Ghost,
-            true,
-            p,
-            l.body_text * 0.9,
-        ) {
+        if response.clicked() {
             a.push(UiAction::Assistant(false));
         }
+        rect
     }
 
-    /// The assistant panel: status, transcript, listening level, and Speak or Stop.
-    fn draw_assistant(
-        &mut self,
-        ui: &mut Ui,
-        l: &Layout,
-        p: &Palette,
-        a: &mut Vec<UiAction>,
-        screen: Rect,
-    ) {
-        let panel = Rect::from_min_max(
-            pos2(screen.left() + l.dock_w, screen.top() + l.gap),
-            pos2(screen.right() - l.gap, screen.bottom() - l.gap),
-        );
-        let painter = ui.painter().clone();
-        let _ = widgets::hit(ui, panel, "assistant-backdrop");
-        painter.rect_filled(
-            panel,
-            egui::CornerRadius::same((l.touch_px * 0.3) as u8),
-            p.surface,
-        );
-
-        let assistant = self.state.assistant.clone();
-        let phase = phase_text(assistant.phase);
-        let left = panel.left() + l.gap * 2.0;
-        widgets::text(
-            &painter,
-            pos2(left, panel.top() + l.gap * 2.0),
-            Align2::LEFT_TOP,
-            phase,
-            l.title_text * 0.8,
-            p.text,
-        );
-        let close = Rect::from_min_size(
-            pos2(
-                panel.right() - l.touch_px * 1.4 - l.gap,
-                panel.top() + l.gap,
-            ),
-            vec2(l.touch_px * 1.4, l.touch_px),
-        );
-        // What is happening now: the tool in use and the daemon's detail line.
-        let mut status: Vec<String> = Vec::new();
-        if let Some(tool) = assistant.active_tool.as_deref() {
-            status.push(tool_words(tool).to_owned());
-        }
-        if let Some(detail) = assistant.detail.as_deref() {
-            status.push(detail.to_owned());
-        }
-        if !status.is_empty() {
-            widgets::text(
-                &painter,
-                pos2(left, panel.top() + l.gap * 2.0 + l.title_text * 0.95),
-                Align2::LEFT_TOP,
-                &widgets::fit_text(
-                    &painter,
-                    &status.join(" · "),
-                    l.body_text * 0.85,
-                    close.left() - left - l.gap,
-                ),
-                l.body_text * 0.85,
-                p.text_dim,
-            );
-        }
-
-        let transcript_top = close.bottom() + l.gap * 1.5;
-        let controls_top = panel.bottom() - l.touch_px * 1.4;
-
-        // Listening level: a bar that follows the microphone.
-        if matches!(assistant.phase, AssistantPhase::Listening) {
-            let level = assistant.mic_level.clamp(0.0, 1.0);
-            let full = panel.width() - l.gap * 4.0;
-            let track = Rect::from_min_size(
-                pos2(left, transcript_top - l.gap),
-                vec2(full, (l.gap * 0.6).max(3.0)),
-            );
-            painter.rect_filled(track, egui::CornerRadius::same(2), p.surface_hi);
-            let fill = Rect::from_min_size(track.left_top(), vec2(full * level, track.height()));
-            painter.rect_filled(fill, egui::CornerRadius::same(2), p.accent);
-        }
-
-        if widgets::button(
-            ui,
-            close,
-            "Close",
-            None,
-            Look::Ghost,
-            true,
-            p,
-            l.body_text * 0.9,
-        ) {
-            a.push(UiAction::Assistant(false));
-        }
-
-        // Transcript: the user's words and the answer, newest at the bottom.
-        let transcript = Rect::from_min_max(
-            pos2(left, transcript_top),
-            pos2(panel.right() - l.gap * 2.0, controls_top - l.gap),
-        );
-        let mut lines = Vec::new();
-        if !assistant.user_text.is_empty() {
-            lines.push((assistant.user_text.clone(), p.text_dim));
-        }
-        if !assistant.assistant_text.is_empty() {
-            lines.push((assistant.assistant_text.clone(), p.text));
-        }
-        if lines.is_empty() {
-            let hint = match assistant.phase {
-                AssistantPhase::Error => "The assistant could not answer. Try again.",
-                _ => "Press Speak and ask, for example, for the next fuel stop.",
-            };
-            widgets::paragraph(&painter, transcript, hint, l.body_text, p.text_dim);
-        } else {
-            let mut y = transcript.top();
-            let max_lines = (transcript.height() / (l.body_text * 1.35)).floor() as usize;
-            let chars = (transcript.width() / (l.body_text * 0.55)).max(10.0) as usize;
-            let all: Vec<(String, egui::Color32)> = lines
-                .iter()
-                .flat_map(|(text, colour)| {
-                    widgets::wrap_text(text, chars)
-                        .into_iter()
-                        .map(move |line| (line, *colour))
-                })
-                .collect();
-            let skip = all.len().saturating_sub(max_lines);
-            for (line, colour) in all.into_iter().skip(skip) {
-                widgets::text(
-                    &painter,
-                    pos2(left, y),
-                    Align2::LEFT_TOP,
-                    &line,
-                    l.body_text,
-                    colour,
-                );
-                y += l.body_text * 1.35;
-            }
-        }
-
-        // Control: the daemon's assistant command opens (start) or closes (stop) a turn,
-        // which also stops listening or cancels a running answer.
-        let listening = matches!(assistant.phase, AssistantPhase::Listening);
-        let busy = matches!(
-            assistant.phase,
-            AssistantPhase::Opening | AssistantPhase::Thinking | AssistantPhase::Speaking
-        );
-        let mic_w = l.touch_px * 2.4;
-        let mic = Rect::from_min_size(pos2(left, controls_top), vec2(mic_w, l.touch_px));
-        let (mic_label, mic_icon, mic_look) = if listening || busy {
-            ("Stop", IconKind::Close, Look::Danger)
-        } else {
-            ("Speak", IconKind::Mic, Look::Primary)
-        };
-        if widgets::button(
-            ui,
-            mic,
-            mic_label,
-            Some(mic_icon),
-            mic_look,
-            true,
-            p,
-            l.body_text,
-        ) {
-            let start = !(listening || busy);
-            a.push(UiAction::Send(ShellCommand::Assistant { start }));
-        }
-    }
-
-    /// The arrival banner: a destination the phone sent. Go starts guidance; Dismiss
-    /// drops it. The countdown clears it without an answer (see `ShellApp::pump`).
-    fn draw_arrival(
-        &mut self,
-        ui: &mut Ui,
-        l: &Layout,
-        p: &Palette,
-        a: &mut Vec<UiAction>,
-        screen: Rect,
-        now_ms: u64,
-    ) {
-        let Some(arrival) = self.state.arrival.clone() else {
+    /// A destination the phone sent. Go starts guidance; Dismiss drops it. The
+    /// countdown clears it without an answer (see `ShellApp::pump`).
+    fn draw_arrival(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>, now_ms: u64) {
+        let Some(arrival) = &self.state.arrival else {
             return;
         };
         let Some(remaining) = self.state.arrival_remaining_s(now_ms) else {
             return;
         };
-        let banner = Rect::from_min_size(
-            pos2(screen.left() + l.dock_w + l.gap, screen.top() + l.gap),
-            vec2(screen.width() - l.dock_w - l.gap * 2.0, banner_height(l)),
-        );
-        let painter = ui.painter().clone();
-        let _ = widgets::hit(ui, banner, "arrival-backdrop");
-        widgets::card(&painter, banner, p.surface_hi);
-        let left = paint_mark(&painter, banner, l, IconKind::Flag, p.ok);
-
-        let inner = banner.shrink(l.gap / 2.0);
-        let go_w = l.touch_px * 1.6;
-        let dismiss_w = l.touch_px * 2.2;
-        let dismiss = Rect::from_min_max(
-            pos2(inner.right() - dismiss_w, inner.top()),
-            inner.right_bottom(),
-        );
-        let go = Rect::from_min_max(
-            pos2(dismiss.left() - l.gap - go_w, inner.top()),
-            pos2(dismiss.left() - l.gap, inner.bottom()),
-        );
-        let sender = arrival
-            .destination
-            .sender
-            .clone()
-            .unwrap_or_else(|| "phone".to_owned());
-        let text = format!(
-            "{} from {} · {}s",
-            arrival.destination.label, sender, remaining
-        );
-        widgets::text(
-            &painter,
-            pos2(left, banner.center().y),
-            Align2::LEFT_CENTER,
-            &widgets::fit_text(&painter, &text, l.body_text, go.left() - left - l.gap),
-            l.body_text,
-            p.text,
-        );
-        if widgets::button(ui, go, "Go", None, Look::Primary, true, p, l.body_text) {
-            a.push(UiAction::ResolveArrival { accept: true });
-        }
-        if widgets::button(
-            ui,
-            dismiss,
-            "Dismiss",
-            None,
-            Look::Normal,
-            true,
-            p,
-            l.body_text * 0.9,
-        ) {
-            a.push(UiAction::ResolveArrival { accept: false });
+        let question = Question::new(l, 2);
+        let sender = arrival.destination.sender.as_deref().unwrap_or("phone");
+        let below = format!("From {sender} · {remaining} s");
+        question.paint(ui, l, p, &arrival.destination.label, &below);
+        let size = l.text(sizes::CONTROL);
+        let choices = [
+            ("Go", Look::Primary, true),
+            ("Dismiss", Look::Normal, false),
+        ];
+        for ((label, look, accept), rect) in choices.into_iter().zip(question.stacked(l)) {
+            if widgets::pill(ui, rect, label, None, look, p, size) {
+                a.push(UiAction::ResolveArrival { accept });
+            }
         }
     }
 
     /// The incoming-call card. It is drawn over any screen, including an external
     /// app: the window is full size while it rings, and over an external app the
-    /// card is all that is painted in the centre (no backdrop), so the map stays
-    /// visible around it.
+    /// card is all that is painted in the centre, so the map stays visible.
     ///
     /// The same card shows a call that waits while another one is up (`second`).
     /// Decline then rejects only the waiting call.
-    #[allow(clippy::too_many_arguments)]
     fn draw_incoming_call(
-        &mut self,
-        ui: &mut Ui,
+        &self,
+        ui: &Ui,
         l: &Layout,
         p: &Palette,
         a: &mut Vec<UiAction>,
-        screen: Rect,
         caller: &WaitingCall,
         second: bool,
     ) {
-        let card = call_card_rect(l, screen);
-        let painter = ui.painter().clone();
-        let _ = widgets::hit(ui, card, "call-backdrop");
-        widgets::card(&painter, card, p.surface_hi);
-
-        let who = caller
-            .name
-            .clone()
-            .or_else(|| caller.number.clone())
-            .unwrap_or_else(|| "Unknown caller".to_owned());
-        widgets::text(
-            &painter,
-            pos2(card.center().x, card.top() + l.gap * 2.0),
-            Align2::CENTER_TOP,
-            &widgets::fit_text(
-                &painter,
-                &who,
-                l.title_text * 0.8,
-                card.width() - l.gap * 2.0,
-            ),
-            l.title_text * 0.8,
-            p.text,
-        );
-        widgets::text(
-            &painter,
-            pos2(card.center().x, card.top() + l.gap * 2.0 + l.title_text),
-            Align2::CENTER_TOP,
-            if second {
-                "Second incoming call"
-            } else {
-                "Incoming call"
-            },
-            l.body_text,
-            p.text,
-        );
-        let (answer, decline) = call_card_buttons(l, card);
-        if widgets::button(
-            ui,
-            answer,
-            if second { "Hold & answer" } else { "Answer" },
-            Some(IconKind::Phone),
-            Look::Ok,
-            true,
-            p,
-            l.body_text,
-        ) {
+        let question = Question::new(l, 1);
+        let who = caller.name.as_deref().or(caller.number.as_deref());
+        let below = if second {
+            "Second call: Answer holds the first"
+        } else {
+            "Incoming call"
+        };
+        question.paint(ui, l, p, who.unwrap_or("Unknown caller"), below);
+        let (answer, decline) = question.beside(l);
+        let size = l.text(sizes::CONTROL);
+        let icon = Some(IconKind::Phone);
+        if widgets::pill(ui, answer, "Answer", icon, Look::Ok, p, size) {
             a.push(UiAction::Send(ShellCommand::Call(CallCommand::Answer)));
         }
-        if widgets::button(
-            ui,
-            decline,
-            "Decline",
-            Some(IconKind::HangUp),
-            Look::Danger,
-            true,
-            p,
-            l.body_text,
-        ) {
+        let icon = Some(IconKind::HangUp);
+        if widgets::pill(ui, decline, "Decline", icon, Look::Danger, p, size) {
             // HangUp would end the call that is up, not the one that waits.
             let command = if second {
                 CallCommand::RejectWaiting
@@ -531,7 +228,7 @@ impl ShellApp {
         let _ = widgets::hit(ui, area, "type-backdrop");
         widgets::card(&painter, area, p.surface);
 
-        let close_w = l.touch_px * 1.6;
+        let close_w = l.px(170.0).max(l.touch_px * 1.6);
         let mut field = Rect::from_min_max(
             geometry.field.left_top(),
             pos2(
@@ -555,21 +252,13 @@ impl ShellApp {
             Some(false) => "Type or speak, then Go",
             None => "Type into the app, then Go",
         };
-        widgets::text_field(&painter, field, &shown, hint, p, l.body_text * 1.1, true);
+        let size = l.text(sizes::CONTROL);
+        widgets::text_field(&painter, field, &shown, hint, p, size, true);
         let close = Rect::from_min_max(
             pos2(geometry.field.right() - close_w, geometry.field.top()),
             geometry.field.right_bottom(),
         );
-        let closed = widgets::button(
-            ui,
-            close,
-            "Close",
-            None,
-            Look::Ghost,
-            true,
-            p,
-            l.body_text * 0.9,
-        );
+        let closed = widgets::button(ui, close, "Close", None, Look::Ghost, true, p, size);
 
         let out = widgets::gated_keyboard(
             ui,
@@ -614,97 +303,198 @@ impl ShellApp {
         }
     }
 
-    /// Toasts: the newest three, at the top of the content area (under the arrival
-    /// banner when there is one), newest first, stacking downward. They never sit
-    /// on the keyboard at the bottom, and a tap dismisses one.
-    fn draw_toasts(&mut self, ui: &mut Ui, l: &Layout, p: &Palette, screen: Rect, now_ms: u64) {
-        let painter = ui.painter().clone();
-        let banner = self.state.arrival_remaining_s(now_ms).is_some();
+    /// Short messages: the newest three, newest lowest, above the assistant's card
+    /// and away from the keyboard. A tap dismisses one.
+    fn draw_toasts(&mut self, ui: &Ui, l: &Layout, p: &Palette, card: Option<Rect>) {
+        let painter = ui.painter();
+        // Over an app only what must be seen.
+        let news = self.centre_is_ours();
         let count = self.state.toasts.len();
-        let shown: Vec<(usize, crate::state::Toast)> = self
+        let mut place = Toasts::new(l, card, self.keyboard_shown(), self.question_height(l));
+        let mut dismissed = None;
+        for (index, toast) in self
             .state
             .toasts
             .iter()
-            .cloned()
             .enumerate()
             .rev()
+            .filter(|(_, toast)| news || toast.level != ToastLevel::Info)
             .take(TOASTS_SHOWN)
-            .collect();
-        let mut dismissed = None;
-        for (slot, (index, toast)) in shown.iter().enumerate() {
-            let rect = toast_rect(l, screen, banner, slot);
-            // A tap dismisses the toast and does not reach what is underneath. The id
-            // counts from the oldest toast, so it stays with its toast when a newer
-            // one arrives.
-            let target = rect.expand2(vec2(0.0, l.gap / 2.0));
-            if widgets::hit(ui, target, ("toast", count - index, toast.at_ms)).clicked() {
-                dismissed = Some(*index);
+        {
+            let rect = place.next(l);
+            // The id counts from the oldest toast, so it stays with its toast when a
+            // newer one arrives.
+            if widgets::hit(ui, rect, ("toast", count - index, toast.at_ms)).clicked() {
+                dismissed = Some(index);
             }
-            // A calm card with a mark, not a bright bar across a dark cabin.
-            widgets::card(&painter, rect, p.surface_hi);
-            let left = match toast.level {
-                ToastLevel::Info => rect.left() + l.gap * 2.0,
-                ToastLevel::Warning => paint_mark(&painter, rect, l, IconKind::Warning, p.warning),
-                ToastLevel::Error => paint_mark(&painter, rect, l, IconKind::Warning, p.danger),
+            paint_card(painter, rect, l, p);
+            let mut left = rect.left() + l.px(32.0);
+            let sign = match toast.level {
+                ToastLevel::Info => None,
+                ToastLevel::Warning => Some(p.warning),
+                ToastLevel::Error => Some(p.danger),
             };
-            widgets::text(
-                &painter,
-                pos2(left, rect.center().y),
-                Align2::LEFT_CENTER,
-                &widgets::fit_text(
-                    &painter,
-                    &toast.text,
-                    l.body_text,
-                    rect.right() - l.gap * 2.0 - left,
-                ),
-                l.body_text,
-                p.text,
-            );
+            if let Some(colour) = sign {
+                let side = l.px(52.0);
+                let at = pos2(left + side / 2.0, rect.center().y);
+                let sign = Rect::from_center_size(at, vec2(side, side));
+                icons::paint(painter, IconKind::Warning, sign, colour);
+                left = sign.right() + l.px(16.0);
+            }
+            let size = l.text(card::TEXT);
+            let room = rect.right() - l.px(28.0) - left;
+            let line = widgets::fit_text(painter, &toast.text, size, room);
+            let at = pos2(left, rect.center().y);
+            widgets::text(painter, at, Align2::LEFT_CENTER, &line, size, p.text);
         }
         if let Some(index) = dismissed {
             self.state.dismiss_toast(index);
         }
     }
+
+    /// A keyboard takes the lower part of the screen.
+    fn keyboard_shown(&self) -> bool {
+        self.type_sheet.is_some()
+            || (self.centre_is_ours()
+                && match self.stack.current() {
+                    Screen::Search | Screen::Video => true,
+                    Screen::NowPlaying => self.music.typing(),
+                    Screen::Phone => self.contact_filter_open,
+                    _ => false,
+                })
+    }
+
+    /// Height of the question on the screen, 0 without one.
+    fn question_height(&self, l: &Layout) -> f32 {
+        if ringing_call(&self.state.call).is_some() {
+            Question::new(l, 1).rect.height()
+        } else if self.state.arrival.is_some() {
+            Question::new(l, 2).rect.height()
+        } else {
+            0.0
+        }
+    }
 }
 
-/// The incoming-call card, centred in the area right of the dock.
-fn call_card_rect(l: &Layout, screen: Rect) -> Rect {
-    let area = Rect::from_min_max(
-        pos2(screen.left() + l.dock_w + l.gap, screen.top() + l.gap),
-        pos2(screen.right() - l.gap, screen.bottom() - l.gap),
-    );
-    let width = (area.width() * 0.6).clamp(l.touch_px * 4.0, area.width().max(l.touch_px * 4.0));
-    Rect::from_center_size(area.center(), vec2(width, l.touch_px * 3.4))
+fn card_left(l: &Layout) -> f32 {
+    l.origin.x + l.dock_w + l.px(card::LEFT - sizes::bar::WIDTH)
 }
 
-/// Answer and Decline on the incoming-call card.
-fn call_card_buttons(l: &Layout, card: Rect) -> (Rect, Rect) {
-    let button_h = l.touch_px;
-    let w = (card.width() - l.gap * 3.0) / 2.0;
-    let y = card.bottom() - l.gap - button_h;
-    let answer = Rect::from_min_size(pos2(card.left() + l.gap, y), vec2(w, button_h));
-    let decline = answer.translate(vec2(w + l.gap, 0.0));
-    (answer, decline)
+fn card_width(l: &Layout) -> f32 {
+    let room = l.screen().right() - card_left(l) - l.px(12.0);
+    l.px(card::WIDTH).min(room)
 }
 
-/// The mark at the left end of a banner or toast: an icon in the colour of its
-/// meaning, on a dark or light plate it can be told from. Returns where the text starts.
-fn paint_mark(
-    painter: &egui::Painter,
-    card: Rect,
-    l: &Layout,
-    icon: IconKind,
-    colour: egui::Color32,
-) -> f32 {
-    let side = (l.touch_px * 0.55).min(card.height() * 0.8);
-    let at = pos2(card.left() + l.gap * 1.5 + side / 2.0, card.center().y);
-    crate::icons::paint(
-        painter,
-        icon,
-        Rect::from_center_size(at, vec2(side, side)),
-        colour,
-    );
-    at.x + side / 2.0 + l.gap
+/// A card at the bottom, `up` px above its usual place.
+fn bottom_card(l: &Layout, height: f32, up: f32) -> Rect {
+    let bottom = l.screen().bottom() - l.px(card::BOTTOM) - up;
+    Rect::from_min_size(
+        pos2(card_left(l), bottom - height),
+        vec2(card_width(l), height),
+    )
+}
+
+fn paint_card(painter: &Painter, rect: Rect, l: &Layout, p: &Palette) {
+    let radius = CornerRadius::same(l.px(card::RADIUS) as u8);
+    painter.rect_filled(rect, radius, p.surface);
+    // An edge, because it may lie on a map of the same colour.
+    let line = egui::Stroke::new(1.0, p.surface_hi);
+    painter.rect_stroke(rect, radius, line, egui::StrokeKind::Inside);
+}
+
+/// The place of a card with buttons at the top: a call that rings or an arrival.
+struct Question {
+    rect: Rect,
+    /// Where the buttons begin.
+    buttons_top: f32,
+}
+
+impl Question {
+    /// `rows` is how many buttons stand below each other.
+    fn new(l: &Layout, rows: usize) -> Self {
+        let top = l.origin.y + l.px(card::QUESTION_TOP);
+        let buttons_top = top + l.px(138.0);
+        let row = if rows > 1 {
+            l.touch(card::BUTTON_HEIGHT)
+        } else {
+            l.touch(phone::ANSWER.y)
+        };
+        let gap = l.px(16.0);
+        let height = buttons_top - top + (row + gap) * rows as f32 + gap * 0.5;
+        Self {
+            rect: Rect::from_min_size(pos2(card_left(l), top), vec2(card_width(l), height)),
+            buttons_top,
+        }
+    }
+
+    /// The card with its two lines of text.
+    fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, title: &str, below: &str) {
+        let _ = widgets::hit(ui, self.rect, "question");
+        let painter = ui.painter();
+        paint_card(painter, self.rect, l, p);
+        let left = self.rect.left() + l.px(32.0);
+        let room = self.rect.width() - l.px(64.0);
+        let at = |y: f32| pos2(left, self.rect.top() + l.px(y));
+        let size = l.text(sizes::HEADING);
+        let side = Align2::LEFT_CENTER;
+        widgets::bold(painter, at(48.0), side, title, size, p.text, room);
+        let size = l.text(sizes::SMALL_TEXT);
+        let below = widgets::fit_text(painter, below, size, room);
+        widgets::text(painter, at(100.0), side, &below, size, p.text_dim);
+    }
+
+    /// Two buttons over the whole width, below each other.
+    fn stacked(&self, l: &Layout) -> [Rect; 2] {
+        let gap = l.px(16.0);
+        let size = vec2(self.rect.width() - gap * 2.0, l.touch(card::BUTTON_HEIGHT));
+        let first = Rect::from_min_size(pos2(self.rect.left() + gap, self.buttons_top), size);
+        [first, first.translate(vec2(0.0, size.y + gap))]
+    }
+
+    /// Two buttons beside each other.
+    fn beside(&self, l: &Layout) -> (Rect, Rect) {
+        let gap = l.px(24.0);
+        let width = l
+            .px(phone::ANSWER.x)
+            .min((self.rect.width() - gap * 3.0) / 2.0);
+        let size = vec2(width, l.touch(phone::ANSWER.y));
+        let edge = (self.rect.width() - width * 2.0) / 3.0;
+        let left = Rect::from_min_size(pos2(self.rect.left() + edge, self.buttons_top), size);
+        (left, left.translate(vec2(width + edge, 0.0)))
+    }
+}
+
+/// Where the next message goes.
+struct Toasts {
+    next: f32,
+    /// 1 when they stack downwards, -1 upwards.
+    way: f32,
+}
+
+impl Toasts {
+    fn new(l: &Layout, card: Option<Rect>, keyboard: bool, question: f32) -> Self {
+        let gap = l.px(12.0);
+        if keyboard {
+            let below = if question > 0.0 { question + gap } else { 0.0 };
+            let next = l.origin.y + l.px(card::QUESTION_TOP) + below;
+            Self { next, way: 1.0 }
+        } else {
+            let bottom = l.screen().bottom() - l.px(card::BOTTOM);
+            let next = card.map_or(bottom, |card| card.top() - gap);
+            Self { next, way: -1.0 }
+        }
+    }
+
+    fn next(&mut self, l: &Layout) -> Rect {
+        let height = l.touch(sizes::MIN_TOUCH);
+        let top = if self.way > 0.0 {
+            self.next
+        } else {
+            self.next - height
+        };
+        self.next += self.way * (height + l.px(12.0));
+        Rect::from_min_size(pos2(card_left(l), top), vec2(card_width(l), height))
+    }
 }
 
 /// What the assistant is doing, in words, for the name of a tool.
@@ -719,18 +509,15 @@ fn tool_words(tool: &str) -> &'static str {
     }
 }
 
-/// Most toasts drawn at once.
-pub const TOASTS_SHOWN: usize = 3;
-
 /// The words for an assistant phase.
 fn phase_text(phase: AssistantPhase) -> &'static str {
     match phase {
-        AssistantPhase::Idle => "Ready",
+        AssistantPhase::Idle => "Tap the clock and speak",
         AssistantPhase::Opening => "Connecting",
         AssistantPhase::Listening => "Listening",
         AssistantPhase::Thinking => "Thinking",
         AssistantPhase::Speaking => "Speaking",
-        AssistantPhase::Error => "Something went wrong",
+        AssistantPhase::Error => "That did not work. Try again.",
     }
 }
 
@@ -757,38 +544,6 @@ pub fn connecting_note<'a>(
     }
 }
 
-/// The assistant bar drawn over an external app: along the bottom of the content
-/// area, 1.6 touch targets high (the limit is about 2.2).
-pub fn assistant_bar_rect(l: &Layout) -> Rect {
-    let content = l.content_rect();
-    let height = (l.touch_px * 1.6).min(content.height());
-    Rect::from_min_max(
-        pos2(content.left(), content.bottom() - height),
-        content.right_bottom(),
-    )
-}
-
-/// Height of the arrival banner: its buttons and half a gap around them.
-fn banner_height(l: &Layout) -> f32 {
-    l.touch_px + l.gap
-}
-
-/// The rectangle of toast `slot` (0 is the newest, at the top). With the arrival
-/// banner showing, the toasts start below it.
-pub fn toast_rect(l: &Layout, screen: Rect, banner: bool, slot: usize) -> Rect {
-    // With the gap around it, which a tap may hit too, a full touch target.
-    let height = l.touch_px - l.gap;
-    let mut top = screen.top() + l.gap;
-    if banner {
-        top += banner_height(l) + l.gap;
-    }
-    top += (height + l.gap) * slot as f32;
-    Rect::from_min_max(
-        pos2(screen.left() + l.dock_w + l.gap, top),
-        pos2(screen.right() - l.gap, top + height),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,7 +568,7 @@ mod tests {
             };
             let l = app.layout(800, 480);
             let palette = app.palette();
-            let (answer, decline) = call_card_buttons(&l, call_card_rect(&l, l.screen()));
+            let (answer, decline) = Question::new(&l, 1).beside(&l);
             for (rect, command) in [(answer, CallCommand::Answer), (decline, expected)] {
                 let actions = tap(&l, rect.center(), |ui, a| {
                     app.draw_overlays(ui, &l, &palette, a, 0)
@@ -827,24 +582,22 @@ mod tests {
     fn a_tap_on_an_overlay_never_reaches_the_icons_below() {
         /// Puts something over the launcher and says where to tap it.
         type Cover = fn(&mut ShellApp, &Layout) -> egui::Pos2;
-        let icon: Cover = |_, l| l.home(l.content_rect(), false, 1).icon_rect(1).center();
+        let icon: Cover = |_, l| l.home().icon_rect(1).center();
         let answer: Cover = |app, l| {
             app.state.call.status = CallStatus::Incoming;
-            let (answer, _) = call_card_buttons(l, call_card_rect(l, l.screen()));
-            answer.center()
+            Question::new(l, 1).beside(l).0.center()
         };
         let decline: Cover = |app, l| {
             app.state.call.status = CallStatus::Incoming;
-            let (_, decline) = call_card_buttons(l, call_card_rect(l, l.screen()));
-            decline.center()
+            Question::new(l, 1).beside(l).1.center()
         };
-        let speak: Cover = |app, l| {
+        let assistant: Cover = |app, l| {
             app.assistant_open = true;
-            l.content_rect().left_bottom() + vec2(l.touch_px, -l.touch_px)
+            bottom_card(l, 80.0, 0.0).left_center() + vec2(30.0, 0.0)
         };
         let toast: Cover = |app, l| {
             app.state.push_toast(ToastLevel::Info, "x".into(), 0);
-            toast_rect(l, l.screen(), false, 0).center()
+            Toasts::new(l, None, false, 0.0).next(l).center()
         };
         let arrival: Cover = |app, l| {
             app.state.arrival = Some(crate::state::Arrival {
@@ -855,24 +608,24 @@ mod tests {
                 timeout_s: 20,
                 at_ms: 0,
             });
-            toast_rect(l, l.screen(), false, 0).center()
+            Question::new(l, 2).rect.center()
         };
         let opening: Cover = |app, l| {
             app.opening = Some(crate::ui::home::Opening {
                 app: carlink_core::AppId::Waze,
-                from: None,
                 since: 0,
-                screen: crate::screen::Screen::Home,
+                screen: Screen::Home,
                 failures: 0,
+                there: None,
             });
-            l.home(l.content_rect(), false, 1).icon_rect(1).center()
+            l.home().icon_rect(1).center()
         };
-        for (w, h) in [(1920, 720), (800, 480)] {
+        for (w, h) in [(1334, 882), (1920, 882), (1920, 720), (800, 480)] {
             for (name, cover, opens) in [
                 ("nothing", icon, true),
                 ("answer", answer, false),
                 ("decline", decline, false),
-                ("speak", speak, false),
+                ("assistant", assistant, false),
                 ("toast", toast, false),
                 ("arrival", arrival, false),
                 ("opening", opening, false),
@@ -881,61 +634,69 @@ mod tests {
                 let l = app.layout(w, h);
                 let palette = app.palette();
                 let at = cover(&mut app, &l);
-                let grid = l.home(l.content_rect(), false, 1).grid;
-                assert!(grid.contains(at), "{name} {w}x{h} is over the icons");
+                assert!(l.beside_dock().contains(at), "{name} {w}x{h}");
                 let actions = tap(&l, at, |ui, a| {
                     app.draw_screen(ui, &l, &palette, a, 0);
                     app.draw_opening(ui, &l, &palette, a, 0);
                     app.draw_overlays(ui, &l, &palette, a, 0);
                 });
-                let opened = actions
-                    .iter()
-                    .any(|a| matches!(a, UiAction::OpenApp { .. }));
+                let opened = actions.iter().any(|a| matches!(a, UiAction::OpenApp(_)));
                 assert_eq!(opened, opens, "{name} {w}x{h}: {actions:?}");
             }
         }
     }
 
     #[test]
-    fn toasts_stack_down_from_the_top_and_stay_off_the_keyboard() {
-        for (w, h, mm) in [(800, 480, 0), (1920, 720, 288)] {
-            let l = Layout::new(w, h, mm, 12.0, None);
-            let screen = l.screen();
+    fn messages_stay_off_the_keyboard_the_questions_and_each_other() {
+        for (w, h) in [(1334, 882), (1920, 882), (1920, 720), (800, 480)] {
+            let l = Layout::new(w, h, 0, 12.0, None);
             let keyboard = l.search(l.content_rect()).keyboard;
-            let mut last_bottom = screen.top();
-            for slot in 0..TOASTS_SHOWN {
-                let rect = toast_rect(&l, screen, false, slot);
-                assert!(
-                    rect.top() > last_bottom,
-                    "slot {slot} is below the one before"
-                );
-                assert!(
-                    rect.bottom() < keyboard.top(),
-                    "{w}x{h} slot {slot}: {rect:?} reaches the keyboard at {}",
-                    keyboard.top()
-                );
-                assert!(rect.left() >= screen.left() + l.dock_w);
-                last_bottom = rect.bottom();
+            let card = bottom_card(&l, l.px(140.0), 0.0);
+            for (card, typing, question) in [
+                (None, true, 0.0),
+                (Some(card), false, 0.0),
+                (None, false, Question::new(&l, 2).rect.height()),
+            ] {
+                let mut place = Toasts::new(&l, card, typing, question);
+                let mut others: Vec<Rect> = card.into_iter().collect();
+                if question > 0.0 {
+                    others.push(Question::new(&l, 2).rect);
+                }
+                for slot in 0..TOASTS_SHOWN {
+                    let rect = place.next(&l);
+                    assert!(l.beside_dock().contains_rect(rect), "{w}x{h} {slot}");
+                    if typing && slot == 0 {
+                        assert!(rect.bottom() < keyboard.top());
+                    }
+                    if slot == 0 {
+                        let free = |other: &Rect| !other.intersects(rect);
+                        assert!(others.iter().all(free), "{w}x{h}: {rect:?} {others:?}");
+                    }
+                    others.push(rect);
+                }
             }
-            // Below the arrival banner when one shows.
-            let banner_bottom = screen.top() + l.gap + banner_height(&l);
-            assert!(toast_rect(&l, screen, true, 0).top() > banner_bottom);
         }
     }
 
     #[test]
-    fn the_assistant_bar_is_compact_and_at_the_bottom() {
-        for (w, h, mm) in [(800, 480, 0), (1920, 720, 288)] {
-            let l = Layout::new(w, h, mm, 12.0, None);
-            let content = l.content_rect();
-            let bar = assistant_bar_rect(&l);
-            assert!(bar.height() <= l.touch_px * 2.2);
-            assert!(bar.height() >= l.touch_px, "room for a full touch target");
-            assert_eq!(bar.bottom(), content.bottom());
-            assert!(
-                bar.height() < content.height() * 0.4,
-                "most of the map stays visible"
-            );
+    fn the_cards_have_the_place_and_size_of_the_design() {
+        for w in [1334, 1920] {
+            let l = Layout::new(w, 882, 0, 12.0, None);
+            let bottom = bottom_card(&l, 140.0, 0.0);
+            assert_eq!((bottom.left(), bottom.width()), (160.0, 620.0));
+            assert_eq!(bottom.bottom(), 882.0 - 24.0);
+            for rows in [1, 2] {
+                let question = Question::new(&l, rows);
+                assert_eq!(question.rect.min, pos2(160.0, 16.0));
+                let (answer, decline) = question.beside(&l);
+                assert_eq!(answer.size(), phone::ANSWER);
+                assert!(answer.right() < decline.left());
+                let [go, dismiss] = question.stacked(&l);
+                assert_eq!(go.height(), 87.0);
+                assert!(go.bottom() < dismiss.top());
+                let last = if rows == 1 { decline } else { dismiss };
+                assert!(question.rect.contains_rect(last), "{rows}");
+            }
         }
     }
 

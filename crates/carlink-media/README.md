@@ -7,7 +7,7 @@ streams and PCM resampling for carlink. Contract: `docs/ARCHITECTURE.md` section
 
 | Module | Contents | Platform |
 |---|---|---|
-| `video` | `run_video`: a `Supervisor` owns one pipeline worker thread (capture, convert, encode) and restarts it with backoff (1, 2, 5, 10 s; backoff resets after a run of 30 s), replaying the session's bitrate and pause state to the new worker. Sends with `try_send`; a drop discards predicted frames until the next IDR | all |
+| `video` | `run_video`: a `Supervisor` owns one pipeline worker of two threads (capture; convert and encode, which takes the newest picture) and restarts it with backoff (1, 2, 5, 10 s; backoff resets after a run of 30 s), replaying the session's bitrate and pause state to the new worker. Sends with `try_send`; a drop discards predicted frames until the next IDR | all |
 | `pacing` | `FramePacer` (fixed grid, no bursts after a stall), `KeyframeSchedule` (`request`, `wants_key`, `advance`; periodic count follows encoded frames only), `VideoControl`, `WorkerCommand` | all |
 | `convert` | `I420Buffer` (reused), `to_i420(frame, flip, out)`, `to_i420_padded` (smaller frame, black border), `xrgb_to_i420`, `remix` (mono/stereo). BT.709 limited range. Y-inverted packed RGB is read bottom-up; planar input with a flip is refused | all |
 | `avc` | Annex-B NAL splitting, SPS/PPS extraction, length-prefixed conversion (AUD dropped), `avc_decoder_config` (avcC) | all |
@@ -50,7 +50,7 @@ Encoder choice (`media.encoder`): `auto` (OpenH264 if compiled in, else ffmpeg),
   `wlr_screencopy`, `test_pattern`.
 - `wayland_display`, `xdg_runtime_dir`: where the headless compositor listens.
 - `output_name`: the compositor output that is resized and captured.
-- `encoder`, `encoder_core` (pinned CPU; the ffmpeg child inherits the pin), `ffmpeg_path`,
+- `encoder`, `encoder_core` (pinned CPU, none by default; the ffmpeg child inherits the pin), `ffmpeg_path`,
   `x264_preset`.
 - `encoder_threads` (ffmpeg only; OpenH264 always runs one thread). Every picture is one slice
   whatever the value, as ARCHITECTURE section 5.4 requires, so more threads are x264 frame

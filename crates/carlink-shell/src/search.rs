@@ -19,6 +19,10 @@ pub const CACHE_CAP: usize = 200;
 /// A request without an answer after this long is given up and may be sent again, ms.
 pub const PENDING_TIMEOUT_MS: u64 = 5_000;
 
+/// The same destination again within this time is the same tap, unless the first one
+/// was answered, ms. An app that has to start first takes almost as long.
+pub const ASK_AGAIN_MS: u64 = 30_000;
+
 /// State of one search screen visit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchModel {
@@ -31,6 +35,8 @@ pub struct SearchModel {
     pending_since: u64,
     cache: Vec<(String, Vec<PlaceSuggestion>)>,
     rows: Vec<PlaceSuggestion>,
+    /// The destination on its way to the navigation app, and since when.
+    asked: Option<(DestinationInput, u64)>,
 }
 
 impl SearchModel {
@@ -44,7 +50,25 @@ impl SearchModel {
             pending_since: 0,
             cache: Vec::new(),
             rows: Vec::new(),
+            asked: None,
         }
+    }
+
+    /// Whether to send `input` now: `false` while the same one is on its way.
+    pub fn ask(&mut self, input: &DestinationInput, now_ms: u64) -> bool {
+        let under_way = self.asked.as_ref().is_some_and(|(asked, since)| {
+            asked == input && now_ms.saturating_sub(*since) < ASK_AGAIN_MS
+        });
+        if !under_way {
+            self.asked = Some((input.clone(), now_ms));
+        }
+        !under_way
+    }
+
+    /// The driver was told something at `at_ms`: what was asked for before that can
+    /// be asked for again.
+    pub fn told(&mut self, at_ms: u64) {
+        self.asked.take_if(|(_, since)| at_ms > *since);
     }
 
     /// Milliseconds left before the pending autocomplete request is sent, `None`
@@ -221,6 +245,20 @@ mod tests {
         );
         // Nothing more until the user types again.
         assert!(m.due_request(9999, 2).is_none());
+    }
+
+    #[test]
+    fn a_destination_is_asked_for_once_until_the_answer() {
+        let text = |text: &str| DestinationInput::Text { text: text.into() };
+        let mut m = SearchModel::new("s");
+        assert!(m.ask(&text("a"), 100));
+        assert!(!m.ask(&text("a"), 5_000), "an impatient second tap");
+        assert!(m.ask(&text("b"), 5_100), "another place is meant");
+        m.told(5_100);
+        assert!(!m.ask(&text("b"), 5_200));
+        m.told(5_300);
+        assert!(m.ask(&text("b"), 5_400));
+        assert!(m.ask(&text("b"), 5_400 + ASK_AGAIN_MS));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //!
 //! The helper app inside Waydroid is a gpsd client: it connects to port 2947
 //! on the host's bridge address, sends `?WATCH`, and reads one `TPV` object
-//! per line. This server answers that client directly from the vehicle state,
-//! so no gpsd has to listen outside loopback. It binds only the IPv4 address
+//! per line. This server answers that client with the positions of
+//! [`crate::location`], so no gpsd has to listen outside loopback. It binds only the IPv4 address
 //! of [`BRIDGE_INTERFACE`] and accepts only peers of that subnet.
 //!
 //! When something else (a gpsd that listens on every address) already holds
@@ -14,7 +14,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use carlink_core::shutdown::Shutdown;
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ pub struct Motion {
 #[derive(Debug, Clone, Copy)]
 pub struct FeedClock {
     unix_ms: u64,
-    since: Instant,
+    since: tokio::time::Instant,
 }
 
 impl FeedClock {
@@ -78,7 +78,7 @@ impl FeedClock {
     pub fn start() -> Self {
         Self {
             unix_ms: carlink_core::time::unix_ms(),
-            since: Instant::now(),
+            since: tokio::time::Instant::now(),
         }
     }
 

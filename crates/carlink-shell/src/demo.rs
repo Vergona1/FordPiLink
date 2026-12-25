@@ -74,6 +74,7 @@ const VIDEOS: &[(&str, &str, u32)] = &[
 #[derive(Debug)]
 pub struct FakeDaemon {
     out: VecDeque<ShellEvent>,
+    display: DisplayInfo,
     settings: SettingsSnapshot,
     pairing: PairingState,
     /// How often a code was asked for: every link is another one.
@@ -120,11 +121,36 @@ fn put<T: serde::de::DeserializeOwned>(slot: &mut T, value: &serde_json::Value) 
     }
 }
 
+/// The two sizes in which the demo car shows our screen.
+const CAR_SIZES: [(u32, u32); 2] = [(1334, 882), (1920, 882)];
+
+fn other_size(display: &DisplayInfo) -> Option<(u32, u32)> {
+    let size = (display.width_px, display.height_px);
+    CAR_SIZES
+        .contains(&size)
+        .then(|| CAR_SIZES.into_iter().find(|s| *s != size))?
+}
+
+/// `display` with the way to the other size, when it has one of the two.
+fn with_other_size(display: DisplayInfo) -> DisplayInfo {
+    let other = other_size(&display);
+    let place = other.and_then(|size| CAR_SIZES.iter().position(|s| *s == size));
+    DisplayInfo {
+        largest: other.map(|_| CAR_SIZES[1]).or(display.largest),
+        other_area: place
+            .and_then(|i| u8::try_from(i).ok())
+            .or(display.other_area),
+        ..display
+    }
+}
+
 impl FakeDaemon {
     /// A daemon reporting `display` to the car, with `unix_ms` as its clock.
     pub fn new(display: DisplayInfo, unix_ms: u64) -> Self {
+        let display = with_other_size(display);
         let mut daemon = Self {
             out: VecDeque::new(),
+            display,
             settings: SettingsSnapshot {
                 default_nav_app: NavApp::Waze,
                 allow_video_in_motion: true,
@@ -281,9 +307,12 @@ impl FakeDaemon {
         match cmd {
             ShellCommand::Hello { .. }
             | ShellCommand::ScreenChanged { .. }
-            | ShellCommand::FullScreen { .. }
-            | ShellCommand::Zoom { .. }
             | ShellCommand::TypeText { .. } => {}
+            ShellCommand::Zoom { percent } => {
+                self.settings.look.app_size_pct = percent;
+                self.push(ShellEvent::Settings(self.settings.clone()));
+            }
+            ShellCommand::SwitchScreenSize => self.switch_size(),
             ShellCommand::Dictate { op } => self.dictate(op),
             ShellCommand::Launch { app } => self.launch(app),
             ShellCommand::GoHome => {
@@ -374,6 +403,18 @@ impl FakeDaemon {
             ShellCommand::GetSettings => self.push(ShellEvent::Settings(self.settings.clone())),
             ShellCommand::Ping => self.push(ShellEvent::Pong),
         }
+    }
+
+    /// The car follows at once.
+    fn switch_size(&mut self) {
+        let Some((width, height)) = other_size(&self.display) else {
+            return;
+        };
+        let display = DisplayInfo::new(width, height, self.display.max_fps);
+        self.display = with_other_size(display);
+        self.push(ShellEvent::Display {
+            display: self.display,
+        });
     }
 
     fn nav_status(&self) -> NavStatus {
@@ -820,7 +861,6 @@ impl FakeDaemon {
             "phone.auto_connect" => put(&mut self.settings.phone_auto_connect, value),
             "phone.play_audio" => put(&mut self.settings.phone_audio, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),
-            "shell.moving_background" => put(&mut self.settings.look.moving_background, value),
             "shell.reduce_motion" => put(&mut self.settings.look.reduce_motion, value),
             "shell.home" => put(&mut self.settings.look.home, value),
             _ => {
@@ -1301,6 +1341,32 @@ mod tests {
 
     fn drain(d: &mut FakeDaemon) -> Vec<ShellEvent> {
         std::iter::from_fn(|| d.pop_event()).collect()
+    }
+
+    #[test]
+    fn the_demo_car_switches_between_its_two_sizes() {
+        let mut daemon = FakeDaemon::new(DisplayInfo::new(1334, 882, 30), 0);
+        let mut switched = |tap: bool| {
+            if tap {
+                daemon.handle(ShellCommand::SwitchScreenSize);
+            }
+            let mut last = None;
+            while let Some(event) = daemon.pop_event() {
+                if let ShellEvent::Display { display } = event {
+                    last = Some((display.width_px, display.other_area, display.largest));
+                }
+            }
+            last
+        };
+        let largest = Some((1920, 882));
+        assert_eq!(switched(false), Some((1334, Some(1), largest)));
+        assert_eq!(switched(true), Some((1920, Some(0), largest)));
+        assert_eq!(switched(true), Some((1334, Some(1), largest)));
+        // Another screen has one size.
+        let mut other = FakeDaemon::new(DisplayInfo::new(800, 480, 30), 0);
+        while other.pop_event().is_some() {}
+        other.handle(ShellCommand::SwitchScreenSize);
+        assert_eq!(other.pending(), 0);
     }
 
     #[test]

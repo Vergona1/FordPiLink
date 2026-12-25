@@ -11,6 +11,9 @@ CARLINK_USER=carlink
 CARLINK_HOME=/var/lib/carlink
 DRY_RUN=${DRY_RUN:-0}
 REBOOT_NEEDED=0
+# How much further left Android's window lies while the car shows the small part of
+# its screen: half of 1920 - 1334. LEFT_BY in crates/carlink-apps/src/windows.rs.
+SMALL_LEFT=293
 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -66,14 +69,14 @@ backup_once() { # <path without DEST>
 in_manifest() { [ -f "$MANIFEST" ] && grep -qxF -- "$1" "$MANIFEST"; }
 
 # put <mode> <owner:group> <source> <target>: installs a text file with the
-# @UID@, @DOCK@ and @HALF_DOCK@ placeholders filled in.
+# @UID@, @DOCK@, @HALF_DOCK@ and @SMALL_X@ placeholders filled in.
 put() {
-    local mode=$1 owner=$2 src=$3 target=$4 tmp uid
+    local mode=$1 owner=$2 src=$3 target=$4 tmp uid half=$((${DOCK_WIDTH:-148} / 2))
     [ -f "$src" ] || die "missing in the checkout: $src"
     uid=$(carlink_uid)
     tmp=$(mktemp)
-    sed -e 's/\r$//' -e "s/@UID@/$uid/g" -e "s/@DOCK@/${DOCK_WIDTH:-116}/g" \
-        -e "s/@HALF_DOCK@/$((${DOCK_WIDTH:-116} / 2))/g" "$src" >"$tmp"
+    sed -e 's/\r$//' -e "s/@UID@/$uid/g" -e "s/@DOCK@/${DOCK_WIDTH:-148}/g" \
+        -e "s/@HALF_DOCK@/$half/g" -e "s/@SMALL_X@/$((half - SMALL_LEFT))/g" "$src" >"$tmp"
     put_ready "$mode" "$owner" "$tmp" "$target"
     rm -f "$tmp"
 }

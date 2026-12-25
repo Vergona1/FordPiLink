@@ -2,6 +2,8 @@
 
 use carlink_core::AppId;
 
+pub(crate) mod grid;
+
 /// Maximum depth of the back stack; older entries are dropped.
 pub const MAX_DEPTH: usize = 8;
 
@@ -76,16 +78,50 @@ impl Screen {
     }
 }
 
+/// A page of the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsPage {
+    /// The way to all others.
+    #[default]
+    Main,
+    /// Units, and what is allowed while driving.
+    Driving,
+    /// The two sign-ins.
+    Spotify,
+    /// What the car reports.
+    Vehicle,
+    /// Network, assistant and software.
+    About,
+}
+
+/// A tab of the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneTab {
+    /// The phone book.
+    #[default]
+    Contacts,
+    /// The calls of this drive.
+    Recents,
+    /// The keys to dial with.
+    Keypad,
+}
+
 /// The back stack. Never empty: the bottom entry is always [`Screen::Home`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenStack {
     stack: Vec<Screen>,
+    /// The page of the settings: a step of its own for Back.
+    page: SettingsPage,
+    /// The tab of the phone.
+    pub phone: PhoneTab,
 }
 
 impl Default for ScreenStack {
     fn default() -> Self {
         Self {
             stack: vec![Screen::Home],
+            page: SettingsPage::Main,
+            phone: PhoneTab::Contacts,
         }
     }
 }
@@ -101,10 +137,23 @@ impl ScreenStack {
         self.stack.last().copied().unwrap_or(Screen::Home)
     }
 
+    /// The page of the settings.
+    pub fn page(&self) -> SettingsPage {
+        self.page
+    }
+
+    /// Opens a page of the settings.
+    pub fn open_page(&mut self, page: SettingsPage) {
+        self.page = page;
+    }
+
     /// Opens `screen` on top. Opening the visible screen again does nothing.
     pub fn push(&mut self, screen: Screen) {
         if self.current() == screen {
             return;
+        }
+        if screen == Screen::Settings {
+            self.page = SettingsPage::Main;
         }
         if self.stack.len() >= MAX_DEPTH {
             self.stack.remove(1);
@@ -119,8 +168,12 @@ impl ScreenStack {
         }
     }
 
-    /// Goes back one screen. Returns `false` when already on the launcher.
+    /// Goes back one page or screen. Returns `false` when already on the launcher.
     pub fn back(&mut self) -> bool {
+        if self.current() == Screen::Settings && self.page != SettingsPage::Main {
+            self.page = SettingsPage::Main;
+            return true;
+        }
         if self.stack.len() > 1 {
             self.stack.pop();
             true
@@ -159,6 +212,24 @@ mod tests {
         s.home();
         assert_eq!(s.current(), Screen::Home);
         assert_eq!(s.depth(), 1);
+    }
+
+    #[test]
+    fn back_leaves_a_page_of_the_settings_before_the_settings() {
+        let mut s = ScreenStack::new();
+        s.push(Screen::Settings);
+        s.open_page(SettingsPage::Vehicle);
+        assert!(s.back());
+        let now = (s.current(), s.page());
+        assert_eq!(now, (Screen::Settings, SettingsPage::Main));
+        assert!(s.back());
+        assert_eq!(s.current(), Screen::Home);
+        // Opened again, they start at the beginning.
+        s.push(Screen::Settings);
+        s.open_page(SettingsPage::About);
+        s.home();
+        s.push(Screen::Settings);
+        assert_eq!(s.page(), SettingsPage::Main);
     }
 
     #[test]

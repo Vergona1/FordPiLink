@@ -107,12 +107,18 @@ Need the truck:
 - A Ford SYNC 4 (2022) accepts an unpaired session (profile A) and shows
   1334x882 at 30 fps; its screen reports one finger. Whether it offers a wider
   view area with `view_areas` on is unconfirmed. After two failed sessions in a
-  row the feature is left out.
+  row the feature is left out. The log names the features that were agreed on, the
+  areas, the start of the first video header and every `forceKeyFrame`.
+- Whether SYNC 4 answers `requestViewArea` is unconfirmed. We send it when the user
+  asks for the other size: one at a time, with a limit of 2 s. The layout changes only
+  with the car's `updateViewArea`, also when that comes late. The stream keeps its
+  size; the car gets a new video header and a key frame. A car that refuses or says
+  nothing changes nothing.
 
 Not implemented:
 
 - Only PCM audio. A car that lists no usable PCM format gets no audio.
-- `updateViewArea`, `setLimitedUI`, `showUI`, `stopUI`, `iAPSendMessage`,
+- `setLimitedUI`, `showUI`, `stopUI`, `iAPSendMessage`,
   `updateVehicleInformation` and unknown commands are answered with 200 and
   logged. `carlink-core` has no event for them. The `url` of `requestUI` is
   logged only.
@@ -128,5 +134,4 @@ Not implemented:
 - `carlinkd`: call `set_display` on that decoder at `CoreEvent::Display`, and
   `set_touch_enabled` at `CoreEvent::ScreenOwned`.
 - `carlinkd`: call `set_phone_call_active` at every start and end of a call.
-- `carlink-core`: an event for `setLimitedUI` and `updateViewArea`, if the UI is
-  to follow them.
+- `carlink-core`: an event for `setLimitedUI`, if the UI is to follow it.

@@ -527,6 +527,18 @@ impl Config {
         );
 
         check(
+            (50..=200).contains(&self.shell.app_size_pct),
+            "shell.app_size_pct must be 50 to 200",
+        );
+        check(
+            (1..=5).contains(&self.apps.waydroid.location_hz),
+            "apps.waydroid.location_hz must be 1 to 5",
+        );
+        check(
+            self.apps.waydroid.car_position_delay_ms <= 3_000,
+            "apps.waydroid.car_position_delay_ms must be 0 to 3000",
+        );
+        check(
             self.nav.recents_limit >= 1,
             "nav.recents_limit must be at least 1",
         );
@@ -988,6 +1000,19 @@ mod tests {
         ] {
             Config::from_toml_str(text).unwrap();
         }
+    }
+
+    #[test]
+    fn values_that_only_the_reader_limits_are_checked_when_set_in_code_too() {
+        let mut c = Config::default();
+        c.shell.app_size_pct = 20;
+        c.apps.waydroid.location_hz = 0;
+        c.apps.waydroid.car_position_delay_ms = 3_001;
+        match c.validate() {
+            Err(CoreError::ConfigInvalid(issues)) => assert_eq!(issues.len(), 3, "{issues:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(Config::from_toml_str("[shell]\napp_size_pct = 20\n").is_err());
     }
 
     #[test]

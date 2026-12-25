@@ -11,14 +11,14 @@ use std::sync::Arc;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
-    AppId, AppInfo, AssistantUiState, CallState, Contact, Destination, DictationPhase,
+    AppId, AppInfo, AssistantUiState, CallState, CallStatus, Contact, Destination, DictationPhase,
     DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage, NavOutcome, NavStatus,
     NowPlaying, Place, PlaceSuggestion, ServiceError, ShellEvent, SpotifyStatus, TextField,
     ToastLevel, VideoItem, VideoStatus,
 };
 
 /// Toasts stay this long, ms.
-pub const TOAST_TTL_MS: u64 = 6_000;
+pub const TOAST_TTL_MS: u64 = (crate::sizes::card::MESSAGE_S * 1_000.0) as u64;
 /// At most this many toasts are kept.
 pub const MAX_TOASTS: usize = 4;
 
@@ -92,6 +92,24 @@ pub struct Expected {
 /// Pages of the music screen that are kept.
 const MAX_PAGES: usize = 24;
 
+/// Calls remembered for the phone screen.
+const RECENT_CALLS: usize = 20;
+
+/// A call of this drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentCall {
+    /// Who, when known.
+    pub name: Option<String>,
+    /// The number, when known.
+    pub number: Option<String>,
+    /// They called.
+    pub incoming: bool,
+    /// Nobody answered.
+    pub missed: bool,
+    /// When it began, Unix milliseconds.
+    pub at_unix_ms: u64,
+}
+
 /// The complete view state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellState {
@@ -155,6 +173,12 @@ pub struct ShellState {
     pub video_results: Vec<VideoItem>,
     /// Phone and call state.
     pub call: CallState,
+    /// Calls that rang and stopped without an answer since the phone was looked at.
+    pub missed_calls: u32,
+    /// The call that rings was declined here.
+    pub declined: bool,
+    /// The calls since the shell started, newest first.
+    pub recent_calls: VecDeque<RecentCall>,
     /// Latest contact search results.
     pub contacts: Vec<Contact>,
     /// Assistant overlay state.
@@ -208,6 +232,9 @@ impl Default for ShellState {
             sign_in_field: None,
             video_results: Vec::new(),
             call: CallState::default(),
+            missed_calls: 0,
+            recent_calls: VecDeque::new(),
+            declined: false,
             contacts: Vec::new(),
             assistant: AssistantUiState::default(),
             dictation: DictationState::default(),
@@ -329,7 +356,7 @@ impl ShellState {
                     self.video_results = items;
                 }
             }
-            ShellEvent::Call(call) => self.call = call,
+            ShellEvent::Call(call) => self.on_call(call),
             ShellEvent::Contacts { request_id, items } => {
                 if self.expected.contacts == Some(request_id) {
                     self.contacts = items;
@@ -355,6 +382,36 @@ impl ShellState {
             }
             ShellEvent::Pong => {}
         }
+    }
+
+    fn on_call(&mut self, call: CallState) {
+        let missed = self.call.status == CallStatus::Incoming
+            && call.status == CallStatus::Idle
+            && call.phone_connected
+            && !self.declined;
+        self.missed_calls = self.missed_calls.saturating_add(u32::from(missed));
+        if self.call.status != CallStatus::Incoming {
+            self.declined = false;
+        }
+        if self.call.status == CallStatus::Idle && call.status != CallStatus::Idle {
+            self.recent_calls.truncate(RECENT_CALLS - 1);
+            self.recent_calls.push_front(RecentCall {
+                name: None,
+                number: None,
+                incoming: call.incoming || call.status == CallStatus::Incoming,
+                missed: false,
+                at_unix_ms: crate::app::unix_ms(),
+            });
+        }
+        if let Some(last) = self.recent_calls.front_mut() {
+            last.missed |= missed;
+            // Who it is can come a little later; a second call is another one.
+            if call.status != CallStatus::Idle {
+                last.name = last.name.take().or_else(|| call.name.clone());
+                last.number = last.number.take().or_else(|| call.number.clone());
+            }
+        }
+        self.call = call;
     }
 
     /// The page at `uri`, or why there is none; `None` while it is not known.
@@ -510,10 +567,40 @@ fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carlink_core::{CallStatus, DestinationSource, GeoPoint, NavApp, NavDelivery};
+    use carlink_core::{DestinationSource, GeoPoint, NavApp, NavDelivery};
 
     fn event(e: ShellEvent) -> ShellInput {
         ShellInput::Event(Box::new(e))
+    }
+
+    #[test]
+    fn a_call_that_stops_ringing_was_missed_unless_it_was_declined() {
+        let call = |status, phone_connected| {
+            event(ShellEvent::Call(CallState {
+                status,
+                phone_connected,
+                ..CallState::default()
+            }))
+        };
+        for (end, phone, declined, missed) in [
+            (CallStatus::Idle, true, false, 1),
+            (CallStatus::Idle, true, true, 0),
+            (CallStatus::Idle, false, false, 0),
+            (CallStatus::Active, true, false, 0),
+        ] {
+            let mut s = ShellState::new();
+            s.apply(call(CallStatus::Incoming, true), 0);
+            s.declined = declined;
+            s.apply(call(end, phone), 0);
+            assert_eq!(s.missed_calls, missed, "{end:?} {phone} {declined}");
+            assert_eq!(s.recent_calls.len(), 1);
+            assert_eq!(s.recent_calls[0].missed, missed == 1);
+            // The next one is another call.
+            s.apply(call(CallStatus::Idle, true), 0);
+            s.apply(call(CallStatus::Incoming, true), 0);
+            s.apply(call(CallStatus::Idle, true), 0);
+            assert_eq!(s.missed_calls, missed + 1);
+        }
     }
 
     #[test]

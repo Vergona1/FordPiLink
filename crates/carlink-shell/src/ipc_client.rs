@@ -66,8 +66,8 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::Hello { .. } => "hello",
         ShellCommand::Launch { .. } => "launch",
         ShellCommand::GoHome => "go_home",
-        ShellCommand::FullScreen { .. } => "full_screen",
         ShellCommand::Zoom { .. } => "zoom",
+        ShellCommand::SwitchScreenSize => "switch_screen_size",
         ShellCommand::ScreenChanged { .. } => "screen_changed",
         ShellCommand::Suggest { .. } => "suggest",
         ShellCommand::Navigate { .. } => "navigate",
@@ -106,14 +106,19 @@ pub fn spawn(
         })
 }
 
-/// Hands one input to the UI. Returns `false` when the UI has dropped its handle
+/// Hands one input to the UI and wakes it. What the car reports every second does
+/// not: beside a map nothing of it is on the screen, and the page that shows it
+/// looks by itself. Returns `false` when the UI has dropped its handle
 /// (the only other owner of the inbox), which means the thread should stop.
 fn post(inbox: &SharedInbox, input: ShellInput, wake: &Wake) -> bool {
     if Arc::strong_count(inbox) <= 1 {
         return false;
     }
+    let quiet = matches!(&input, ShellInput::Event(e) if matches!(**e, ShellEvent::Vehicle { .. }));
     inbox::lock(inbox).push(input);
-    wake();
+    if !quiet {
+        wake();
+    }
     true
 }
 
@@ -560,6 +565,33 @@ mod tests {
             Ok(false)
         );
         assert_eq!(inbox::lock(&ui_side).take().len(), 1, "only the hello");
+    }
+
+    #[test]
+    fn what_the_car_reports_every_second_does_not_wake_the_screen() {
+        let ui_side = inbox::shared();
+        let thread_side = Arc::clone(&ui_side);
+        let woken = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = Arc::clone(&woken);
+        let wake: Wake = Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let events = [
+            ShellEvent::Vehicle {
+                state: Box::default(),
+                motion: carlink_core::MotionState::Moving,
+            },
+            ShellEvent::NightMode { night: true },
+        ];
+        for event in events {
+            assert!(post(
+                &thread_side,
+                ShellInput::Event(Box::new(event)),
+                &wake
+            ));
+        }
+        assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(inbox::lock(&ui_side).take().len(), 2);
     }
 
     #[test]

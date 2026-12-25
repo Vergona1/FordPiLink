@@ -167,7 +167,7 @@ After the change to the 4 KiB kernel, repeat the USB role check of `fordpilink s
 | `--with eeprom` | Bootloader: no wait for a USB-PD supply at start, SD card only. Saves some seconds per start. Do the next boot on a good supply |
 | `--arm-freq 1500` | Less power, slower. `off` undoes it |
 | `--hdmi off` | Switches off HDMI. You then have SSH only |
-| `--dock-width PX` | Space for the dock beside Waze and YouTube. 116 fits a 1920x720 screen; use about 72 for 800x480 |
+| `--dock-width PX` | Space for the dock beside Waze and YouTube. 148 fits a screen 882 px high; use about 72 for 800x480. Set `dock_px` under `[apps.waydroid]` to the same number |
 
 **OBD-II adapter:** an ELM327 on a common USB chip appears as `/dev/carlink-obd`. Set
 `enabled = true` and `device = "/dev/carlink-obd"` under `[vehicle.obd]`. A USB GPS receiver with
@@ -185,6 +185,7 @@ u-blox receivers with their own USB port are fine.
 | Services | `carlinkd`, `carlink-compositor` (labwc without a display), `carlink-shell`, and `carlink-probe` (off) |
 | User | `carlink`, without login; owns `/var/lib/carlink` and `/etc/carlink/secrets` |
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
+| Computing time | System services and the services of the users go before Android when both want the processor (`CPUWeight=400` for `system.slice` and `user.slice`); `carlinkd` may give its picture encoder a higher priority (`LimitNICE=-5`) |
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
 | Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |

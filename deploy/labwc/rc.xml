@@ -16,11 +16,19 @@
   <!-- One binding each, so that the defaults (menus, terminals, window moves) are off. -->
   <keyboard>
     <keybind key="W-F12"><action name="None" /></keybind>
-    <!-- Sent by carlinkd when the dock comes back: see the rule for waydroid below. -->
+    <!-- Sent by carlinkd after each change of Android's size: see the rule for
+         waydroid below. The second one is for the small part of the car's screen,
+         where Android's window is wider than the screen. -->
     <keybind key="W-C-m">
       <action name="ForEach">
         <query identifier="waydroid*" />
         <then><action name="MoveTo" x="@HALF_DOCK@" y="0" /></then>
+      </action>
+    </keybind>
+    <keybind key="W-C-n">
+      <action name="ForEach">
+        <query identifier="waydroid*" />
+        <then><action name="MoveTo" x="@SMALL_X@" y="0" /></then>
       </action>
     </keybind>
   </keyboard>

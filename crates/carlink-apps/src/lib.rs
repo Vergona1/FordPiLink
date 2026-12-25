@@ -302,7 +302,9 @@ pub async fn start(
     // environment.
     let session_env = ChildEnv::session(&cfg.media);
     let waydroid = Waydroid::new(cfg.apps.waydroid.clone(), session_env.clone());
-    waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height));
+    // Android is not running yet: it is only remembered.
+    let _ = waydroid.set_zoom(cfg.shell.app_size_pct).await;
+    waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height), None);
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
@@ -365,10 +367,10 @@ pub async fn start(
         deps.events.clone(),
     ));
 
+    let windows = Arc::new(windows::Compositor::new(&cfg.media));
     {
         let launcher = launcher.clone();
-        let windows = Arc::new(windows::Compositor::new(&cfg.media));
-        launcher.attach_windows(windows.clone());
+        let windows = windows.clone();
         let (events, stop) = (deps.events.clone(), shutdown.clone());
         // Subscribed here, so that the first run misses nothing.
         let mut first = Some(events.subscribe());
@@ -394,6 +396,7 @@ pub async fn start(
     }
 
     if cfg.apps.waydroid.enabled {
+        spawn_window_mover(&waydroid, windows, shutdown.clone());
         spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, link, shutdown.clone());
     }
     #[cfg(feature = "librespot")]
@@ -687,6 +690,65 @@ where
     }
 }
 
+/// Moves Android's window after each change of its size.
+fn spawn_window_mover(
+    waydroid: &Arc<Waydroid>,
+    windows: Arc<windows::Compositor>,
+    mut stop: Shutdown,
+) {
+    let mut wanted = waydroid.window_place();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.wait() => return,
+                changed = wanted.changed() => if changed.is_err() { return },
+            }
+            let place = *wanted.borrow_and_update();
+            if let Some(place) = place {
+                windows.place_android(place).await;
+            }
+        }
+    });
+}
+
+/// Gives Android the size of the car's screen, at once when it runs. The sizes
+/// are taken in beside the work, which can take a minute: none may be missed.
+fn follow_display(android: Arc<Waydroid>, events: EventBus, stop: Shutdown) {
+    let (new_size, mut wanted) = watch::channel(());
+    let mut events = events.subscribe();
+    let (sizes, mut ends) = (android.clone(), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = ends.wait() => return,
+                event = events.recv() => match event {
+                    Ok(CoreEvent::Display(d)) => {
+                        if sizes.set_screen((d.width_px, d.height_px), d.largest) {
+                            new_size.send_replace(());
+                        }
+                    }
+                    Err(RecvError::Closed) => return,
+                    _ => {}
+                }
+            }
+        }
+    });
+    let mut stop = stop;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.wait() => return,
+                changed = wanted.changed() => if changed.is_err() { return },
+            }
+            if (android.start_at_boot() || android.is_ready().await)
+                && let Err(e) = android.ensure_ready().await
+            {
+                tracing::warn!(error = %e, "Android has no new size yet");
+            }
+        }
+    });
+}
+
 /// Background work for the container: readiness heartbeat, the boot start and
 /// the mock GPS feed.
 fn spawn_container_tasks(
@@ -728,6 +790,7 @@ fn spawn_container_tasks(
                                 }
                             }
                             unlink.beat(ready).await;
+                            beat.keep_apps().await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
                             if ready && beats.is_multiple_of(APPS_EVERY) {
@@ -739,30 +802,7 @@ fn spawn_container_tasks(
             }
         },
     ));
-    {
-        // Android has the size of the car's screen, which only a new session gets.
-        let (android, mut stop) = (waydroid.clone(), shutdown.clone());
-        let mut events = deps.events.subscribe();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = stop.wait() => return,
-                    event = events.recv() => match event {
-                        Ok(carlink_core::CoreEvent::Display(d)) => {
-                            if android.set_screen((d.width_px, d.height_px))
-                                && android.start_at_boot()
-                                && let Err(e) = android.ensure_ready().await
-                            {
-                                tracing::warn!(error = %e, "Android has no new size yet");
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                        _ => {}
-                    }
-                }
-            }
-        });
-    }
+    follow_display(waydroid.clone(), deps.events.clone(), shutdown.clone());
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
         let mut boot_stop = shutdown.clone();
@@ -776,14 +816,8 @@ fn spawn_container_tasks(
         });
     }
     if waydroid.mock_location() {
-        location::spawn_linked(
-            host.clone(),
-            deps.vehicle.clone(),
-            cfg.vehicle.max_age_ms,
-            cfg.apps.waydroid.mock_location_method,
-            link,
-            shutdown,
-        );
+        let options = location::Options::from_config(cfg);
+        location::spawn(host.clone(), deps.vehicle.clone(), options, link, shutdown);
     }
 }
 
@@ -1318,6 +1352,20 @@ mod tests {
         };
         until_started(start, stop).await;
         assert_eq!(tries.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn android_gets_the_size_and_the_largest_size_of_the_screen() {
+        let android = Waydroid::new(Config::default().apps.waydroid, ChildEnv::inherit());
+        let events = EventBus::new(16);
+        let (_handle, stop) = ShutdownHandle::new();
+        follow_display(android.clone(), events.clone(), stop);
+        let mut display = carlink_core::media::DisplayInfo::new(1334, 882, 30);
+        display.largest = Some((1920, 882));
+        events.publish(CoreEvent::Display(display));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!android.set_screen((1334, 882), Some((1920, 882))));
+        assert!(android.set_screen((1334, 882), None));
     }
 
     #[test]

@@ -20,11 +20,12 @@ use carlink_core::ServiceError;
 use carlink_core::config::WaydroidConfig;
 use carlink_core::nav::{GeoPoint, NavApp};
 use tokio::process::Child;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::app_link::LinkToken;
 use crate::process::{self, APP_LIST_CAPTURE, ChildEnv, CmdOutput};
 use crate::uri;
+use crate::windows::AndroidPlace;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
@@ -37,9 +38,9 @@ pub const COMPANION_PACKAGE: &str = "org.fordpilink.location";
 const QUICK: Duration = Duration::from_secs(8);
 
 /// Timeout for launches, intents and helper calls. The helper bounds its own
-/// work to 15 s (see `FIRE_BUDGET` in `src/bin/carlink-intent.rs`), so it has
+/// work to 24 s (see `FIRE_BUDGET` in `src/bin/carlink-intent.rs`), so it has
 /// always finished before this expires and `sudo` is never killed under it.
-const LAUNCH: Duration = Duration::from_secs(20);
+const LAUNCH: Duration = Duration::from_secs(27);
 
 /// Longest piece of the helper's error text kept for the log.
 const HELPER_DETAIL_CHARS: usize = 200;
@@ -104,6 +105,20 @@ pub fn parse_status(text: &str) -> SessionStatus {
         }
     }
     status
+}
+
+/// The helper's answer is this word; more may follow on other lines.
+fn says(out: &CmdOutput, word: &str) -> bool {
+    out.stdout.lines().next().is_some_and(|l| l.trim() == word)
+}
+
+/// The size of Android's window out of `session=1920x882`.
+fn parse_session(answer: &str) -> Option<(u32, u32)> {
+    let line = answer
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("session="))?;
+    let (width, height) = line.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 /// Google Play.
@@ -253,6 +268,15 @@ pub fn transport_b_uri(app: NavApp, uri_text: &str) -> Result<String, ServiceErr
     }
 }
 
+/// What came of a navigation intent that Android took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fired {
+    /// The app is in front.
+    Opened,
+    /// The app was not seen in front yet. The intent is not sent again.
+    Opening,
+}
+
 /// The container controls the rest of the service uses. Implemented by
 /// [`Waydroid`]; tests use a recording fake.
 #[async_trait]
@@ -271,14 +295,15 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     }
     /// Stops an app.
     async fn force_stop(&self, package: &str) -> Result<(), ServiceError>;
-    /// Fires a navigation intent (spec 09 section 3.3).
+    /// Fires a navigation intent (spec 09 section 3.3), once.
     async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError>;
+    /// The same, and tells whether the app is in front by now.
+    async fn send_link(&self, app: NavApp, uri_text: &str) -> Result<Fired, ServiceError> {
+        let fired = self.fire_intent(app, uri_text).await;
+        fired.map(|()| Fired::Opened)
+    }
     /// Types text into the focused field.
     async fn type_text(&self, text: &str) -> Result<(), ServiceError>;
-    /// Gives Android the whole screen, or leaves room for the dock.
-    async fn set_full_screen(&self, _on: bool) -> Result<(), ServiceError> {
-        Ok(())
-    }
     /// Makes what Android draws larger or smaller; 100 is the usual size.
     async fn set_zoom(&self, _percent: u16) -> Result<(), ServiceError> {
         Ok(())
@@ -314,18 +339,40 @@ pub enum CompanionStart {
     NoScreenService,
 }
 
+/// The car's screen, px.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Screen {
+    /// What we may draw on now.
+    size: (u32, u32),
+    /// The size of Android's window: large enough for every part of the screen the
+    /// car may give us, because only a new session gets another one.
+    session: (u32, u32),
+}
+
 #[derive(Debug, Default)]
 struct State {
     apps: Option<Vec<String>>,
     session: Option<Child>,
     ui: Option<Child>,
     ready_seen: Option<Instant>,
-    /// The size of the screen, px; `None` until it is known.
-    screen: Option<(u32, u32)>,
-    /// The session has that size, or was started again for it once.
+    /// Android was ready in this session.
+    was_ready: bool,
+    /// The container slept when it was last asked.
+    frozen: bool,
+    /// An app was opened in this session, so it must not be ended any more.
+    opened: bool,
+    /// Waze and Spotify may run on behind other apps in this session.
+    kept: bool,
+    /// The process of Waze when it was last opened.
+    waze_pid: Option<u32>,
+    /// `None` until it is known.
+    screen: Option<Screen>,
+    /// The session size that is stored for the next start.
+    stored: Option<(u32, u32)>,
+    /// Width, height and zoom that Android has.
+    applied: Option<(u32, u32, u16)>,
+    /// Android has what `screen` needs.
     fitted: bool,
-    /// Android has the whole screen.
-    full: bool,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
     /// The apps with a tile, also while Android is off.
@@ -347,6 +394,10 @@ pub struct Waydroid {
     fake_helper: Option<PathBuf>,
     state: StdMutex<State>,
     starting: AsyncMutex<()>,
+    /// Held while Android gets a size.
+    fitting: AsyncMutex<()>,
+    /// Where Android's window belongs; sent after each change of its size.
+    place: watch::Sender<Option<AndroidPlace>>,
 }
 
 impl Waydroid {
@@ -362,6 +413,8 @@ impl Waydroid {
             fake_helper: None,
             state: StdMutex::new(State::default()),
             starting: AsyncMutex::new(()),
+            fitting: AsyncMutex::new(()),
+            place: watch::Sender::new(None),
         })
     }
 
@@ -409,7 +462,9 @@ impl Waydroid {
     }
 
     fn mark_ready(&self) {
-        self.lock().ready_seen = Some(Instant::now());
+        let mut st = self.lock();
+        st.ready_seen = Some(Instant::now());
+        st.was_ready = true;
     }
 
     fn mark_not_ready(&self) {
@@ -423,9 +478,24 @@ impl Waydroid {
             .is_some_and(|t| t.elapsed() < READY_FRESH)
     }
 
-    /// Queries the session state.
+    /// Android was ready and its session still runs. Then it is never ended: the
+    /// driver would lose his route with it.
+    fn is_up(&self) -> bool {
+        let mut st = self.lock();
+        let lives = match st.session.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            // Started before this daemon was.
+            None => true,
+        };
+        st.was_ready && lives
+    }
+
+    /// Queries the session state. An error says nothing about it.
     pub async fn status(&self) -> Result<SessionStatus, ServiceError> {
         let out = process::run(&self.command(), &["status"], &self.env, None, QUICK).await?;
+        if !out.success {
+            return Err(ServiceError::unavailable("waydroid did not tell its state"));
+        }
         Ok(parse_status(&out.stdout))
     }
 
@@ -437,10 +507,11 @@ impl Waydroid {
                 self.mark_ready();
                 true
             }
-            _ => {
+            Ok(_) => {
                 self.mark_not_ready();
                 false
             }
+            Err(_) => self.recently_ready(),
         }
     }
 
@@ -452,96 +523,140 @@ impl Waydroid {
         // One start at a time. Callers that queue here do not block is_ready().
         let _turn = self.starting.lock().await;
         self.bring_up().await?;
-        let screen = {
-            let st = self.lock();
-            if st.fitted { None } else { st.screen }
+        let (screen, mut known, may_restart) = {
+            let mut st = self.lock();
+            let Some(screen) = st.screen.filter(|_| !st.fitted) else {
+                return Ok(());
+            };
+            // Only a session of our own, in which nothing was opened yet. When another
+            // one runs already, the process we start ends at once.
+            let ours = st.session.as_mut();
+            let ours = ours.is_some_and(|s| matches!(s.try_wait(), Ok(None)));
+            let may_restart = ours && !st.opened;
+            (screen, st.stored == Some(screen.session), may_restart)
         };
-        if let Some(size) = screen {
+        if !known && may_restart {
             // Android answers slowly while it starts.
-            let mut other = self.has_other_size(size).await;
+            let mut grows = self.store_size(screen.session).await;
             for _ in 0..SIZE_TRIES {
-                if other.is_some() {
+                if grows.is_some() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                other = self.has_other_size(size).await;
+                grows = self.store_size(screen.session).await;
             }
-            match other {
-                Some(true) => {
-                    tracing::info!(?size, "Android starts again with the size of the screen");
-                    self.end_session().await;
-                    self.bring_up().await?;
-                }
-                Some(false) => {}
-                None => tracing::warn!("Android did not tell its size"),
+            known = grows.is_some();
+            if grows.is_none() {
+                tracing::warn!("Android did not tell its size");
             }
-            let mut fits = self.fit_area().await;
-            for _ in 0..SIZE_TRIES {
-                if fits {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                fits = self.fit_area().await;
+            if grows == Some(true) && !self.lock().opened {
+                let size = screen.session;
+                tracing::info!(?size, "Android starts again with the size of the screen");
+                self.end_session().await;
+                self.bring_up().await?;
             }
-            self.lock().fitted = fits && other.is_some();
+        }
+        let mut fits = self.fit_area().await;
+        for _ in 0..SIZE_TRIES {
+            if fits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fits = self.fit_area().await;
+        }
+        if !known {
+            let grows = self.store_size(screen.session).await;
+            known = grows.is_some();
+            if grows == Some(true) {
+                let size = screen.session;
+                tracing::info!(
+                    ?size,
+                    "Android gets the size of the screen at its next start"
+                );
+            }
+        }
+        let mut st = self.lock();
+        if st.screen == Some(screen) {
+            st.fitted = fits && known;
         }
         Ok(())
     }
 
-    /// The size of the car's screen. `true` when it is a new one.
-    pub fn set_screen(&self, size: (u32, u32)) -> bool {
+    /// The size of the car's screen, and of the largest part of it the car may
+    /// give us. `true` when one of them is new.
+    pub fn set_screen(&self, size: (u32, u32), largest: Option<(u32, u32)>) -> bool {
+        let largest = largest.unwrap_or(size);
+        let session = (size.0.max(largest.0), size.1.max(largest.1));
+        let screen = Some(Screen { size, session });
         let mut st = self.lock();
-        let new = st.screen != Some(size);
+        let new = st.screen != screen;
         if new {
-            (st.screen, st.fitted) = (Some(size), false);
+            (st.screen, st.fitted) = (screen, false);
         }
         new
     }
 
-    /// Stores the size for the next session. `true` when it was another one, `None` when
-    /// Android does not answer.
-    async fn has_other_size(&self, size: (u32, u32)) -> Option<bool> {
-        let mut other = false;
+    /// Where Android's window belongs. Sent again after each change of size.
+    pub fn window_place(&self) -> watch::Receiver<Option<AndroidPlace>> {
+        self.place.subscribe()
+    }
+
+    /// Stores the size for the next session. `true` when this one is too small, `None`
+    /// when Android does not answer.
+    async fn store_size(&self, size: (u32, u32)) -> Option<bool> {
+        let mut grows = false;
         for (name, value) in [("width", size.0), ("height", size.1)] {
-            let (name, value) = (format!("persist.waydroid.{name}"), value.to_string());
+            let (name, wanted) = (format!("persist.waydroid.{name}"), value);
+            let value = value.to_string();
             let get = ["prop", "get", &name];
             let stored = async || {
                 let now = process::run(&self.command(), &get, &self.env, None, QUICK).await;
                 let now = now.ok().filter(|out| out.success)?;
-                Some(now.stdout.trim() == value)
+                Some(now.stdout.trim().to_owned())
             };
-            if stored().await? {
+            let before = stored().await?;
+            if before == value {
                 continue;
             }
             // While Android starts, `prop set` reports success and stores nothing.
             let set = ["prop", "set", &name, &value];
             let _ = process::run(&self.command(), &set, &self.env, None, QUICK).await;
-            if stored().await != Some(true) {
+            if stored().await? != value {
                 return None;
             }
-            other = true;
+            grows |= before.parse().is_ok_and(|b: u32| b < wanted) || before.is_empty();
         }
-        Some(other)
+        self.lock().stored = Some(size);
+        Some(grows)
     }
 
-    /// Leaves room for the dock: the window lies half of it to the right (see
-    /// `deploy/labwc/rc.xml`), and Android centres a narrower picture in it.
+    /// Gives Android's picture the size of the screen beside the dock, and does
+    /// nothing when it has that: apps build their screen anew for each change.
+    /// Android centres the picture in its window, and the window is moved so that
+    /// the picture is beside the dock (see `deploy/labwc/rc.xml`).
     async fn fit_area(&self) -> bool {
-        let (screen, full) = {
+        let _one = self.fitting.lock().await;
+        let (screen, zoom, applied) = {
             let st = self.lock();
-            (st.screen, st.full)
+            (st.screen, st.zoom.unwrap_or(100), st.applied)
         };
-        let Some((width, height)) = screen else {
+        let Some(screen) = screen else {
             return true;
         };
-        let dock = if full { 0 } else { self.cfg.dock_px };
-        let (width, height) = (width.saturating_sub(dock).to_string(), height.to_string());
-        let args = ["-n", HELPER_PATH, "area", &width, &height];
-        match process::run("sudo", &args, &self.helper_env, None, LAUNCH).await {
+        let width = screen.size.0.saturating_sub(self.cfg.dock_px);
+        let height = screen.size.1;
+        if applied == Some((width, height, zoom)) {
+            return true;
+        }
+        let args = [width.to_string(), height.to_string(), zoom.to_string()];
+        match self.help(&["area", &args[0], &args[1], &args[2]]).await {
             Ok(out) if out.success => {
-                // The density belongs to the size.
-                let zoom = self.lock().zoom.unwrap_or(100);
-                return self.zoom(zoom).await.is_ok();
+                let session = parse_session(&out.stdout).unwrap_or(screen.session);
+                tracing::info!(width, height, zoom, ?session, "Android has a new size");
+                self.lock().applied = Some((width, height, zoom));
+                let place = AndroidPlace::of(self.cfg.dock_px, session.0, width);
+                self.place.send_replace(Some(place));
+                return true;
             }
             Ok(out) => {
                 let detail = helper_detail(&out.stderr);
@@ -552,36 +667,68 @@ impl Waydroid {
         false
     }
 
-    async fn zoom(&self, percent: u16) -> Result<(), ServiceError> {
-        let out = self.help(&["zoom", &percent.to_string()]).await;
-        let out = out.map_err(plain)?;
-        if !out.success {
-            tracing::warn!(detail = %helper_detail(&out.stderr), "Android kept its zoom");
-            return Err(ServiceError::backend("Android did not change the size"));
+    /// Makes what Android draws larger or smaller. A session that is not there
+    /// yet gets it when it starts.
+    pub async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
+        self.lock().zoom = Some(percent);
+        if !self.recently_ready() {
+            self.lock().fitted = false;
+            return Ok(());
         }
-        Ok(())
+        if self.fit_area().await {
+            Ok(())
+        } else {
+            Err(ServiceError::backend("Android did not change the size"))
+        }
     }
 
-    /// Gives Android the whole screen, or leaves room for the dock. A session
-    /// that is not there yet gets it when it starts.
-    pub async fn set_full_screen(&self, on: bool) -> Result<(), ServiceError> {
-        self.lock().full = on;
-        if self.recently_ready() {
-            self.fit_area().await;
-        } else {
-            self.lock().fitted = false;
+    /// Lets Waze and Spotify run on behind other apps, once for each start of
+    /// Android. Called on a timer: while Android starts it refuses.
+    pub async fn keep_apps(&self) {
+        if self.lock().kept || !self.recently_ready() {
+            return;
         }
-        Ok(())
+        match self.help(&["keep"]).await {
+            Ok(out) if out.success => {
+                self.lock().kept = true;
+                tracing::info!("Waze and Spotify may run on behind other apps");
+            }
+            Ok(out) => {
+                let detail = helper_detail(&out.stderr);
+                tracing::debug!(%detail, "Android does not keep the apps running yet");
+            }
+            Err(e) => tracing::debug!(error = %e, "Android does not keep the apps running yet"),
+        }
+    }
+
+    /// Logs which process Waze has, from the answer of the helper, and how the
+    /// one before ended when it is another one.
+    fn note_waze(&self, answer: &str) {
+        let part = |name: &str| answer.lines().find_map(|l| l.trim().strip_prefix(name));
+        let Some(pid) = part("pid=") else { return };
+        let pid = pid.parse::<u32>().ok();
+        let before = std::mem::replace(&mut self.lock().waze_pid, pid);
+        if before.is_some() && before != pid {
+            let ended = part("ended=").unwrap_or("not known");
+            tracing::warn!(?before, ?pid, ended, "the process of Waze had ended");
+        } else {
+            tracing::info!(?pid, "the process of Waze");
+        }
     }
 
     /// Starts the session if needed and waits until apps can run.
     async fn bring_up(&self) -> Result<(), ServiceError> {
-        // A failed query says nothing: the start below settles it.
-        if let Ok(s) = self.status().await
-            && s.ready()
-        {
-            self.mark_ready();
-            return self.show_ui(s.frozen);
+        // `waydroid` has said at least once that Android does not run.
+        let mut told = false;
+        match self.status().await {
+            Ok(s) if s.ready() => {
+                self.mark_ready();
+                return self.show_ui(s.frozen);
+            }
+            Ok(_) => told = true,
+            // Not known. What comes next finds out.
+            Err(_) if self.is_up() => return Ok(()),
+            Err(_) => {}
         }
         self.mark_not_ready();
         self.start_session()?;
@@ -590,15 +737,19 @@ impl Waydroid {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             // A failed query while the session is still starting is not fatal.
-            if let Ok(s) = self.status().await
-                && s.ready()
-            {
-                self.mark_ready();
-                tracing::info!("Waydroid container is ready");
-                return self.show_ui(s.frozen);
+            match self.status().await {
+                Ok(s) if s.ready() => {
+                    self.mark_ready();
+                    tracing::info!("Waydroid container is ready");
+                    return self.show_ui(s.frozen);
+                }
+                Ok(_) => told = true,
+                Err(_) => {}
             }
             if Instant::now() >= deadline {
-                self.stop_stuck_session().await;
+                if told && !self.is_up() {
+                    self.stop_stuck_session().await;
+                }
                 return Err(ServiceError::timeout("Android did not start. Try again"));
             }
             if started.elapsed() >= SESSION_RETRY {
@@ -638,8 +789,10 @@ impl Waydroid {
             st.session = Some(session.map_err(plain)?);
             // A new session may have different apps; forget the cached list.
             st.apps = None;
-            st.fitted = false;
             st.ui = None;
+            (st.fitted, st.applied) = (false, None);
+            (st.was_ready, st.opened, st.kept) = (false, false, false);
+            st.waze_pid = None;
         }
         Ok(())
     }
@@ -650,6 +803,7 @@ impl Waydroid {
     fn show_ui(&self, frozen: bool) -> Result<(), ServiceError> {
         let command = self.command();
         let mut st = self.lock();
+        st.frozen = frozen;
         if st.ui.is_none() || frozen {
             let ui = process::spawn_detached(&command, &["show-full-ui"], &self.env);
             st.ui = Some(ui.map_err(plain)?);
@@ -658,7 +812,7 @@ impl Waydroid {
     }
 
     /// Installed package names. The list is cached; a miss in
-    /// [`Waydroid::ensure_installed`] and a session restart both drop it.
+    /// `is_installed` and a session restart both drop it.
     pub async fn installed(&self) -> Result<Vec<String>, ServiceError> {
         if let Some(apps) = self.lock().apps.clone() {
             return Ok(apps);
@@ -740,17 +894,6 @@ impl Waydroid {
         Ok(self.installed().await?.iter().any(|p| p == package))
     }
 
-    /// Fails with `NotFound` when `package` is not installed.
-    async fn ensure_installed(&self, package: &str, name: &str) -> Result<(), ServiceError> {
-        if self.is_installed(package).await? {
-            Ok(())
-        } else {
-            Err(ServiceError::not_found(format!(
-                "{name} is not installed yet"
-            )))
-        }
-    }
-
     /// Starts our location app through the helper. Like
     /// [`Waydroid::set_location`] it does not start the container. The token
     /// travels on the helper's stdin: every user can read an argument list.
@@ -827,11 +970,18 @@ impl Waydroid {
             return Err(ServiceError::invalid("bad Android package name"));
         }
         self.ensure_ready().await?;
+        self.lock().opened = true;
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
         loop {
+            // It may not have taken its size while it started. Later the app would
+            // have to build its screen anew.
+            self.fit_area().await;
             match self.help(&["open", package]).await {
-                Ok(out) if out.success && out.stdout.trim() == "opened" => return Ok(()),
+                Ok(out) if out.success && says(&out, "opened") => {
+                    self.note_waze(&out.stdout);
+                    return Ok(());
+                }
                 Ok(out) if out.success => {
                     // While Android starts, its list is short: the store comes late.
                     let whole = self.is_installed(STORE_PACKAGE).await;
@@ -882,60 +1032,62 @@ impl Waydroid {
         if !self.recently_ready() {
             return Ok(());
         }
-        let out = process::run(
-            "sudo",
-            &["-n", HELPER_PATH, "stop", package],
-            &self.helper_env,
-            None,
-            LAUNCH,
-        )
-        .await
-        .map_err(plain)?;
+        let out = self.help(&["stop", package]).await.map_err(plain)?;
         if out.success {
+            if package == NavApp::Waze.package() {
+                self.lock().waze_pid = None;
+            }
             Ok(())
         } else {
             Err(ServiceError::backend("could not stop the app"))
         }
     }
 
-    /// Fires a navigation intent into the app (spec 09 section 3.3).
-    pub async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError> {
+    /// Fires a navigation intent into the app (spec 09 section 3.3), once.
+    pub async fn send_link(&self, app: NavApp, uri_text: &str) -> Result<Fired, ServiceError> {
         uri::check_fire(app, uri_text).map_err(|e| ServiceError::invalid(e.to_string()))?;
         self.ensure_ready().await?;
-        self.ensure_installed(app.package(), app.display_name())
-            .await?;
-        if self.status().await.map_err(plain)?.frozen {
-            // Transport A needs an awake container: `app launch` thaws it.
+        let listed = self.is_installed(app.package()).await.unwrap_or(false);
+        if self.lock().frozen || !listed {
+            // Opening the app thaws Android, waits until it has started, and tells
+            // when the app is really not there.
             self.launch(app.package()).await?;
         }
+        self.fit_area().await;
         if self.cfg.use_am_start {
             let tag = match app {
                 NavApp::Waze => "waze",
                 NavApp::GoogleMaps => "gmaps",
             };
-            let out = process::run(
-                "sudo",
-                &["-n", HELPER_PATH, "fire", tag, uri_text],
-                &self.helper_env,
-                None,
-                LAUNCH,
-            )
-            .await
-            .map_err(plain)?;
-            if out.success {
-                Ok(())
-            } else {
+            self.lock().opened = true;
+            let out = match self.help(&["fire", tag, uri_text]).await {
+                // The link may be there all the same.
+                Err(ServiceError::Timeout(_)) => {
+                    tracing::warn!("the intent helper did not finish");
+                    return Ok(Fired::Opening);
+                }
+                out => out.map_err(plain)?,
+            };
+            if !out.success {
                 tracing::warn!(
                     detail = %helper_detail(&out.stderr),
                     "the intent helper refused a destination"
                 );
-                Err(ServiceError::backend(format!(
+                return Err(ServiceError::backend(format!(
                     "{} did not accept the destination",
                     app.display_name()
-                )))
+                )));
+            }
+            self.note_waze(&out.stdout);
+            if says(&out, "opened") {
+                Ok(Fired::Opened)
+            } else {
+                tracing::info!(app = tag, "the app was not seen in front yet");
+                Ok(Fired::Opening)
             }
         } else {
             let uri = transport_b_uri(app, uri_text)?;
+            self.lock().opened = true;
             let out = process::run(
                 &self.command(),
                 &["app", "intent", "android.intent.action.VIEW", &uri],
@@ -946,7 +1098,7 @@ impl Waydroid {
             .await
             .map_err(plain)?;
             if out.success {
-                Ok(())
+                Ok(Fired::Opened)
             } else {
                 Err(ServiceError::backend(format!(
                     "{} did not accept the destination",
@@ -1064,21 +1216,19 @@ impl AndroidHost for Waydroid {
     }
 
     async fn fire_intent(&self, app: NavApp, uri_text: &str) -> Result<(), ServiceError> {
-        Waydroid::fire_intent(self, app, uri_text).await
+        Waydroid::send_link(self, app, uri_text).await.map(|_| ())
+    }
+
+    async fn send_link(&self, app: NavApp, uri_text: &str) -> Result<Fired, ServiceError> {
+        Waydroid::send_link(self, app, uri_text).await
     }
 
     async fn type_text(&self, text: &str) -> Result<(), ServiceError> {
         Waydroid::type_text(self, text).await
     }
 
-    async fn set_full_screen(&self, on: bool) -> Result<(), ServiceError> {
-        Waydroid::set_full_screen(self, on).await
-    }
-
     async fn set_zoom(&self, percent: u16) -> Result<(), ServiceError> {
-        self.zoom(percent).await?;
-        self.lock().zoom = Some(percent);
-        Ok(())
+        Waydroid::set_zoom(self, percent).await
     }
 
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
@@ -1250,8 +1400,7 @@ mod tests {
     async fn bad_uri_is_refused_before_any_process() {
         let w = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
         assert!(matches!(
-            w.fire_intent(NavApp::Waze, "https://waze.com/ul?q=a'b")
-                .await,
+            w.send_link(NavApp::Waze, "https://waze.com/ul?q=a'b").await,
             Err(ServiceError::InvalidArgument(_))
         ));
     }
@@ -1399,6 +1548,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_destination_waits_for_an_android_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WaydroidConfig {
+            enabled: true,
+            // Its list of apps is still short.
+            command: waydroid_that_still_boots(dir.path()),
+            ready_timeout_s: 30,
+            ..WaydroidConfig::default()
+        };
+        let mut w = Waydroid::new(cfg, ChildEnv::inherit());
+        Arc::get_mut(&mut w).unwrap().fake_helper = Some(helper_that_needs_two_tries(dir.path()));
+        let fired = w.send_link(NavApp::Waze, "waze://?ll=1.5,2.5").await;
+        assert_eq!(fired.unwrap(), Fired::Opened);
+    }
+
+    #[tokio::test]
     async fn the_token_reaches_the_helper_on_stdin_only() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(windows)]
@@ -1442,6 +1607,255 @@ mod tests {
         let err = w.launch("com.waze").await.unwrap_err();
         assert_eq!(err.message(), "Android did not start. Try again");
         assert!(w.lock().session.is_none());
+    }
+
+    /// Android, its `waydroid` and its root helper, which write down each call.
+    /// The files `down` (no session) and `broken` (no answer about its state)
+    /// change what they say; the size properties are files as well. With `foreign`
+    /// somebody else has started the session.
+    struct Fakes {
+        dir: tempfile::TempDir,
+        android: Arc<Waydroid>,
+    }
+
+    impl Fakes {
+        fn new() -> Self {
+            #[cfg(windows)]
+            let scripts = [
+                (
+                    "waydroid.cmd",
+                    "@echo off\r\n\
+                     >>\"%~dp0calls\" echo %*\r\n\
+                     if \"%1 %2\"==\"session start\" del \"%~dp0down\" 2>nul\r\n\
+                     if \"%1 %2\"==\"session stop\" >\"%~dp0down\" echo x\r\n\
+                     if \"%1\"==\"status\" if exist \"%~dp0broken\" exit /b 1\r\n\
+                     if \"%1\"==\"status\" if not exist \"%~dp0down\" echo Session: RUNNING\r\n\
+                     if \"%1\"==\"status\" if not exist \"%~dp0down\" echo Container: RUNNING\r\n\
+                     if \"%2\"==\"set\" >\"%~dp0%3\" echo %4\r\n\
+                     if \"%2\"==\"get\" if exist \"%~dp0%3\" type \"%~dp0%3\"\r\n\
+                     if \"%2\"==\"list\" echo packageName: com.waze\r\n\
+                     if not \"%1 %2\"==\"session start\" exit /b 0\r\n\
+                     if exist \"%~dp0foreign\" exit /b 0\r\n\
+                     for /l %%i in (1,1,20) do if exist \"%~dp0calls\" \
+                     if not exist \"%~dp0down\" ping -n 2 127.0.0.1 >nul\r\n\
+                     exit /b 0\r\n",
+                ),
+                (
+                    "helper.cmd",
+                    "@echo off\r\n\
+                     >>\"%~dp0calls\" echo %*\r\n\
+                     if exist \"%~dp0refuse\" exit /b 1\r\n\
+                     if \"%1\"==\"area\" echo session=1920x882\r\n\
+                     if \"%1\"==\"open\" echo opened\r\n\
+                     if \"%1\"==\"fire\" type \"%~dp0answer\"\r\n\
+                     exit /b 0\r\n",
+                ),
+            ];
+            #[cfg(not(windows))]
+            let scripts = [
+                (
+                    "waydroid",
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >>\"$d/calls\"\n\
+                     case \"$1 $2\" in\n\
+                     'session start') rm -f \"$d/down\"\n\
+                     [ ! -e \"$d/foreign\" ] || exit 0\n\
+                     for i in 1 2 3 4 5 6 7 8 9 10; do\n\
+                     if [ -e \"$d/calls\" ] && [ ! -e \"$d/down\" ]; then sleep 1; fi\n\
+                     done;;\n\
+                     'session stop') : >\"$d/down\";;\n\
+                     'prop set') echo \"$4\" >\"$d/$3\";;\n\
+                     'prop get') if [ -e \"$d/$3\" ]; then cat \"$d/$3\"; fi;;\n\
+                     'app list') echo 'packageName: com.waze';;\n\
+                     'status ') [ ! -e \"$d/broken\" ] || exit 1\n\
+                     [ -e \"$d/down\" ] || printf 'Session: RUNNING\\nContainer: RUNNING\\n';;\n\
+                     esac\nexit 0\n",
+                ),
+                (
+                    "helper",
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$@\" >>\"$d/calls\"\n\
+                     [ ! -e \"$d/refuse\" ] || exit 1\n\
+                     case $1 in\n\
+                     area) echo session=1920x882;;\n\
+                     open) echo opened;;\n\
+                     fire) cat \"$d/answer\";;\n\
+                     esac\nexit 0\n",
+                ),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let [command, helper] = scripts.map(|(n, s)| install_script(dir.path(), n, s));
+            let cfg = WaydroidConfig {
+                enabled: true,
+                command,
+                ready_timeout_s: 3,
+                ..WaydroidConfig::default()
+            };
+            let mut android = Waydroid::new(cfg, ChildEnv::inherit());
+            Arc::get_mut(&mut android).unwrap().fake_helper = Some(helper);
+            let fakes = Self { dir, android };
+            fakes.answer("opened\npid=812\n");
+            fakes
+        }
+
+        fn flag(&self, name: &str) {
+            std::fs::write(self.dir.path().join(name), "x").unwrap();
+        }
+
+        fn unflag(&self, name: &str) {
+            std::fs::remove_file(self.dir.path().join(name)).unwrap();
+        }
+
+        fn answer(&self, text: &str) {
+            std::fs::write(self.dir.path().join("answer"), text).unwrap();
+        }
+
+        /// The calls so far that start like this.
+        fn calls(&self, start: &str) -> Vec<String> {
+            let calls = std::fs::read_to_string(self.dir.path().join("calls"));
+            let calls = calls.unwrap_or_default();
+            let wanted = calls.lines().filter(|l| l.starts_with(start));
+            wanted.map(|l| l.trim().to_owned()).collect()
+        }
+    }
+
+    const LARGEST: Option<(u32, u32)> = Some((1920, 882));
+
+    #[tokio::test]
+    async fn another_part_of_the_screen_changes_the_picture_and_not_the_session() {
+        let f = Fakes::new();
+        assert!(f.android.set_screen((1334, 882), LARGEST));
+        let place = f.android.window_place();
+        f.android.launch("com.waze").await.unwrap();
+        assert_eq!(f.calls("area"), ["area 1186 882 100"]);
+        assert_eq!(*place.borrow(), Some(AndroidPlace::Left));
+        // Home and back: the car says the same again, and nothing happens.
+        assert!(!f.android.set_screen((1334, 882), LARGEST));
+        f.android.launch("com.spotify.music").await.unwrap();
+        f.android.launch("com.waze").await.unwrap();
+        assert_eq!(f.calls("area").len(), 1);
+        // The driver takes the large part.
+        assert!(f.android.set_screen((1920, 882), LARGEST));
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.calls("area"), ["area 1186 882 100", "area 1772 882 100"]);
+        assert_eq!(*place.borrow(), Some(AndroidPlace::Usual));
+        assert!(f.calls("session").is_empty());
+        // The size is stored once, for the next start.
+        assert_eq!(f.calls("prop set").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn android_starts_again_for_its_size_only_before_an_app_is_open() {
+        let f = Fakes::new();
+        f.flag("down");
+        f.android.set_screen((1280, 720), None);
+        f.android.ensure_ready().await.unwrap();
+        // The first size was not known to Android either.
+        assert_eq!(f.calls("session stop").len(), 1);
+        f.android.set_screen((1334, 882), LARGEST);
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.calls("session stop").len(), 2);
+        // A smaller one is no reason.
+        f.android.set_screen((1280, 720), None);
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.calls("session stop").len(), 2);
+        f.android.launch("com.waze").await.unwrap();
+        f.android.set_screen((1920, 1080), None);
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.calls("session stop").len(), 2);
+        assert_eq!(f.calls("area").last().unwrap(), "area 1772 1080 100");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ran_before_the_daemon_is_not_ended_for_its_size() {
+        let f = Fakes::new();
+        f.flag("foreign");
+        f.flag("broken");
+        f.android.set_screen((1334, 882), LARGEST);
+        // Its state cannot be read at first, so the daemon tries to start one.
+        assert!(f.android.ensure_ready().await.is_err());
+        assert!(!f.calls("session start").is_empty());
+        f.unflag("broken");
+        f.android.ensure_ready().await.unwrap();
+        assert!(f.calls("session stop").is_empty());
+        assert_eq!(f.calls("area").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_state_that_cannot_be_read_ends_nothing() {
+        let f = Fakes::new();
+        f.android.launch("com.waze").await.unwrap();
+        f.flag("broken");
+        assert!(f.android.refresh().await);
+        f.android.launch("com.waze").await.unwrap();
+        // A daemon that has just started knows even less, and still leaves it.
+        let fresh = Fakes::new();
+        fresh.flag("broken");
+        assert!(fresh.android.ensure_ready().await.is_err());
+        for f in [&f, &fresh] {
+            assert!(f.calls("session stop").is_empty());
+        }
+        // One that is really not there is seen.
+        f.unflag("broken");
+        f.flag("down");
+        assert!(!f.android.refresh().await);
+    }
+
+    #[tokio::test]
+    async fn a_destination_is_opened_or_on_its_way_or_refused() {
+        let f = Fakes::new();
+        let fire = || f.android.send_link(NavApp::Waze, "waze://?ll=1.5,2.5");
+        assert_eq!(fire().await.unwrap(), Fired::Opened);
+        assert_eq!(f.android.lock().waze_pid, Some(812));
+        f.answer("opening\npid=\nended=2026-01-02 10:11:12 pid=812 reason=4 (CRASH)\n");
+        assert_eq!(fire().await.unwrap(), Fired::Opening);
+        assert_eq!(f.android.lock().waze_pid, None);
+        f.flag("refuse");
+        assert!(matches!(fire().await, Err(ServiceError::Backend(_))));
+        assert_eq!(f.calls("fire").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_zoom_and_the_kept_apps_are_set_once() {
+        let f = Fakes::new();
+        f.android.set_screen((1334, 882), LARGEST);
+        // Before Android runs it is only remembered.
+        f.android.set_zoom(125).await.unwrap();
+        f.android.keep_apps().await;
+        assert!(f.calls("").is_empty());
+        f.android.ensure_ready().await.unwrap();
+        f.android.set_zoom(125).await.unwrap();
+        assert_eq!(f.calls("area"), ["area 1186 882 125"]);
+        f.android.set_zoom(100).await.unwrap();
+        assert_eq!(f.calls("area").len(), 2);
+        f.flag("refuse");
+        assert!(f.android.set_zoom(150).await.is_err());
+        f.android.keep_apps().await;
+        f.unflag("refuse");
+        f.android.keep_apps().await;
+        f.android.keep_apps().await;
+        assert_eq!(f.calls("keep").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_size_that_was_not_taken_comes_before_the_next_app() {
+        let f = Fakes::new();
+        f.android.set_screen((1334, 882), LARGEST);
+        f.android.ensure_ready().await.unwrap();
+        let lose = || f.android.lock().applied = None;
+        lose();
+        f.android.launch("com.waze").await.unwrap();
+        lose();
+        let link = f.android.send_link(NavApp::Waze, "waze://?ll=1.5,2.5");
+        link.await.unwrap();
+        let calls = [f.calls("area"), f.calls("open"), f.calls("fire")];
+        assert_eq!(calls.map(|c| c.len()), [3, 1, 1]);
+    }
+
+    #[test]
+    fn the_size_of_the_window_is_read() {
+        assert_eq!(parse_session("session=1920x882\n"), Some((1920, 882)));
+        for bad in ["", "session=", "session=x", "1920x882"] {
+            assert_eq!(parse_session(bad), None);
+        }
     }
 
     #[test]

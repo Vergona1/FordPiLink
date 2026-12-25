@@ -7,9 +7,10 @@
 //! counts, because Android can take a minute to start. Pings are answered at once.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use carlink_airplay::CarPlayHandle;
 use carlink_apps::{DestinationRouter, PairingManager, SpotifyAccounts};
 use carlink_core::ipc::{
     CallCommand, DestinationInput, DictationCommand, IPC_VERSION, LineBuffer, MusicCommand,
@@ -54,6 +55,7 @@ pub struct Services {
     pub video: Arc<dyn VideoPlayer>,
     pub launcher: Arc<dyn AppLauncher>,
     pub telephony: Arc<dyn Telephony>,
+    pub carplay: CarPlayHandle,
     pub router: DestinationRouter,
     pub pairing: PairingManager,
     pub bluetooth: BluetoothPairing,
@@ -252,6 +254,8 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Suggest { .. }
         | C::FindFuel { .. }
         | C::GetRecents
+        // The CarPlay session takes one request at a time by itself.
+        | C::SwitchScreenSize
         | C::Music(
             MusicCommand::Search { .. }
             | MusicCommand::Browse { .. }
@@ -269,12 +273,12 @@ fn lane(command: &ShellCommand) -> Lane {
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
-        C::Launch { .. } | C::GoHome | C::FullScreen { .. } | C::Zoom { .. } => Lane::Front,
+        C::Launch { .. } | C::GoHome => Lane::Front,
         C::Navigate { .. }
         | C::CancelNavigation
         | C::ResolveArrival { .. }
         | C::TypeText { .. } => Lane::Screen,
-        C::Pairing(_) | C::SetSetting { .. } => Lane::Setup,
+        C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
     }
 }
 
@@ -293,6 +297,8 @@ fn replaces_launch(command: &ShellCommand) -> bool {
 fn trouble(name: &str) -> &'static str {
     match name {
         "launch" => "Could not open the app",
+        "zoom" => "Could not change the size of the apps",
+        "switch_screen_size" => "Could not change the size of the picture",
         "go_home" => "Could not go to the home screen",
         "suggest" => "Could not look up places",
         "cancel_navigation" => "Could not stop the navigation",
@@ -337,8 +343,8 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Hello { .. } => "hello",
         C::Launch { .. } => "launch",
         C::GoHome => "go_home",
-        C::FullScreen { .. } => "full_screen",
         C::Zoom { .. } => "zoom",
+        C::SwitchScreenSize => "switch_screen_size",
         C::ScreenChanged { .. } => "screen_changed",
         C::Suggest { .. } => "suggest",
         C::Navigate { .. } => "navigate",
@@ -437,6 +443,31 @@ async fn newest_tap(
     }
 }
 
+/// The newest navigation that waits or runs.
+type LastRoute = Arc<Mutex<Option<ShellCommand>>>;
+
+fn lock(last: &LastRoute) -> MutexGuard<'_, Option<ShellCommand>> {
+    last.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `command` asks for the route that is on its way already: a second tap
+/// must not send the link into the route again. The first request has the answer.
+fn same_route(last: &LastRoute, command: &ShellCommand) -> bool {
+    type C = ShellCommand;
+    let mut last = lock(last);
+    let same = matches!(
+        (&*last, command),
+        (
+            Some(C::Navigate { input: i, app: a, action: t, .. }),
+            C::Navigate { input, app, action, .. },
+        ) if (i, a, t) == (input, app, action)
+    );
+    if !same {
+        *last = matches!(command, C::Navigate { .. }).then(|| command.clone());
+    }
+    same
+}
+
 /// The queues of one connection. They end with it, after their last command.
 struct Lanes {
     to: Arc<Services>,
@@ -447,17 +478,22 @@ struct Lanes {
     phone: mpsc::Sender<Queued>,
     front: mpsc::Sender<Option<Queued>>,
     screen: mpsc::Sender<Queued>,
+    route: LastRoute,
     setup: mpsc::Sender<Queued>,
 }
 
 impl Lanes {
     fn start(to: &Arc<Services>, reply: &mpsc::Sender<ShellEvent>) -> Self {
+        let route = LastRoute::default();
         let queue = || {
-            let (tx, mut rx) = mpsc::channel(QUEUE);
-            let (to, reply) = (to.clone(), reply.clone());
+            let (tx, mut rx) = mpsc::channel::<Queued>(QUEUE);
+            let (to, reply, route) = (to.clone(), reply.clone(), route.clone());
             tokio::spawn(async move {
                 while let Some((command, front)) = rx.recv().await {
+                    let done = Some(command.clone());
                     run(&to, command, &front, &reply).await;
+                    // A navigation is told apart by the number of its request.
+                    lock(&route).take_if(|last| Some(&*last) == done.as_ref());
                 }
             });
             tx
@@ -474,6 +510,7 @@ impl Lanes {
             front,
             screen: queue(),
             setup: queue(),
+            route,
         }
     }
 
@@ -506,7 +543,13 @@ impl Lanes {
                 }
                 return;
             }
-            Lane::Screen => &self.screen,
+            Lane::Screen => {
+                if same_route(&self.route, &command) {
+                    tracing::info!("the same destination is on its way already");
+                    return;
+                }
+                &self.screen
+            }
             Lane::Setup => &self.setup,
         };
         if let Err(e) = queue.try_send((command, front)) {
@@ -616,8 +659,8 @@ async fn perform(
             return to.launcher.launch(app).await;
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
-        ShellCommand::FullScreen { on } => return to.launcher.set_full_screen(on).await,
-        ShellCommand::Zoom { percent } => return to.launcher.set_zoom(percent).await,
+        ShellCommand::Zoom { percent } => return zoom(to, percent, front).await,
+        ShellCommand::SwitchScreenSize => return to.carplay.request_view_area().await,
         ShellCommand::Suggest {
             request_id,
             text,
@@ -712,6 +755,20 @@ async fn navigate(
             replace_active: true,
         })
         .await
+}
+
+/// How large the app in front draws. For the Android apps it is kept.
+async fn zoom(to: &Services, percent: u16, front: &AppId) -> ServiceResult<()> {
+    let kept = match front {
+        AppId::YouTube | AppId::Browser => Ok(()),
+        _ => {
+            let kept = to.settings.set("shell.app_size_pct", percent.into()).await;
+            to.refresh.notify_one();
+            kept
+        }
+    };
+    to.launcher.set_zoom(percent).await?;
+    kept
 }
 
 /// Types into the app in front, which must still be `meant`.
@@ -892,7 +949,75 @@ pub(crate) mod tests {
             Lane::Phone
         );
         assert_eq!(lane(&ShellCommand::Ping), Lane::Now);
+        // An app that is still starting goes on.
+        assert_eq!(lane(&ShellCommand::SwitchScreenSize), Lane::Free);
+        assert_eq!(lane(&ShellCommand::Zoom { percent: 125 }), Lane::Setup);
         assert_eq!(lane(&ShellCommand::Music(MusicCommand::Next)), Lane::Music);
+    }
+
+    #[test]
+    fn a_route_that_is_on_its_way_is_not_sent_again() {
+        let to = |request_id, text: &str| ShellCommand::Navigate {
+            request_id,
+            input: DestinationInput::Text { text: text.into() },
+            app: None,
+            action: carlink_core::NavAction::Navigate,
+        };
+        let last = LastRoute::default();
+        assert!(!same_route(&last, &to(1, "a park")));
+        assert!(same_route(&last, &to(2, "a park")));
+        // There and back again is not the same.
+        assert!(!same_route(&last, &to(3, "a lake")));
+        assert!(!same_route(&last, &to(4, "a park")));
+        // Nor is one after a stop.
+        assert!(!same_route(&last, &ShellCommand::CancelNavigation));
+        assert!(!same_route(&last, &to(5, "a park")));
+    }
+
+    #[tokio::test]
+    async fn a_second_tap_on_a_route_runs_only_after_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, mut replies) = mpsc::channel(8);
+        let lanes = Lanes::start(&to, &reply);
+        let tap = |request_id| ShellCommand::Navigate {
+            request_id,
+            input: DestinationInput::Text {
+                text: "a park".into(),
+            },
+            app: None,
+            action: carlink_core::NavAction::Navigate,
+        };
+        let mut answer = async || loop {
+            let next = tokio::time::timeout(Duration::from_secs(5), replies.recv()).await;
+            if let Some(ShellEvent::NavResult { request_id, .. }) = next.unwrap() {
+                break request_id;
+            }
+        };
+        lanes.dispatch(tap(1)).await;
+        lanes.dispatch(tap(2)).await;
+        assert_eq!(answer().await, 1);
+        // The first is over: the same destination is a new wish now.
+        while lock(&lanes.route).is_some() {
+            tokio::task::yield_now().await;
+        }
+        lanes.dispatch(tap(3)).await;
+        assert_eq!(answer().await, 3);
+    }
+
+    #[tokio::test]
+    async fn the_size_of_the_apps_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        zoom(&to, 150, &AppId::YouTube).await.unwrap();
+        assert_eq!(to.settings.current().shell.app_size_pct, 100);
+        zoom(&to, 125, &AppId::Settings).await.unwrap();
+        assert_eq!(to.settings.current().shell.app_size_pct, 125);
+        // Also after a restart.
+        let mut cfg = carlink_core::Config::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        crate::settings::overlay(&mut cfg);
+        assert_eq!(cfg.shell.app_size_pct, 125);
     }
 
     /// A launcher with an open sign-in page.
@@ -966,7 +1091,7 @@ pub(crate) mod tests {
             cfg.clone(),
             carlink_phone::PhoneDeps {
                 events: events.clone(),
-                speech: Arc::new(carplay),
+                speech: Arc::new(carplay.clone()),
                 audio: Arc::new(crate::audio::NoAudio),
                 settings: cfg.clone().into(),
             },
@@ -989,6 +1114,7 @@ pub(crate) mod tests {
             video: apps.video,
             launcher: Arc::new(SignInPage),
             telephony: phone.telephony,
+            carplay,
             router: apps.router,
             pairing: apps.pairing,
             bluetooth: phone.bluetooth,
@@ -1091,6 +1217,25 @@ pub(crate) mod tests {
         lanes.dispatch(launch(AppId::Settings)).await;
         let open = tokio::time::timeout(Duration::from_secs(5), opens.recv()).await;
         assert_eq!(open.unwrap(), Some(AppId::Settings));
+    }
+
+    #[tokio::test]
+    async fn a_new_size_that_no_car_can_give_is_told_to_the_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, mut replies) = mpsc::channel(8);
+        let lanes = Lanes::start(&to, &reply);
+        lanes.dispatch(ShellCommand::SwitchScreenSize).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), replies.recv()).await;
+        assert!(
+            matches!(
+                &answer,
+                Ok(Some(ShellEvent::CommandFailed { command, error }))
+                    if command == "switch_screen_size"
+                        && error.message().starts_with("Could not change the size")
+            ),
+            "{answer:?}"
+        );
     }
 
     #[test]

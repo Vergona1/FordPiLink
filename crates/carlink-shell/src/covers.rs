@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use base64::Engine as _;
-use egui::{Color32, ColorImage, Context, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, Context, CornerRadius, Rect, TextureHandle, TextureOptions};
 use image::imageops::{self, FilterType};
 use image::{ImageReader, Limits, RgbImage};
 
@@ -23,8 +23,9 @@ const EDGE: u32 = 640;
 const LARGEST: u32 = 3_000;
 /// Edge of the soft copy that fills the background, px.
 const SOFT_EDGE: u32 = 48;
-/// The brightest spot of the soft copy, so that white text stands out on it.
-const SOFT_PEAK: f32 = 74.0;
+/// The brightest spot of the soft copy, as a luminance: also the paler second line
+/// has a contrast of 4.5 on it.
+const SOFT_PEAK: f64 = 0.09;
 
 /// A picture that is ready to draw.
 #[derive(Clone)]
@@ -33,8 +34,6 @@ pub struct Cover {
     pub sharp: TextureHandle,
     /// The same, blurred and dark.
     pub soft: TextureHandle,
-    /// Its strongest colour, dark enough for white text.
-    pub tint: Color32,
 }
 
 impl std::fmt::Debug for Cover {
@@ -58,7 +57,7 @@ struct Entry {
 
 struct Unpacked {
     url: String,
-    images: Option<(ColorImage, ColorImage, Color32)>,
+    images: Option<(ColorImage, ColorImage)>,
 }
 
 /// The pictures by address.
@@ -100,6 +99,12 @@ impl Covers {
             Slot::Ready(cover) => Some(cover.clone()),
             _ => None,
         }
+    }
+
+    /// The picture at `url` was asked for and may still come.
+    pub fn waiting(&self, url: &str) -> bool {
+        let entry = self.entries.get(url);
+        entry.is_some_and(|e| matches!(e.slot, Slot::Wanted | Slot::Asked(_)))
     }
 
     /// The addresses to ask the daemon for now.
@@ -174,12 +179,11 @@ impl Covers {
                 continue;
             };
             entry.slot = match images {
-                Some((sharp, soft, tint)) => {
+                Some((sharp, soft)) => {
                     let load = |image| ctx.load_texture("cover", image, TextureOptions::LINEAR);
                     Slot::Ready(Cover {
                         sharp: load(sharp),
                         soft: load(soft),
-                        tint,
                     })
                 }
                 None => Slot::Failed(now_ms),
@@ -195,7 +199,7 @@ impl Covers {
 }
 
 /// The picture in a size to keep, and its soft copy.
-fn unpack(bytes: &[u8]) -> Option<(ColorImage, ColorImage, Color32)> {
+fn unpack(bytes: &[u8]) -> Option<(ColorImage, ColorImage)> {
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -215,64 +219,34 @@ fn unpack(bytes: &[u8]) -> Option<(ColorImage, ColorImage, Color32)> {
         picture = imageops::resize(&picture, w, h, FilterType::Triangle);
     }
     let small = imageops::resize(&picture, SOFT_EDGE, SOFT_EDGE, FilterType::Triangle);
-    let tint = strongest(&small);
-    let mut soft = imageops::blur(&small, 4.5);
-    let luma = |p: &image::Rgb<u8>| {
-        0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
-    };
-    let peak = soft.pixels().map(luma).fold(1.0, f32::max);
-    let dim = (SOFT_PEAK / peak).min(0.6);
-    for pixel in soft.pixels_mut() {
-        let grey = luma(pixel);
-        for channel in &mut pixel.0 {
-            // Blurring greys colours out; this brings them back.
-            let vivid = grey + (f32::from(*channel) - grey) * 1.35;
-            *channel = (vivid * dim).clamp(0.0, 255.0) as u8;
-        }
-    }
-    Some((to_egui(&picture), to_egui(&soft), tint))
+    Some((to_egui(&picture), to_egui(&soften(&small))))
 }
 
-/// The colour that most of the vivid part of a picture has.
-fn strongest(small: &RgbImage) -> Color32 {
-    const HUES: usize = 12;
-    let mut bins = [[0.0_f32; 4]; HUES];
-    let mut all = [0.0_f32; 3];
-    for pixel in small.pixels() {
-        let c = pixel.0.map(|v| f32::from(v) / 255.0);
-        for i in 0..3 {
-            all[i] += c[i];
-        }
-        let hsva = egui::ecolor::Hsva::from_rgb(c);
-        // Vivid pixels count, near-black and near-white ones hardly do.
-        let weight = hsva.s * hsva.s * hsva.v;
-        let bin = &mut bins[((hsva.h * HUES as f32) as usize).min(HUES - 1)];
-        for i in 0..3 {
-            bin[i] += c[i] * weight;
-        }
-        bin[3] += weight;
+/// Blurred, with its colours kept, and dark enough for text.
+fn soften(small: &RgbImage) -> RgbImage {
+    let mut soft = imageops::blur(small, 4.5);
+    for pixel in soft.pixels_mut() {
+        let [r, g, b] = pixel.0.map(f32::from);
+        let grey = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Blurring greys colours out; this brings them back.
+        let vivid = |c: f32| (grey + (c - grey) * 1.35).clamp(0.0, 255.0);
+        pixel.0 = [r, g, b].map(|c| vivid(c) as u8);
     }
-    let count = (small.width() * small.height()).max(1) as f32;
-    let best = bins.into_iter().max_by(|a, b| a[3].total_cmp(&b[3]));
-    let mut rgb = match best {
-        Some([r, g, b, weight]) if weight / count > 0.02 => [r / weight, g / weight, b / weight],
-        _ => all.map(|v| v / count),
+    let dimmed = |pixel: &image::Rgb<u8>, by: f32| pixel.0.map(|c| (f32::from(c) * by) as u8);
+    let mut dim = 1.0;
+    let bright = |dim: f32| {
+        soft.pixels().any(|pixel| {
+            let [r, g, b] = dimmed(pixel, dim);
+            crate::theme::luminance(Color32::from_rgb(r, g, b)) > SOFT_PEAK
+        })
     };
-    // White text needs a dark ground, and black would be no colour.
-    let peak = rgb.iter().copied().fold(0.01, f32::max);
-    if peak < 0.3 {
-        rgb = rgb.map(|v| v * 0.3 / peak);
+    while bright(dim) {
+        dim *= 0.95;
     }
-    let to_colour = |rgb: [f32; 3]| {
-        let [r, g, b] = rgb.map(|v| (v * 255.0).clamp(0.0, 255.0) as u8);
-        Color32::from_rgb(r, g, b)
-    };
-    let mut tint = to_colour(rgb);
-    while crate::theme::contrast(Color32::WHITE, tint) < 5.2 {
-        rgb = rgb.map(|v| v * 0.94);
-        tint = to_colour(rgb);
+    for pixel in soft.pixels_mut() {
+        pixel.0 = dimmed(pixel, dim);
     }
-    tint
+    soft
 }
 
 fn to_egui(picture: &RgbImage) -> ColorImage {
@@ -281,24 +255,22 @@ fn to_egui(picture: &RgbImage) -> ColorImage {
 }
 
 /// The part of a picture that fills a space of the shape `aspect` (width over
-/// height), enlarged `zoom` times (1 or more) and moved by `shift` (-1 to 1) of what
-/// is left over.
-pub fn crop(texture: &TextureHandle, aspect: f32, zoom: f32, shift: Vec2) -> Rect {
+/// height).
+pub fn crop(texture: &TextureHandle, aspect: f32) -> Rect {
     let size = texture.resolution_vec2();
     let own = size.x / size.y.max(1.0);
     let part = if own > aspect {
         egui::vec2(aspect / own, 1.0)
     } else {
         egui::vec2(1.0, own / aspect.max(0.01))
-    } / zoom.max(1.0);
-    let free = (Vec2::splat(1.0) - part) / 2.0;
-    Rect::from_center_size(egui::pos2(0.5, 0.5) + free * shift, part)
+    };
+    Rect::from_center_size(egui::pos2(0.5, 0.5), part)
 }
 
 /// Paints `texture` into `rect` with round corners.
 pub fn paint(painter: &egui::Painter, texture: &TextureHandle, rect: Rect, radius: f32) {
     let aspect = rect.width() / rect.height().max(1.0);
-    let uv = crop(texture, aspect, 1.0, Vec2::ZERO);
+    let uv = crop(texture, aspect);
     let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
     painter.add(
         egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -325,6 +297,7 @@ mod tests {
         assert!(covers.get("a", 1).is_none());
         assert_eq!(covers.due(1), ["a"]);
         assert!(covers.due(2).is_empty(), "it is on its way");
+        assert!(covers.waiting("a"));
         let data = base64::engine::general_purpose::STANDARD.encode(png(80, 40, [255; 3]));
         covers.answer("a".into(), Some(data), 3);
         for _ in 0..200 {
@@ -336,7 +309,7 @@ mod tests {
         }
         let cover = covers.get("a", 5).expect("ready");
         assert_eq!(cover.sharp.resolution(), [80, 40]);
-        let square = crop(&cover.sharp, 1.0, 1.0, Vec2::ZERO);
+        let square = crop(&cover.sharp, 1.0);
         assert!((square.width() - 0.5).abs() < 0.01 && square.height() > 0.99);
         // Whatever is in the context must be gone before it is dropped.
         ctx.tex_manager().write().take_delta().clear();
@@ -356,16 +329,25 @@ mod tests {
         covers.due(1);
         covers.answer("a".into(), None, 1);
         assert!(covers.due(2).is_empty());
+        assert!(!covers.waiting("a") && !covers.waiting("other"));
         assert_eq!(covers.due(RETRY_MS + 2), ["a"]);
     }
 
     #[test]
-    fn a_white_cover_leaves_a_dark_background() {
-        let (_, soft, tint) = unpack(&png(300, 300, [255; 3])).expect("a picture");
-        assert!(crate::theme::contrast(Color32::WHITE, tint) >= 5.0);
-        let (_, _, red) = unpack(&png(30, 30, [230, 20, 30])).expect("a picture");
+    fn text_stands_out_on_the_soft_copy_of_every_cover() {
+        use crate::theme::contrast;
+        let second_line = Color32::from_rgb(0xC8, 0xCA, 0xCE);
+        for colour in [[255; 3], [230, 20, 30], [250, 230, 20], [40, 90, 250]] {
+            let (_, soft) = unpack(&png(300, 300, colour)).expect("a picture");
+            for ground in soft.pixels() {
+                assert!(contrast(Color32::WHITE, *ground) >= 4.5, "{ground:?}");
+                assert!(contrast(second_line, *ground) >= 4.5, "{ground:?}");
+            }
+        }
+        // A colour stays one.
+        let (_, red) = unpack(&png(30, 30, [230, 20, 30])).expect("a picture");
+        let red = red.pixels()[red.pixels().len() / 2];
         assert!(red.r() > 100 && red.g() < 40, "{red:?}");
-        assert!(soft.pixels().iter().all(|c| c.r() < 80));
         assert!(unpack(b"not a picture").is_none());
     }
 }

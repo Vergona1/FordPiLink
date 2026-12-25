@@ -137,14 +137,14 @@ EOF
         while [ $# -gt 0 ]; do
             case $1 in
                 --density)
-                    [[ ${2:-} =~ ^[1-9][0-9]{2}$ ]] || die "--density must be 100 to 999 (200 is a good start)"
+                    [[ ${2:-} =~ ^[1-9][0-9]{2}$ ]] || die "--density must be 100 to 999 (270 is a good start)"
                     props+=("ro.sf.lcd_density=$2"); shift ;;
                 --software-gl) props+=(ro.hardware.gralloc=default ro.hardware.egl=swiftshader) ;;
                 *) usage >&2; die "unknown option: $1" ;;
             esac
             shift
         done
-        [ ${#props[@]} -gt 0 ] || props=(ro.sf.lcd_density=200)
+        [ ${#props[@]} -gt 0 ] || props=(ro.sf.lcd_density=270)
         if [ ! -f "$DEST/var/lib/waydroid/waydroid.cfg" ] && ! pretend; then die "run the init command first"; fi
         edit_file /var/lib/waydroid/waydroid.cfg waydroid_props "${props[@]}"
         run waydroid upgrade -o

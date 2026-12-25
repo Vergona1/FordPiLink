@@ -13,11 +13,20 @@ use egui::{
 
 use crate::app::{ShellApp, UiAction};
 use crate::keyboard::Key;
-use crate::layout::{HOME_CELLS, Layout};
+use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::ui::testing::{demo_sized, take_targets};
 
-const SIZES: [(u32, u32); 3] = [(800, 480), (1280, 720), (1920, 720)];
+/// The car's two sizes, and others.
+const SIZES: [(u32, u32); 5] = [
+    (1334, 882),
+    (1920, 882),
+    (800, 480),
+    (1280, 720),
+    (1920, 720),
+];
+/// The car's two sizes.
+const CAR: [(u32, u32); 2] = [(1334, 882), (1920, 882)];
 
 /// The shell in a window of some size, with fingers.
 struct Bench {
@@ -29,6 +38,8 @@ struct Bench {
     /// The finger that is the pointer, as in egui-winit: the first one.
     pointer: Option<u64>,
     events: Vec<Event>,
+    /// The texts of the last frame with their sizes.
+    font_sizes: Vec<(String, f32)>,
 }
 
 impl Bench {
@@ -41,6 +52,7 @@ impl Bench {
             time: 0.0,
             pointer: None,
             events: Vec::new(),
+            font_sizes: Vec::new(),
         };
         bench.draw();
         bench.draw();
@@ -53,6 +65,21 @@ impl Bench {
 
     /// One frame with the events so far. Returns the texts that were drawn.
     fn draw(&mut self) -> Vec<(String, Rect)> {
+        let mut texts = Vec::new();
+        self.font_sizes.clear();
+        for shape in self.shapes() {
+            let Shape::Text(t) = shape else { continue };
+            for section in &t.galley.job.sections {
+                let size = section.format.font_id.size;
+                self.font_sizes.push((t.galley.text().to_owned(), size));
+            }
+            texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+        }
+        texts
+    }
+
+    /// One frame with the events so far. Returns what was drawn.
+    fn shapes(&mut self) -> Vec<Shape> {
         self.time += 0.02;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -67,13 +94,23 @@ impl Bench {
         app.raw_input_hook(&self.ctx, &mut input);
         let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
         out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
-                _ => None,
-            })
-            .collect()
+        out.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    /// Waze in front, and its window there.
+    fn waze(&mut self) {
+        self.app.send(ShellCommand::Launch { app: AppId::Waze });
+        self.draw();
+        let hold = crate::app::OPENING_HOLD_MS + 10;
+        std::thread::sleep(std::time::Duration::from_millis(hold));
+        self.draw();
+        assert!(!self.app.window_needs_full());
+    }
+
+    /// The car has another size for the picture, or not.
+    fn offer_size(&mut self, other: Option<u8>) {
+        let display = self.app.state.display.as_mut();
+        display.expect("a display").other_area = other;
     }
 
     /// What egui-winit makes of a touch.
@@ -126,12 +163,7 @@ impl Bench {
     }
 
     fn icon(&self, cell: usize) -> Pos2 {
-        let l = self.layout();
-        let tiles = crate::tiles::launcher_tiles(&self.app.state.apps);
-        let pages = tiles.len().div_ceil(HOME_CELLS);
-        l.home(l.content_rect(), false, pages)
-            .icon_rect(cell)
-            .center()
+        self.layout().home().icon_rect(cell).center()
     }
 
     /// Opens the search and says where a key is.
@@ -292,9 +324,9 @@ fn a_tap_while_a_page_slides_in_opens_what_is_under_the_finger() {
         });
     }
     let l = b.layout();
-    let grid = l.home(l.content_rect(), false, 2).grid;
+    let grid = l.home().grid;
     let apps = crate::tiles::launcher_tiles(&b.app.state.apps);
-    assert!(apps.len() > HOME_CELLS, "two pages");
+    assert!(apps.len() > l.home().per_page(), "two pages");
     // The page turned, but the picture has only moved a little.
     b.app.home.page = 1;
     b.app.home.scroll = 0.05;
@@ -477,7 +509,7 @@ fn every_target_is_large_enough_for_a_finger() {
             b.draw();
             take_targets();
             b.draw();
-            let least = b.layout().touch_px - 0.5;
+            let least = b.layout().touch(crate::sizes::MIN_TOUCH) - 0.5;
             let targets = take_targets();
             assert!(targets.len() >= 3, "{name}: {targets:?}");
             for (rect, what) in targets {
@@ -636,7 +668,7 @@ fn the_artist_of_the_song_leads_to_the_page_and_the_radio() {
     b.draw();
     take_targets();
     b.draw();
-    // The upper one is the album.
+    // The upper one is the artist.
     let links = take_targets();
     let mut links: Vec<Rect> = links
         .iter()
@@ -645,7 +677,7 @@ fn the_artist_of_the_song_leads_to_the_page_and_the_radio() {
         .collect();
     links.sort_by(|a, b| a.top().total_cmp(&b.top()));
     assert_eq!(links.len(), 2, "the album and the artist");
-    b.tap(links[1].center());
+    b.tap(links[0].center());
     take_targets();
     b.draw();
     b.tap(target("Radio").center());
@@ -677,4 +709,231 @@ fn a_page_that_fails_says_why_and_can_be_asked_for_again() {
         b.app.state.music_page(uri).is_some_and(Result::is_ok),
         "opening it asks again"
     );
+}
+
+/// The situations in which everything on the screen is of the bar, the launcher or
+/// the cards.
+const FRAME: [&str; 6] = [
+    "home",
+    "a waiting call",
+    "a call beside another screen",
+    "arrival and toasts",
+    "assistant",
+    "typing into an app",
+];
+
+#[test]
+fn the_bar_and_the_launcher_have_no_small_text_in_the_car() {
+    for (w, h) in CAR {
+        for (name, set) in situations() {
+            if !FRAME.contains(&name) {
+                continue;
+            }
+            let mut b = Bench::new(w, h);
+            // With a badge and the arrows.
+            b.app.state.missed_calls = 120;
+            b.offer_size(Some(1));
+            set(&mut b);
+            b.draw();
+            b.draw();
+            assert!(!b.font_sizes.is_empty(), "{name}");
+            for (text, size) in &b.font_sizes {
+                let least = crate::sizes::MIN_TEXT;
+                assert!(*size >= least, "{w}x{h} {name}: {text:?} is {size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hit_areas_of_the_bar_and_the_launcher_are_large_and_apart() {
+    for (w, h) in CAR {
+        for call in [false, true] {
+            let mut b = Bench::new(w, h);
+            for i in 0..12 {
+                b.app.state.apps.push(AppInfo {
+                    id: AppId::Android(format!("com.example.app{i}")),
+                    title: format!("App {i}"),
+                    available: true,
+                    running: false,
+                });
+            }
+            b.offer_size(Some(1));
+            if call {
+                b.app.state.call.status = CallStatus::Active;
+            }
+            b.draw();
+            b.app.apply(UiAction::Home);
+            b.draw();
+            take_targets();
+            b.draw();
+            let mut hits: Vec<(Rect, String)> = take_targets();
+            // The arrows, the clock, three apps, Home, both halves of the dots.
+            assert_eq!(hits.len(), if call { 9 } else { 8 }, "{hits:?}");
+            for (i, cell) in b.layout().home().cells.iter().enumerate() {
+                hits.push((*cell, format!("cell {i}")));
+            }
+            for (i, (rect, what)) in hits.iter().enumerate() {
+                let least = crate::sizes::MIN_TOUCH - 0.1;
+                assert!(
+                    rect.width() >= least && rect.height() >= least,
+                    "{w}x{h} {what} {rect:?}"
+                );
+                for (other, name) in &hits[..i] {
+                    let shared = rect.intersect(*other);
+                    let apart = shared.width() < 0.6 || shared.height() < 0.6;
+                    assert!(apart, "{w}x{h} {what} lies on {name}");
+                }
+            }
+        }
+    }
+}
+
+/// Home with the finger down for `ms`, over an app or not.
+fn held_home(over_app: bool, ms: u64) -> Bench {
+    let mut b = Bench::new(1334, 882);
+    if over_app {
+        b.waze();
+    } else {
+        b.app.open(Screen::Settings);
+        b.draw();
+    }
+    let home = pos2(74.0, 813.0);
+    b.step(1, TouchPhase::Start, home);
+    b.time += ms as f64 / 1000.0;
+    b.draw();
+    b.draw();
+    b.step(1, TouchPhase::End, home);
+    b.draw();
+    b
+}
+
+#[test]
+fn home_held_over_an_app_types_into_it_and_a_tap_goes_home() {
+    let held = held_home(true, 1_000);
+    assert!(held.app.type_sheet.is_some());
+    assert!(held.app.state.external_foreground(), "the app stays");
+    assert!(!held.app.sent.contains(&ShellCommand::GoHome));
+
+    // A slow tap is still one.
+    for ms in [0, 700] {
+        let tapped = held_home(true, ms);
+        assert!(tapped.app.type_sheet.is_none());
+        assert!(tapped.app.sent.contains(&ShellCommand::GoHome));
+    }
+
+    // On our own screens there is nothing to type into.
+    let held = held_home(false, 1_000);
+    assert!(held.app.type_sheet.is_none());
+    assert_eq!(held.app.stack.current(), Screen::Home);
+}
+
+#[test]
+fn the_bar_keeps_its_size_while_the_window_grows_again() {
+    let mut b = Bench::new(1334, 882);
+    b.waze();
+    b.size.0 = 148;
+    let places = |b: &mut Bench| {
+        take_targets();
+        b.draw();
+        let mut targets = take_targets();
+        targets.retain(|(_, what)| what.contains("dock-home") || what.contains("dock-clock"));
+        targets
+    };
+    let beside = places(&mut b);
+    assert_eq!(beside.len(), 2);
+    b.app.apply(UiAction::Home);
+    // The new width takes a few pictures to arrive.
+    for _ in 0..3 {
+        assert_eq!(places(&mut b), beside);
+    }
+}
+
+#[test]
+fn over_an_app_only_warnings_are_shown() {
+    let mut b = Bench::new(1334, 882);
+    b.waze();
+    let now = b.app.now_ms();
+    b.app.state.toasts.clear();
+    for (level, text) in [(ToastLevel::Info, "Saved"), (ToastLevel::Error, "Failed")] {
+        b.app.state.push_toast(level, text.into(), now);
+    }
+    let over = |b: &mut Bench, text| b.draw().iter().any(|(t, _)| t == text);
+    assert!(over(&mut b, "Failed") && !over(&mut b, "Saved"));
+    b.app.apply(UiAction::Home);
+    assert!(over(&mut b, "Failed") && over(&mut b, "Saved"));
+}
+
+#[test]
+fn an_app_beside_the_working_assistant_gets_its_touches() {
+    let mut b = Bench::new(1334, 882);
+    b.waze();
+    b.app.send(ShellCommand::Assistant { start: true });
+    b.draw();
+    take_targets();
+    b.draw();
+    assert!(b.app.assistant_open && !b.app.window_needs_full());
+    let bar = b.layout().dock_rect().expand(0.5);
+    let targets = take_targets();
+    assert!(targets.len() >= 6, "{targets:?}");
+    for (rect, what) in targets {
+        assert!(bar.contains_rect(rect), "{what} at {rect:?}");
+    }
+}
+
+#[test]
+fn the_arrows_are_there_only_when_the_car_has_another_size() {
+    let mut b = Bench::new(1334, 882);
+    let arrows = pos2(74.0, 45.0);
+    for (other, asked) in [(None, false), (Some(1), true)] {
+        b.offer_size(other);
+        b.draw();
+        b.tap(arrows);
+        let sent = b.app.sent.contains(&ShellCommand::SwitchScreenSize);
+        assert_eq!(sent, asked);
+    }
+}
+
+#[test]
+fn the_order_of_the_icons_is_the_same_in_both_sizes() {
+    let mut first = Vec::new();
+    for (w, h) in [CAR[0], CAR[1], CAR[0]] {
+        let mut b = Bench::new(w, h);
+        let settings = b.app.state.settings.as_mut().expect("settings");
+        settings.look.home.order = vec![AppId::Settings, AppId::Waze, AppId::Phone];
+        let mut texts = b.draw();
+        let per_page = b.layout().home().per_page();
+        assert_eq!(per_page, if w == 1920 { 10 } else { 8 });
+        let tiles = crate::tiles::launcher_tiles(&b.app.state.apps);
+        texts.retain(|(text, _)| tiles.iter().any(|tile| tile.title == *text));
+        // By row, then from left to right.
+        let row = |r: &Rect| (r.center().y / 100.0) as u32;
+        texts.sort_by(|(_, a), (_, b)| {
+            let across = a.center().x.total_cmp(&b.center().x);
+            row(a).cmp(&row(b)).then(across)
+        });
+        let names: Vec<String> = texts.into_iter().map(|(text, _)| text).take(8).collect();
+        assert!(names[0].contains("Settings"), "{names:?}");
+        if first.is_empty() {
+            first.clone_from(&names);
+        }
+        assert_eq!(names, first, "{w}x{h}");
+        let saves = |c: &ShellCommand| matches!(c, ShellCommand::SetSetting { .. });
+        assert!(!b.app.sent.iter().any(saves), "nothing is saved for it");
+    }
+}
+
+#[test]
+fn a_still_launcher_draws_the_same_picture_again() {
+    let mut b = Bench::new(1920, 882);
+    b.draw();
+    let before = b.shapes();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let after = b.shapes();
+    assert_eq!(before.len(), after.len());
+    for (a, b) in before.iter().zip(&after) {
+        // The clock may turn between the two.
+        let clock = matches!(a, Shape::Text(t) if t.galley.text().contains(':'));
+        assert!(clock || a == b, "{a:?}\n{b:?}");
+    }
 }

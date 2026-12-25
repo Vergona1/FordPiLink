@@ -64,17 +64,16 @@ limits can be set in the config as well as on the command line.
 
 The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
 
-- **Background** (`background.rs`): drawn ridges that drift all the time, parked or driving.
-  It rests only when the Pi is hot or gets too little voltage (`power.rs`), or when it is
-  switched off under Settings, Display.
-- **Open:** tap an app. **Arrange:** hold an app, then drag it; the minus badge hides it, the
-  dock takes up to three pinned apps, and Undo and Done are at the top.
-- **Dock:** Home at the bottom, the pinned apps above it. With YouTube in front it has Home,
-  Back, Keyboard and Microphone instead.
-- **Settings, Display:** day, night or automatic colours, moving or still background, full or
-  reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
-  (`shell.theme`, `shell.moving_background`, `shell.reduce_motion`, `shell.home`).
-- The dock is always on the left; a right-hand-drive layout is not made.
+- **Background** (`background.rs`): a still picture of our own, drawn once for each size.
+- **Icons:** 5 x 2 on a picture 1700 px wide or wider, else 4 x 2. The order is one list for both.
+- **Open:** tap an app. When it comes to the front its opening picture stays for 250 ms, so
+  that no other window flashes. **Arrange:** hold an app, then drag it; the minus badge hides
+  it, the side bar takes up to three pinned apps, and Undo and Done are at the top.
+- **Side bar:** see [below](#side-bar). It is always on the left; a right-hand-drive layout is
+  not made.
+- **Settings, Display:** day, night or automatic colours, the size of the Android apps (100, 125 or
+  150 percent), reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
+  (`shell.theme`, `shell.app_size_pct`, `shell.reduce_motion`, `shell.home`).
 
 To look at a screen without a window (a software-drawn PPM picture):
 
@@ -82,7 +81,9 @@ To look at a screen without a window (a software-drawn PPM picture):
 cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
-Screens: `home`, `arrange`, `opening`, `setup`, `setup-expired`, `display` and the names of `--screen`.
+Screens: `home`, `arrange`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
+pages `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
+(`call-active`, `call-map` and more, see the example) and the names of `--screen`.
 
 ## Layout
 
@@ -100,9 +101,9 @@ numbers come from the car.
 - Millimetre sizes are used when the display reports a physical width of at
   least 20 mm. Otherwise pixels per millimetre are estimated from the height
   (clamped to 3 to 8).
-- Touch targets are `min_touch_target_mm` times pixels per millimetre times the
-  scale, clamped to 48 to 160 px.
-- The dock is 1.45 touch targets wide (72 to 220 px).
+- The sizes in `sizes.rs` hold for a picture 882 px high, 1334 or 1920 wide: no text under
+  28 px, no control under 87 px, a side bar of 148 px. Another height scales them by
+  height / 882, but not below 20 px for text and 48 px for controls.
 - At 600 px height or less the layout is compact.
 - Search screen: the keyboard and the field always get their room. When no result
   row would fit, the chip row is dropped first; if still none fits, no rows are
@@ -112,11 +113,9 @@ numbers come from the car.
   screen, the title goes first, then the player controls get lower, then they go;
   "Show video" stays. Longer lists have previous and next buttons beside the first
   row.
-- The clock, the dock readouts and button labels get smaller (down to 55 percent)
-  when they would not fit their place.
-- The dock is placed from its own rectangle, so a safe area that starts below the
-  top of the window moves the clock, the status icons and the readouts with it.
-  Readouts that would run into the top dock button are left out.
+- Text that does not fit ends in an ellipsis; it does not get smaller.
+- The side bar is placed from its own rectangle, so a safe area that starts below the
+  top of the window moves everything in it.
 
 ## Touch
 
@@ -131,8 +130,8 @@ down on, however far it moved inside the key and however long it stayed. A finge
 that slides off the key before lifting types nothing. Backspace repeats while
 held. Text built with the keyboard is capped at 256 characters.
 
-Two reference sizes are the design targets: 800x480 (8-inch class) and 1920x720
-(12-inch class).
+The design targets are the two sizes of the car's picture, 1334x882 and 1920x882.
+800x480, 1280x720 and 1920x720 are tested too.
 
 ## Behaviour worth knowing
 
@@ -142,16 +141,17 @@ Who owns the centre of the screen:
   Maps, the YouTube window, an Android app) is in front, the centre is
   transparent and the shell draws only its dock.
 - Overlays sit above the external app, not instead of it. With Waze or Maps in
-  front, an incoming call shows only its card, an arrival shows only its banner,
-  and the assistant shows a compact bar along the bottom (status line, last
-  transcript line, Stop or Speak, Close; 1.6 touch targets high). The map stays
-  visible around them. In `strip` mode the window grows to full size while an
-  overlay is up and shrinks back to the dock afterwards. The type-into-app sheet
-  is opaque.
+  front, an incoming call shows only its card and an arrival only its banner. The map
+  stays visible around them. In `strip` mode the window grows to full size while one
+  is up and shrinks back to the side bar afterwards. The type-into-app sheet is opaque.
+- The assistant never covers an app: over one, only the clock turns into the amber
+  microphone. The app keeps its size and its touches.
+- A navigation app that is still opening is not uncovered yet: the message says that it
+  opens, and the screen changes when the daemon reports it in front.
 - The window holds its size: while it is not the one asked for (a compositor may
   shrink a new window to its usable area), the shell asks again once a second.
 - Warnings and errors grow the window too, so they are seen beside a map. Other
-  toasts do not: in `strip` mode they wait behind the external app.
+  messages are not shown over an app.
 - A fullscreen video hides the dock after 5 s. The strip stays, see-through: a tap
   on the left edge brings the dock back for another 5 s.
 - Video gate, second line of defence: with the YouTube window in front and video
@@ -170,13 +170,15 @@ Who owns the centre of the screen:
 - Sign-in pages: the keyboard opens by itself for a tapped field there too. A password is shown
   as dots and is never dictated. Go sends the form only when none of its fields is empty.
 - YouTube: the button beside the search field on the YouTube screen opens the player
-  without a search ("Open YouTube"), or brings its window back to the front while it
+  without a search ("YouTube"), or brings its window back to the front while it
   plays ("Show video"). Both send `Launch { app: YouTube }`; playback is not touched.
   There is no button while the video gate is closed.
 - Music (`ui/music.rs`): the player and the pages behind it, each asked for with
   `Music(Browse)` and answered by `MusicPage`. The last pages are kept, so Back shows
   them at once. Covers are asked for with `Music(Picture)` when they are first drawn,
   a few at a time, and unpacked on a thread of their own (`covers.rs`).
+- The picture behind the player is the blurred cover, made once for each song. It goes on
+  behind the side bar and stays until the next cover is there.
 - Spotify sign-in: Settings has a button for each of the two accounts, "Spotify
   library" (Web API) and "Spotify player" (the Connect device on this Pi), with its
   state. A tap sends `Spotify(SignIn)`. The daemon opens the page as
@@ -223,26 +225,33 @@ Calls and the assistant:
 - A call that starts from elsewhere (handset, assistant) opens the phone screen
   once, unless an external app is in front: then the map stays, the dock shows
   the caller's name and the Phone button turns green.
-- Pressing the microphone or a turn starting from the steering wheel opens the
-  assistant. It closes about 4 s after a turn the user did not open.
+- The Recents tab of the phone lists the calls since the shell started, the missed ones in
+  red; a tap calls back. It is there once there was a call. Calls from before are not known.
+  A missed call puts a red number on the Phone icon until the phone was looked at.
+- Pressing the clock or a turn starting from the steering wheel opens the assistant's card. It
+  closes about 4 s after a turn the user did not open.
 - Home, and Back while the assistant is open, cancel a running turn
   (`Assistant { start: false }`) before hiding it: a turn never runs without its
   indicator and Stop on screen.
 
-Dock:
+### Side bar
 
-- Readouts, when known: outside temperature, range, fuel level, and speed while
-  moving.
-- With Waze or Maps in front, or while guidance runs, the dock has a Search
-  button that opens destination search in one tap.
-- Over an external app the keyboard button opens the type-into-app sheet. It
-  types into the focused Android field with `TypeText`. Go sends the text; the
-  text is never logged. The sheet closes, and its text is dropped, as soon as
+From top to bottom:
+
+- Arrows that ask the car for the other size of the picture, only while it offers one
+  (`DisplayInfo::other_area`). They ignore more taps for 2 s or until the new size is there.
+- The clock. A tap starts the assistant; while it works the clock is an amber microphone, and a tap ends it.
+- Signal and Wi-Fi, crossed out when missing, and a green dot while the picture goes to the car.
+- The three apps used last, or the pinned ones. A red dot marks news.
+- End during a call. Otherwise Back, only over an external app: our own deeper pages have a Back of their own.
+- Home. Held for 0.9 s over an app it opens the type-into-app sheet. That types into the focused field with
+  `TypeText`. Go sends the text; it is never logged. The sheet closes, and its text is dropped, as soon as
   another app or a shell screen comes to the front.
 
 Settings:
 
-- On a very short screen the status lines that do not fit are left out, last first.
+- One level per page, each with Back: Driving, Spotify, Display, Bluetooth, Vehicle (outside temperature,
+  range and fuel, "Not known" when the car says nothing) and About.
 - The Assistant line shows the estimated cost of today and of the month and the daily
   budget, in the warning colour once the budget is used up.
 
@@ -265,12 +274,15 @@ Search, lists and text:
 - The daemon link has a bounded queue: a snapshot replaces the queued snapshot of
   the same kind; answers and toasts are capped at 256; connect and disconnect
   stay in order. A covered window cannot grow it without limit.
+- The home screen and the side bar beside an app are drawn again only for a touch, an event or a
+  new minute. The vehicle data that comes every second does not wake the window.
 - Answers for fuel stops, Spotify and YouTube search, and contacts are kept only
   when they match the newest request of their list.
 - Autocomplete requests that get no answer within 5 s are sent again.
 
 ## Modules
 
+- `sizes`: every size and position, without logic. `screen::grid` draws with them.
 - `app`: `ShellApp` (the eframe application), `Transport` (daemon thread or demo daemon), `UiAction`, the window mode and the state watches.
 - `inbox`: the bounded, coalescing queue between the IPC thread and the UI.
 - `ui::{dock, home, search, media, phone, overlay, settings, widgets}`: drawing and hit-testing. `widgets::gated_keyboard` is the only keyboard entry point.
@@ -309,23 +321,23 @@ list below.
 ## Needs testing in the truck (not verifiable on Windows)
 
 1. IPC: the shell reconnects after `carlinkd` restarts; the connecting cover shows while the daemon is away and nothing underneath can be tapped.
-2. Layout on the real displays: 800x480 and 1920x720 (including the dock width and the touch target size). Check the `viewAreas` safe area: the dock and keyboard must sit inside what Ford shows. Check that the unknown-size fallback looks right.
-3. Window mode: `strip` (default) and `transparent` with Waze, Google Maps and YouTube in front. Check that touches reach the external app in the centre, that the dock stays usable, and that the window grows back for shell screens, the call card, the assistant bar and the arrival banner. While an overlay is up over Waze or Maps the map must stay visible around it: this needs the compositor to honour the window's transparency and to stack the shell above the app. While the window is grown, touches on the map go to the shell, not to the app. The labwc rule for the `carlink-shell` app id (anchored at the left edge) must be in place for strip mode.
+2. Layout on the real display: 1334x882, and 1920x882 after a tap on the arrows (including the dock width and the touch target size). Check the `viewAreas` safe area: the dock and keyboard must sit inside what Ford shows. Check that the unknown-size fallback looks right.
+3. Window mode: `strip` (default) and `transparent` with Waze, Google Maps and YouTube in front. Check that touches reach the external app in the centre, that the dock stays usable, and that the window grows back for shell screens, the call card and the arrival banner. While an overlay is up over Waze or Maps the map must stay visible around it: this needs the compositor to honour the window's transparency and to stack the shell above the app. While the window is grown, touches on the map go to the shell, not to the app. The labwc rule for the `carlink-shell` app id (anchored at the left edge) must be in place for strip mode.
 4. Touch: targets are comfortable with a finger; press-and-hold backspace repeats. Tune `--tap-slop-px` and `--tap-max-s` on a rough road: taps and keys must not be dropped, and a finger resting between two buttons must not press the wrong one. Check that the touch screen delivers a release at the lift position (the keys rely on it).
 5. Keyboard: the motion gate closes the keyboard only when the car is moving and the setting is off, on search, Spotify, YouTube and the type-into-app sheet.
-6. Assistant overlay: the panel opens on the steering-wheel button without a tap, the status and level bar follow the car's microphone, Speak/Stop toggles the daemon turn, and the panel closes after a turn the user did not open. Over Waze or Maps it is the compact bar and the map stays visible. Home during a turn stops it.
+6. Assistant: over our own screens the card opens on the steering-wheel button without a tap and closes after the turn. Over an app only the amber microphone in the side bar shows, the picture does not change size and the map takes touches. Tapping the microphone ends the turn.
 7. Arrival banner: Go starts guidance, Dismiss drops the banner, the countdown clears it, and the text shows the sender.
 8. Incoming call card: shows over Waze and over the launcher; Answer and Decline work; the card goes when the call stops ringing. The same with a second call during a call, then Swap, End and End all (each depends on what the phone link supports).
-9. Type-into-app sheet: the dock keyboard button types into a Waze or Maps text field, and into the fields of a Spotify sign-in page; Go clears the field; nothing is logged.
+9. Type-into-app sheet: holding Home over an app opens it; it types into a Waze or Maps text field, and into the fields of a Spotify sign-in page; Go clears the field; nothing is logged.
 10. "Set up with your phone": an iPhone reads the QR code from the seat, by day and by night. Pairing: the six-digit code and the URL are readable at arm's length; Bluetooth passkey confirmation works with a real phone and opens the pairing screen by itself.
 11. Theme: `auto` follows night mode from the car; light palette is readable in daylight.
-12. Glyphs: the drawn icons (including the new Keyboard, Rewind and Forward) are recognisable at the sizes used on the dock and in tiles.
+12. Glyphs: the drawn icons are recognisable at the sizes used in the side bar and in tiles.
 13. Wayland/labwc: `--fullscreen` works; the window is not decorated; the app id is `carlink-shell`; the window is not blocked by vsync (vsync is off on purpose).
 14. Clock: correct local time (chrono uses the system zone; check the Pi's timezone).
 15. Long names and labels: truncation with an ellipsis does not overlap buttons.
 16. "Show video" brings the YouTube window back while it plays, and Back returns to its controls. Video in motion: the gate hides the video screen when the setting is off and the car is moving; the volume and seek buttons respond. With the YouTube window in front the shell's notice must cover it (the shell window has to stack above Chromium).
 17. Spotify: both sign-ins from Settings, in the browser on the Pi. Tapping the progress bar seeks; the plus button queues a song without leaving the list. Browse, artist, album, radio and search open from the player, and Back goes through them.
 18. Reconnect: restart `carlinkd` while the Phone or Search screen is open; the screen comes back with its list refreshed. Restart it with Waze in front: the daemon must not be told the launcher is in front. Check that `carlinkd` replays `Foreground` within 500 ms of `Hello`.
-19. Dock with a non-zero safe-area origin (`viewAreas`, UNCONFIRMED): clock and readouts sit inside the dock. On 800x480 with five or six dock buttons, check which readouts remain.
+19. Dock with a non-zero safe-area origin (`viewAreas`, UNCONFIRMED): everything in the side bar sits inside it.
 20. Android tiles: an app the owner configured appears after the fixed tiles and launches; the shell treats it as an external app (transparent centre, dock only).
 21. A voice-placed call while navigating: the map stays, the dock shows the caller and the green Phone button.

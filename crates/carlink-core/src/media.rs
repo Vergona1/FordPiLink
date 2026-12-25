@@ -183,6 +183,13 @@ pub struct DisplayInfo {
     /// corner of that part, and the size of the stream. All sizes above are of the part.
     #[serde(default)]
     pub stream: Option<Rect>,
+    /// Width and height of the largest part the car may give us, so that Android starts
+    /// large enough for all of them. `None` when the car names no parts.
+    #[serde(default)]
+    pub largest: Option<(u32, u32)>,
+    /// The part the driver may switch to now, by its place in the car's list.
+    #[serde(default)]
+    pub other_area: Option<u8>,
 }
 
 impl DisplayInfo {
@@ -201,6 +208,8 @@ impl DisplayInfo {
                 height: height_px,
             },
             stream: None,
+            largest: None,
+            other_area: None,
         }
     }
 
@@ -477,6 +486,16 @@ mod tests {
         );
         assert!(AudioStreamKind::Speech.is_duplex());
         assert!(!AudioStreamKind::Media.is_duplex());
+    }
+
+    #[test]
+    fn a_display_without_the_new_fields_is_still_read() {
+        let mut json = serde_json::to_value(DisplayInfo::new(1334, 882, 30)).unwrap();
+        for key in ["stream", "largest", "other_area"] {
+            json.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let display: DisplayInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(display, DisplayInfo::new(1334, 882, 30));
     }
 
     #[test]

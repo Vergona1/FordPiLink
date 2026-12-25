@@ -735,6 +735,12 @@ async fn car_commands_are_answered_first_and_reach_the_daemon() {
             .is_some()
     })
     .await;
+    // The car notes the request before it has read what is in it.
+    until("the car holds the screen", || {
+        let modes = rig.car.observed().last_modes;
+        modes.as_ref().and_then(|m| resource_entity(m, 1)) == Some(2)
+    })
+    .await;
     let seen = rig.car.observed();
     let reply = position(&seen.order, 0, "event-reply changeModes").expect("reply");
     assert_eq!(
@@ -1720,4 +1726,196 @@ async fn a_link_that_never_shows_a_picture_is_given_up() {
     shutdown.trigger();
     let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The wide car: our screen starts in the small area.
+fn wide_car(area_requests: AreaRequests) -> FakeCarOptions {
+    FakeCarOptions {
+        width_px: 1920,
+        height_px: 886,
+        view_areas: vec![(586, 2, 1334, 882), (0, 2, 1920, 882)],
+        area_requests,
+        ..FakeCarOptions::default()
+    }
+}
+
+/// The header of the newest VideoConfig, when a frame followed it.
+fn last_config(car: &FakeCarHandle) -> Option<Vec<u8>> {
+    match car.observed().screen.as_slice() {
+        [.., config, frame] if config.header[4] == 1 && frame.header[4] == 0 => {
+            Some(config.header.clone())
+        }
+        _ => None,
+    }
+}
+
+fn floats(header: &[u8], from: usize) -> Vec<f32> {
+    header[from..from + 16]
+        .chunks(4)
+        .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+        .collect()
+}
+
+/// No keepalive comes between the messages these tests look at.
+fn no_keepalive(cfg: &mut Config, _: &Path) {
+    cfg.carplay.video.idle_frame_interval_ms = 600_000;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_car_learns_where_our_screen_is_after_every_update() {
+    let mut rig = Rig::start(wide_car(AreaRequests::NotOffered), no_keepalive).await;
+    rig.streaming().await;
+    rig.video_request("start", |r| matches!(r, VideoRequest::Start { .. }))
+        .await;
+    rig.send_idr().await;
+    until("the first picture", || last_config(&rig.car).is_some()).await;
+    let header = last_config(&rig.car).expect("config");
+    assert_eq!(floats(&header, 32), [586.0, 2.0, 1334.0, 882.0]);
+
+    assert_eq!(rig.car.update_view_area(1).await.expect("update"), 200);
+    rig.video_request(
+        "a new size",
+        |r| matches!(r, VideoRequest::Start { display } if display.width_px == 1920),
+    )
+    .await;
+    rig.send_idr().await;
+    until("the wide picture", || {
+        last_config(&rig.car).is_some_and(|h| floats(&h, 32) == [0.0, 2.0, 1920.0, 882.0])
+    })
+    .await;
+
+    // The same area again: a config and a keyframe, but no new start.
+    let before = rig.car.observed().screen.len();
+    assert_eq!(rig.car.update_view_area(1).await.expect("update"), 200);
+    let request = tokio::time::timeout(WAIT, rig.video_requests.recv()).await;
+    assert_eq!(
+        request.expect("in time"),
+        Some(VideoRequest::ForceKeyframe),
+        "the encoder goes on"
+    );
+    rig.video
+        .send(EncodedVideo::Frame {
+            data: Bytes::from_static(IDR),
+            keyframe: true,
+            pts_us: 0,
+        })
+        .await
+        .expect("frame queued");
+    until("two messages", || {
+        rig.car.observed().screen.len() == before + 2
+    })
+    .await;
+    let header = last_config(&rig.car).expect("a config before the keyframe");
+    assert_eq!(floats(&header, 32), [0.0, 2.0, 1920.0, 882.0]);
+    rig.finish().await;
+}
+
+const REQUEST: &str = "POST /command requestViewArea";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tap_asks_the_car_once_and_the_size_follows_its_update() {
+    let mut rig = Rig::start(wide_car(AreaRequests::Follows), no_keepalive).await;
+    rig.streaming().await;
+    let small = rig.handle.display().expect("display");
+    assert_eq!((small.width_px, small.other_area), (1334, Some(1)));
+    assert_eq!(small.largest, Some((1920, 882)));
+
+    rig.handle
+        .request_view_area()
+        .await
+        .expect("the car follows");
+    let wide = rig.handle.display().expect("display");
+    assert_eq!((wide.width_px, wide.other_area), (1920, Some(0)));
+    assert_eq!(wide.largest, small.largest);
+    let seen = rig.car.observed();
+    assert_eq!(count(&seen.order, REQUEST), 1);
+    let params = seen.last_view_request.expect("params");
+    assert_eq!(params.dict_str("uuid"), Some(DISPLAY_UUID));
+    assert_eq!(params.dict_i64("viewAreaIndex"), Some(1));
+
+    // And back.
+    rig.handle
+        .request_view_area()
+        .await
+        .expect("the car follows");
+    assert_eq!(rig.handle.display(), Some(small));
+    assert_eq!(count(&rig.car.observed().order, REQUEST), 2);
+    assert_eq!(rig.car.observed().violations, Vec::<String>::new());
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_view_area_request_changes_nothing() {
+    let mut rig = Rig::start(wide_car(AreaRequests::Refuses), no_keepalive).await;
+    rig.streaming().await;
+    rig.video_request("start", |r| matches!(r, VideoRequest::Start { .. }))
+        .await;
+    let before = rig.handle.display();
+    let error = rig.handle.request_view_area().await.expect_err("refused");
+    assert_eq!(error.kind(), "denied", "{error}");
+    assert_eq!(rig.handle.display(), before);
+    assert!(rig.video_requests.try_recv().is_err());
+    assert!(rig.handle.is_streaming());
+    // The next tap may try again.
+    let _ = rig.handle.request_view_area().await;
+    assert_eq!(count(&rig.car.observed().order, REQUEST), 2);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_car_gets_one_view_area_request_for_two_taps() {
+    let mut rig = Rig::start(wide_car(AreaRequests::Ignores), no_keepalive).await;
+    rig.streaming().await;
+    rig.video_request("start", |r| matches!(r, VideoRequest::Start { .. }))
+        .await;
+    let before = rig.handle.display();
+    let started = Instant::now();
+    let (first, second) = tokio::join!(rig.handle.request_view_area(), async {
+        until("the request", || {
+            count(&rig.car.observed().order, REQUEST) == 1
+        })
+        .await;
+        rig.handle.request_view_area().await
+    });
+    assert_eq!(first.expect_err("no update").kind(), "timeout");
+    second.expect("the second tap does nothing");
+    assert!(started.elapsed() >= crate::VIEW_AREA_LIMIT);
+    assert_eq!(count(&rig.car.observed().order, REQUEST), 1);
+    assert_eq!(rig.handle.display(), before);
+    assert!(rig.video_requests.try_recv().is_err());
+    // An update that comes late still counts.
+    assert_eq!(rig.car.update_view_area(1).await.expect("update"), 200);
+    rig.video_request(
+        "a new size",
+        |r| matches!(r, VideoRequest::Start { display } if display.width_px == 1920),
+    )
+    .await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_view_areas_the_car_sees_the_plain_header_and_no_request() {
+    let mut rig = Rig::start(wide_car(AreaRequests::Follows), |cfg, dir| {
+        cfg.carplay.view_areas = false;
+        no_keepalive(cfg, dir);
+    })
+    .await;
+    rig.streaming().await;
+    assert_eq!(rig.car.observed().phone_features, Vec::<String>::new());
+    let display = rig.handle.display().expect("display");
+    assert_eq!((display.width_px, display.height_px), (1920, 886));
+    assert_eq!((display.largest, display.other_area), (None, None));
+    rig.send_idr().await;
+    until("the first picture", || last_config(&rig.car).is_some()).await;
+    let header = last_config(&rig.car).expect("config");
+    let mut plain = vec![0u8; HEADER_LEN];
+    plain[0] = u8::try_from(avcc_record(SPS, PPS).expect("record").len()).expect("short");
+    plain[4] = 1;
+    plain[6] = 4;
+    plain[16..20].copy_from_slice(&1920f32.to_le_bytes());
+    plain[20..24].copy_from_slice(&886f32.to_le_bytes());
+    assert_eq!(header, plain);
+    assert!(rig.handle.request_view_area().await.is_err());
+    assert_eq!(count(&rig.car.observed().order, REQUEST), 0);
+    rig.finish().await;
 }

@@ -89,6 +89,8 @@ impl MusicPlayer for FakeMusic {
 #[derive(Default)]
 struct FakeNav {
     requests: Mutex<Vec<NavRequest>>,
+    /// A route starts, and this is said about it.
+    starts: Mutex<Option<String>>,
     status: Mutex<NavStatus>,
     /// How adding a stop ends; "started" when `None`.
     stop_ends: Mutex<Option<NavDelivery>>,
@@ -113,8 +115,17 @@ impl FakeNav {
 #[async_trait]
 impl Navigator for FakeNav {
     async fn navigate(&self, request: NavRequest) -> ServiceResult<NavOutcome> {
-        self.requests.lock().unwrap().push(request);
-        unavailable()
+        self.requests.lock().unwrap().push(request.clone());
+        let Some(reason) = self.starts.lock().unwrap().clone() else {
+            return unavailable();
+        };
+        Ok(NavOutcome {
+            status: NavDelivery::Started,
+            destination: request.destination,
+            app: NavApp::Waze,
+            candidates: Vec::new(),
+            reason: Some(reason),
+        })
     }
     async fn search_places(&self, _: PlaceQuery) -> ServiceResult<Vec<Place>> {
         unavailable()
@@ -1170,6 +1181,16 @@ async fn no_setting_and_no_external_client_gets_around_the_question() {
         assert_eq!(v["needs_confirmation"], json!(true), "{v}");
     }
     assert!(r.nav.reports().is_empty());
+}
+
+#[tokio::test]
+async fn the_assistant_knows_that_the_app_is_still_opening() {
+    let r = rig(Config::default(), false);
+    *r.nav.starts.lock().unwrap() = Some("Waze is still opening".into());
+    let to = json!({"destination": "the museum"});
+    let v = r.tools.invoke("navigate", &to).await;
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(v["note"], json!("Waze is still opening"), "{v}");
 }
 
 #[tokio::test]

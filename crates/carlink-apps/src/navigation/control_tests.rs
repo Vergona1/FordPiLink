@@ -45,6 +45,15 @@ struct State {
     fired: Vec<String>,
     launched: Vec<String>,
     stopped: Vec<String>,
+    /// How long Android takes for a link, and how long it is seen behind.
+    slow: Duration,
+    behind: Duration,
+    /// Android has not started yet.
+    boots: bool,
+    /// Android takes no link.
+    refuses: bool,
+    /// The page that Waze shows from then on.
+    comes: Option<(tokio::time::Instant, Page)>,
 }
 
 /// Android with Waze in it: the container and the screen are one.
@@ -70,6 +79,11 @@ impl Car {
             fired: Vec::new(),
             launched: Vec::new(),
             stopped: Vec::new(),
+            slow: Duration::ZERO,
+            behind: Duration::ZERO,
+            boots: false,
+            refuses: false,
+            comes: None,
         })))
     }
 
@@ -82,6 +96,10 @@ impl State {
     fn draw(&mut self) -> ServiceResult<Screen> {
         self.look += 1;
         self.keys.clear();
+        let now = tokio::time::Instant::now();
+        if let Some((_, page)) = self.comes.take_if(|(at, _)| *at <= now) {
+            self.page = page;
+        }
         let mut nodes = vec![Node::default()];
         let mut list = 0;
         // (resource name, text, key); an entry with a key takes a press.
@@ -233,7 +251,7 @@ impl AppScreen for Car {
 #[async_trait]
 impl AndroidHost for Car {
     async fn is_ready(&self) -> bool {
-        true
+        !self.state().boots
     }
     async fn launch(&self, package: &str) -> ServiceResult<()> {
         let mut s = self.state();
@@ -246,10 +264,19 @@ impl AndroidHost for Car {
         Ok(())
     }
     async fn fire_intent(&self, app: NavApp, uri_text: &str) -> ServiceResult<()> {
+        self.send_link(app, uri_text).await.map(|_| ())
+    }
+    async fn send_link(&self, app: NavApp, uri_text: &str) -> ServiceResult<Fired> {
         uri::check_fire(app, uri_text).expect("a link the gate takes");
+        let slow = self.state().slow;
+        tokio::time::sleep(slow).await;
         let mut s = self.state();
+        if s.refuses {
+            return Err(ServiceError::backend("refused"));
+        }
         s.fired.push(uri_text.to_owned());
         s.hangs = false;
+        let behind = s.behind;
         if app == NavApp::Waze {
             let start = uri_text.contains("navigate=yes");
             s.page = match (start, s.driving) {
@@ -258,8 +285,13 @@ impl AndroidHost for Car {
                 (false, _) => Page::Place,
             };
             s.driving |= start;
+            if !behind.is_zero() {
+                let page = std::mem::replace(&mut s.page, Page::Away);
+                s.comes = Some((tokio::time::Instant::now() + behind, page));
+                return Ok(Fired::Opening);
+            }
         }
-        Ok(())
+        Ok(Fired::Opened)
     }
     async fn type_text(&self, _: &str) -> ServiceResult<()> {
         Ok(())
@@ -580,8 +612,9 @@ async fn cancel_never_says_done_when_nothing_was_stopped() {
     // The button is not found, but Waze was seen guiding.
     let b = bench(None);
     b.car.state().no_stop = true;
-    b.nav.cancel().await.unwrap();
-    assert_eq!(b.car.state().stopped, ["com.waze"]);
+    let error = b.nav.cancel().await.unwrap_err();
+    assert!(error.message().contains("on the screen of Waze"), "{error}");
+    assert!(b.car.state().stopped.is_empty());
     // Nothing can be seen.
     let b = bench(None);
     b.car.state().linked = false;
@@ -625,32 +658,173 @@ async fn a_route_started_by_hand_becomes_known_and_ends_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancel_presses_stop_or_else_stops_the_app() {
+async fn cancel_presses_stop_in_waze_or_says_that_it_could_not() {
     let b = Bench::in_waze(None).await;
     b.nav.cancel().await.unwrap();
     assert_eq!(b.pressed(), ["trip", "stop"]);
     assert!(b.car.state().stopped.is_empty());
     assert!(!b.nav.is_navigating());
 
-    // Not in front, a trip bar with other names, no answer, no link.
-    let spoil: [fn(&mut State); 4] = [
-        |s| s.page = Page::Away,
-        |s| s.strange = true,
-        |s| s.hangs = true,
-        |s| s.linked = false,
+    // Behind another app: it comes to the front for it.
+    let b = Bench::in_waze(None).await;
+    b.car.state().page = Page::Away;
+    b.nav.cancel().await.unwrap();
+    assert_eq!(b.car.state().launched, ["com.waze"]);
+    assert_eq!(b.pressed(), ["trip", "stop"]);
+
+    // A trip bar with other names, no answer, no link. Whether we still think
+    // that it guides afterwards.
+    type Spoil = fn(&mut State);
+    let spoil: [(Spoil, bool); 3] = [
+        (|s| s.strange = true, false),
+        (|s| s.hangs = true, true),
+        (|s| s.linked = false, true),
     ];
-    for (i, spoil) in spoil.into_iter().enumerate() {
+    for (i, (spoil, guides)) in spoil.into_iter().enumerate() {
         let b = Bench::in_waze(None).await;
         spoil(&mut b.car.state());
-        let cancel = b.nav.cancel();
-        timeout(Duration::from_secs(12), cancel)
-            .await
-            .unwrap_or_else(|_| panic!("case {i} takes too long"))
-            .unwrap();
-        assert_eq!(b.car.state().stopped, ["com.waze"], "case {i}");
-        assert!(b.car.state().launched.is_empty());
-        assert!(!b.nav.is_navigating());
+        let cancel = timeout(Duration::from_secs(29), b.nav.cancel()).await;
+        let error = cancel.expect("in time").unwrap_err();
+        assert!(error.message().contains("on the screen of Waze"), "{error}");
+        assert!(b.car.state().stopped.is_empty(), "case {i}");
+        assert_eq!(b.nav.is_navigating(), guides, "case {i}");
     }
+
+    // Google Maps has no other way.
+    let b = bench(None);
+    b.drive(NavApp::GoogleMaps, at("Lake", 31.0, -97.0)).await;
+    b.nav.cancel().await.unwrap();
+    assert_eq!(b.car.state().stopped, ["com.google.android.apps.maps"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waze_that_is_still_opening_is_no_failure() {
+    let b = Bench::in_waze(None).await;
+    let mut events = b.nav.events.subscribe();
+    b.car.state().behind = Duration::from_secs(9);
+    let out = b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    assert_eq!(out.status, NavDelivery::Started);
+    assert_eq!(out.reason.as_deref(), Some("Waze is still opening"));
+    assert!(b.nav.is_navigating());
+    let mut shown = || {
+        let mut front = false;
+        while let Ok(event) = events.try_recv() {
+            front |= matches!(event, CoreEvent::Foreground(AppId::Waze));
+        }
+        front
+    };
+    // The screen changes to it only when it is there.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!shown());
+    // Its question about the new drive is answered then, too.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(shown());
+    assert_eq!(b.pressed(), ["new_drive"]);
+    assert_eq!(b.car.state().fired.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_waze_does_not_take_the_screen_from_what_was_opened_meanwhile() {
+    let b = Bench::in_waze(None).await;
+    b.car.state().behind = Duration::from_secs(9);
+    b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    b.nav.events.publish(CoreEvent::Foreground(AppId::Phone));
+    let mut events = b.nav.events.subscribe();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, CoreEvent::Foreground(_)), "{event:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_app_is_answered_in_time_and_gets_its_link_once() {
+    let b = Bench::in_waze(None).await;
+    b.car.state().slow = Duration::from_secs(33);
+    let asked = tokio::time::Instant::now();
+    let out = b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    assert!(asked.elapsed() < Duration::from_secs(30));
+    assert_eq!(out.status, NavDelivery::Started);
+    assert!(out.reason.is_some());
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(b.car.state().fired.len(), 1);
+
+    // Its question comes long after the answer, with the old drive on the screen.
+    let b = Bench::in_waze(None).await;
+    b.car.state().slow = Duration::from_secs(50);
+    b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(b.pressed(), ["new_drive"]);
+
+    // Refused after the answer: then nothing guides there.
+    let b = bench(None);
+    b.car.state().slow = Duration::from_secs(50);
+    b.car.state().refuses = true;
+    b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    assert!(b.nav.is_navigating());
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert!(!b.nav.is_navigating());
+
+    // While Android itself starts, the destination waits for a tap instead.
+    let b = Bench::in_waze(None).await;
+    b.car.state().slow = Duration::from_secs(33);
+    b.car.state().boots = true;
+    let out = b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    assert_eq!(out.status, NavDelivery::Queued);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(b.car.state().fired.is_empty());
+    assert_eq!(b.nav.pending_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_link_never_comes_after_a_newer_one() {
+    for dropped in [false, true] {
+        let b = Bench::in_waze(None).await;
+        b.car.state().slow = Duration::from_secs(10);
+        let nav = b.nav.clone();
+        let first = tokio::spawn(async move {
+            nav.navigate(NavRequest {
+                destination: at("First", 30.6, -97.6),
+                app: Some(NavApp::Waze),
+                action: NavAction::Navigate,
+                replace_active: true,
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        if dropped {
+            first.abort();
+        }
+        b.car.state().slow = Duration::ZERO;
+        b.drive(NavApp::Waze, at("Second", 30.7, -97.7)).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let fired = b.car.state().fired.clone();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert!(fired[0].contains("30.7"));
+        let status = b.nav.status().await.unwrap();
+        assert_eq!(status.destination.unwrap().label, "Second");
+        if !dropped {
+            let first = first.await.unwrap().unwrap();
+            assert_eq!(first.status, NavDelivery::Failed);
+        }
+    }
+    // A cancel ends it too.
+    let b = Bench::in_waze(None).await;
+    b.car.state().slow = Duration::from_secs(10);
+    let nav = b.nav.clone();
+    let going = tokio::spawn(async move {
+        let to = NavRequest {
+            destination: at("First", 30.6, -97.6),
+            app: Some(NavApp::Waze),
+            action: NavAction::Navigate,
+            replace_active: true,
+        };
+        nav.navigate(to).await
+    });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    b.nav.cancel().await.unwrap();
+    going.await.unwrap().unwrap();
+    assert!(b.car.state().fired.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

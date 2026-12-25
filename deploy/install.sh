@@ -33,7 +33,7 @@ Only on request:
   --build-user NAME user that runs cargo (default: the user who called sudo)
   --jobs N          parallel compiler jobs (default 4)
   --no-librespot    build without the built-in Spotify Connect player
-  --dock-width PX   space for the dock beside apps (default 116, for 1920x720)
+  --dock-width PX   space for the dock beside apps (default 148, for screens 882 high)
   --arm-freq MHZ    cap the CPU clock, for example 1500; "off" removes the cap
   --hdmi on|off     "off" disables both HDMI outputs to save a little power
   --wifi-country XX set the Wi-Fi country on the kernel command line
@@ -46,6 +46,8 @@ EOF
 STEPS=$DEFAULT_STEPS SKIP="" PREBUILT="" BUILD_USER=${SUDO_USER:-} JOBS=4
 LIBRESPOT=1 WIFI_COUNTRY="" START=0 FORCE=0 ARM_FREQ="" HDMI=""
 DOCK_WIDTH=$(option_get DOCK_WIDTH)
+# Not a choice of yours: earlier versions stored their default here.
+[ "$DOCK_WIDTH" != 116 ] || DOCK_WIDTH=""
 
 need_value() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
 while [ $# -gt 0 ]; do
@@ -69,7 +71,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-DOCK_WIDTH=${DOCK_WIDTH:-116}
+DOCK_WIDTH=${DOCK_WIDTH:-148}
 
 [[ $JOBS =~ ^[1-9][0-9]?$ ]] || die "--jobs must be 1 to 99"
 [[ $DOCK_WIDTH =~ ^[0-9]{1,3}$ ]] || die "--dock-width must be 0 to 999"
@@ -307,7 +309,11 @@ step_audio() {
 }
 
 step_compositor() {
-    option_set DOCK_WIDTH "$DOCK_WIDTH"
+    if [ "$DOCK_WIDTH" = 148 ]; then option_set DOCK_WIDTH ""; else option_set DOCK_WIDTH "$DOCK_WIDTH"; fi
+    local dock
+    dock=$(toml_get apps.waydroid dock_px <"$DEST/etc/carlink/carlink.toml" 2>/dev/null || true)
+    [ "${dock:-148}" = "$DOCK_WIDTH" ] ||
+        warn "/etc/carlink/carlink.toml: dock_px under [apps.waydroid] is ${dock:-148}, but the dock is $DOCK_WIDTH wide; make them equal"
     put 0644 root:root "$DEPLOY/labwc/rc.xml" /etc/carlink/labwc/rc.xml
     put 0755 root:root "$DEPLOY/bin/compositor" /usr/libexec/carlink/compositor
     put 0755 root:root "$DEPLOY/bin/wait-wayland" /usr/libexec/carlink/wait-wayland
@@ -331,6 +337,9 @@ step_units() {
     put 0755 root:root "$DEPLOY/bin/fordpilink" /usr/local/sbin/fordpilink
     for u in carlinkd carlink-compositor carlink-shell carlink-probe; do
         put 0644 root:root "$DEPLOY/systemd/$u.service" "/etc/systemd/system/$u.service"
+    done
+    for u in system user; do
+        put 0644 root:root "$DEPLOY/systemd/slices/weight.conf" "/etc/systemd/system/$u.slice.d/50-carlink.conf"
     done
     run systemctl daemon-reload
     for u in carlinkd carlink-compositor carlink-shell carlink-probe; do

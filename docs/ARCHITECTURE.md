@@ -246,8 +246,9 @@ from phone: iOS Share Sheet shortcut or the Pi-served web page
             ─► POST http://fordpilink.local:8787/api/v1/destination  (bearer token from pairing)
             ─► apps::http ─► parse text / share URL (expand allow-listed short links)
 both:       ─► apps::DestinationRouter ─► Navigator::navigate ─► arrival policy
-            ─► `am start -a android.intent.action.VIEW -d <uri> -p <package>` via `waydroid shell`
-            ─► AppLauncher brings Waze / Google Maps to the front; recents persisted atomically
+            ─► root helper: start the app if it does not run, wait until it is in front, then send the
+               link once with `am start` (no `-W`) via `waydroid shell` ─► `opened` or `opening`
+            ─► `CoreEvent::Foreground` once the app is in front; recents persisted atomically
 pairing:    Settings ─ ShellCommand::Pairing(StartHttpPairing) ─► QR link and 6-digit code for 300 s
             ─► POST /api/v1/pair (proof of the QR secret, or the code) ─► token (only its SHA-256 is stored)
 setup page: QR link ─► key derived on both sides ─► sealed POST /api/v1/setup/<action>
@@ -305,8 +306,14 @@ the table without a new build. It presses nothing when two elements fit equally 
   has it. Google Maps comes to the front for that when the notification does not have it.
 * **`NavStatus`**: a route started by hand becomes known when an operation sees it (without its
   destination). It ends when an operation finds no route, when a look before the next destination finds
-  none, or 10 minutes after it was last seen. Cancel presses Waze's own Stop when Waze is in front and
-  shows a route, and otherwise stops the app, as it always did. If no app is known to guide, it says so.
+  none, or 10 minutes after it was last seen. If no app is known to guide, a cancel says so.
+* **Cancel** brings Waze to the front and presses its own Stop. When that does not work, the driver is told
+  to stop the route on the screen of Waze: Waze is never ended for it. Google Maps has no other way and is
+  stopped as an app.
+* **A destination is sent once.** `opening` is no failure: the answer is `Started` with the reason "Waze is
+  still opening", after 28 s at most, and the screen changes to the app only when it is there. A newer
+  destination or a cancel ends a link that is still waiting to be sent. The same destination again while
+  the first is on its way is not sent (`carlinkd/src/ipc.rs`).
 * **Without the link** (older app, `mock_location` off, `mock_location_method = "shell"`,
   `nav.control.enabled = false`) navigation works as before, Google Maps still takes stops and roads to
   avoid, and everything else answers that it cannot be done.
@@ -887,9 +894,17 @@ Binary. `carlink-shell [--ipc 127.0.0.1:8790] [--config PATH] [--size WxH]`. Con
 daemon, sends `ShellCommand::Hello`, renders from `ShellEvent`s only. Without a daemon it shows a
 "connecting" screen and retries every second; `--demo` feeds canned events for UI work on
 Windows. Screens: launcher with dock, destination search (own keyboard, autocomplete, recents,
-fuel), now playing, phone (keypad, contacts, call), assistant overlay, pairing, settings. When
-`ShellEvent::Foreground` names an external app the shell draws only its dock/status strip (or
-nothing, per layout) so Waydroid or Chromium shows through labwc's stacking.
+fuel), now playing, phone (calls of this drive, contacts, keypad, call), assistant card, pairing,
+settings. When `ShellEvent::Foreground` names an external app the window shrinks to the side bar, 148 px
+wide at a height of 882, and Waydroid or Chromium shows beside it. An open assistant does not change that:
+its sign is in the side bar, and the app keeps its size and its touches.
+
+**Two sizes of the picture.** With `carplay.view_areas` on, a car can offer two view areas.
+`DisplayInfo::other_area` is then set and the side bar shows arrows, which send
+`ShellCommand::SwitchScreenSize`. The session asks the car with `requestViewArea`, one request at a time.
+The layout changes only when the car answers with `updateViewArea`, through a new `Display`. The stream
+keeps its size (`DisplayInfo::largest`), so neither the encoder nor Android starts anew. Android's session
+has the size of `largest`; `wm size` gives its apps the part beside the side bar.
 
 ### 5.10 `carlinkd`
 
@@ -1007,8 +1022,9 @@ telephony format) nothing preempts media, so the daemon pauses the active player
 ## 7. Threading, latency and RAM
 
 **Threads.** One multi-thread tokio runtime with 2 workers for all I/O. Dedicated OS threads:
-capture + convert + encode (one thread, pinned to `media.encoder_core`, default core 3; the
-Wayland dispatch for capture runs on it), and the uinput writer is plain non-blocking writes on
+capture (with the Wayland dispatch) and convert + encode, so that the next picture is captured while
+one is encoded; the encode thread runs at nice -5 and is pinned only when `media.encoder_core` is set
+(unset by default). The uinput writer is plain non-blocking writes on
 the runtime. No `block_on` inside async code; subprocess pipes use `tokio::process`.
 Chromium and Waydroid get the remaining cores (spec 06 §9).
 
@@ -1064,7 +1080,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name`, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
-| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
 | `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |

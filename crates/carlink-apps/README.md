@@ -25,7 +25,8 @@ phone-facing destination API with its web page.
 | `connect.rs` | The in-process Spotify Connect device on librespot. **Only with the cargo feature `librespot`** |
 | `launcher.rs` | `AppLauncher`; follows `CoreEvent::Foreground` from every service and raises the window that belongs in front |
 | `windows.rs` | Raises Chromium, Waydroid and the shell through `wlr-foreign-toplevel-management` |
-| `location.rs` | Mock GPS for Android: picks the route (helper app or shell) once a second |
+| `location.rs` | Mock GPS for Android: picks the route (helper app or shell) and sends even positions |
+| `location/smooth.rs` | The smoother: positions between the car's reports, from course and wheel speed |
 | `location_feed.rs` | gpsd-compatible position server for `android/location-helper` on the `waydroid0` address |
 | `app_link.rs` | The link to that app for reading and pressing the navigation apps; `app_screen.rs` is its contract |
 | `waze.rs` | The driver for Waze's screens; `waze/labels.rs` has the names of the buttons |
@@ -50,7 +51,9 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`
 - `[nav.control]` `enabled`, `waze_labels`, `diagnostic`
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
-  `extra_apps`, `mock_location`, `mock_location_method`, `companion_package`
+  `extra_apps`, `dock_px`, `mock_location`, `mock_location_method`, `companion_package`,
+  `smooth_location`, `location_hz`, `car_position_delay_ms`
+- `[shell]` `app_size_pct` (how large Android draws)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,
@@ -137,6 +140,12 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   (`waydroid.active_apps Waydroid`). `waydroid app launch` is not used: it gives
   each app a window of its own. Creating one can hang Waydroid's composer until
   the next touch, and the window of the app before can take the focus back.
+- `fire` starts an app that is not running first, waits until it is in front, and sends
+  the link exactly once. It answers `opened` or `opening` within 24 s. A helper whose
+  daemon has given up does not send its link any more.
+- `area <width> <height> <percent>` sets what Android draws on and its density, and
+  fails when Android did not take it. Android is not ended for another size once an app
+  is open. `keep` lets Waze and Spotify run on behind other apps.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
@@ -423,9 +432,17 @@ librespot offers no choice. avahi announces it only where it is allowed to.
 
 ## Mock GPS
 
-With `apps.waydroid.mock_location` on, the car's fresh position goes to Android
-once a second. The last position repeats for up to 30 s, without speed and
-course, when the car reports nothing. `mock_location_method` picks the route:
+With `apps.waydroid.mock_location` on, Android gets the position computed for the
+present moment, `location_hz` times a second at an even pace. The car's reports are
+`car_position_delay_ms` old when they arrive; that is made up for. Between two reports
+the wheel speed and the turn rate carry the position on. Without a position it goes on
+for up to 20 s on the wheels alone, with an accuracy that gets worse with the way, and
+for 5 s without any report. Then the app is told that there is none.
+
+With `smooth_location = false` each report goes out as it comes, once a second, and the
+last one repeats for up to 30 s, without speed and course, when the car reports nothing.
+The shell route gets one position a second either way. `mock_location_method` picks the
+route:
 
 | Method | Route |
 | --- | --- |

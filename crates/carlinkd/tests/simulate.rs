@@ -191,6 +191,85 @@ fn a_simulated_drive_streams_and_answers_the_shell() {
     assert!(!state.exists(), "the simulation wrote to the real state");
 }
 
+/// Runs a car with a wide screen and gives the shell once the picture is on its way.
+fn wide_drive(dir: &std::path::Path, view_areas: bool) -> (Daemon, Shell, Vec<ShellEvent>) {
+    let port = free_port();
+    let config = dir.join("carlink.toml");
+    let state = dir.join("state").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config,
+        format!(
+            "[general]\ndata_dir = \"{state}\"\n\
+             [carplay]\nview_areas = {view_areas}\n\
+             [shell]\nipc_addr = \"127.0.0.1:{port}\"\nspawn = false\n\
+             [http]\nenabled = false\n\
+             [phone]\nenabled = false\n\
+             [apps.waydroid]\nenabled = false\n"
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_carlinkd"))
+        .args(["--simulate-for", "12", "--simulate-size", "1920x882"])
+        .arg("--config")
+        .arg(&config)
+        .env("TMP", dir)
+        .env("TEMP", dir)
+        .env("TMPDIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let daemon = Daemon(child);
+    let mut shell = Shell::connect(port);
+    shell.send(&ShellCommand::Hello {
+        version: IPC_VERSION,
+    });
+    let seen = shell.until(
+        "streaming",
+        |e| matches!(e, ShellEvent::Link(l) if l.phase == LinkPhase::Streaming),
+    );
+    (daemon, shell, seen)
+}
+
+#[test]
+fn the_shell_gets_the_other_size_of_the_picture_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, mut shell, seen) = wide_drive(dir.path(), true);
+    let size = |event: &ShellEvent, width: u32| {
+        matches!(event, ShellEvent::Display { display }
+            if display.width_px == width && display.other_area.is_some())
+    };
+    if !seen.iter().any(|e| size(e, 1334)) {
+        shell.until("the small picture", |e| size(e, 1334));
+    }
+    shell.send(&ShellCommand::SwitchScreenSize);
+    shell.until("the large picture", |e| size(e, 1920));
+    shell.send(&ShellCommand::SwitchScreenSize);
+    shell.until("the small picture again", |e| size(e, 1334));
+    // Success says that the car found nothing wrong either.
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+#[test]
+fn without_view_areas_the_picture_has_one_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, mut shell, seen) = wide_drive(dir.path(), false);
+    let whole = |event: &ShellEvent| {
+        matches!(event, ShellEvent::Display { display }
+            if display.width_px == 1920 && display.other_area.is_none())
+    };
+    if !seen.iter().any(whole) {
+        shell.until("the whole picture", whole);
+    }
+    shell.send(&ShellCommand::SwitchScreenSize);
+    shell.until(
+        "refused switch",
+        |e| matches!(e, ShellEvent::CommandFailed { command, .. } if command == "switch_screen_size"),
+    );
+    assert!(daemon.0.wait().unwrap().success());
+}
+
 #[test]
 fn a_taken_shell_address_is_found_before_the_phone_appears_on_the_bus() {
     let dir = tempfile::tempdir().unwrap();

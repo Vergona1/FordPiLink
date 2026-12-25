@@ -2,17 +2,19 @@
 //!
 //! Everything is computed in window pixels: the app sets `pixels_per_point` to 1
 //! every frame, so one point is one pixel. The window size comes from the real
-//! window; the car's `DisplayInfo` only supplies the physical size (for the touch
-//! target density) and the `viewAreas` safe area, which becomes the origin and
-//! size of the whole layout. A touch target is therefore at least
-//! `shell.min_touch_target_mm` on the glass when the physical size is known.
-//! Without a physical size the density is estimated from the height (about
-//! 4.6 px/mm for an 8 inch 800x480 panel, 6.7 px/mm for a 12 inch 1920x720 one).
+//! window; the car's `DisplayInfo` only supplies the physical size and the
+//! `viewAreas` safe area, which becomes the origin and size of the whole layout.
+//!
+//! The sizes are those of [`crate::sizes`], made for a picture 882 px high; another
+//! height scales them ([`Layout::px`], [`Layout::text`], [`Layout::touch`]). A touch
+//! target is at least `shell.min_touch_target_mm` on the glass when the physical
+//! size is known, and never below what [`crate::sizes`] asks for.
 
 use carlink_core::media::Rect as StreamRect;
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 
 use crate::keyboard::{Key, KeyCell, ROWS, UNITS};
+use crate::sizes::{self, Sizes, bar, home};
 
 /// Smallest touch target, px (never shrink below this).
 pub const MIN_TOUCH_PX: f32 = 48.0;
@@ -23,14 +25,10 @@ pub const COMPACT_MAX_HEIGHT: u32 = 600;
 /// Smallest edge of a safe area that is used, px. Nothing of ours fits a smaller one,
 /// so it is taken for a wrong report from the car.
 pub const MIN_SAFE_EDGE_PX: f32 = 200.0;
-/// Columns of a launcher page.
-pub const HOME_COLUMNS: usize = 4;
-/// Icons on a launcher page.
-pub const HOME_CELLS: usize = 8;
-/// Room for the name under an icon, in touch targets.
-const HOME_LABEL: f32 = 0.5;
+/// A height this close to the one the sizes were made for uses them as they are.
+const SAME_HEIGHT: f32 = 0.02;
 /// Most suggestion rows ever shown.
-pub const MAX_SUGGESTIONS: usize = 5;
+pub const MAX_SUGGESTIONS: usize = sizes::search::SUGGESTIONS;
 /// Default tap movement allowance, as a share of the touch target.
 pub const TAP_SLOP_FACTOR: f32 = 0.35;
 /// Default longest press that still counts as a tap, seconds.
@@ -60,6 +58,8 @@ pub struct Layout {
     pub title_text: f32,
     /// Compact arrangement (short screens).
     pub compact: bool,
+    /// `shell.scale`, for text.
+    scale: f32,
 }
 
 impl Layout {
@@ -80,21 +80,91 @@ impl Layout {
             (height / 105.0).clamp(3.0, 8.0)
         };
         let factor = scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
-        let touch_px =
-            (min_touch_mm.max(1.0) * px_per_mm * factor).clamp(MIN_TOUCH_PX, MAX_TOUCH_PX);
-        let gap = (touch_px * 0.12).clamp(4.0, 14.0);
-        let body_text = (touch_px * 0.36).clamp(15.0, 40.0);
-        Self {
+        let mut layout = Self {
             origin: Pos2::ZERO,
             width,
             height,
             px_per_mm,
-            touch_px,
-            dock_w: (touch_px * 1.45).clamp(72.0, 220.0),
-            gap,
-            body_text,
-            title_text: body_text * 1.5,
+            touch_px: 0.0,
+            dock_w: 0.0,
+            gap: 0.0,
+            body_text: 0.0,
+            title_text: 0.0,
             compact: height_px <= COMPACT_MAX_HEIGHT,
+            scale: factor.clamp(0.5, 2.0),
+        };
+        let least = layout.touch(sizes::MIN_TOUCH);
+        layout.touch_px =
+            (min_touch_mm.max(1.0) * px_per_mm * factor).clamp(least, MAX_TOUCH_PX.max(least));
+        layout.gap = (layout.touch_px * 0.12).clamp(4.0, 14.0);
+        layout.fit();
+        layout
+    }
+
+    /// The sizes that follow from the height of the usable area.
+    fn fit(&mut self) {
+        self.dock_w = self.px(bar::WIDTH).round();
+        self.body_text = self.text(sizes::BODY * self.scale);
+        self.title_text = self.text(sizes::TITLE * self.scale);
+    }
+
+    /// How much taller the usable area is than the one the sizes were made for.
+    fn tall(&self) -> f32 {
+        let tall = self.height / sizes::DESIGN_HEIGHT;
+        if (tall - 1.0).abs() < SAME_HEIGHT {
+            1.0
+        } else {
+            tall
+        }
+    }
+
+    /// A length of [`crate::sizes`] on this screen.
+    pub fn px(&self, size: f32) -> f32 {
+        // A screen that is higher than wide has no room for its height's sizes.
+        size * self.tall().min(self.width / sizes::DESIGN_HEIGHT)
+    }
+
+    /// A text size of [`crate::sizes`] on this screen.
+    pub fn text(&self, size: f32) -> f32 {
+        self.px(size).max(sizes::SCALED_MIN_TEXT)
+    }
+
+    /// The edge of a hit area of [`crate::sizes`] on this screen.
+    pub fn touch(&self, size: f32) -> f32 {
+        self.px(size).max(sizes::SCALED_MIN_TOUCH)
+    }
+
+    /// A height on the screen of [`crate::sizes`], in window pixels.
+    pub fn y(&self, y: f32) -> f32 {
+        self.origin.y + y * self.tall()
+    }
+
+    /// A drawing of the side bar: `size` centred at the height `cy`.
+    pub fn bar_place(&self, cy: f32, size: Vec2) -> Rect {
+        let centre = pos2(self.origin.x + self.px(bar::CX), self.y(cy));
+        Rect::from_center_size(centre, vec2(self.px(size.x), self.px(size.y)))
+    }
+
+    /// A hit area of the side bar: its whole width, `height` around `cy`.
+    pub fn bar_hit(&self, cy: f32, height: f32) -> Rect {
+        let height = (height * self.tall()).max(sizes::SCALED_MIN_TOUCH);
+        let centre = pos2(self.origin.x + self.dock_w / 2.0, self.y(cy));
+        let hit = Rect::from_center_size(centre, vec2(self.dock_w, height));
+        let up = (self.dock_rect().bottom() - hit.bottom()).min(0.0);
+        hit.translate(vec2(0.0, up))
+    }
+
+    /// Whether the wide arrangement is used.
+    pub fn is_wide(&self) -> bool {
+        self.width / self.tall() >= sizes::WIDE_FROM
+    }
+
+    /// What differs between the two widths.
+    pub fn sizes(&self) -> &'static Sizes {
+        if self.is_wide() {
+            &sizes::WIDE
+        } else {
+            &sizes::SMALL
         }
     }
 
@@ -120,18 +190,13 @@ impl Layout {
         self.origin = pos2(left, top);
         self.width = right - left;
         self.height = bottom - top;
+        self.fit();
         self
     }
 
     /// The usable area: the whole window, or the car's safe area.
     pub fn screen(&self) -> Rect {
         Rect::from_min_size(self.origin, vec2(self.width, self.height))
-    }
-
-    /// The handle that brings the dock back while it is away.
-    pub fn handle_size(&self) -> Vec2 {
-        let width = (self.touch_px * 0.6).max(MIN_TOUCH_PX);
-        vec2(width.round(), (self.touch_px * 1.3).round())
     }
 
     /// The left dock, full height of the usable area.
@@ -160,50 +225,70 @@ impl Layout {
         )
     }
 
-    /// Geometry of the launcher inside `content`: four by two icons, on a wide
-    /// screen a column of cards beside them, dots when there are more pages, and
-    /// while `arranging` a bar on top.
-    pub fn home(&self, content: Rect, arranging: bool, pages: usize) -> HomeGeometry {
-        let mut grid = content;
-        let side = (content.width() > content.height() * 2.2).then(|| {
-            let width = self.touch_px * 5.2;
-            grid.max.x -= width + self.gap * 2.0;
-            Rect::from_min_max(pos2(content.right() - width, content.top()), content.max)
-        });
-        let mut bar = Rect::from_min_size(grid.min, vec2(grid.width(), 0.0));
-        if arranging {
-            bar.max.y += self.touch_px;
-            grid.min.y = bar.bottom() + self.gap;
-        }
-        let mut dots = Rect::from_min_max(grid.left_bottom(), grid.max);
-        if pages > 1 {
-            dots.min.y -= self.touch_px;
-            grid.max.y = dots.top();
-        }
-        let cell = vec2(
-            grid.width() / HOME_COLUMNS as f32,
-            grid.height() / (HOME_CELLS / HOME_COLUMNS) as f32,
-        );
-        let cells: Vec<Rect> = (0..HOME_CELLS)
-            .map(|i| {
-                let (col, row) = (i % HOME_COLUMNS, i / HOME_COLUMNS);
-                let min = grid.min + vec2(cell.x * col as f32, cell.y * row as f32);
-                Rect::from_min_size(min, cell)
+    /// The part of the screen beside the dock, up to its edges.
+    pub fn beside_dock(&self) -> Rect {
+        let mut rect = self.screen();
+        rect.min.x += self.dock_w;
+        rect
+    }
+
+    /// Geometry of the launcher: two rows of icons, with the bar for arranging
+    /// above them and the page dots below.
+    pub fn home(&self) -> HomeGeometry {
+        let area = self.beside_dock();
+        let sizes = self.sizes();
+        let made_for = if self.is_wide() {
+            sizes::WIDE_WIDTH
+        } else {
+            sizes::SMALL_WIDTH
+        };
+        // Another shape of screen spreads the columns over its width.
+        let spread = area.width() / (made_for - bar::WIDTH);
+        let columns: Vec<f32> = sizes
+            .home_cx
+            .iter()
+            .map(|x| area.left() + (x - bar::WIDTH) * spread)
+            .collect();
+        let pitch = columns
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(area.width(), f32::min);
+        let icon = self.px(home::ICON).min(pitch * 0.85);
+        let half = (pitch / 2.0).min(self.px(home::NAME_MAX_WIDTH) * 0.55);
+        let name_below = self.px(home::NAME_BELOW);
+        let edge = self.px(20.0);
+        let icons: Vec<Pos2> = sizes
+            .home_cy
+            .iter()
+            .flat_map(|y| columns.iter().map(|x| pos2(*x, self.y(*y))))
+            .collect();
+        let cells = icons
+            .iter()
+            .map(|c| {
+                let below = name_below + self.px(home::NAME_HEIGHT) / 2.0 + edge;
+                Rect::from_min_max(
+                    pos2(c.x - half, c.y - icon / 2.0 - edge),
+                    pos2(c.x + half, c.y + below),
+                )
             })
             .collect();
-        let label = self.touch_px * HOME_LABEL;
-        let icon = (self.touch_px * 1.35)
-            .min(cell.x * 0.8)
-            .min(cell.y - label)
-            .max(16.0);
+        let dots_h = self.touch(sizes::MIN_TOUCH);
+        let middle = columns.iter().sum::<f32>() / columns.len().max(1) as f32;
+        let mut grid = area;
+        grid.max.y -= dots_h;
+        let bar_edge = self.px(12.0);
         HomeGeometry {
-            bar,
+            bar: Rect::from_min_size(
+                area.min + vec2(bar_edge, bar_edge / 2.0),
+                vec2(area.width() - bar_edge * 2.0, dots_h),
+            ),
             grid,
+            icons,
             cells,
-            dots,
-            side,
+            dots: Rect::from_min_max(grid.left_bottom(), area.max),
+            dots_c: pos2(middle, self.y(sizes.home_dots_cy)),
             icon,
-            label,
+            name_width: self.px(home::NAME_MAX_WIDTH).min(pitch * 0.96),
         }
     }
 
@@ -214,11 +299,6 @@ impl Layout {
         self.touch_px * TAP_SLOP_FACTOR
     }
 
-    /// Height of the first dock line (the clock) inside `dock`, px.
-    pub fn dock_header_y(&self, dock: Rect) -> f32 {
-        dock.top() + self.gap * 2.0 + self.touch_px * 0.35
-    }
-
     /// Geometry of the destination search screen inside `content`.
     ///
     /// The keyboard and the field always get their room. The chip row is dropped
@@ -227,7 +307,7 @@ impl Layout {
     /// the keyboard.
     pub fn search(&self, content: Rect) -> SearchGeometry {
         let key_h = self.touch_px;
-        let field_h = self.touch_px * 1.05;
+        let field_h = self.touch(sizes::search::FIELD_HEIGHT);
         let row_h = self.touch_px;
         let keyboard_h = ROWS as f32 * key_h;
 
@@ -290,51 +370,46 @@ impl Layout {
             })
             .collect()
     }
-
-    /// Size of a dock button (square).
-    pub fn dock_button(&self) -> Vec2 {
-        vec2(
-            self.dock_w - self.gap * 2.0,
-            (self.touch_px * 1.1).max(MIN_TOUCH_PX),
-        )
-    }
 }
 
-/// Rectangles of the launcher.
+/// Places of the launcher.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomeGeometry {
-    /// The bar shown while arranging; no height otherwise.
+    /// The bar shown while arranging.
     pub bar: Rect,
-    /// All icons of a page.
+    /// Where a finger swipes, taps and drags: all but the dots.
     pub grid: Rect,
-    /// The places of a page, row by row.
+    /// Centres of the icons of a page, row by row.
+    pub icons: Vec<Pos2>,
+    /// What belongs to each icon: itself and its name.
     pub cells: Vec<Rect>,
-    /// The page dots; no height with a single page.
+    /// The strip with the page dots.
     pub dots: Rect,
-    /// The cards beside the icons, on a wide screen.
-    pub side: Option<Rect>,
+    /// The middle of the dots.
+    pub dots_c: Pos2,
     /// Edge of an icon.
     pub icon: f32,
-    label: f32,
+    /// The widest pill around a name.
+    pub name_width: f32,
 }
 
 impl HomeGeometry {
+    /// Icons on a page.
+    pub fn per_page(&self) -> usize {
+        self.icons.len().max(1)
+    }
+
     /// The icon in place `cell` of a page; its name goes below.
     pub fn icon_rect(&self, cell: usize) -> Rect {
-        let centre = self
-            .cells
-            .get(cell)
-            .map_or(self.grid.center(), Rect::center);
-        Rect::from_center_size(
-            centre - vec2(0.0, self.label / 2.0),
-            vec2(self.icon, self.icon),
-        )
+        let centre = self.icons.get(cell).copied();
+        let centre = centre.unwrap_or(self.grid.center());
+        Rect::from_center_size(centre, vec2(self.icon, self.icon))
     }
 
     /// The place closest to a point.
     pub fn nearest(&self, at: Pos2) -> usize {
         let distance = |i: &usize| self.icon_rect(*i).center().distance_sq(at);
-        (0..self.cells.len())
+        (0..self.icons.len())
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
             .unwrap_or(0)
     }
@@ -431,30 +506,79 @@ mod tests {
     #[test]
     fn launcher_icons_never_overlap_and_stay_inside() {
         for (w, h, mm) in [
+            (1334, 882, 0),
+            (1920, 882, 0),
             (800, 480, 0),
             (1920, 720, 288),
             (1280, 720, 0),
-            (320, 240, 0),
+            (320, 320, 0),
         ] {
             let l = Layout::new(w, h, mm, 12.0, None);
-            let content = l.content_rect();
-            for (arranging, pages) in [(false, 1), (true, 3)] {
-                let g = l.home(content, arranging, pages);
-                assert_eq!(g.side.is_some(), w == 1920);
-                if pages > 1 {
-                    assert!(g.dots.height() >= l.touch_px - 0.01, "{:?}", g.dots);
-                    assert!(inside(content, g.dots));
+            let g = l.home();
+            assert_eq!(g.per_page(), if w == 1920 { 10 } else { 8 });
+            assert!(inside(l.beside_dock(), g.dots) && inside(l.beside_dock(), g.bar));
+            for i in 0..g.per_page() {
+                let icon = g.icon_rect(i);
+                assert!(inside(g.cells[i], icon), "{w}x{h} {i}: {icon:?}");
+                assert!(inside(g.grid, g.cells[i]), "{w}x{h} {i}: {:?}", g.cells[i]);
+                assert!(icon.top() >= g.bar.bottom(), "{w}x{h} {i}: {icon:?}");
+                assert_eq!(g.nearest(icon.center()), i);
+                for other in &g.cells[..i] {
+                    let shared = other.intersect(g.cells[i]);
+                    assert!(shared.width() < 0.1 || shared.height() < 0.1);
                 }
-                for i in 0..HOME_CELLS {
-                    let icon = g.icon_rect(i);
-                    assert!(inside(g.cells[i], icon), "{w}x{h} {i}: {icon:?}");
-                    assert!(inside(content, g.cells[i]));
-                    assert_eq!(g.nearest(icon.center()), i);
+            }
+        }
+    }
+
+    #[test]
+    fn the_car_gets_the_sizes_as_they_are_in_both_widths() {
+        for (w, sizes) in [(1334, &sizes::SMALL), (1920, &sizes::WIDE)] {
+            // Also with a line or two more, and whatever the glass measures.
+            for (h, mm) in [(882, 0), (886, 0), (882, w / 8)] {
+                let l = Layout::new(w, h, mm, 12.0, None);
+                assert_eq!(l.sizes(), sizes);
+                assert_eq!((l.dock_w, l.body_text), (bar::WIDTH, sizes::BODY));
+                assert!(l.touch_px >= sizes::MIN_TOUCH);
+                let g = l.home();
+                assert_eq!(g.icon, home::ICON);
+                for (i, icon) in g.icons.iter().enumerate() {
+                    let columns = sizes.home_cx.len();
+                    let x = sizes.home_cx[i % columns];
+                    let want = pos2(x, sizes.home_cy[i / columns]);
+                    assert!(icon.distance(want) < 0.5, "{icon:?} {want:?}");
                 }
-                if arranging {
-                    assert!(g.bar.height() >= l.touch_px - 0.01);
-                    assert!(g.bar.bottom() < g.grid.top());
-                }
+                assert_eq!(
+                    l.bar_place(bar::HOME_CY, vec2(46.0, 46.0)).center().y,
+                    813.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hit_areas_of_the_side_bar_keep_apart_on_every_screen() {
+        for (w, h) in [
+            (1334, 882),
+            (1920, 882),
+            (1920, 720),
+            (1280, 720),
+            (800, 480),
+        ] {
+            let l = Layout::new(w, h, 0, 12.0, None);
+            let mut hits = vec![
+                l.bar_hit(bar::RESIZE_HIT.center().y, bar::RESIZE_HIT.height()),
+                l.bar_hit(bar::CLOCK_HIT.center().y, bar::CLOCK_HIT.height()),
+            ];
+            hits.extend(bar::RECENT_CY.map(|cy| l.bar_hit(cy, bar::RECENT_HIT_HEIGHT)));
+            hits.push(l.bar_hit(bar::SLOT_CY, bar::SLOT.y));
+            hits.push(l.bar_hit(bar::HOME_HIT.center().y, bar::HOME_HIT.height()));
+            for pair in hits.windows(2) {
+                assert!(pair[0].bottom() <= pair[1].top() + 0.5, "{w}x{h} {pair:?}");
+            }
+            for hit in hits {
+                assert!(hit.height() >= l.touch(sizes::MIN_TOUCH) - 0.01);
+                assert!(inside(l.dock_rect(), hit), "{w}x{h} {hit:?}");
             }
         }
     }
@@ -490,9 +614,9 @@ mod tests {
 
     #[test]
     fn a_large_touch_target_on_a_short_screen_never_puts_rows_on_the_keyboard() {
-        // 800x480 with a 76 px touch target (8 px/mm, 9.5 mm).
-        let l = Layout::new(800, 480, 100, 9.5, None);
-        assert!((l.touch_px - 76.0).abs() < 0.01, "{}", l.touch_px);
+        // 800x480 with an 84 px touch target (8 px/mm, 10.5 mm).
+        let l = Layout::new(800, 480, 100, 10.5, None);
+        assert!((l.touch_px - 84.0).abs() < 0.01, "{}", l.touch_px);
         let content = l.content_rect();
         let g = l.search(content);
         assert_eq!(g.max_rows, 0, "no room for a row above a 4-row keyboard");
@@ -509,6 +633,7 @@ mod tests {
             (800, 480, 0, 12.0),
             (800, 480, 100, 8.0),
             (800, 480, 100, 9.5),
+            (800, 480, 100, 10.5),
             (1920, 720, 288, 12.0),
             (1920, 720, 288, 20.0),
             (1280, 720, 0, 12.0),
@@ -531,8 +656,8 @@ mod tests {
     #[test]
     fn chips_are_dropped_to_keep_one_row() {
         // Room for a row only without the chip row: the chips go, one row stays.
-        let l = Layout::new(800, 480, 100, 8.0, None);
-        assert!((l.touch_px - 64.0).abs() < 0.01);
+        let l = Layout::new(800, 480, 100, 9.5, None);
+        assert!((l.touch_px - 76.0).abs() < 0.01);
         let g = l.search(l.content_rect());
         assert!(!g.has_chips());
         assert_eq!(g.max_rows, 1);
@@ -540,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_header_follows_a_safe_area_that_starts_below_the_top() {
+    fn the_side_bar_follows_a_safe_area_that_starts_below_the_top() {
         let full = Layout::new(1920, 720, 288, 12.0, None);
         let l = full.with_safe_area(StreamRect {
             x: 40,
@@ -549,15 +674,10 @@ mod tests {
             height: 600,
         });
         let dock = l.dock_rect();
-        assert_eq!(dock.top(), 60.0);
-        assert_eq!(dock.left(), 40.0);
-        let y = l.dock_header_y(dock);
-        assert!(
-            y > dock.top() + l.gap && y < dock.top() + l.touch_px,
-            "the clock sits just under the top of the dock, not of the window: {y}"
-        );
-        assert_eq!(y - dock.top(), full.dock_header_y(full.dock_rect()));
-        assert!(inside(l.screen(), dock));
+        assert_eq!((dock.left(), dock.top()), (40.0, 60.0));
+        let clock = l.bar_place(bar::CLOCK_CY, bar::CLOCK);
+        assert!(inside(dock, clock) && clock.top() > 60.0 + l.px(50.0));
+        assert!(inside(dock, l.bar_hit(bar::HOME_CY, 132.0)));
         assert!(inside(l.screen(), l.content_rect()));
         assert!(inside(l.screen(), l.search(l.content_rect()).keyboard));
     }
@@ -608,7 +728,7 @@ mod tests {
         let g = l.search(content);
         assert!(inside(l.screen(), g.keyboard));
         assert!(inside(l.screen(), g.field));
-        for cell in l.home(content, false, 1).cells {
+        for cell in l.home().cells {
             assert!(inside(l.screen(), cell));
         }
     }
@@ -652,12 +772,5 @@ mod tests {
         assert_eq!(big.origin, pos2(100.0, 0.0));
         assert_eq!(big.width, 1820.0);
         assert_eq!(big.height, 720.0);
-    }
-
-    #[test]
-    fn dock_button_is_inside_dock() {
-        let l = Layout::new(800, 480, 0, 12.0, None);
-        let size = l.dock_button();
-        assert!(size.x <= l.dock_w && size.y <= l.height);
     }
 }

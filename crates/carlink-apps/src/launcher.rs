@@ -46,15 +46,9 @@ pub struct Launcher {
     nav: Arc<NavigationService>,
     events: EventBus,
     state: Mutex<State>,
-    windows: std::sync::OnceLock<Arc<dyn WindowRaiser>>,
 }
 
 impl Launcher {
-    /// The compositor, for the size of the windows.
-    pub fn attach_windows(&self, windows: Arc<dyn WindowRaiser>) {
-        let _ = self.windows.set(windows);
-    }
-
     /// Creates the launcher with the home screen in front.
     pub fn new(
         cfg: Arc<Config>,
@@ -75,7 +69,6 @@ impl Launcher {
                 foreground: AppId::Home,
                 running: HashSet::new(),
             }),
-            windows: std::sync::OnceLock::new(),
         }
     }
 
@@ -198,13 +191,6 @@ impl AppLauncher for Launcher {
 
     async fn leave_sign_in_field(&self) -> ServiceResult<()> {
         self.sign_in.leave_field().await
-    }
-
-    async fn set_full_screen(&self, on: bool) -> ServiceResult<()> {
-        if let Some(windows) = self.windows.get() {
-            windows.full_screen(on).await;
-        }
-        self.waydroid.set_full_screen(on).await
     }
 
     async fn set_zoom(&self, percent: u16) -> ServiceResult<()> {

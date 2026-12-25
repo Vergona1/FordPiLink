@@ -978,6 +978,7 @@ mod tests {
                 }),
                 held: Some(WaitingCall::default()),
                 can_hold: true,
+                can_add: true,
                 ..CallState::default()
             }),
             ShellEvent::Spotify(SpotifyStatus {

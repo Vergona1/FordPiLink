@@ -90,6 +90,10 @@ pub(crate) trait Session: Send + Sync {
     fn holds_one_call(&self) -> bool {
         false
     }
+    /// See [`CallBackend::adds_call`].
+    fn adds_call(&self) -> bool {
+        false
+    }
 }
 
 /// The hands-free link, as the call backend sees it.
@@ -424,6 +428,10 @@ impl CallBackend for DbusBackend {
 
     fn holds_one_call(&self) -> bool {
         self.session().is_ok_and(|session| session.holds_one_call())
+    }
+
+    fn adds_call(&self) -> bool {
+        self.session().is_ok_and(|session| session.adds_call())
     }
 }
 

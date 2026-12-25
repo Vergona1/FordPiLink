@@ -654,6 +654,9 @@ pub struct CallState {
     pub held: Option<WaitingCall>,
     /// The phone link can hold and resume this call. Two calls can always be swapped.
     pub can_hold: bool,
+    /// The phone link can dial another number during a connected call, which then goes
+    /// on hold. Told of the link: whether a call allows it now is another question.
+    pub can_add: bool,
     /// The sound of the connected call is in the car, not on the phone. `None` when
     /// the phone link cannot move it.
     pub audio_in_car: Option<bool>,

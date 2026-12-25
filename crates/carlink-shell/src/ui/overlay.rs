@@ -448,6 +448,7 @@ impl ShellApp {
     fn call_on_phone_screen(&self) -> bool {
         self.phone_screen_visible()
             && !self.contact_filter_open
+            && !self.adding_call
             && self.state.call.status != CallStatus::Idle
     }
 

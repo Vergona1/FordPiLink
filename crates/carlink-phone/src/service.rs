@@ -112,6 +112,11 @@ pub trait CallBackend: Send + Sync + 'static {
     fn holds_one_call(&self) -> bool {
         false
     }
+    /// `true` when `dial` also works during a connected call, which the phone then
+    /// puts on hold.
+    fn adds_call(&self) -> bool {
+        false
+    }
 }
 
 /// Rejects a waiting call and then ends the others, for the backends whose
@@ -502,7 +507,7 @@ impl Actor {
             Command::Dial { number, reply } => {
                 if self.tracker.phone().is_none() {
                     let _ = reply.send(Err(ServiceError::unavailable("no phone connected")));
-                } else if self.tracker.has_calls() {
+                } else if self.tracker.has_calls() && !self.may_add_call() {
                     let _ = reply.send(Err(ServiceError::denied("a call is already in progress")));
                 } else {
                     self.call_backend(reply, move |b| async move { b.dial(&number).await });
@@ -609,6 +614,14 @@ impl Actor {
                 });
             }
         }
+    }
+
+    /// A second call can be dialled: one call is there, and it is connected. The phone
+    /// puts it on hold by itself.
+    fn may_add_call(&self) -> bool {
+        self.tracker.call_count() == 1
+            && self.tracker.snapshot().status == CallStatus::Active
+            && self.backend.adds_call()
     }
 
     /// The call goes on without the car: its audio was left on the phone.
@@ -1085,6 +1098,7 @@ impl Actor {
         snapshot.can_hold = self.tracker.call_count() == 1
             && self.tracker.has_active_or_held()
             && self.backend.holds_one_call();
+        snapshot.can_add = snapshot.phone_connected && self.backend.adds_call();
         if snapshot.status == CallStatus::Active
             && self.cfg.bridge_audio
             && self.backend.moves_audio()
@@ -1411,6 +1425,7 @@ mod tests {
         events: Mutex<mpsc::Receiver<HfpEvent>>,
         log: Arc<StdMutex<Vec<String>>>,
         holds_one: Arc<AtomicBool>,
+        adds: Arc<AtomicBool>,
         moves: Arc<AtomicBool>,
     }
 
@@ -1421,6 +1436,7 @@ mod tests {
                 events: Mutex::new(rx),
                 log: Arc::new(StdMutex::new(Vec::new())),
                 holds_one: Arc::default(),
+                adds: Arc::default(),
                 moves: Arc::default(),
             };
             (Arc::new(backend), tx)
@@ -1494,6 +1510,10 @@ mod tests {
 
         fn holds_one_call(&self) -> bool {
             self.holds_one.load(Ordering::SeqCst)
+        }
+
+        fn adds_call(&self) -> bool {
+            self.adds.load(Ordering::SeqCst)
         }
     }
 
@@ -1691,6 +1711,7 @@ mod tests {
         events: mpsc::Sender<HfpEvent>,
         log: Arc<StdMutex<Vec<String>>>,
         holds_one: Arc<AtomicBool>,
+        adds: Arc<AtomicBool>,
         moves: Arc<AtomicBool>,
         speech: Arc<FakeSpeech>,
         audio: Arc<FakeAudio>,
@@ -1721,6 +1742,7 @@ mod tests {
         let (backend, events) = FakeBackend::new();
         let log = Arc::clone(&backend.log);
         let holds_one = Arc::clone(&backend.holds_one);
+        let adds = Arc::clone(&backend.adds);
         let moves = Arc::clone(&backend.moves);
         let speech = Arc::new(FakeSpeech::default());
         let audio = Arc::new(FakeAudio::default());
@@ -1744,6 +1766,7 @@ mod tests {
             events,
             log,
             holds_one,
+            adds,
             moves,
             speech,
             audio,
@@ -2105,6 +2128,42 @@ mod tests {
         wait_state(&mut calls, |s| s.status == CallStatus::Dialing).await;
         let err = h.telephony.dial("5550102031").await.unwrap_err();
         assert_eq!(err.kind(), "denied");
+    }
+
+    #[tokio::test]
+    async fn a_second_number_is_dialled_only_beside_one_connected_call() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        active_call(&h).await;
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Active).await;
+        // The phone link cannot do it: no button is offered, and nothing is dialled.
+        assert!(!state.can_add);
+        let refused = |e: ServiceError| assert_eq!(e.kind(), "denied");
+        refused(h.telephony.dial("5550102031").await.unwrap_err());
+
+        h.adds.store(true, Ordering::SeqCst);
+        wait_state(&mut calls, |s| s.can_add).await;
+        h.telephony.dial("5550102031").await.unwrap();
+        // Only dialled: the first call is not ended, swapped or held by us.
+        assert_eq!(*h.log.lock().unwrap(), ["dial:5550102031"]);
+
+        // The phone holds the first one, and End is for the new one.
+        let first = "/ag0/call0";
+        let held = HfpEvent::CallChanged {
+            id: first.into(),
+            state: RemoteState::Held,
+            number: Some("1".into()),
+            name: None,
+        };
+        h.events.send(held).await.unwrap();
+        let second = added("/ag0/call1", RemoteState::Dialing, Some("5550102031"));
+        h.events.send(second).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Dialing).await;
+        assert!(state.held.is_some());
+        refused(h.telephony.dial("5550102032").await.unwrap_err());
+        h.telephony.hang_up().await.unwrap();
+        let last = h.log.lock().unwrap().last().cloned();
+        assert_eq!(last.as_deref(), Some("hangup:/ag0/call1"));
     }
 
     #[tokio::test]

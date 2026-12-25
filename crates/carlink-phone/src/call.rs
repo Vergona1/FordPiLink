@@ -266,6 +266,7 @@ impl CallTracker {
             held: other(self.held_behind_id()),
             // The backend knows this, not the calls.
             can_hold: false,
+            can_add: false,
             audio_in_car: None,
             // The actor knows these, and the number of the phone.
             contacts: ContactsRead::NotYet,

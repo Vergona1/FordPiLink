@@ -307,12 +307,14 @@ fn main() -> anyhow::Result<()> {
             let wide = w as f32 / scale - 200.0;
             let keypad = pos2(168.0 + wide / 2.0 + (wide / 4.0).min(300.0) / 2.0, 590.0);
             let keypad = (keypad.to_vec2() * scale).to_pos2();
-            if screen == "call-keypad" && matches!(i, 6 | 7) {
+            let add = keypad + vec2((wide / 4.0).min(300.0) * scale, 0.0);
+            let keypad = if screen == "call-add" { add } else { keypad };
+            if matches!(screen.as_str(), "call-keypad" | "call-add") && matches!(i, 13 | 14) {
                 events.push(Event::PointerMoved(keypad));
                 events.push(Event::PointerButton {
                     pos: keypad,
                     button: PointerButton::Primary,
-                    pressed: i == 6,
+                    pressed: i == 13,
                     modifiers: egui::Modifiers::NONE,
                 });
             }
@@ -525,8 +527,8 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
         "ringing" => CallStatus::Alerting,
         "incoming" | "incoming-map" | "ring" => CallStatus::Incoming,
         "held" => CallStatus::Held,
-        "active" | "muted" | "long" | "unknown" | "keypad" | "home" | "two" | "waiting" | "map"
-        | "waiting-map" => CallStatus::Active,
+        "active" | "muted" | "long" | "unknown" | "keypad" | "add" | "home" | "two" | "waiting"
+        | "map" | "waiting-map" => CallStatus::Active,
         _ => return None,
     };
     let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
@@ -549,6 +551,7 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
             .starts_with("waiting")
             .then(|| party("Sam Sample"))
             .flatten(),
+        can_add: true,
         ..CallState::default()
     };
     Some((call, word.ends_with("map")))

@@ -266,10 +266,13 @@ impl ShellApp {
     }
 
     /// Whether the bar shows the call: on every screen but the phone's own, and not
-    /// for one that only rings, which has its card.
+    /// for one that only rings, which has its card. While somebody is looked for to call
+    /// as well, the phone's screen has no End of its own; once that number is dialled,
+    /// End waits until it is clear which call it ends.
     pub(crate) fn call_in_dock(&self) -> bool {
         let rings = self.state.call.status == CallStatus::Incoming;
-        self.state.in_call() && !rings && !self.phone_screen_visible()
+        let own = self.phone_screen_visible() && !self.adding_call;
+        self.state.in_call() && !rings && !own && self.guard.dialled().is_none()
     }
 
     /// What the place above Home is for now.

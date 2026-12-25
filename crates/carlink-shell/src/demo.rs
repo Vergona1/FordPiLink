@@ -430,6 +430,7 @@ impl FakeDaemon {
                 battery: Some(3),
                 contacts: ContactsRead::Read,
                 contacts_at_unix_ms: Some(crate::app::unix_ms()),
+                can_add: true,
                 ..CallState::default()
             },
             call_ticks_left: 0,
@@ -932,6 +933,10 @@ impl FakeDaemon {
     fn call(&mut self, cmd: CallCommand) {
         match cmd {
             CallCommand::Dial { number } => {
+                // A connected call goes on hold.
+                if self.call.status == CallStatus::Active {
+                    self.call.held = Some(self.current_party());
+                }
                 self.call.status = CallStatus::Dialing;
                 self.call.number = Some(number);
                 self.call.name = None;

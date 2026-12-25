@@ -354,7 +354,7 @@ mod screens {
             let app = &self.app;
             let field = (&app.music_query, &app.video_query, &app.contact_filter);
             format!(
-                "{:?} {:?} {:?} {:?} {} {} {} {} {} {:?} {} {}",
+                "{:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {} {}",
                 app.sent.len(),
                 app.stack,
                 app.music.spot(),
@@ -362,6 +362,7 @@ mod screens {
                 app.list.y(),
                 app.contact_filter_open,
                 app.call_keypad,
+                app.adding_call,
                 app.phone_digits,
                 app.search.text(),
                 app.keyboard,
@@ -468,6 +469,8 @@ mod screens {
             "\"Library\"",
             "\"+\"",
             "\"Keypad\"",
+            // Off until the call is connected; `guard` has its test.
+            "\"Add Call\"",
             "(\"tab\", \"Search\")",
             "\"Account\"",
             "\"Phone\"",

@@ -336,6 +336,12 @@ impl Session for OfonoSession {
         true
     }
 
+    /// `Dial` is refused only beside an active and a held call, or while one rings.
+    /// The hands-free driver marks the active one as held after its `ATD`.
+    fn adds_call(&self) -> bool {
+        true
+    }
+
     async fn hang_up_all(&self, waiting_id: Option<&str>) -> ServiceResult<()> {
         let end_all = async {
             let modem = self.first_modem().await?;

@@ -20,7 +20,7 @@ use crate::screen::grid::{EDGE, Pen, area, around, letters};
 use crate::screen::{PhoneTab, Screen};
 use crate::sizes::phone::{CALL_TIME, CALLER, DIGIT, KEY, LEFT, QUIET_HEIGHT, ROUND, ROW};
 use crate::sizes::search::{FIELD_HEIGHT, ROW as FILTER_ROW};
-use crate::sizes::{CONTROL, HERO_TWO_LINES, TOUCH_GAP, bar, frame};
+use crate::sizes::{CONTROL, HERO_TWO_LINES, MAIN_TOUCH, TOUCH_GAP, bar, frame};
 use crate::theme::{self, Palette};
 use crate::ui::roll::{Frame, List, TOP_BAR};
 use crate::ui::search::rows::{self, Columns, Row, Wait};
@@ -39,6 +39,8 @@ const MAX_DIGITS: usize = 24;
 const TAB_WIDTH: f32 = 200.0;
 /// From one key to the next.
 const KEY_PITCH: Vec2 = vec2(170.0, 150.0);
+/// Width of the way back to the call.
+const BACK_TO_CALL: f32 = 340.0;
 /// Centre of the first row of keys, on the dial pad and during a call.
 const KEYS_TOP: f32 = frame::TOP + KEY / 2.0;
 const CALL_KEYS_TOP: f32 = 216.0;
@@ -116,17 +118,19 @@ impl ShellApp {
         if !in_call {
             self.call_keypad = false;
         }
+        // Another call rings, or this one is over.
+        self.adding_call &= may_add(&call);
         let pen = &Pen::new(ui, l, p);
         if self.contact_filter_open {
             return self.draw_contact_filter(pen, l, a, in_call, now_ms);
         }
-        if in_call {
-            self.contact_shown = None;
-            return self.draw_call(pen, a, &call, true);
-        }
         if let Some(call) = self.guard.dialled().cloned() {
             // The phone has not said yet that it calls.
             return self.draw_call(pen, a, &call, false);
+        }
+        if in_call && !self.adding_call {
+            self.contact_shown = None;
+            return self.draw_call(pen, a, &call, true);
         }
         if let Some(contact) = self.contact_shown.clone() {
             return self.draw_numbers(pen, a, &contact);
@@ -141,11 +145,33 @@ impl ShellApp {
             self.stack.phone = tabs[tapped];
             self.list = List::default();
         }
+        if self.adding_call {
+            let (width, right) = (BACK_TO_CALL, rows::right(&pen.g));
+            let r = around(right - width / 2.0, frame::TITLE_CY, width, MAIN_TOUCH);
+            let back = Some(IconKind::Back);
+            if pen.button(r, "Back to call", back, Look::Primary, true) {
+                self.phone_back();
+                return;
+            }
+        }
         match self.stack.phone {
             PhoneTab::Contacts => self.draw_contacts(pen, a, now_ms),
             PhoneTab::Calls => self.draw_calls(pen, a, now_ms),
             PhoneTab::Keypad => self.draw_dial_pad(pen, a),
         }
+    }
+
+    /// One step back inside the phone: from the numbers of a contact, or from the search
+    /// for a second one to call. `false` when there is none.
+    pub(crate) fn phone_back(&mut self) -> bool {
+        if self.contact_shown.take().is_some() {
+            return true;
+        }
+        let adds = std::mem::take(&mut self.adding_call);
+        if adds {
+            self.guard.note_moved(self.motion.now());
+        }
+        adds
     }
 
     /// The phone book, with a field for a name.
@@ -442,7 +468,15 @@ impl ShellApp {
                 self.call_keypad = !open;
                 self.guard.note_moved(now);
             }
-            Does::Send(_) | Does::Keypad => {}
+            Does::Add if settled => {
+                // The pages come up where the last calls are, one tap from a call: the
+                // second tap of this finger must call nobody.
+                self.adding_call = true;
+                self.stack.phone = PhoneTab::Calls;
+                self.list = List::default();
+                self.guard.note_moved(now);
+            }
+            Does::Send(_) | Does::Keypad | Does::Add => {}
         }
     }
 
@@ -545,9 +579,13 @@ impl ShellApp {
         if format::phone_digits(&number).is_empty() || !self.guard.may_dial(now_ms) {
             return;
         }
+        let call = &self.state.call;
+        if call.status != CallStatus::Idle && !may_add(call) {
+            return;
+        }
         let name = self.name_of(&number);
-        self.guard
-            .note_dialled(&number, name, self.state.dial_failures, now_ms);
+        self.guard.note_dialled(&number, name, &self.state, now_ms);
+        self.adding_call = false;
         a.push(UiAction::Send(ShellCommand::Call(CallCommand::Dial {
             number,
         })));
@@ -614,6 +652,8 @@ enum Does {
     Send(CallCommand),
     /// Shows or hides the keys.
     Keypad,
+    /// Looks for somebody to call as well.
+    Add,
 }
 
 /// How a button of a call looks.
@@ -683,7 +723,7 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
     row.push(mute.only_if(live && !held_on_phone(call)));
 
     let mut quiet = Vec::new();
-    if call.held.is_some() {
+    if live && call.held.is_some() {
         let all = CallCommand::HangUpAll;
         quiet.push(CallButton::send(
             "End all",
@@ -712,13 +752,20 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
     if open {
         return (row, Vec::new());
     }
-    if let Some((label, icon)) = hold_label(call) {
-        row.push(CallButton::send(
-            label,
-            icon,
-            Style::Plain,
-            CallCommand::Swap,
-        ));
+    let hold = hold_label(call)
+        .map(|(label, icon)| CallButton::send(label, icon, Style::Plain, CallCommand::Swap));
+    // With two calls there is one to swap with, and no room for a third.
+    if call.can_add && call.held.is_none() {
+        let add = CallButton::new("Add Call", IconKind::Plus, Style::Plain, Does::Add);
+        row.push(add.only_if(live && may_add(call)));
+        quiet.extend(hold);
+    } else if hold.is_none() && call.held.is_some() {
+        // The new call is not connected yet.
+        let swap = CallCommand::Swap;
+        let swap = CallButton::send("Swap", IconKind::Swap, Style::Plain, swap);
+        row.push(swap.only_if(false));
+    } else {
+        row.extend(hold);
     }
     (row, quiet)
 }
@@ -931,6 +978,12 @@ pub fn hold_label(call: &CallState) -> Option<(&'static str, IconKind)> {
     }
 }
 
+/// Another number can be called now, while this call goes on hold.
+fn may_add(call: &CallState) -> bool {
+    let alone = call.waiting.is_none() && call.held.is_none();
+    call.can_add && call.status == CallStatus::Active && alone
+}
+
 /// A `+` may only start a number (the international prefix).
 pub fn plus_allowed(digits: &str) -> bool {
     digits.is_empty()
@@ -1015,6 +1068,7 @@ mod tests {
             }
             app.contact_filter_open = false;
             app.call_keypad = false;
+            app.adding_call = false;
             app.guard = crate::ui::guard::Guard::default();
         }
         sent
@@ -1074,6 +1128,24 @@ mod tests {
         let (row, quiet) = call_row(&call, false, true);
         assert_eq!(names(&row), ["End", "Mute", "End all", "Sound to phone"]);
         assert!(quiet.is_empty());
+        // A second call can be added, but not to two.
+        let mut call = CallState {
+            can_add: true,
+            can_hold: true,
+            ..CallState::default()
+        };
+        for (status, may) in [(CallStatus::Dialing, false), (CallStatus::Active, true)] {
+            call.status = status;
+            let (row, quiet) = call_row(&call, false, true);
+            assert_eq!(names(&row), ["End", "Mute", "Keypad", "Add Call"]);
+            assert_eq!((row[3].enabled, quiet.len()), (may, usize::from(may)));
+        }
+        call.held = Some(WaitingCall::default());
+        let (row, _) = call_row(&call, false, true);
+        assert_eq!(names(&row), ["End", "Mute", "Keypad", "Swap"]);
+        call.status = CallStatus::Dialing;
+        let (row, _) = call_row(&call, false, true);
+        assert_eq!((row[3].label, row[3].enabled), ("Swap", false));
         // Until the phone calls nothing can be ended.
         let (row, _) = call_row(&CallState::default(), false, false);
         assert!(row.iter().all(|b| !b.enabled));

@@ -216,12 +216,10 @@ Calls and the assistant:
 - An incoming call shows a card over any screen.
 - A second call that rings during a call shows the same card. Answer puts the current
   call on hold; Decline rejects only the waiting one (`RejectWaiting`).
-- The call card on the phone screen has Hold or Resume, and after a second call was
-  answered Swap and End all. All but End all send `Swap`. The daemon does not report
-  a held call behind the current one, so the shell infers it: the waiting call became
-  the current one while the first was still connected. A waiting call that rings on
-  after the first one ended is a single call. If the other side of a held call hangs up, Swap stays until the
-  phone is idle and then acts as Hold.
+- The call on the phone screen has End, Mute, Keypad and Add Call; with two calls Swap and
+  End all. Add Call (`CallState::can_add`) shows the pages of the phone while the call goes on, and
+  `Dial` then places a second call. Nothing is sent to hold the first one: the phone does that for the `ATD` of
+  a second call. Hold and Resume are there only where `CallState::can_hold` is set; they send `Swap` too.
 - A call that starts from elsewhere (handset, assistant) opens the phone screen
   once, unless an external app is in front: then the map stays, the dock shows
   the caller's name and the Phone button turns green.

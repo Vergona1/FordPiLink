@@ -380,6 +380,13 @@ impl Session for PipewireSession {
         true
     }
 
+    /// `Dial` sends `ATD` whatever calls there are, and nothing before it. The phone
+    /// holds the active call for the new one, and says so with `callheld` and in
+    /// its list of calls.
+    fn adds_call(&self) -> bool {
+        true
+    }
+
     async fn dial(&self, number: &str) -> ServiceResult<()> {
         let gateway = self.first_gateway().await?;
         self.invoke(gateway, GATEWAY, "Dial", Some(number)).await

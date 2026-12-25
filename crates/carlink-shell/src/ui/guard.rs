@@ -2,9 +2,10 @@
 //! without the driver: a finger on its way down then lands on what has just come under
 //! it. For a moment that shows the press, and does nothing.
 
-use carlink_core::{CallState, CallStatus};
+use carlink_core::{CallState, CallStatus, WaitingCall};
 
 use crate::app::ShellApp;
+use crate::state::ShellState;
 use crate::ui::dock::Slot;
 
 /// How long what has just come takes no taps, ms.
@@ -41,6 +42,8 @@ struct Dialled {
     since_ms: u64,
     /// `ShellState::dial_failures` then.
     failures: u64,
+    /// The call that was up, and whether another one was on hold.
+    before: (CallStatus, bool),
 }
 
 /// What changed a moment ago.
@@ -105,18 +108,27 @@ impl Guard {
         &mut self,
         number: &str,
         name: Option<String>,
-        failures: u64,
+        state: &ShellState,
         now_ms: u64,
     ) {
+        let up = &state.call;
+        let held = (up.status == CallStatus::Active).then(|| WaitingCall {
+            number: up.number.clone(),
+            name: up.name.clone(),
+            incoming: up.incoming,
+        });
         self.dialled = Some(Dialled {
+            before: (up.status, up.held.is_some()),
+            failures: state.dial_failures,
             call: CallState {
                 status: CallStatus::Dialing,
                 number: Some(number.to_owned()),
                 name,
+                held,
+                can_add: up.can_add,
                 ..CallState::default()
             },
             since_ms: now_ms,
-            failures,
         });
     }
 
@@ -150,7 +162,8 @@ impl ShellApp {
             guard.slot_ms = Some(now_ms);
         }
         let over = |d: &Dialled| {
-            call.status != CallStatus::Idle
+            (call.status, call.second) != d.before
+                || call.waits
                 || !state.call.phone_connected
                 || state.dial_failures != d.failures
                 || now_ms.saturating_sub(d.since_ms) >= PHONE_MS
@@ -380,6 +393,107 @@ mod tests {
             }
             let end = car.place("\"End\"");
             assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+        }
+    }
+
+    #[test]
+    fn a_second_call_is_added_and_never_ends_the_first() {
+        for width in [1334, 1920] {
+            let mut car = Car::new(width);
+            car.app.open(Screen::Phone);
+            car.app.state.contacts = contacts(40);
+            let mut call = CallState {
+                status: CallStatus::Active,
+                name: Some("Alex Demo".into()),
+                phone_connected: true,
+                ..CallState::default()
+            };
+            let show = |car: &mut Car, call: &CallState| {
+                car.app.show_event(ShellEvent::Call(call.clone()));
+                car.pass(33);
+                car.pass(1_000);
+            };
+            let has = |car: &mut Car, what: &str| {
+                take_targets();
+                car.pass(1);
+                take_targets().iter().any(|(_, name)| name.contains(what))
+            };
+            show(&mut car, &call);
+            assert!(!has(&mut car, "Add Call"), "the phone link cannot do it");
+            call.can_add = true;
+            show(&mut car, &call);
+
+            // The pages of the phone, with the way back and End in the side bar.
+            let add = car.place("Add Call");
+            assert_eq!(car.tap(add), []);
+            assert!(car.app.adding_call);
+            car.now -= 66;
+            assert_eq!(dials(&car.tap(add)), 0, "the second tap calls nobody");
+            assert!(has(&mut car, "dock-end") && !has(&mut car, "\"End\""));
+            car.pass(NEW_MS);
+            let back = car.place("Back to call");
+            assert_eq!(car.tap(back), []);
+            assert!(!car.app.adding_call && has(&mut car, "\"End\""));
+            car.pass(NEW_MS);
+            car.tap(add);
+            car.pass(NEW_MS);
+            car.app.stack.phone = PhoneTab::Contacts;
+            let row = car.place("\"row\"");
+            assert_eq!(dials(&car.tap(row)), 1);
+
+            // The phone of the demo has begun by now; a real one takes a moment. Until
+            // then nothing here can end the first call.
+            car.pass(33);
+            car.app.state.call = call.clone();
+            let state = &car.app.state;
+            car.app.guard.note_dialled("5", None, state, car.now);
+            car.pass(33);
+            let dialled = car.app.guard.dialled().expect("it is shown");
+            assert_eq!(dialled.held.as_ref().unwrap().name, call.name);
+            let end = car.place("\"End\"");
+            assert_eq!(car.tap(end), []);
+            assert!(!has(&mut car, "dock-end"));
+
+            // The first one is on hold and the new one is called.
+            call.held = Some(WaitingCall::default());
+            call.status = CallStatus::Dialing;
+            show(&mut car, &call);
+            assert!(car.app.guard.dialled().is_none());
+            assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+        }
+    }
+
+    #[test]
+    fn a_call_that_rings_or_the_end_of_the_first_closes_the_search_for_a_second() {
+        let mut car = Car::new(1334);
+        car.app.open(Screen::Phone);
+        let up = CallState {
+            status: CallStatus::Active,
+            phone_connected: true,
+            can_add: true,
+            ..CallState::default()
+        };
+        for waits in [true, false] {
+            car.app.show_event(ShellEvent::Call(up.clone()));
+            car.pass(33);
+            car.pass(1_000);
+            let add = car.place("Add Call");
+            car.tap(add);
+            assert!(car.app.adding_call);
+            let then = if waits {
+                CallState {
+                    waiting: Some(WaitingCall::default()),
+                    ..up.clone()
+                }
+            } else {
+                CallState {
+                    status: CallStatus::Idle,
+                    ..up.clone()
+                }
+            };
+            car.app.show_event(ShellEvent::Call(then));
+            car.pass(33);
+            assert!(!car.app.adding_call, "{waits}");
         }
     }
 

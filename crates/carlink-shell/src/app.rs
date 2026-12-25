@@ -203,6 +203,8 @@ pub struct ShellApp {
     pub(crate) assistant: AssistantWatch,
     pub(crate) phone_digits: String,
     pub(crate) call_keypad: bool,
+    /// Somebody is looked for to call beside the call that is up.
+    pub(crate) adding_call: bool,
     pub(crate) contact_filter: String,
     pub(crate) contact_filter_open: bool,
     /// The contact whose numbers are listed, to pick one.
@@ -333,6 +335,7 @@ impl ShellApp {
             assistant: AssistantWatch::default(),
             phone_digits: String::new(),
             call_keypad: false,
+            adding_call: false,
             contact_filter: String::new(),
             contact_filter_open: false,
             contact_shown: None,
@@ -587,7 +590,7 @@ impl ShellApp {
         let (steps, part, tabs) = match screen {
             Screen::NowPlaying => self.music.place(),
             Screen::Phone => {
-                let quiet = self.state.call.status == CallStatus::Idle;
+                let quiet = self.state.call.status == CallStatus::Idle || self.adding_call;
                 let contact = self.contact_shown.as_ref().filter(|_| quiet);
                 let shown = contact.map(|c| c.name.clone());
                 (
@@ -612,7 +615,8 @@ impl ShellApp {
             part: if setup { "setup".into() } else { part },
             tabs: tabs && !setup,
             call: screen == Screen::Phone
-                && (self.state.call.status != CallStatus::Idle || self.guard.dialled().is_some()),
+                && (self.guard.dialled().is_some()
+                    || (self.state.call.status != CallStatus::Idle && !self.adding_call)),
         })
     }
 
@@ -624,6 +628,9 @@ impl ShellApp {
                 self.apply(UiAction::Assistant(start));
             }
             TileAction::Open(screen) => {
+                if screen == Screen::Phone {
+                    self.adding_call = false;
+                }
                 if self.stack.current() != screen || self.state.external_foreground() {
                     self.open(screen);
                 }
@@ -847,6 +854,7 @@ impl ShellApp {
             self.music.leave();
         }
         self.contact_shown = None;
+        self.adding_call = false;
         self.list = List::default();
         if screen == Screen::Phone && self.stack.current() != screen {
             // Whoever is called most is one tap away.
@@ -938,7 +946,7 @@ impl ShellApp {
                 } else {
                     let inside = match self.stack.current() {
                         Screen::NowPlaying => self.music.back(),
-                        Screen::Phone => self.contact_shown.take().is_some(),
+                        Screen::Phone => self.phone_back(),
                         _ => false,
                     };
                     self.list = List::default();

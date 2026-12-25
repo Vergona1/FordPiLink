@@ -240,12 +240,18 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 - **Call**: a plain ground, the name large in the middle, below it only the running time ("00:10"), or a word
   while it does not run ("Calling…", "Ringing…", "On hold", "Incoming call"). No picture, no circle with letters.
   Below that one row of round buttons of 150 with their names (38), at most 300 apart: End first, filled red, then
-  Mute, Keypad and one more: Swap with two calls, or Hold where the phone link can do that. They have
+  Mute, Keypad and Add Call; with two calls Swap is in its place. Where the phone link cannot add a call, that place
+  has Hold, or is not there. They have
   a thin line of 2.5 and no fill; one that is switched on is filled with `text`, its sign in the colour of the ground.
   One that does nothing now stays in its place at 35 %.
-- **What a call needs less often** stands as thin pills at the top right: where the sound goes, and End all.
+- **What a call needs less often** stands as thin pills at the top right: where the sound goes, End all,
+  and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
   they are in the row then, and the keypad is not there.
+- **Add Call** opens the pages of the phone (Calls, Contacts, Keypad) while the call goes on. "Back to call", in the
+  accent colour, is at the top right, and End is in the side bar. Whoever is chosen is called at once, and the first
+  call goes on hold. Until the phone has begun with the new one all buttons are off: End could mean the first.
+  A call that rings, and the end of the first one, close these pages.
 - **A call that rings**: Decline in red at the left, where End is later, and Answer in green at the right, in
   this order on every card too.
 - With the keypad open the keys have the left half, and name, End, Mute and Keypad the right one.

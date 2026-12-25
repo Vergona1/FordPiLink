@@ -17,6 +17,7 @@ use carlink_core::ipc::{
     CallCommand, DestinationInput, DictationCommand, IPC_VERSION, LineBuffer, MusicCommand,
     PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
 };
+use carlink_core::wifi::WifiCommand;
 use carlink_core::{
     AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
     MusicPlayer, NavDelivery, NavOutcome, NavRequest, Navigator, ServiceError, ServiceResult,
@@ -32,6 +33,7 @@ use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use crate::hub::{Hub, Snapshot};
 use crate::settings::Settings;
 use crate::watch::gate;
+use crate::wifi::Wifi;
 
 /// A shell that says nothing at first, or stops reading, is dropped.
 const HELLO_WAIT: Duration = Duration::from_secs(5);
@@ -63,6 +65,7 @@ pub struct Services {
     pub spotify: SpotifyAccounts,
     /// Hears of the colours the owner chose.
     pub android: Arc<dyn AndroidHost>,
+    pub wifi: Wifi,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -259,6 +262,8 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::GetRecents
         // The CarPlay session takes one request at a time by itself.
         | C::SwitchScreenSize
+        // Only passed on: the Wi-Fi has a queue of its own.
+        | C::Wifi(_)
         | C::Music(
             MusicCommand::Search { .. }
             | MusicCommand::Browse { .. }
@@ -327,6 +332,7 @@ fn trouble(name: &str) -> &'static str {
         "call.find_contacts" => "Could not search the contacts",
         "call.read_lists" => "Could not ask the phone",
         "pairing" => "Pairing did not work",
+        "wifi" => "Could not change the Wi-Fi",
         "set_setting" => "Setting not saved",
         music if music.starts_with("music.") => "Could not control the music",
         video if video.starts_with("video.") => "Could not control the video",
@@ -406,6 +412,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
         C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
         C::Pairing(_) => "pairing",
+        C::Wifi(_) => "wifi",
         C::Assistant { .. } => "assistant",
         C::Dictate { .. } => "dictate",
         C::SetSetting { .. } => "set_setting",
@@ -698,6 +705,17 @@ async fn perform(
         ShellCommand::Video(command) => return video(to, command, reply).await,
         ShellCommand::Call(command) => return call(to, command, reply).await,
         ShellCommand::Pairing(command) => return pairing(to, command).await,
+        ShellCommand::Wifi(command) => {
+            // Only with the keyboard there is something new to type.
+            if let WifiCommand::Join {
+                password, hidden, ..
+            } = &command
+                && (*hidden || password.is_some())
+            {
+                gate(&to.hub, |g| g.0, "The keyboard")?;
+            }
+            return to.wifi.send(command);
+        }
         ShellCommand::SetSetting { key, value } => {
             let result = to.settings.set(&key, value).await;
             // Also when it could not be saved: the screen has it already.
@@ -1136,6 +1154,7 @@ pub(crate) mod tests {
             bluetooth: phone.bluetooth,
             spotify: apps.spotify,
             android: apps.android,
+            wifi: Wifi::default(),
         };
         (Arc::new(services), stop)
     }

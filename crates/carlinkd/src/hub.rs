@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::nav::Guidance;
+use carlink_core::wifi::WifiState;
 use carlink_core::{
     AndroidStatus, AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination,
     DisplayInfo, EventBus, LinkStatus, MotionState, NavStatus, NowPlaying, PhoneLists, ShellEvent,
@@ -58,6 +59,7 @@ pub struct Snapshot {
     pub assistant: AssistantUiState,
     pub spotify: SpotifyStatus,
     pub pairing: PairingState,
+    pub wifi: WifiState,
     pub settings: Option<SettingsSnapshot>,
     pub apps: Vec<AppInfo>,
     /// The app to open again after Android has started anew.
@@ -128,6 +130,7 @@ impl Snapshot {
         out.push(ShellEvent::Assistant(self.assistant.clone()));
         out.push(ShellEvent::Spotify(self.spotify.clone()));
         out.push(ShellEvent::Pairing(self.pairing.clone()));
+        out.push(ShellEvent::Wifi(self.wifi.clone()));
         if let Some(settings) = &self.settings {
             out.push(ShellEvent::Settings(settings.clone()));
         }
@@ -304,6 +307,7 @@ impl Hub {
             ShellEvent::Assistant(v) => put(&mut now.assistant, v.clone()),
             ShellEvent::Spotify(v) => put(&mut now.spotify, v.clone()),
             ShellEvent::Pairing(v) => put(&mut now.pairing, v.clone()),
+            ShellEvent::Wifi(v) => put(&mut now.wifi, v.clone()),
             ShellEvent::Settings(v) => put(&mut now.settings, Some(v.clone())),
             ShellEvent::Arrival { destination, .. }
             | ShellEvent::ContinueRoute { destination, .. } => {
@@ -383,7 +387,8 @@ impl Hub {
             | CoreEvent::Knob(_)
             | CoreEvent::Voice(_)
             | CoreEvent::MediaInterrupted(_)
-            | CoreEvent::CarSound(_) => return,
+            | CoreEvent::CarSound(_)
+            | CoreEvent::InternetBack => return,
         };
         self.show(event);
     }

@@ -299,7 +299,14 @@ fn main() -> anyhow::Result<()> {
             if i == 5 && screen == "call-home" {
                 app.apply(UiAction::Home);
             }
-            let keypad = pos2(w as f32 * 0.47, h as f32 * 0.70);
+            if i == 5 && screen == "call-ring" {
+                app.apply(UiAction::Open(Screen::Phone));
+            }
+            // The third of four round buttons.
+            let scale = h as f32 / 882.0;
+            let wide = w as f32 / scale - 200.0;
+            let keypad = pos2(168.0 + wide / 2.0 + (wide / 4.0).min(300.0) / 2.0, 590.0);
+            let keypad = (keypad.to_vec2() * scale).to_pos2();
             if screen == "call-keypad" && matches!(i, 6 | 7) {
                 events.push(Event::PointerMoved(keypad));
                 events.push(Event::PointerButton {
@@ -514,13 +521,12 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
     };
     let word = screen.strip_prefix("call-")?;
     let status = match word {
-        "dialing" => CallStatus::Dialing,
+        "dialing" | "second" => CallStatus::Dialing,
         "ringing" => CallStatus::Alerting,
-        "incoming" | "incoming-map" => CallStatus::Incoming,
+        "incoming" | "incoming-map" | "ring" => CallStatus::Incoming,
         "held" => CallStatus::Held,
-        "active" | "keypad" | "home" | "two" | "waiting" | "map" | "waiting-map" => {
-            CallStatus::Active
-        }
+        "active" | "muted" | "long" | "unknown" | "keypad" | "home" | "two" | "waiting" | "map"
+        | "waiting-map" => CallStatus::Active,
         _ => return None,
     };
     let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
@@ -528,10 +534,17 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
     let call = CallState {
         phone_connected: true,
         status,
-        name: Some("Alex Demo".into()),
-        audio_in_car: (status == CallStatus::Active).then_some(word != "keypad"),
+        name: match word {
+            "unknown" => None,
+            "long" => Some("Dr. Bartholomew Featherstonehaugh von und zu Hohenschwangau".into()),
+            _ => Some("Alex Demo".into()),
+        },
+        muted: word == "muted",
+        audio_in_car: (status == CallStatus::Active).then_some(word != "muted"),
         active_since_unix_ms: connected.then_some(since),
-        held: (word == "two").then(|| party("Sam Sample")).flatten(),
+        held: matches!(word, "two" | "second")
+            .then(|| party("Sam Sample"))
+            .flatten(),
         waiting: word
             .starts_with("waiting")
             .then(|| party("Sam Sample"))

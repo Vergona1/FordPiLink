@@ -316,11 +316,18 @@ pub mod phone {
     pub const ROW: f32 = 110.0;
     /// Height of a favourite.
     pub const FAVOURITE: f32 = 170.0;
-    /// Diameter of a key and of a button of the call screen.
+    /// Diameter of a key.
     pub const KEY: f32 = 130.0;
     /// Text size of a digit.
     pub const DIGIT: f32 = 52.0;
-    /// "Answer" and "Decline".
+    /// Diameter of a round button of the call screen.
+    pub const ROUND: f32 = 150.0;
+    /// Text size of the other side's name on it, and of the running time.
+    pub const CALLER: f32 = 84.0;
+    pub const CALL_TIME: f32 = 52.0;
+    /// A quiet button at its top edge.
+    pub const QUIET_HEIGHT: f32 = 90.0;
+    /// "Answer" and "Decline" on a card over an app.
     pub const ANSWER: Vec2 = vec2(260.0, 110.0);
 }
 

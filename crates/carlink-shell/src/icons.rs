@@ -41,6 +41,8 @@ pub enum IconKind {
     Assistant,
     /// Microphone.
     Mic,
+    /// Microphone, crossed out.
+    MicOff,
     /// Gear.
     Settings,
     /// Play triangle.
@@ -57,6 +59,8 @@ pub enum IconKind {
     Forward,
     /// Keyboard (the type-into-app fallback).
     Keyboard,
+    /// Three rows of dots (the keys of a phone).
+    Keypad,
     /// Heart, filled.
     Heart,
     /// Speaker with waves.
@@ -142,6 +146,7 @@ impl IconKind {
         Self::Phone,
         Self::Assistant,
         Self::Mic,
+        Self::MicOff,
         Self::Settings,
         Self::Play,
         Self::Pause,
@@ -150,6 +155,7 @@ impl IconKind {
         Self::Rewind,
         Self::Forward,
         Self::Keyboard,
+        Self::Keypad,
         Self::Heart,
         Self::Volume,
         Self::Mute,
@@ -200,6 +206,7 @@ impl IconKind {
             Self::Phone => "phone",
             Self::Assistant => "assistant",
             Self::Mic => "microphone",
+            Self::MicOff => "microphone off",
             Self::Settings => "settings",
             Self::Play => "play",
             Self::Pause => "pause",
@@ -208,6 +215,7 @@ impl IconKind {
             Self::Rewind => "rewind",
             Self::Forward => "fast forward",
             Self::Keyboard => "keyboard",
+            Self::Keypad => "keypad",
             Self::Heart => "like",
             Self::Volume => "volume",
             Self::Mute => "mute",
@@ -712,6 +720,11 @@ fn sign(kind: IconKind) -> Drawing {
             .arc(12.0, 10.8, 6.9, 0.0, 180.0)
             .line(&[(12.0, 17.7), (12.0, 21.0)])
             .line(&[(8.6, 21.0), (15.4, 21.0)]),
+        IconKind::MicOff => sign(IconKind::Mic)
+            .cut()
+            .line(&[(5.0, 1.8), (21.6, 19.8)])
+            .draw()
+            .line(&[(3.4, 2.6), (20.6, 21.4)]),
         IconKind::Settings => gear().cut().disc(MID, MID, 3.4),
         IconKind::Play => d.area(1.8, &[(5.8, 2.4), (22.4, 12.0), (5.8, 21.6)]),
         IconKind::Pause => d
@@ -725,6 +738,14 @@ fn sign(kind: IconKind) -> Drawing {
             .area(1.3, &[(1.4, 4.6), (12.6, 12.0), (1.4, 19.4)])
             .area(1.3, &[(12.2, 4.6), (23.4, 12.0), (12.2, 19.4)]),
         IconKind::Rewind => sign(IconKind::Forward).mirrored(),
+        IconKind::Keypad => {
+            for y in [5.0, 12.0, 19.0] {
+                for x in [5.0, 12.0, 19.0] {
+                    d = d.disc(x, y, 2.1);
+                }
+            }
+            d
+        }
         IconKind::Keyboard => {
             d = d.frame(2.6, 5.4, 21.4, 18.6, 2.0);
             for x in [6.9, 10.3, 13.7, 17.1] {
@@ -1496,7 +1517,7 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 53);
+        assert_eq!(total, 55);
     }
 
     /// The apps with a tile of our own drawing.
@@ -1560,7 +1581,7 @@ mod tests {
 
             // Signs as large as on both tiles, and as in a row of a list.
             let ground = [p.background.r(), p.background.g(), p.background.b()];
-            let mut sheet = image::RgbImage::from_pixel(1840, 690, image::Rgb(ground));
+            let mut sheet = image::RgbImage::from_pixel(1840, 860, image::Rgb(ground));
             for (i, kind) in IconKind::ALL.iter().enumerate() {
                 let (x, y) = (i % 13 * 140 + 24, i / 13 * 170 + 15);
                 for (n, dx, dy) in [(92, 0, 0), (47, 0, 100), (30, 60, 108)] {

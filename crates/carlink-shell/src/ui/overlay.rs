@@ -528,7 +528,7 @@ impl CallCard {
         let flat = ours && l.width >= l.px(sizes::SMALL_WIDTH) - 1.0;
         if !flat {
             let question = Question::new(l, 1);
-            let (answer, decline) = question.beside(l);
+            let (decline, answer) = question.beside(l);
             return Self {
                 rect: question.rect,
                 answer,
@@ -549,8 +549,9 @@ impl CallCard {
         let size = vec2(l.px(card::CALL_BUTTON.x), l.touch(card::CALL_BUTTON.y));
         let edge = l.px(place.right() - card::CALL_BUTTONS_RIGHT);
         let last = pos2(rect.right() - edge - size.x / 2.0, rect.center().y);
-        let decline = Rect::from_center_size(last, size);
-        let answer = decline.translate(vec2(-size.x - l.px(sizes::TOUCH_GAP), 0.0));
+        // Red at the left, as on the phone screen.
+        let answer = Rect::from_center_size(last, size);
+        let decline = answer.translate(vec2(-size.x - l.px(sizes::TOUCH_GAP), 0.0));
         Self {
             rect,
             answer,
@@ -574,7 +575,7 @@ impl CallCard {
         let painter = ui.painter();
         paint_card(painter, self.rect, l, p);
         let left = self.rect.left() + l.px(card::CALL_NAME_X - card::CALL.left());
-        let room = self.answer.left() - l.px(CARD_INSET) - left;
+        let room = self.decline.left() - l.px(CARD_INSET) - left;
         let middle = self.rect.center().y;
         let at = |y: f32| pos2(left, middle + l.px(y));
         let side = Align2::LEFT_CENTER;
@@ -916,13 +917,13 @@ mod tests {
             for rows in [1, 2] {
                 let question = Question::new(&l, rows);
                 assert_eq!(question.rect.min, pos2(168.0, 16.0));
-                let (answer, decline) = question.beside(&l);
+                let (decline, answer) = question.beside(&l);
                 assert_eq!(answer.size(), phone::ANSWER);
-                assert!(answer.right() < decline.left());
+                assert!(decline.right() < answer.left());
                 let [go, dismiss] = question.stacked(&l);
                 assert_eq!(go.height(), sizes::MIN_TOUCH);
                 assert!(go.bottom() < dismiss.top());
-                let last = if rows == 1 { decline } else { dismiss };
+                let last = if rows == 1 { answer } else { dismiss };
                 assert!(question.rect.contains_rect(last), "{rows}");
             }
         }
@@ -1055,8 +1056,8 @@ mod tests {
             assert_eq!(button.size(), card::CALL_BUTTON);
             assert!(card.rect.contains_rect(button));
         }
-        assert_eq!(card.decline.left() - card.answer.right(), sizes::TOUCH_GAP);
-        assert_eq!(card.decline.right(), card::CALL_BUTTONS_RIGHT);
+        assert_eq!(card.answer.left() - card.decline.right(), sizes::TOUCH_GAP);
+        assert_eq!(card.answer.right(), card::CALL_BUTTONS_RIGHT);
         let wide = Layout::new(1920, 882, 0, 12.0, None);
         let high = CallCard::new(&wide, true, true);
         assert_eq!((high.rect.left(), high.rect.right()), (168.0, 1888.0));

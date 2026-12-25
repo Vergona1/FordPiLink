@@ -25,6 +25,7 @@ Apple's icons, fonts and wallpapers are not used.
 |---|---|---|
 | Hero | 60 bold | Song, caller, next turn. Too long: two lines of 52, then an ellipsis |
 | Title | 52 bold | Screen title |
+| Caller | 84, its time 52 | The other side of a call; too long: Hero on two lines, not bold |
 | Heading | 40 | Section (bold), artist |
 | Control | 38 | Names one decides by: playlist, contact, place, tab, button |
 | Body, small | 34 | Values, second lines, app names, times, album |
@@ -55,6 +56,7 @@ Apple's icons, fonts and wallpapers are not used.
 | `accent` | `#2456DA` | `#82A6FF` | What can be tapped, what is chosen |
 | `danger` | `#C21A12` | `#FF6B62` | Red text and signs: missed calls, faults. Not on a key or a chosen tile |
 | `danger_fill` | `#C21A12` | `#D92D23` | Red button with white words: ending |
+| `call` | `#E9E9EF` | `#323238` | The plain ground of a call |
 | `ok` | `#187034` | `#34C759` | Green text and signs |
 | `ANSWER` | `#187034` | `#187034` | Green button with white words: answering |
 | `warning` | `#825400` | `#F7B731` | Warnings |
@@ -233,9 +235,20 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   Grey shapes keep the places while the iPhone is asked, 30 s at most. For half a second after the page
   moved by itself, or shows somebody else in the same place, a tap calls nobody. After "Ask again" it says
   "Asking your iPhone" until the answer is there, 45 s at most. A list that the iPhone does not share says so in one calm sentence with
-  the way to its switch, and the other list stays. On all tabs: rows of 110; round keys of 130; round buttons in a call.
-  A contact with one number is called at once, one with more shows them to pick from. While a second call
-  waits, the picture of the first caller and the keypad make room for its card.
+  the way to its switch, and the other list stays. On all tabs: rows of 110; round keys of 130.
+  A contact with one number is called at once, one with more shows them to pick from.
+- **Call**: a plain ground, the name large in the middle, below it only the running time ("00:10"), or a word
+  while it does not run ("Calling…", "Ringing…", "On hold", "Incoming call"). No picture, no circle with letters.
+  Below that one row of round buttons of 150 with their names (38), at most 300 apart: End first, filled red, then
+  Mute, Keypad and one more: Swap with two calls, or Hold where the phone link can do that. They have
+  a thin line of 2.5 and no fill; one that is switched on is filled with `text`, its sign in the colour of the ground.
+  One that does nothing now stays in its place at 35 %.
+- **What a call needs less often** stands as thin pills at the top right: where the sound goes, and End all.
+  "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
+  they are in the row then, and the keypad is not there.
+- **A call that rings**: Decline in red at the left, where End is later, and Answer in green at the right, in
+  this order on every card too.
+- With the keypad open the keys have the left half, and name, End, Mute and Keypad the right one.
 - Tabs are always all there, also when a list is empty: nothing moves under a finger.
 - Two columns run to the right margin when the list has no arrows.
 - **Fuel stops**: the distance, and "Closed" in the colour of a warning when that is known. Closed ones come
@@ -252,9 +265,10 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 - **What was just tapped shows at once**: pause, like, shuffle and repeat, before the player has answered; after
   4 s without an answer the truth is back. A finger on the time bar moves the knob, and the song goes there once,
   where the finger is lifted. 160 px above or below the bar nothing happens.
-- **Buttons of a call** take no tap for 0.6 s after they changed their meaning, and one tap on Answer or Decline is
+- **Buttons of a call** take no tap for 0.6 s after they changed their meaning; only ending does. After a tap that
+  moved them, as on Keypad, none does. One tap on Answer or Decline is
   enough. "Calling" is there with the tap, and nobody else can be called until it began or failed. A single call on
-  hold says "Resume it on your iPhone" and has no Mute.
+  hold says "Resume it on your iPhone", and its Mute is off.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.
 
@@ -313,7 +327,7 @@ front with its plain map.
 Plain, short, sentence case. Say what happened and what to do: "No internet. Starlink may still be
 starting." Never show codes; put them in Settings, under Details. "Android", "daemon" and "backend"
 are not words for the driver: an app is getting ready. Buttons keep one name throughout:
-Go, Search, Done, Not now, Undo, Close, End call. The key that confirms says what it does: Go for a
+Go, Search, Done, Not now, Undo, Close, End (beside a text field End call). The key that confirms says what it does: Go for a
 destination and for text typed into an app, Search for music and videos, Done for a name.
 
 ## 13. Motion

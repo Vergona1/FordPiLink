@@ -153,6 +153,17 @@ pub fn duration_ms(ms: u64) -> String {
     }
 }
 
+/// How long a call has run: `"00:10"` or `"1:02:09"`.
+pub fn call_length(ms: u64) -> String {
+    let total_s = ms / 1000;
+    let (h, m, s) = (total_s / 3600, (total_s / 60) % 60, total_s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 /// Video position in seconds with the same rules as [`duration_ms`].
 pub fn duration_s(seconds: f64) -> String {
     if !seconds.is_finite() || seconds < 0.0 {
@@ -252,6 +263,18 @@ pub fn pairing_code(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_has_two_figures_for_the_minutes() {
+        for (ms, text) in [
+            (0, "00:00"),
+            (10_900, "00:10"),
+            (754_000, "12:34"),
+            (3_729_000, "1:02:09"),
+        ] {
+            assert_eq!(call_length(ms), text);
+        }
+    }
 
     #[test]
     fn distances_in_both_systems() {

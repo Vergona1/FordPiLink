@@ -54,6 +54,7 @@ pub(crate) struct Guard {
     slot_ms: Option<u64>,
     dialled: Option<Dialled>,
     answered_ms: Option<u64>,
+    moved_ms: Option<u64>,
     /// `ShellState::call_failures` at the last picture.
     failures: u64,
 }
@@ -73,6 +74,15 @@ impl Guard {
         is_new(self.slot_ms, now_ms, NEW_MS)
     }
 
+    /// A tap has just put other buttons in the place of these.
+    pub(crate) fn has_moved(&self, now_ms: u64) -> bool {
+        is_new(self.moved_ms, now_ms, NEW_MS)
+    }
+
+    pub(crate) fn note_moved(&mut self, now_ms: u64) {
+        self.moved_ms = Some(now_ms);
+    }
+
     /// The call that rings was answered or declined here, and the phone has not said
     /// what became of it.
     pub(crate) fn answered(&self, now_ms: u64) -> bool {
@@ -86,6 +96,7 @@ impl Guard {
     /// A number may be dialled.
     pub(crate) fn may_dial(&self, now_ms: u64) -> bool {
         !self.call_is_new(now_ms)
+            && !self.has_moved(now_ms)
             && !is_new(self.contacts_ms, now_ms, NEW_MS)
             && self.dialled.is_none()
     }
@@ -342,8 +353,34 @@ mod tests {
             assert_eq!(car.tap(answer + vec2(x, 0.0)), []);
         }
         // Ending is always possible.
-        let end = car.place("End call");
+        let end = car.place("\"End\"");
         assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+    }
+
+    #[test]
+    fn a_second_tap_on_the_keypad_does_not_end_the_call() {
+        for width in [1334, 1920] {
+            let mut car = Car::new(width);
+            car.app.open(Screen::Phone);
+            car.call(CallStatus::Active);
+            car.pass(33);
+            car.pass(2_000);
+            for _ in 0..2 {
+                // The row moves over for the keys, and back.
+                let keypad = car.place("\"Keypad\"");
+                let was = car.app.call_keypad;
+                car.tap(keypad);
+                assert_ne!(car.app.call_keypad, was);
+                for x in [-140.0, -60.0, 0.0, 60.0, 140.0] {
+                    car.now -= 66;
+                    assert_eq!(car.tap(keypad + vec2(x, 0.0)), [], "{width} {x}");
+                }
+                assert_ne!(car.app.call_keypad, was);
+                car.pass(NEW_MS);
+            }
+            let end = car.place("\"End\"");
+            assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+        }
     }
 
     #[test]

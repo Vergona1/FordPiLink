@@ -912,13 +912,13 @@ fn a_call_is_there_at_once_and_gone_at_once() {
     reel.call(CallStatus::Active);
     reel.step();
     assert_eq!(reel.app.stack.current(), Screen::Phone);
-    let first = reel.find("End call").expect("the call");
+    let first = reel.find("End").expect("the call");
     assert_eq!(first.1, 1.0);
     reel.rest_for(10);
-    assert_eq!(reel.find("End call"), Some(first));
+    assert_eq!(reel.find("End"), Some(first));
     reel.app.apply(UiAction::Home);
     reel.step();
-    assert!(reel.find("End call").is_none());
+    assert!(reel.find("End").is_none());
     assert_eq!(reel.find("Waze").expect("home").1, 1.0);
 }
 

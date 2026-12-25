@@ -1063,18 +1063,18 @@ fn an_empty_answer_about_fuel_or_videos_is_said_at_once() {
 }
 
 #[test]
-fn a_call_is_ended_with_end_call_and_its_time_is_white() {
+fn a_call_is_ended_with_end_and_its_time_is_white() {
     for (name, set) in screens() {
         if !["call", "call with keys", "two calls"].contains(&name) {
             continue;
         }
         let mut stage = Stage::new(1334, set);
         let words = stage.words();
-        assert!(words.iter().any(|w| w.text == "End call"), "{name}");
+        assert!(words.iter().any(|w| w.text == "End"), "{name}");
         assert!(!words.iter().any(|w| w.text == "Hang up"), "{name}");
-        let time = words.iter().find(|w| w.text.starts_with("Connected · 1:0"));
+        let time = words.iter().find(|w| w.text.starts_with("01:0"));
         assert_eq!(time.expect("the time").colour, Color32::WHITE, "{name}");
-        let at = stage.target("End call").center();
+        let at = stage.target("\"End\"").center();
         stage.tap(at);
         let end = ShellCommand::Call(CallCommand::HangUp);
         assert!(stage.app.sent.contains(&end), "{name}");

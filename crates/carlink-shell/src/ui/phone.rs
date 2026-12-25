@@ -6,7 +6,7 @@
 //! While the name filter is being typed, the keyboard takes the full width with the
 //! field and the matching contacts above it.
 
-use egui::{Align2, FontId, Rect, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, Rect, Response, Stroke, Ui, Vec2, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
 use carlink_core::{CallState, CallStatus, Contact, ContactsRead, PhoneNumber, ShellCommand};
@@ -18,11 +18,10 @@ use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::screen::grid::{EDGE, Pen, area, around, letters};
 use crate::screen::{PhoneTab, Screen};
-use crate::sizes::phone::{ANSWER, DIGIT, KEY, LEFT, ROW};
+use crate::sizes::phone::{CALL_TIME, CALLER, DIGIT, KEY, LEFT, QUIET_HEIGHT, ROUND, ROW};
 use crate::sizes::search::{FIELD_HEIGHT, ROW as FILTER_ROW};
-use crate::sizes::{CONTROL, HERO, SMALL_TEXT, TOUCH_GAP, frame};
-use crate::theme::Palette;
-use crate::ui::calls;
+use crate::sizes::{CONTROL, HERO_TWO_LINES, TOUCH_GAP, bar, frame};
+use crate::theme::{self, Palette};
 use crate::ui::roll::{Frame, List, TOP_BAR};
 use crate::ui::search::rows::{self, Columns, Row, Wait};
 use crate::ui::widgets::{self, Look};
@@ -48,11 +47,11 @@ const KEYS_RIGHT: f32 = LEFT + KEY_PITCH.x * 2.0 + KEY;
 /// Top of the contacts, below the field.
 const CONTACTS_TOP: f32 = frame::TOP + FIELD_HEIGHT + frame::GROUP_GAP;
 /// Height of the name of a call on one line and on two.
-const NAME_CY: f32 = 316.0;
-const LONG_NAME_CY: [f32; 2] = [302.0, 360.0];
+const NAME_CY: f32 = 284.0;
+const LONG_NAME_CY: [f32; 2] = [264.0, 328.0];
 /// Height of the buttons of a call, and the distance between them at most.
-const CALL_CY: f32 = 620.0;
-const CALL_STEP: f32 = 230.0;
+const CALL_CY: f32 = 590.0;
+const CALL_STEP: f32 = 300.0;
 /// While there are no contacts, the phone is asked again after this time, ms.
 const ASK_AGAIN_MS: u64 = 15_000;
 /// Contacts older than this are asked for again, ms.
@@ -123,12 +122,11 @@ impl ShellApp {
         }
         if in_call {
             self.contact_shown = None;
-            return self.draw_call(pen, a, &call);
+            return self.draw_call(pen, a, &call, true);
         }
-        if let Some(call) = self.guard.dialled() {
+        if let Some(call) = self.guard.dialled().cloned() {
             // The phone has not said yet that it calls.
-            let side = area(LEFT, 0.0, rows::right(&pen.g) - LEFT, pen.g.height);
-            return draw_party(pen, side, call);
+            return self.draw_call(pen, a, &call, false);
         }
         if let Some(contact) = self.contact_shown.clone() {
             return self.draw_numbers(pen, a, &contact);
@@ -379,121 +377,73 @@ impl ShellApp {
         }
     }
 
-    /// A call in progress or ringing: who, how it stands, and round buttons. A call
-    /// that waits meanwhile has its own card, drawn over every screen
-    /// (`ui::overlay`).
-    fn draw_call(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, call: &CallState) {
-        // Only what works now has a button: tones need a connected call, and not
-        // every phone link can hold a single one.
-        let tones = call.status == CallStatus::Active;
-        self.call_keypad &= tones;
-        // The card of a call that waits lies where the first keys are.
-        let keys = tones && call.waiting.is_none();
-        let open = self.call_keypad && keys;
+    /// A call in progress or ringing: who, how it stands, and one row of round buttons,
+    /// the red one first. What is needed less often stands at the top edge. A call that
+    /// waits meanwhile has its own card, drawn over every screen (`ui::overlay`).
+    ///
+    /// `live` is off while the phone has not said yet that it calls: the buttons have
+    /// their places then, and do nothing.
+    fn draw_call(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, call: &CallState, live: bool) {
+        // Tones need a connected call, and the card of one that waits lies where the
+        // first keys are.
+        let keys = call.status == CallStatus::Active && call.waiting.is_none();
+        self.call_keypad &= keys;
+        let open = self.call_keypad;
         // The keys take the left half, and the rest moves over.
         let left = if open { KEYS_RIGHT + TOUCH_GAP } else { LEFT };
         let side = area(left, 0.0, rows::right(&pen.g) - left, pen.g.height);
-        let command = |command| UiAction::Send(ShellCommand::Call(command));
+        let now = self.motion.now();
 
-        if call.status == CallStatus::Incoming {
-            let (cx, cy, size) = (side.center().x, CALL_CY, ANSWER);
+        let ground = area(bar::WIDTH, 0.0, pen.g.width - bar::WIDTH, pen.g.height);
+        pen.fill(ground, 0.0, pen.p.call);
+        draw_party(pen, side, call);
+        let (row, quiet) = if call.status == CallStatus::Incoming {
             // One answer is enough, however long the phone takes.
-            let waits = !self.guard.answered(self.motion.now());
-            for (at, label, icon, look, answer) in [
-                (
-                    -1.0,
-                    "Answer",
-                    IconKind::Phone,
-                    Look::Ok,
-                    CallCommand::Answer,
-                ),
-                (
-                    1.0,
-                    "Decline",
-                    IconKind::HangUp,
-                    Look::Danger,
-                    CallCommand::HangUp,
-                ),
-            ] {
-                let r = around(cx + at * (size.x / 2.0 + 30.0), cy, size.x, size.y);
-                if pen.button(r, label, Some(icon), look, waits) {
-                    a.push(command(answer));
-                }
-            }
-            return draw_party(pen, side, call);
-        }
-
-        // From the left: mute, keypad, hold, sound, and red at the end.
-        let muted = call.muted;
-        // Nobody hears a call on hold, and only the phone can go on with this one.
-        let mute = !held_on_phone(call);
-        // The buttons have just come under the finger, or moved. Only ending is never
-        // wrong.
-        let settled = !self.guard.call_is_new(self.motion.now());
-        let hold = hold_label(call).filter(|_| !open);
-        let audio = call.audio_in_car.filter(|_| tones && !open);
-        let two = call.held.is_some();
-        let count = 1
-            + usize::from(mute)
-            + usize::from(keys)
-            + usize::from(hold.is_some())
-            + usize::from(audio.is_some())
-            + usize::from(two);
-        let step = (side.width() / count as f32).min(CALL_STEP);
-        let first = side.center().x - step * (count - 1) as f32 / 2.0;
-        let place = |i: usize| first + step * i as f32;
-        let toggle = |on| if on { Look::Selected } else { Look::Normal };
-        let round = |i: usize, label: &str, icon: IconKind, look: Look| {
-            round_button(pen, place(i), CALL_CY, step, label, icon, look)
+            (ringing_row(!self.guard.answered(now)), Vec::new())
+        } else {
+            call_row(call, open, live)
         };
-
-        let last = count - 1;
-        let end = if two { last - 1 } else { last };
-        if round(end, "End call", IconKind::HangUp, Look::Danger) {
-            a.push(command(CallCommand::HangUp));
-        }
-        if two && round(last, "End all", IconKind::Close, Look::Danger) {
-            a.push(command(CallCommand::HangUpAll));
-        }
-        // Mute follows the daemon's state, so it stays right after a reconnect.
-        let label = if muted { "Unmute" } else { "Mute" };
-        if mute && round(0, label, IconKind::Mic, toggle(muted)) && settled {
-            a.push(command(CallCommand::SetMuted { muted: !muted }));
-        }
-        let mut next = 1;
-        let mut place_next = || {
-            next += 1;
-            next - 1
-        };
-        let mut keypad = self.call_keypad;
-        if keys {
-            let look = toggle(keypad);
-            if round(place_next(), "Keypad", IconKind::Keyboard, look) && settled {
-                keypad = !keypad;
+        let step = (side.width() / row.len() as f32).min(CALL_STEP);
+        let first = side.center().x - step * (row.len() - 1) as f32 / 2.0;
+        let mut tapped = None;
+        for (i, button) in row.iter().enumerate() {
+            if round_button(pen, first + step * i as f32, step, button) {
+                tapped = Some(button.does.clone());
             }
         }
-        if let Some((label, icon)) = hold
-            && round(place_next(), label, icon, Look::Normal)
-            && settled
-        {
-            a.push(command(CallCommand::Swap));
-        }
-        // Says where the sound goes when tapped.
-        if let Some(in_car) = audio {
-            let (label, icon) = if in_car {
-                ("To phone", IconKind::Smartphone)
-            } else {
-                ("To car", IconKind::Volume)
-            };
-            if round(place_next(), label, icon, Look::Normal) && settled {
-                a.push(command(CallCommand::SetAudio { in_car: !in_car }));
+        let mut right = rows::right(&pen.g);
+        for button in &quiet {
+            let (left, clicked) = quiet_button(pen, right, button);
+            if clicked {
+                tapped = Some(button.does.clone());
             }
+            right = left - TOUCH_GAP;
         }
         if open {
             self.draw_keys(pen, a, CALL_KEYS_TOP, true);
         }
-        self.call_keypad = keypad;
-        draw_party(pen, side, call);
+        // A second tap that finds other buttons than the first one does nothing.
+        let Some(does) = tapped.filter(|_| !self.guard.has_moved(now)) else {
+            return;
+        };
+        // The buttons have just come under the finger. Ending is never wrong, and a call
+        // that rings may be answered at once.
+        let settled = !self.guard.call_is_new(now);
+        let always = [
+            CallCommand::HangUp,
+            CallCommand::HangUpAll,
+            CallCommand::Answer,
+        ];
+        match does {
+            Does::Send(command) if settled || always.contains(&command) => {
+                a.push(UiAction::Send(ShellCommand::Call(command)));
+            }
+            Does::Keypad if settled => {
+                self.call_keypad = !open;
+                self.guard.note_moved(now);
+            }
+            Does::Send(_) | Does::Keypad => {}
+        }
     }
 
     /// Dial pad: the keys with plus, Call and backspace below them, and the number
@@ -658,74 +608,226 @@ fn key(
     enabled && response.clicked()
 }
 
-/// A round button of the call with its name below; both take the tap.
-fn round_button(
-    pen: &Pen<'_>,
-    cx: f32,
-    cy: f32,
-    step: f32,
-    label: &str,
+/// What a button of a call does.
+#[derive(Debug, Clone, PartialEq)]
+enum Does {
+    Send(CallCommand),
+    /// Shows or hides the keys.
+    Keypad,
+}
+
+/// How a button of a call looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Plain,
+    /// Switched on.
+    On,
+    End,
+    Answer,
+}
+
+/// A button of a call.
+#[derive(Debug, Clone, PartialEq)]
+struct CallButton {
+    label: &'static str,
     icon: IconKind,
-    look: Look,
-) -> bool {
-    let r = around(cx, cy, KEY, KEY);
-    let hit = area(cx - step / 2.0, r.top(), step, KEY + 60.0);
-    let response = pen.hit(hit, ("call", label));
-    let (fill, ink) = widgets::colours(look, &pen.p);
-    let fill = if look == Look::Normal {
-        pen.p.raised
+    style: Style,
+    /// One that does nothing now keeps its place, greyed out: the others do not move.
+    enabled: bool,
+    does: Does,
+}
+
+impl CallButton {
+    fn new(label: &'static str, icon: IconKind, style: Style, does: Does) -> Self {
+        Self {
+            label,
+            icon,
+            style,
+            enabled: true,
+            does,
+        }
+    }
+
+    fn send(label: &'static str, icon: IconKind, style: Style, command: CallCommand) -> Self {
+        Self::new(label, icon, style, Does::Send(command))
+    }
+
+    fn only_if(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// The buttons of a call that rings. Red is at the left, where End is later.
+fn ringing_row(open: bool) -> Vec<CallButton> {
+    let (decline, answer) = (CallCommand::HangUp, CallCommand::Answer);
+    vec![
+        CallButton::send("Decline", IconKind::HangUp, Style::End, decline).only_if(open),
+        CallButton::send("Answer", IconKind::Phone, Style::Answer, answer).only_if(open),
+    ]
+}
+
+/// The row of round buttons of a call, from the left, and the quiet ones at the top
+/// edge, from the right.
+fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<CallButton>) {
+    let on = |on| if on { Style::On } else { Style::Plain };
+    let active = call.status == CallStatus::Active;
+    let end = CallCommand::HangUp;
+    let mut row = vec![CallButton::send("End", IconKind::HangUp, Style::End, end).only_if(live)];
+    // Mute follows the daemon's state, so it stays right after a reconnect. Nobody hears
+    // a call on hold, and only the phone can go on with this one.
+    let muted = call.muted;
+    let label = if muted { "Unmute" } else { "Mute" };
+    let mute = CallCommand::SetMuted { muted: !muted };
+    let mute = CallButton::send(label, IconKind::MicOff, on(muted), mute);
+    row.push(mute.only_if(live && !held_on_phone(call)));
+
+    let mut quiet = Vec::new();
+    if call.held.is_some() {
+        let all = CallCommand::HangUpAll;
+        quiet.push(CallButton::send(
+            "End all",
+            IconKind::HangUp,
+            Style::Plain,
+            all,
+        ));
+    }
+    if let Some(in_car) = call.audio_in_car.filter(|_| active) {
+        // Says where the sound goes when tapped. Lit while it is not in the car.
+        let (label, icon) = if in_car {
+            ("Sound to phone", IconKind::Smartphone)
+        } else {
+            ("Sound to car", IconKind::Volume)
+        };
+        let command = CallCommand::SetAudio { in_car: !in_car };
+        quiet.push(CallButton::send(label, icon, on(!in_car), command));
+    }
+    if call.waiting.is_some() {
+        // Its card has the top edge, and there are no keys: they get the room of those.
+        row.append(&mut quiet);
+        return (row, quiet);
+    }
+    let keypad = CallButton::new("Keypad", IconKind::Keypad, on(open), Does::Keypad);
+    row.push(keypad.only_if(active));
+    if open {
+        return (row, Vec::new());
+    }
+    if let Some((label, icon)) = hold_label(call) {
+        row.push(CallButton::send(
+            label,
+            icon,
+            Style::Plain,
+            CallCommand::Swap,
+        ));
+    }
+    (row, quiet)
+}
+
+impl Style {
+    /// The colour of the button, if it is filled, and of what is on it.
+    fn colours(self, p: &Palette) -> (Option<Color32>, Color32) {
+        match self {
+            Self::Plain => (None, p.text),
+            Self::On => (Some(p.text), p.call),
+            Self::End => (Some(p.danger_fill), Color32::WHITE),
+            Self::Answer => (Some(theme::ANSWER), Color32::WHITE),
+        }
+    }
+}
+
+/// How much one sees of a button that does nothing now, and of its name.
+const OFF: f32 = 0.35;
+const OFF_NAME: f32 = 0.55;
+/// The line around a button that is not filled.
+const LINE: f32 = 2.5;
+
+/// The ground or the edge of a button, with the finger on it. Returns the colour of
+/// what goes on it.
+fn paint_ground(pen: &Pen<'_>, r: Rect, button: &CallButton, response: &Response) -> Color32 {
+    let (fill, ink) = button.style.colours(&pen.p);
+    let share = if button.enabled { 1.0 } else { OFF };
+    let radius = r.height() / 2.0;
+    if let Some(fill) = fill {
+        pen.fill(r, radius, fill.gamma_multiply(share));
     } else {
-        fill
-    };
-    pen.fill(r, KEY / 2.0, fill);
-    pen.press_on(r, KEY / 2.0, &response, fill);
-    pen.icon(icon, cx, cy, 60.0, ink);
-    let (cy, middle) = (r.bottom() + 32.0, Align2::CENTER_CENTER);
-    let (size, room) = (SMALL_TEXT, step - 8.0);
-    pen.text(cx, cy, middle, label, size, pen.p.text, room);
-    response.clicked()
+        let line = Stroke::new(pen.g.px(LINE), ink.gamma_multiply(share));
+        let inside = egui::StrokeKind::Inside;
+        pen.painter
+            .rect_stroke(pen.g.rect(r), pen.g.px(radius), line, inside);
+    }
+    if button.enabled {
+        pen.press_on(r, radius, response, fill.unwrap_or(pen.p.call));
+    }
+    ink.gamma_multiply(share)
+}
+
+/// A round button of the call with its name below; both take the tap.
+fn round_button(pen: &Pen<'_>, cx: f32, step: f32, button: &CallButton) -> bool {
+    let r = around(cx, CALL_CY, ROUND, ROUND);
+    let hit = area(cx - step / 2.0, r.top(), step, ROUND + 50.0);
+    let response = pen.hit(hit, ("call", button.label));
+    let ink = paint_ground(pen, r, button, &response);
+    pen.icon(button.icon, cx, CALL_CY, 76.0, ink);
+    let (cy, middle) = (r.bottom() + 31.0, Align2::CENTER_CENTER);
+    let share = if button.enabled { 1.0 } else { OFF_NAME };
+    let ink = pen.p.text.gamma_multiply(share);
+    pen.text(cx, cy, middle, button.label, CONTROL, ink, step - 8.0);
+    button.enabled && response.clicked()
+}
+
+/// A pill at the top edge that ends at `right`. Returns where it begins, and whether
+/// it was tapped.
+fn quiet_button(pen: &Pen<'_>, right: f32, button: &CallButton) -> (f32, bool) {
+    let words = pen.width(button.label, CONTROL);
+    let (edge, sign, gap) = (30.0, 40.0, 14.0);
+    let left = right - (edge * 2.0 + sign + gap + words);
+    let top = frame::TITLE_CY - QUIET_HEIGHT / 2.0;
+    let r = area(left, top, right - left, QUIET_HEIGHT);
+    let response = pen.hit(r, ("call", button.label));
+    let ink = paint_ground(pen, r.shrink2(vec2(0.0, 7.0)), button, &response);
+    let (x, cy) = (left + edge, r.center().y);
+    pen.icon(button.icon, x + sign / 2.0, cy, sign, ink);
+    let (x, align) = (x + sign + gap, Align2::LEFT_CENTER);
+    // The width was measured, so a hair of room keeps its last letter.
+    pen.text(x, cy, align, button.label, CONTROL, ink, words + 2.0);
+    (left, button.enabled && response.clicked())
+}
+
+/// How the call stands: how long it has run, else a word.
+fn standing(call: &CallState) -> String {
+    let runs = call.status == CallStatus::Active;
+    let time = runs.then(|| running_time(call)).flatten();
+    time.unwrap_or_else(|| status_word(call.status).to_owned())
 }
 
 /// Who the call is with and how it stands, in the middle of `side`.
 fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
     let p = &pen.p;
-    let mut status = status_word(call.status).to_owned();
-    if let Some(time) = running_time(call) {
-        status = format!("{status} · {time}");
-    }
-    if call.audio_in_car == Some(false) {
-        status.push_str(" · on phone");
-    }
     let (cx, room, middle) = (side.center().x, side.width() - 40.0, Align2::CENTER_CENTER);
-    // The card of a call that waits lies there.
-    if call.waiting.is_none() {
-        pen.fill(around(cx, 170.0, 170.0, 170.0), 85.0, p.raised);
-        let letters = call.name.as_deref().map(calls::initials);
-        match letters.filter(|letters| !letters.is_empty()) {
-            Some(letters) => pen.bold(cx, 170.0, middle, &letters, HERO, p.text, 150.0),
-            None => pen.icon(IconKind::Artist, cx, 170.0, 90.0, p.text),
+    let (name, number) = (call.name.as_deref(), call.number.as_deref());
+    let name = widgets::one_line(who(name, number, "Unknown number").chars());
+    let mut two = false;
+    if pen.width(&name, CALLER) <= room {
+        pen.text(cx, NAME_CY, middle, &name, CALLER, p.text, room + 2.0);
+    } else {
+        let size = HERO_TWO_LINES;
+        let (first, rest) = rows::split_line(&name, |line| pen.width(line, size) <= room);
+        two = !rest.is_empty();
+        let places = if two { LONG_NAME_CY } else { [NAME_CY; 2] };
+        for (line, cy) in [first, rest].into_iter().zip(places) {
+            pen.text(cx, cy, middle, line, size, p.text, room + 2.0);
         }
     }
-    let name = who(
-        call.name.as_deref(),
-        call.number.as_deref(),
-        "Unknown number",
-    );
-    let two = rows::hero(pen, cx, NAME_CY, LONG_NAME_CY, &name, room);
-    let cy = if two { 418.0 } else { 382.0 };
-    let font = FontId::proportional(pen.g.text(SMALL_TEXT));
-    if widgets::figures_width(&pen.painter, &status, &font) <= pen.g.px(room) {
-        pen.figures(cx, cy, middle, &status, SMALL_TEXT, p.text);
-    } else {
-        pen.text(cx, cy, middle, &status, SMALL_TEXT, p.text, room);
-    }
+    let cy = if two { 404.0 } else { 380.0 };
+    pen.figures(cx, cy, middle, &standing(call), CALL_TIME, p.text);
+    let cy = cy + 56.0;
     if let Some(held) = &call.held {
         let (name, number) = (held.name.as_deref(), held.number.as_deref());
         let text = format!("{} is on hold", who(name, number, "Unknown number"));
-        pen.text(cx, cy + 50.0, middle, &text, SMALL_TEXT, p.text_dim, room);
+        pen.text(cx, cy, middle, &text, CONTROL, p.text_dim, room);
     } else if held_on_phone(call) {
         let text = "Resume it on your iPhone";
-        pen.text(cx, cy + 50.0, middle, text, SMALL_TEXT, p.text, room);
+        pen.text(cx, cy, middle, text, CONTROL, p.text_dim, room);
     }
 }
 
@@ -799,8 +901,8 @@ pub(super) fn first_large(word: &str) -> String {
 pub(crate) const fn status_word(status: CallStatus) -> &'static str {
     match status {
         CallStatus::Incoming => "Incoming call",
-        CallStatus::Dialing => "Calling",
-        CallStatus::Alerting => "Ringing",
+        CallStatus::Dialing => "Calling…",
+        CallStatus::Alerting => "Ringing…",
         CallStatus::Active => "Connected",
         CallStatus::Held => "On hold",
         CallStatus::Idle => "",
@@ -811,7 +913,7 @@ pub(crate) const fn status_word(status: CallStatus) -> &'static str {
 pub(crate) fn running_time(call: &CallState) -> Option<String> {
     let since = call.active_since_unix_ms?;
     let ms = crate::app::unix_ms().saturating_sub(since);
-    Some(format::duration_s(ms as f64 / 1000.0))
+    Some(format::call_length(ms))
 }
 
 /// The button that sends `Swap`: with two calls it changes over, with one it holds
@@ -913,6 +1015,7 @@ mod tests {
             }
             app.contact_filter_open = false;
             app.call_keypad = false;
+            app.guard = crate::ui::guard::Guard::default();
         }
         sent
     }
@@ -922,7 +1025,7 @@ mod tests {
         use CallCommand::{Answer, HangUp, HangUpAll, SetMuted, Swap};
         let mute = SetMuted { muted: true };
         for (status, held, want) in [
-            (CallStatus::Incoming, false, vec![Answer, HangUp]),
+            (CallStatus::Incoming, false, vec![HangUp, Answer]),
             (CallStatus::Dialing, false, vec![HangUp, mute.clone()]),
             (CallStatus::Alerting, false, vec![HangUp, mute.clone()]),
             (CallStatus::Active, false, vec![HangUp, mute.clone()]),
@@ -931,13 +1034,66 @@ mod tests {
             (
                 CallStatus::Active,
                 true,
-                vec![HangUp, HangUpAll, mute.clone(), Swap],
+                vec![HangUp, mute.clone(), Swap, HangUpAll],
             ),
         ] {
             let mut app = crate::ui::testing::demo();
             app.state.call.status = status;
             app.state.call.held = held.then(WaitingCall::default);
             assert_eq!(commands(&mut app, false), want, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_red_button_is_first_and_the_usual_ones_keep_their_places() {
+        let names = |row: &[CallButton]| row.iter().map(|b| b.label).collect::<Vec<_>>();
+        assert_eq!(names(&ringing_row(true)), ["Decline", "Answer"]);
+        let mut call = CallState::default();
+        let usual = ["End", "Mute", "Keypad"];
+        for status in [
+            CallStatus::Dialing,
+            CallStatus::Alerting,
+            CallStatus::Active,
+            CallStatus::Held,
+        ] {
+            call.status = status;
+            let (row, quiet) = call_row(&call, false, true);
+            assert_eq!((names(&row), quiet.len()), (usual.to_vec(), 0), "{call:?}");
+            assert!(row[0].enabled);
+            assert_eq!(row[2].enabled, status == CallStatus::Active);
+        }
+        // The rest stands at the top edge, or in the row while the card of another
+        // call has that edge.
+        call.status = CallStatus::Active;
+        call.audio_in_car = Some(true);
+        call.held = Some(WaitingCall::default());
+        let (row, quiet) = call_row(&call, false, true);
+        assert_eq!(names(&row), ["End", "Mute", "Keypad", "Swap"]);
+        assert_eq!(names(&quiet), ["End all", "Sound to phone"]);
+        call.waiting = Some(WaitingCall::default());
+        let (row, quiet) = call_row(&call, false, true);
+        assert_eq!(names(&row), ["End", "Mute", "End all", "Sound to phone"]);
+        assert!(quiet.is_empty());
+        // Until the phone calls nothing can be ended.
+        let (row, _) = call_row(&CallState::default(), false, false);
+        assert!(row.iter().all(|b| !b.enabled));
+    }
+
+    #[test]
+    fn below_the_name_is_only_the_time_unless_the_call_does_not_run() {
+        let mut call = CallState {
+            active_since_unix_ms: Some(crate::app::unix_ms() - 10_000),
+            ..CallState::default()
+        };
+        for (status, says) in [
+            (CallStatus::Active, "00:1"),
+            (CallStatus::Held, "On hold"),
+            (CallStatus::Dialing, "Calling…"),
+            (CallStatus::Alerting, "Ringing…"),
+            (CallStatus::Incoming, "Incoming call"),
+        ] {
+            call.status = status;
+            assert!(standing(&call).starts_with(says), "{status:?}");
         }
     }
 
@@ -1091,28 +1247,26 @@ mod tests {
     }
 
     #[test]
-    fn the_first_caller_has_no_circle_under_the_card_of_a_second_call() {
+    fn the_first_caller_stands_below_the_card_of_a_second_call() {
         for width in [1334, 1920] {
-            for waits in [false, true] {
-                let mut app = crate::ui::testing::demo();
-                app.open(Screen::Phone);
-                app.state.call.status = CallStatus::Active;
-                app.state.call.name = Some("Dr. Bartholomew Featherstonehaugh".into());
-                app.state.call.waiting = waits.then(WaitingCall::default);
-                app.call_keypad = waits;
-                let (l, palette) = (app.layout(width, 882), app.palette());
-                let ctx = egui::Context::default();
-                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    app.draw_phone(ui, &l, &palette, &mut Vec::new(), 0);
-                });
-                out.textures_delta.clear();
-                let bottom = crate::sizes::card::CALL.top() + crate::sizes::card::CALL_HIGH;
-                let shapes = out.shapes.iter().map(|s| s.shape.visual_bounding_rect());
-                let above = shapes.filter(|r| r.is_positive() && r.top() < bottom + 32.0);
-                // The ground of the screen itself does not count.
-                let above = above.filter(|r| r.width() < 800.0).count();
-                assert_eq!(above == 0, waits, "{width} {above}");
-            }
+            let mut app = crate::ui::testing::demo_sized(&format!("{width}x882"));
+            app.open(Screen::Phone);
+            app.state.call.status = CallStatus::Active;
+            app.state.call.name = Some("Dr. Bartholomew Featherstonehaugh".into());
+            app.state.call.waiting = Some(WaitingCall::default());
+            app.call_keypad = true;
+            let (l, palette) = (app.layout(width, 882), app.palette());
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_phone(ui, &l, &palette, &mut Vec::new(), 0);
+            });
+            out.textures_delta.clear();
+            let bottom = crate::sizes::card::CALL.top() + crate::sizes::card::CALL_HIGH;
+            let shapes = out.shapes.iter().map(|s| s.shape.visual_bounding_rect());
+            let above = shapes.filter(|r| r.is_positive() && r.top() < bottom);
+            // The ground of the screen itself does not count.
+            let above: Vec<_> = above.filter(|r| r.width() < 800.0).collect();
+            assert!(above.is_empty(), "{width} {above:?}");
         }
     }
 

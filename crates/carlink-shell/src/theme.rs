@@ -39,6 +39,8 @@ pub struct Palette {
     pub amber: Color32,
     /// Numbers and dots for news; white text goes on it.
     pub badge: Color32,
+    /// The plain ground of a call, by night lighter than the page.
+    pub call: Color32,
     /// A row, card or pill. On the page it looks like [`Self::surface`]; at night
     /// a picture shines through.
     pub raised: Color32,
@@ -199,6 +201,7 @@ impl Palette {
             ok: ink(self.ok, to.ok),
             amber: m(self.amber, to.amber),
             badge: m(self.badge, to.badge),
+            call: m(self.call, to.call),
             raised: glaze(surface, background, m(self.raised, to.raised).a()),
             pressed: m(self.pressed, to.pressed),
             glass: m(self.glass, to.glass),
@@ -226,6 +229,7 @@ impl Palette {
         ok: Color32::from_rgb(0x34, 0xC7, 0x59),
         amber: AMBER,
         badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
+        call: Color32::from_rgb(0x32, 0x32, 0x38),
         raised: Color32::from_rgba_premultiplied(35, 35, 37, 37),
         pressed: PRESSED_DARK,
         glass: Color32::from_rgba_premultiplied(32, 32, 48, 190),
@@ -256,6 +260,7 @@ impl Palette {
         ok: Color32::from_rgb(0x18, 0x70, 0x34),
         amber: AMBER,
         badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
+        call: Color32::from_rgb(0xE9, 0xE9, 0xEF),
         raised: Color32::WHITE,
         pressed: PRESSED_DAY,
         glass: Color32::from_rgba_premultiplied(184, 184, 190, 190),
@@ -364,7 +369,7 @@ mod tests {
     #[test]
     fn every_text_is_readable_on_its_grounds() {
         for p in [Palette::DARK, Palette::LIGHT] {
-            let page_and_rows = [p.background, p.dock, p.surface];
+            let page_and_rows = [p.background, p.dock, p.surface, p.call];
             for ground in page_and_rows.into_iter().chain([p.key, p.surface_hi]) {
                 assert!(contrast(p.text, ground) >= 7.0, "text on {ground:?}");
                 assert!(contrast(p.text_dim, ground) >= 4.5, "dim on {ground:?}");

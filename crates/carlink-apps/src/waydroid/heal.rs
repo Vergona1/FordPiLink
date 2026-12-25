@@ -126,7 +126,7 @@ impl Waydroid {
         let mut st = self.lock();
         (st.fitted, st.applied, st.kept) = (false, None, false);
         (st.prepared, st.prepare_tries) = (false, 0);
-        (st.quieted, st.quiet_tries) = (false, 0);
+        (st.quieted, st.quiet_tries, st.mended) = (false, 0, false);
         (st.apps, st.waze_pid, st.last) = (None, None, None);
     }
 
@@ -162,7 +162,9 @@ impl Waydroid {
                     "Android does not start. It may need a restart of the Pi",
                 ));
             }
-            match self.bring_up().await {
+            // Before the first app runs, and while Android takes its time.
+            let (up, ()) = tokio::join!(self.bring_up(), self.mend_files());
+            match up {
                 Ok(()) => break,
                 Err(e) if self.health(|h, now| h.due(now)).is_none() => return Err(e),
                 Err(_) => {}

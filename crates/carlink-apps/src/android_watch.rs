@@ -159,6 +159,18 @@ async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: 
     }
 }
 
+/// `true` only when a restart of Waze surely costs no route.
+pub(crate) async fn surely_no_route(android: &Waydroid, nav: &NavigationService) -> bool {
+    let maps = android.maps_in_front();
+    let maps = maps.into_iter().filter(|app| *app == NavApp::Waze);
+    let route = nav.is_navigating() || nav.is_under_way();
+    match turn(maps.collect(), route, nav.can_look()) {
+        Turn::Now => true,
+        Turn::Look(_) => no_route(|| nav.has_route(NavApp::Waze)).await == Some(true),
+        Turn::Route | Turn::Blind => false,
+    }
+}
+
 /// `Some(true)` when some looks in a row say that no route runs, `Some(false)` when one
 /// shows a route.
 async fn no_route<F: Future<Output = Option<bool>>>(mut look: impl FnMut() -> F) -> Option<bool> {

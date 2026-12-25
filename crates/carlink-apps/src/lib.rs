@@ -49,6 +49,7 @@ pub mod launcher;
 pub mod links;
 pub mod location;
 pub mod location_feed;
+mod map_care;
 pub mod nav_control;
 pub mod navigation;
 pub mod pairing;
@@ -448,6 +449,7 @@ pub async fn start(
             },
         ));
         android_watch::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
+        map_care::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         let right = TurnRight::new(host.clone(), turns.is_some());
         spawn_container_tasks(

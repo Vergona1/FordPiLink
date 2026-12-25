@@ -30,6 +30,7 @@ use crate::uri;
 use crate::windows::AndroidPlace;
 
 mod adopt;
+mod files;
 mod heal;
 mod opening;
 mod quiet;
@@ -454,6 +455,8 @@ struct State {
     /// The settings that come before the first app are made, see `heal.rs`.
     prepared: bool,
     prepare_tries: u32,
+    /// The files of Waze were checked, see `files.rs`.
+    mended: bool,
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,
@@ -507,6 +510,8 @@ pub struct Waydroid {
     night: watch::Sender<Option<bool>>,
     /// Counts the choices of the map quality.
     quality_news: watch::Sender<u64>,
+    /// Counts the damaged maps that were removed, see `files.rs`.
+    cures: watch::Sender<u32>,
 }
 
 impl Waydroid {
@@ -531,6 +536,7 @@ impl Waydroid {
             shown: watch::Sender::new(AndroidStatus::default()),
             night: watch::Sender::new(None),
             quality_news: watch::Sender::new(0),
+            cures: watch::Sender::new(0),
         })
     }
 
@@ -1209,7 +1215,7 @@ impl Waydroid {
         }
         let left = {
             let mut st = self.lock();
-            st.was_ready = false;
+            (st.was_ready, st.mended) = (false, false);
             [st.session.take(), st.ui.take()]
         };
         for mut child in left.into_iter().flatten() {
@@ -1529,6 +1535,7 @@ impl Waydroid {
             let mut st = self.lock();
             if package == NavApp::Waze.package() {
                 st.waze_pid = None;
+                st.mended = false;
             }
             // The next time it starts from nothing.
             st.last.take_if(|last| last == package);
@@ -2232,6 +2239,10 @@ pub(crate) mod tests {
                      if \"%1\"==\"area\" if not exist \"%~dp0window\" echo session=1920x882\r\n\
                      if \"%1\"==\"density\" if exist \"%~dp0density\" type \"%~dp0density\"\r\n\
                      if \"%1\"==\"redraw\" if exist \"%~dp0redraws\" type \"%~dp0redraws\"\r\n\
+                     if \"%1\"==\"heal-files\" if exist \"%~dp0blind\" exit /b 1\r\n\
+                     if \"%1\"==\"look-files\" if exist \"%~dp0blind\" exit /b 1\r\n\
+                     if \"%1\"==\"heal-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
+                     if \"%1\"==\"look-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
                      if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
                      if \"%1\"==\"drawn\" if exist \"%~dp0picture\" type \"%~dp0picture\"\r\n\
@@ -2280,6 +2291,8 @@ pub(crate) mod tests {
                      else echo session=1920x882; fi;;\n\
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
                      redraw) if [ -e \"$d/redraws\" ]; then cat \"$d/redraws\"; fi;;\n\
+                     heal-files|look-files) [ ! -e \"$d/blind\" ] || exit 1\n\
+                     if [ -e \"$d/files\" ]; then cat \"$d/files\"; fi;;\n\
                      open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
                      drawn) if [ -e \"$d/picture\" ]; then cat \"$d/picture\"; \
                      else echo drawn; fi;;\n\

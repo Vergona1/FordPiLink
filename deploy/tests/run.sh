@@ -126,6 +126,23 @@ check "update with --start" no "$(old_runs 1 0 0)"
 check "update that needs a reboot" no "$(old_runs 0 1 0)"
 check "first install or probe mode" no "$(old_runs 0 0 3)"
 
+# --- a BlueZ that competes with PipeWire for calls is told ---
+bluez_says() { # <version>
+    (
+        . lib/common.sh
+        eval "$(sed -n '/^check_bluez() {/,/^}/p' install.sh)"
+        check_bluez "$1" 2>&1
+    ) | cut -d' ' -f1-3
+}
+for v in 5.82 5.82-1.1+rpt1 5.9 4.101; do check "BlueZ $v is fine" "" "$(bluez_says "$v")"; done
+for v in 5.86 5.86-1 5.100 5.100-2 6.0 1:5.86-1; do
+    want=${v#1:}
+    check "BlueZ $v is told" "warning: BlueZ ${want%%-*}" "$(bluez_says "$v")"
+done
+for v in "" unknown 5 5.x 5.99999999999999999999; do
+    check "BlueZ '$v' cannot be read" "the version of" "$(bluez_says "$v")"
+done
+
 # --- probe guard ---
 echo 2 >"$work/left"
 runs=0
@@ -265,6 +282,16 @@ printf '[general]\nlog_level = "info,carlink_usb=trace"\n' >>"$root/etc/carlink/
 check "a log level for tests is told" 1 "$(bash install.sh --steps config 2>&1 | grep -c 'log_level under')"
 cp "$work/carlink.toml" "$root/etc/carlink/carlink.toml"
 
+# With a package manager that has a new BlueZ.
+mkdir "$work/dpkg"
+printf '#!/bin/sh\n[ "$*" = "-W -f \${Version} bluez" ] && echo 5.86-1\n' >"$work/dpkg/dpkg-query"
+chmod +x "$work/dpkg/dpkg-query"
+old=$(snapshot)
+PATH="$work/dpkg:$PATH" bash install.sh --steps bluetooth >"$work/log5" 2>&1
+check "the installer warns of a new BlueZ" 1 "$(grep -c '^warning: BlueZ 5\.86 ' "$work/log5" || true)"
+check "and changes nothing for it" "$old" "$(snapshot)"
+check "nor does it run other commands" "$(sed -n '/^== bluetooth$/,/^$/{/^would run/p}' "$work/log1")" "$(grep '^would run' "$work/log5")"
+
 printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"
 bash install.sh --steps modules >/dev/null
 check "cdc_ncm is free in kernel mode" no "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes || echo no)"
@@ -273,6 +300,11 @@ check "carlink.toml is the owner's" 1 "$(grep -c 'ncm = "kernel"' "$root/etc/car
 bash waydroid-setup.sh kernel >/dev/null
 check "4 KiB kernel" 1 "$(grep -c '^kernel=kernel8.img$' "$root/boot/firmware/config.txt")"
 check "PSI on" 1 "$(grep -cw 'psi=1' "$root/boot/firmware/cmdline.txt")"
+bash waydroid-setup.sh configure --density 200 >"$work/android" 2>&1 || { cat "$work/android"; fails=$((fails + 1)); }
+check "Android opens apps without a zoom" $'window_animation_scale 0\ntransition_animation_scale 0' \
+    "$(sed -n 's/^would run: waydroid shell -- settings put global \(.*anim.*\)/\1/p' "$work/android")"
+check "movement inside the apps is left alone" "" "$(grep animator "$work/android" || true)"
+check "this comes before the session ends" 1 "$(sed -n '/ transition_animation_scale/,$p' "$work/android" | grep -c 'waydroid session stop')"
 check "location app is installed as carlink" 1 "$(bash waydroid-setup.sh location x.apk | grep -c 'runuser -u carlink .*waydroid app install .*fordpilink-location.apk')"
 check "certify names the Google Play tile" 1 "$(bash waydroid-setup.sh certify | grep -c 'extra_apps = .*com.android.vending')"
 check "clock cap kept" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"

@@ -446,7 +446,8 @@ fn situations() -> Vec<Situation> {
         }),
         ("settings", |b| b.app.open(Screen::Settings)),
         ("display", |b| b.app.open(Screen::Display)),
-        ("bluetooth", |b| b.app.open(Screen::Bluetooth)),
+        ("iphone", |b| b.app.open(Screen::Bluetooth)),
+        ("bluetooth", |b| b.app.open(Screen::BluetoothSwitches)),
         ("pairing", |b| b.app.open(Screen::Pairing)),
         ("pairing with codes", |b| {
             b.app.open(Screen::Pairing);
@@ -922,6 +923,168 @@ fn the_order_of_the_icons_is_the_same_in_both_sizes() {
         let saves = |c: &ShellCommand| matches!(c, ShellCommand::SetSetting { .. });
         assert!(!b.app.sent.iter().any(saves), "nothing is saved for it");
     }
+}
+
+/// Names of the apps that are on the launcher now.
+fn names_on_home(b: &mut Bench) -> Vec<String> {
+    let tiles = crate::tiles::launcher_tiles(&b.app.state.apps);
+    let bar = b.layout().dock_w;
+    let mut texts = b.draw();
+    texts.retain(|(text, r)| r.left() > bar && tiles.iter().any(|tile| tile.title == *text));
+    texts.into_iter().map(|(text, _)| text).collect()
+}
+
+fn ring(b: &mut Bench) -> crate::ui::overlay::CallCard {
+    b.app.state.call.status = CallStatus::Incoming;
+    b.app.state.call.name = Some("Alex Demo".into());
+    b.draw();
+    b.app.call_card(&b.layout()).expect("a card")
+}
+
+/// Asks about a destination, or whether the last route goes on.
+fn ask(b: &mut Bench, again: bool) -> Rect {
+    b.app.state.arrival = Some(crate::state::Arrival {
+        destination: Destination::from_query("Camp", DestinationSource::Shortcut),
+        timeout_s: 60,
+        at_ms: b.app.now_ms(),
+        again,
+    });
+    b.draw();
+    b.app.arrival_card(&b.layout()).expect("a card")
+}
+
+#[test]
+fn a_call_or_a_question_covers_no_half_icon_or_name() {
+    let cards: [fn(&mut Bench) -> Rect; 3] =
+        [|b| ring(b).rect, |b| ask(b, false), |b| ask(b, true)];
+    for (w, h) in SIZES {
+        for (n, card) in cards.into_iter().enumerate() {
+            let what = format!("{w}x{h} {n}");
+            let mut b = Bench::new(w, h);
+            let all = names_on_home(&mut b);
+            assert_eq!(all.len(), 8);
+            let g = b.layout().home();
+            let places = b.draw();
+            let card = card(&mut b);
+            let touched = |i: &usize| {
+                let name = places.iter().rfind(|(text, _)| *text == all[*i]);
+                let name = name.expect("its name").1;
+                card.intersects(g.icon_rect(*i)) || card.intersects(name.expand(8.0))
+            };
+            let (hidden, free): (Vec<usize>, Vec<usize>) = (0..8).partition(touched);
+            assert!(!hidden.is_empty() && !free.is_empty(), "{what}");
+            let names = names_on_home(&mut b);
+            assert_eq!(names.len(), free.len(), "{what}: {names:?}");
+            for i in &hidden {
+                assert!(!names.contains(&all[*i]), "{what}: {names:?}");
+                // What is left of its place takes no taps.
+                let below = g.cells[*i].center_bottom() - vec2(0.0, 4.0);
+                if !card.contains(below) {
+                    b.tap(below);
+                    assert_eq!(b.launches(), 0, "{what}");
+                }
+            }
+            assert_eq!((free.last(), &*all[7]), (Some(&7), "Settings"));
+            b.tap(g.icon_rect(7).center());
+            let current = b.app.stack.current();
+            assert_eq!(current, Screen::Settings, "{what}: the others work");
+        }
+    }
+}
+
+#[test]
+fn the_buttons_of_a_call_are_large_apart_and_each_does_its_own() {
+    for (w, h) in CAR {
+        for over_map in [false, true] {
+            let mut b = Bench::new(w, h);
+            if over_map {
+                b.waze();
+            }
+            let card = ring(&mut b);
+            assert_eq!(card.rect.width() > 1_000.0, !over_map, "{w} {over_map}");
+            take_targets();
+            let words = b.draw();
+            for word in ["Answer", "Decline"] {
+                assert!(words.iter().any(|(text, _)| text == word), "{w} {word}");
+            }
+            let mut hits = take_targets();
+            hits.retain(|(r, what)| card.rect.intersects(*r) && what.contains("pill"));
+            assert_eq!(hits.len(), 2, "{hits:?}");
+            assert!(!hits[0].0.intersects(hits[1].0), "{hits:?}");
+            for (r, _) in &hits {
+                assert!(r.height() >= 104.0 && card.rect.contains_rect(*r));
+            }
+            for (at, command) in [
+                (card.answer, CallCommand::Answer),
+                (card.decline, CallCommand::HangUp),
+            ] {
+                let before = b.app.sent.len();
+                b.touch(1, TouchPhase::Start, at.center());
+                b.step(1, TouchPhase::End, at.center());
+                assert_eq!(b.app.sent[before..], [ShellCommand::Call(command)]);
+                b.draw();
+                ring(&mut b);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_name_is_drawn_below_the_card_of_the_assistant() {
+    for (w, h) in CAR {
+        let mut b = Bench::new(w, h);
+        let all = names_on_home(&mut b);
+        b.app.assistant_open = true;
+        b.app.state.assistant.assistant_text = "Words that fill both lines. ".repeat(8);
+        let texts = b.draw();
+        let name = |i: usize| texts.iter().any(|(text, _)| *text == all[i]);
+        // All of the second row, or none.
+        let second = b.layout().sizes().home_cx.len();
+        assert!((0..second).all(name), "{w}: the first row stays");
+        assert!(!(second..all.len()).any(name), "{w}: {texts:?}");
+        b.app.assistant_open = false;
+        assert_eq!(names_on_home(&mut b), all);
+    }
+}
+
+#[test]
+fn an_icon_shows_even_the_shortest_tap_and_then_nothing_is_left() {
+    use crate::theme::{app_colours, pressed_tile};
+    let mut b = Bench::new(1334, 882);
+    let app = AppId::GoogleMaps;
+    let known = b.app.state.apps.iter_mut().find(|a| a.id == app);
+    // It stays on the screen: only a message comes.
+    known.expect("the app").available = false;
+    let ids: Vec<AppId> = crate::tiles::launcher_tiles(&b.app.state.apps)
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let order = b.app.look().home.arrange(&ids).0;
+    let cell = order.iter().position(|a| *a == app).expect("its place");
+    let icon = b.layout().home().icon_rect(cell);
+    // Black, which is seen on its white tile.
+    let wash = pressed_tile(&app, app_colours(&app).0);
+    let washed = |shapes: &[Shape]| {
+        let is = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == wash && r.rect == icon);
+        shapes.iter().any(is)
+    };
+    assert!(!washed(&b.shapes()));
+    let before = b.app.state.toasts.len();
+    b.touch(1, TouchPhase::Start, icon.center());
+    b.touch(1, TouchPhase::End, icon.center());
+    assert!(washed(&b.shapes()), "in the picture that hears of it");
+    b.time += 0.05;
+    assert!(washed(&b.shapes()), "for 100 ms");
+    assert_eq!(b.app.state.toasts.len(), before + 1, "one tap");
+    b.time += 0.3;
+    assert!(!washed(&b.shapes()));
+    // A finger that slides off leaves it at once.
+    b.touch(1, TouchPhase::Start, icon.center());
+    assert!(washed(&b.shapes()));
+    b.touch(1, TouchPhase::Move, icon.center() + vec2(150.0, 0.0));
+    assert!(!washed(&b.shapes()));
+    b.step(1, TouchPhase::End, icon.center() + vec2(150.0, 0.0));
+    assert_eq!(b.app.state.toasts.len(), before + 1);
 }
 
 #[test]

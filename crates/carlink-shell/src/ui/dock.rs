@@ -8,7 +8,7 @@
 use egui::{Color32, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
-use carlink_core::{AppId, CallStatus, HomeLayout, LinkPhase, ShellCommand};
+use carlink_core::{AppId, CallStatus, HomeLayout, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
 use crate::format;
@@ -52,6 +52,52 @@ fn signal_bars(signal: u8) -> u8 {
     (signal.min(5) * 4).div_ceil(5)
 }
 
+/// What the bar says of the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhoneSign {
+    /// No phone is connected.
+    Missing,
+    /// There is one, and it does not tell its signal.
+    Unknown,
+    /// So many of four bars.
+    Bars(u8),
+}
+
+/// The last signal that was told, and when, ms.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeptSignal(Option<(u8, u64)>);
+
+impl KeptSignal {
+    /// A signal that drops out stays for a while; that of a phone that is gone does
+    /// not. Also says after how many ms it has to be looked at again.
+    fn sign(
+        &mut self,
+        connected: bool,
+        signal: Option<u8>,
+        now_ms: u64,
+    ) -> (PhoneSign, Option<u64>) {
+        if !connected {
+            self.0 = None;
+            return (PhoneSign::Missing, None);
+        }
+        if let Some(signal) = signal {
+            self.0 = Some((signal, now_ms));
+            return (PhoneSign::Bars(signal_bars(signal)), None);
+        }
+        let kept = self.0.and_then(|(signal, told)| {
+            let left = (told + bar::SIGNAL_KEPT_MS).checked_sub(now_ms)?;
+            (left > 0).then_some((signal, left))
+        });
+        match kept {
+            Some((signal, left)) => (PhoneSign::Bars(signal_bars(signal)), Some(left)),
+            None => {
+                self.0 = None;
+                (PhoneSign::Unknown, None)
+            }
+        }
+    }
+}
+
 impl ShellApp {
     /// Draws the side bar inside the left panel.
     pub(crate) fn draw_dock(
@@ -69,7 +115,7 @@ impl ShellApp {
         if self.launcher_visible() {
             self.home.wallpaper.paint(&painter, l.screen(), p);
         } else if self.stack.current() == Screen::NowPlaying && ours {
-            self.draw_backdrop(&painter, l, self.now_ms());
+            self.draw_backdrop(&painter, l, p, self.now_ms());
         } else {
             painter.rect_filled(area, 0.0, p.dock);
         }
@@ -80,7 +126,7 @@ impl ShellApp {
         );
         let radius = l.px(bar::PANEL_RADIUS);
         painter.rect_filled(panel, radius, p.glass);
-        let edge = Stroke::new(1.0, p.glass_edge);
+        let edge = Stroke::new(1.0, p.edge);
         painter.rect_stroke(panel, radius, edge, StrokeKind::Inside);
 
         self.draw_resize(ui, l, p, a);
@@ -117,9 +163,7 @@ impl ShellApp {
         let side = pill.height() * 0.86;
         let place = Rect::from_center_size(pill.center(), vec2(side, side));
         icons::paint(ui.painter(), icon, place, p.text);
-        if response.is_pointer_button_down_on() {
-            ui.painter().rect_filled(pill, radius, p.pressed);
-        }
+        widgets::press(&response).paint(ui.painter(), pill, radius, p.pressed);
         if response.clicked() {
             a.push(UiAction::SwitchSize);
         }
@@ -142,59 +186,65 @@ impl ShellApp {
         } else {
             painter.rect_filled(pill, radius, p.raised);
             let clock = format::dock_clock(crate::app::unix_ms(), self.imperial());
-            widgets::bold(
-                painter,
-                pill.center(),
-                egui::Align2::CENTER_CENTER,
-                &clock,
-                l.text(sizes::BODY),
-                p.text,
-                l.dock_w,
-            );
+            let mut font = widgets::bold_font(painter, l.text(bar::CLOCK_TEXT));
+            let wide = widgets::figures_width(painter, &clock, &font) / l.px(bar::CLOCK_ROOM);
+            font.size /= wide.max(1.0);
+            let middle = egui::Align2::CENTER_CENTER;
+            widgets::figures(painter, pill.center(), middle, &clock, &font, p.text);
         }
-        if response.is_pointer_button_down_on() {
-            painter.rect_filled(pill, radius, p.pressed);
-        }
+        let ground = if active { p.amber } else { p.raised };
+        widgets::press(&response).paint(painter, pill, radius, p.pressed_on(ground));
         if response.clicked() {
             a.push(UiAction::Assistant(!active));
         }
     }
 
-    /// Signal of the phone and Wi-Fi, crossed out where they are missing, and the
-    /// dot of a picture that is on its way to the car.
+    /// Signal of the phone and Wi-Fi. What is not known is not drawn, and what is
+    /// missing is crossed out.
     fn draw_signal(&self, painter: &egui::Painter, l: &Layout, p: &Palette) {
         let row = l.bar_place(bar::SIGNAL_CY, vec2(bar::SIGNAL_WIDTH, 34.0));
+        let (call, ctx) = (&self.state.call, painter.ctx());
+        let (phone, again) = ctx.data_mut(|d| {
+            let kept = d.get_temp_mut_or_default::<KeptSignal>(egui::Id::unique("signal"));
+            kept.sign(call.phone_connected, call.signal, self.now_ms())
+        });
+        if let Some(ms) = again {
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+        }
+        let online = self.state.settings.as_ref().map(|s| s.online);
+
         let half = vec2(row.width() * 0.46, row.height());
-        let call = &self.state.call;
-        let signal = call.signal.filter(|_| call.phone_connected);
-        let bars = Rect::from_min_size(row.min, half).shrink2(vec2(0.0, half.y * 0.12));
+        let places = if phone == PhoneSign::Unknown || online.is_none() {
+            [row.center(); 2]
+        } else {
+            let y = row.center().y;
+            let (left, right) = (row.left() + half.x / 2.0, row.right() - half.x / 2.0);
+            [pos2(left, y), pos2(right, y)]
+        };
         let dim = p.text.gamma_multiply(0.35);
-        icons::paint_signal(painter, bars, signal.map_or(0, signal_bars), p.text, dim);
-        let online = self.state.settings.as_ref().is_some_and(|s| s.online);
-        let wifi = Rect::from_center_size(
-            pos2(row.right() - half.x / 2.0, row.center().y - half.y * 0.1),
-            vec2(half.x, half.x) * 1.15,
-        );
-        icons::paint(
-            painter,
-            IconKind::Wifi,
-            wifi,
-            if online { p.text } else { dim },
-        );
-        // The shape says that it is not there, not only a colour.
-        let line = Stroke::new(l.px(4.0).max(2.0), p.warning);
-        for (missing, centre) in [
-            (signal.is_none(), bars.center()),
-            (!online, pos2(wifi.center().x, row.center().y)),
-        ] {
-            if missing {
-                let away = vec2(half.x, half.y) * 0.42;
-                painter.line_segment([centre - away, centre + away], line);
+        let place = Rect::from_center_size(places[0], half);
+        match phone {
+            PhoneSign::Unknown => {}
+            PhoneSign::Bars(lit) => {
+                let bars = place.shrink2(vec2(0.0, half.y * 0.12));
+                icons::paint_signal(painter, bars, lit, p.text, dim);
+            }
+            PhoneSign::Missing => {
+                let sign = Rect::from_center_size(places[0], vec2(half.y, half.y) * 1.2);
+                icons::paint(painter, IconKind::Smartphone, sign, p.text);
+                icons::paint_missing(painter, sign, p.warning);
             }
         }
-        if self.state.link.phase == LinkPhase::Streaming {
-            let dot = l.bar_place(bar::STATUS_CY, vec2(bar::STATUS_DOT, bar::STATUS_DOT));
-            painter.circle_filled(dot.center(), dot.width() / 2.0, p.ok);
+        if let Some(online) = online {
+            let up = vec2(0.0, half.y * 0.1);
+            let side = vec2(half.x, half.x) * 1.15;
+            let wifi = Rect::from_center_size(places[1] - up, side);
+            let ink = if online { p.text } else { dim };
+            icons::paint(painter, IconKind::Wifi, wifi, ink);
+            if !online {
+                let across = Rect::from_center_size(places[1], vec2(half.y, half.y) * 1.2);
+                icons::paint_missing(painter, across, p.warning);
+            }
         }
     }
 
@@ -219,16 +269,15 @@ impl ShellApp {
                 continue;
             };
             let response = widgets::hit(ui, hit, ("dock-app", app));
-            let painter = ui.painter();
+            let (painter, press) = (ui.painter(), widgets::press(&response));
+            let icon = press.shrink(icon);
             paint_app(painter, app, tiles::icon_for(app), icon, 1.0, p);
+            press.paint_app(painter, app, icon, l.px(bar::RECENT_RADIUS));
             if arranging {
                 paint_badge(painter, icon, IconKind::Minus, l, p);
             } else if self.news(app) > 0 {
                 let size = l.px(bar::NEWS_DOT);
                 painter.circle_filled(icon.right_top(), size / 2.0, p.badge);
-            }
-            if response.is_pointer_button_down_on() {
-                painter.rect_filled(icon, l.px(bar::RECENT_RADIUS), p.pressed);
             }
             if response.clicked() {
                 a.push(if arranging {
@@ -263,8 +312,8 @@ impl ShellApp {
     /// Whether the bar shows the call: on every screen but the phone's own, and not
     /// for one that only rings, which has its card.
     pub(crate) fn call_in_dock(&self) -> bool {
-        let phone_screen = self.stack.current() == Screen::Phone && self.centre_is_ours();
-        self.state.in_call() && self.state.call.status != CallStatus::Incoming && !phone_screen
+        let rings = self.state.call.status == CallStatus::Incoming;
+        self.state.in_call() && !rings && !self.phone_screen_visible()
     }
 
     /// What the place above Home is for now.
@@ -284,7 +333,7 @@ impl ShellApp {
             Slot::End => (
                 "dock-end",
                 IconKind::HangUp,
-                p.danger,
+                p.danger_fill,
                 Color32::WHITE,
                 UiAction::Send(ShellCommand::Call(CallCommand::HangUp)),
             ),
@@ -300,12 +349,15 @@ impl ShellApp {
         let painter = ui.painter();
         let radius = place.height() * 0.3;
         painter.rect_filled(place, radius, fill);
+        let press = widgets::press(&response);
+        if slot == Slot::End {
+            press.paint(painter, place, radius, p.pressed_on(fill));
+        } else {
+            press.paint_sign(painter, place.center(), l.px(sizes::press::SIGN), p);
+        }
         let side = place.height() * if slot == Slot::End { 0.8 } else { 0.62 };
         let sign = Rect::from_center_size(place.center(), vec2(side, side));
         icons::paint(painter, icon, sign, ink);
-        if response.is_pointer_button_down_on() {
-            painter.rect_filled(place, radius, p.pressed);
-        }
         if response.clicked() {
             a.push(action);
         }
@@ -317,14 +369,12 @@ impl ShellApp {
         let response = widgets::hit(ui, hit, "dock-home");
         let sign = l.bar_place(bar::HOME_CY, vec2(bar::HOME_ICON, bar::HOME_ICON));
         let painter = ui.painter();
+        let press = widgets::press(&response);
+        press.paint_sign(painter, sign.center(), l.px(sizes::press::SIGN), p);
         let line = Stroke::new(l.px(bar::HOME_LINE).max(2.0), p.text);
         painter.rect_stroke(sign, sign.width() * 0.24, line, StrokeKind::Inside);
 
         let down = response.is_pointer_button_down_on();
-        if down {
-            let around = Rect::from_center_size(sign.center(), sign.size() * 1.9);
-            painter.rect_filled(around, around.width() * 0.3, p.pressed);
-        }
         let types = self.state.external_foreground()
             && self.state.gates.keyboard_allowed
             && self.type_sheet.is_none();
@@ -358,10 +408,122 @@ impl ShellApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::testing::demo_sized;
 
     #[test]
     fn the_signal_of_a_phone_lights_four_bars() {
         let bars: Vec<u8> = (0..=6).map(signal_bars).collect();
         assert_eq!(bars, [0, 1, 2, 3, 4, 4, 4]);
+    }
+
+    #[test]
+    fn a_signal_that_drops_out_stays_for_half_a_minute() {
+        let mut kept = KeptSignal::default();
+        assert_eq!(kept.sign(true, None, 0), (PhoneSign::Unknown, None));
+        assert_eq!(kept.sign(true, Some(5), 1_000).0, PhoneSign::Bars(4));
+        let sign = kept.sign(true, None, 21_000);
+        assert_eq!(sign, (PhoneSign::Bars(4), Some(10_000)));
+        assert_eq!(kept.sign(true, None, 31_000), (PhoneSign::Unknown, None));
+        // The next phone does not get the signal of the last one.
+        kept.sign(true, Some(3), 40_000);
+        assert_eq!(kept.sign(false, None, 41_000), (PhoneSign::Missing, None));
+        assert_eq!(kept.sign(true, None, 42_000), (PhoneSign::Unknown, None));
+    }
+
+    /// What the bar draws between the clock and the apps, and the middle of it.
+    fn signs(phone: bool, signal: Option<u8>, online: Option<bool>) -> (usize, usize, f32) {
+        let mut app = demo_sized("1334x882");
+        app.state.call.phone_connected = phone;
+        app.state.call.signal = signal;
+        match online {
+            Some(online) => app.state.settings.as_mut().expect("settings").online = online,
+            None => app.state.settings = None,
+        }
+        let l = app.layout(1334, 882);
+        let ctx = egui::Context::default();
+        let p = Palette::DARK;
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_signal(ui.painter(), &l, &p);
+        });
+        full.textures_delta.clear();
+        let (mut bars, mut crosses, mut all) = (0, 0, Rect::NOTHING);
+        for shape in full.shapes.iter().map(|s| &s.shape) {
+            match shape {
+                egui::Shape::Rect(r) if r.stroke.width == 0.0 => bars += 1,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == p.warning => {
+                    crosses += 1;
+                }
+                _ => {}
+            }
+            all = all.union(shape.visual_bounding_rect());
+        }
+        (bars, crosses, all.center().x)
+    }
+
+    #[test]
+    fn the_bar_shows_only_what_it_knows() {
+        let (bars, crosses, _) = signs(true, Some(4), Some(true));
+        assert_eq!((bars, crosses), (4, 0), "known");
+        let (bars, crosses, middle) = signs(true, None, Some(true));
+        assert_eq!((bars, crosses), (0, 0), "unknown is no fault");
+        assert!(
+            (middle - bar::CX).abs() < 2.0,
+            "Wi-Fi in the middle: {middle}"
+        );
+        assert_eq!(signs(false, Some(4), Some(true)).1, 1, "no phone");
+        assert_eq!(signs(true, Some(4), Some(false)).1, 1, "no internet");
+        assert_eq!(signs(true, Some(4), None).1, 0, "nothing told yet");
+    }
+
+    #[test]
+    fn a_quick_tap_on_the_bar_is_seen_and_acts_once() {
+        for (what, cy) in [
+            ("arrows", 45.0),
+            ("clock", bar::CLOCK_CY),
+            ("app", bar::RECENT_CY[0]),
+            ("end", bar::SLOT_CY),
+            ("home", bar::HOME_CY),
+        ] {
+            let mut app = demo_sized("1334x882");
+            app.state.display.as_mut().expect("a display").other_area = Some(1);
+            app.state.call.status = CallStatus::Active;
+            let l = app.layout(1334, 882);
+            let (ctx, at) = (egui::Context::default(), pos2(bar::CX, cy));
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let tap = vec![
+                egui::Event::PointerMoved(at),
+                button(true),
+                button(false),
+                egui::Event::PointerGone,
+            ];
+            let mut drawn = Vec::new();
+            let mut actions = Vec::new();
+            for (t, events) in [
+                (0.0, vec![]),
+                (0.1, vec![]),
+                (1.0, tap),
+                (1.09, vec![]),
+                (1.3, vec![]),
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(l.screen()),
+                    time: Some(t),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let p = Palette::DARK;
+                let mut full = ctx.run_ui(input, |ui| app.draw_dock(ui, &l, &p, &mut actions));
+                full.textures_delta.clear();
+                drawn.push(full.shapes.len());
+            }
+            let still = drawn[1];
+            assert_eq!(drawn[2..], [still + 1, still + 1, still], "{what}");
+            assert_eq!(actions.len(), 1, "{what}: {actions:?}");
+        }
     }
 }

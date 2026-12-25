@@ -43,6 +43,9 @@ Events the daemon should handle:
 - `Seek(SeekTo)`: 0x5003 with an elapsed time, always `Absolute`.
 - `Hid(CarHidMessage)`: 0x6800, 0x6802 and 0x6803, the raw descriptor and
   reports. Decoding is up to `carlink-airplay`.
+- `RouteGuidance { wanted }`: the car's own displays want the next turns
+  (0x5200), or no longer (0x5203). Only with `guidance` or `guidance_demo`;
+  with both off 0x5200 is reported as `Unhandled`.
 - `Unhandled { id, payload }`: a message this crate does not act on, or one of
   the three kinds above that could not be decoded. Once per id and session.
   `payload` is the whole encoded message; decode it with
@@ -56,14 +59,39 @@ take a non-telemetry event within 1 s, or a transport that does not take a
 block within 5 s, ends the run (`Shutdown` and `TransportClosed`). Shutdown is
 honoured while waiting on either, and the final `Down` is given 1 s.
 
-Commands accepted: `NowPlaying`, `CallState`, `CarPlayAvailability { wired }`,
-`RequestStop`. Now-playing updates are rate limited to one per 500 ms.
+Commands accepted: `NowPlaying`, `Calls`, `CarPlayAvailability { wired }`,
+`RouteGuidance(Option<Guidance>)`, `RequestStop`. Now-playing updates are rate
+limited to one per 500 ms.
 
 `CarPlayAvailability` is the only command that reports a refusal. Once the
 session is Ready and the car does not list 0x4300, the call returns
 `Iap2Error::Gated(0x4300)`. Before Ready the request is kept and sent with the
 burst. Other messages the car does not list are logged once and dropped.
 `Iap2Error::Busy` means the send queue (64 packets) is full.
+
+### Turns
+
+`RouteGuidance(Some(route))` gives the next turns to the displays the car asked
+for: at most once a second, and only what changed (spec 02 §6.9). It may be sent
+before the car asks. Send it again at least every 3 s, also when nothing
+changed: after 8 s without it the car is told that there is no route.
+`Guidance::counted_down` says what may still be shown of an old reading.
+`RouteGuidance(None)` clears the displays at once.
+
+A direction that is not certain is `TurnKind::Unknown`. "Keep left" and "keep
+right" have no kind, because the spec has no name for their codes: they are
+`Unknown` too.
+
+Both switches are off by default. The command is then ignored and nothing new
+goes to the car.
+
+- `guidance`: turns are sent, and 0x5200 without a route is answered with "no
+  route". Nothing in this project reads real turns yet.
+- `guidance_demo`: `carlinkd` shows a made-up route of 60 s, once for each link,
+  from when the car asks and stands still: straight, left, right, the second
+  exit of a roundabout, arrival. Every name begins with "TEST". It ends at the
+  first movement, or when the speed is no longer known. Plug the cable in again
+  to repeat it.
 
 ### Re-attach
 
@@ -99,6 +127,7 @@ From `carlink_core::config::Iap2Config`:
 | `initial_retransmit_ms`, `max_negotiation_rounds` | Link tuning. |
 | `link_open_deadline_ms`, `identification_deadline_ms`, `authentication_deadline_ms` | Bring-up deadlines. |
 | `link.max_outstanding`, `link.max_packet_len` | Send-side caps. |
+| `guidance`, `guidance_demo` | The next turns on the car's own displays (see "Turns"). Off. |
 | `trace_packets`, `trace_messages` | Packet (with hex dump) and message tracing. |
 
 The remaining keys are the switches under "Tunables".
@@ -206,11 +235,14 @@ Each one is a tunable or a first-contact log if the car disagrees:
 - Call UUID in 0x4155 is a random version-4 UUID per call, upper case.
 - Power: after an answered 0xAE00, a 0xAE03 sends nothing more; 0xAE02 lets a
   later 0xAE00 be answered again.
+- Turns (`guidance_demo`, parked): what each display draws for each kind of
+  turn, whether it takes the order, the pace and the texts, and whether lengths
+  count bytes. A wrong arrow or a disturbed link: switch it off.
 - Vehicle status units are unconfirmed; the integers are passed through.
 
 ## Not implemented
 
-- File transfer (artwork), external accessory, route guidance (0x5200) and iAP1.
+- File transfer (artwork), external accessory, lanes (0x5204) and iAP1.
 - Signal strength, registration and carrier in CommunicationsUpdate are fixed
   values: `Iap2Command` carries no phone indicators. The call count (field 10)
   follows `Iap2Command::CallState` and is 0 or 1.

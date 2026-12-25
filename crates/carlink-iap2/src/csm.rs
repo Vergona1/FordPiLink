@@ -58,6 +58,9 @@ pub mod id {
     pub const STOP_NOW_PLAYING_UPDATES: u16 = 0x5002;
     pub const SET_NOW_PLAYING_INFORMATION: u16 = 0x5003;
     pub const START_ROUTE_GUIDANCE_UPDATES: u16 = 0x5200;
+    pub const ROUTE_GUIDANCE_UPDATE: u16 = 0x5201;
+    pub const ROUTE_GUIDANCE_MANEUVER: u16 = 0x5202;
+    pub const STOP_ROUTE_GUIDANCE_UPDATES: u16 = 0x5203;
     pub const START_HID: u16 = 0x6800;
     pub const ACCESSORY_HID_REPORT: u16 = 0x6802;
     pub const STOP_HID: u16 = 0x6803;
@@ -145,6 +148,9 @@ pub fn name(id: u16) -> &'static str {
         0x5002 => "StopNowPlayingUpdates",
         0x5003 => "SetNowPlayingInformation",
         0x5200 => "StartRouteGuidanceUpdates",
+        0x5201 => "RouteGuidanceUpdate",
+        0x5202 => "RouteGuidanceManeuverInformation",
+        0x5203 => "StopRouteGuidanceUpdates",
         0x5700 => "RequestWiFiInformation",
         0x5701 => "WiFiInformation",
         0x6800 => "StartHID",

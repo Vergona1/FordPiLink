@@ -23,9 +23,9 @@ use carlink_core::vehicle::{
 };
 use carlink_core::{
     AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, Contact,
-    Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem, MusicPage,
-    MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber, Place,
-    PlaceSuggestion, ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount,
+    ContactsRead, Destination, DestinationSource, GeoPoint, LinkPhase, LinkStatus, MusicItem,
+    MusicPage, MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus, NowPlaying, PhoneNumber,
+    Place, PlaceSuggestion, ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount,
     SpotifyStatus, Stamp, ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 use carlink_core::{DictationPhase, DictationState};
@@ -36,10 +36,13 @@ const INCOMING_CALL_TICK: u64 = 15;
 const ARRIVAL_TICK: u64 = 25;
 /// Seconds into the first connected call at which a second one rings.
 const WAITING_CALL_AFTER_S: u8 = 8;
+/// The phone's signal while the demo car is parked. On the way the phone does not
+/// tell it.
+const SIGNAL: u8 = 4;
 /// Seconds a demo sign-in page stays open before it "succeeds".
 const SIGN_IN_S: u8 = 4;
 
-/// Canned places used by autocomplete and fuel.
+/// Canned places used by autocomplete.
 const PLACES: &[(&str, &str, f64, f64)] = &[
     ("Main Street Coffee", "100 Main St", 30.2672, -97.7431),
     ("Lakeside Park", "Lake Road", 30.2600, -97.7500),
@@ -48,11 +51,66 @@ const PLACES: &[(&str, &str, f64, f64)] = &[
     ("Green Valley Fuel", "Highway 71 exit 4", 30.2100, -97.8000),
 ];
 
+/// A petrol station of the demo. Distances in metres.
+struct Station {
+    name: &'static str,
+    brand: &'static str,
+    address: &'static str,
+    at: (f64, f64),
+    distance_m: f64,
+    detour_m: f64,
+    open: bool,
+}
+
+/// Canned petrol stations, the nearest first.
+const STATIONS: &[Station] = &[
+    Station {
+        name: "Lakeside Fuel",
+        brand: "Lakeside",
+        address: "210 Lake Road",
+        at: (30.2611, -97.7489),
+        distance_m: 640.0,
+        detour_m: 90.0,
+        open: true,
+    },
+    Station {
+        name: "Green Valley Fuel",
+        brand: "Green Valley",
+        address: "Highway 71 exit 4",
+        at: (30.2100, -97.8000),
+        distance_m: 3_900.0,
+        detour_m: 450.0,
+        open: true,
+    },
+    Station {
+        name: "Hill Country Travel Center and Truck Stop at Cedar Crossing",
+        brand: "Hill Country",
+        address: "14800 Old Fredericksburg Highway, Frontage Road North",
+        at: (30.2350, -97.8900),
+        distance_m: 17_300.0,
+        detour_m: 2_100.0,
+        open: true,
+    },
+    Station {
+        name: "Riverside Gas",
+        brand: "Riverside",
+        address: "88 River Rd",
+        at: (30.2700, -97.4300),
+        distance_m: 31_600.0,
+        detour_m: 5_400.0,
+        open: false,
+    },
+];
+
 /// Canned music.
 const TRACKS: &[(&str, &str)] = &[
     ("Open Road", "Demo Artist"),
     ("Long Drive Home", "Demo Artist"),
     ("Morning Radio", "Sample Band"),
+    (
+        "The Long Way Home Through the Hill Country (Live at the Lake)",
+        "Sample Band and the Travelling Example Orchestra",
+    ),
 ];
 
 /// Canned contacts.
@@ -60,6 +118,7 @@ const CONTACTS: &[(&str, &str)] = &[
     ("Alex Demo", "+15125550123"),
     ("Sam Sample", "+15125550199"),
     ("Office", "+15125550100"),
+    ("Maximiliana Exampleton-Featherstonehaugh", "+15125550142"),
 ];
 
 /// Canned video results.
@@ -192,8 +251,10 @@ impl FakeDaemon {
             call: CallState {
                 phone_connected: true,
                 phone_name: Some("Demo iPhone".into()),
-                signal: Some(4),
+                signal: Some(SIGNAL),
                 battery: Some(3),
+                contacts: ContactsRead::Read,
+                contacts_at_unix_ms: Some(crate::app::unix_ms()),
                 ..CallState::default()
             },
             call_ticks_left: 0,
@@ -337,20 +398,19 @@ impl FakeDaemon {
                 self.push(ShellEvent::Nav(self.nav_status()));
             }
             ShellCommand::FindFuel { request_id } => {
-                let items = PLACES
+                let items = STATIONS
                     .iter()
-                    .take(3)
-                    .map(|(name, address, lat, lon)| Place {
-                        name: (*name).into(),
-                        address: Some((*address).into()),
-                        location: GeoPoint::new(*lat, *lon),
-                        distance_m: Some(1200.0),
-                        detour_m: Some(300.0),
+                    .map(|s| Place {
+                        name: s.name.into(),
+                        address: Some(s.address.into()),
+                        location: GeoPoint::new(s.at.0, s.at.1),
+                        distance_m: Some(s.distance_m),
+                        detour_m: Some(s.detour_m),
                         category: Some("gas_station".into()),
                         place_id: None,
-                        open_now: Some(true),
+                        open_now: Some(s.open),
                         rating: Some(4.2),
-                        brand: Some("Demo Fuel".into()),
+                        brand: Some(s.brand.into()),
                     })
                     .collect();
                 self.push(ShellEvent::Places { request_id, items });
@@ -950,6 +1010,11 @@ impl FakeDaemon {
             MotionState::Parked
         };
         self.push(ShellEvent::Vehicle { state, motion });
+        let signal = (!moving).then_some(SIGNAL);
+        if self.call.signal != signal {
+            self.call.signal = signal;
+            self.push(ShellEvent::Call(self.call.clone()));
+        }
 
         if self.playing {
             self.position_ms = self.position_ms.saturating_add(1000);
@@ -1608,6 +1673,25 @@ mod tests {
     }
 
     #[test]
+    fn the_signal_is_told_while_parked_and_not_on_the_way() {
+        let mut d = daemon();
+        let mut told = Vec::new();
+        for second in 0..=125 {
+            if second > 0 {
+                d.tick(1_700_000_000_000 + second * 1000);
+            }
+            for event in drain(&mut d) {
+                if let ShellEvent::Call(call) = event {
+                    assert!(call.phone_connected);
+                    told.push(call.signal);
+                }
+            }
+        }
+        told.dedup();
+        assert_eq!(told, [Some(SIGNAL), None, Some(SIGNAL)]);
+    }
+
+    #[test]
     fn music_transport_updates_now_playing() {
         let mut d = daemon();
         drain(&mut d);
@@ -1671,8 +1755,10 @@ mod tests {
         d.handle(ShellCommand::FindFuel { request_id: 1 });
         match d.pop_event() {
             Some(ShellEvent::Places { items, .. }) => {
-                assert_eq!(items.len(), 3);
+                assert_eq!(items.len(), STATIONS.len());
                 assert!(items.iter().all(|p| p.location.is_valid()));
+                let far: Vec<f64> = items.iter().filter_map(|p| p.distance_m).collect();
+                assert!(far.is_sorted_by(|a, b| a < b), "{far:?}");
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -28,6 +28,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::csm::{self, ControlAssembler, Message, Param, build, id};
 use crate::features;
+use crate::guidance::RouteGuidance;
 use crate::identification::CarIdentification;
 use crate::link::{
     AckSessionMode, LinkEvent, LinkLayer, LinkState, LinkTuning, SessionType, hex_dump,
@@ -287,6 +288,8 @@ pub struct Iap2Session {
     /// The calls there are, each with its UUID.
     calls: Vec<(CallStateUpdate, String)>,
     comms_fields: Option<BTreeSet<u16>>,
+    /// `None` when both switches are off.
+    guidance: Option<RouteGuidance>,
     /// What the daemon asked for CarPlay availability, kept until Ready.
     availability_wanted: Option<bool>,
     availability_sent: bool,
@@ -369,6 +372,7 @@ impl Iap2Session {
             call_fields: None,
             calls: Vec::new(),
             comms_fields: None,
+            guidance: (cfg.guidance || cfg.guidance_demo).then(|| RouteGuidance::new(cfg.guidance)),
             availability_wanted: None,
             availability_sent: false,
             power_sent: BTreeSet::new(),
@@ -425,6 +429,7 @@ impl Iap2Session {
             return;
         }
         self.try_send_now_playing();
+        self.send_guidance();
         self.pump();
     }
 
@@ -461,7 +466,12 @@ impl Iap2Session {
                 .map_or(self.now, |last| last + NOW_PLAYING_INTERVAL);
             next = earliest(next, Some(due));
         }
-        next
+        earliest(
+            next,
+            self.guidance
+                .as_ref()
+                .and_then(RouteGuidance::next_deadline),
+        )
     }
 
     /// Queues a command from the daemon.
@@ -491,6 +501,12 @@ impl Iap2Session {
                     let result = self.announce_availability(wired);
                     self.pump();
                     return result;
+                }
+            }
+            Iap2Command::RouteGuidance(route) => {
+                if let Some(guidance) = self.guidance.as_mut() {
+                    guidance.set(route, self.now);
+                    self.send_guidance();
                 }
             }
             Iap2Command::RequestStop => {
@@ -723,6 +739,9 @@ impl Iap2Session {
         self.np_last = None;
         self.call_fields = None;
         self.comms_fields = None;
+        if let Some(guidance) = self.guidance.as_mut() {
+            guidance.link_restarted();
+        }
         self.availability_sent = false;
         self.power_sent.clear();
         self.carplay_hint = None;
@@ -862,8 +881,13 @@ impl Iap2Session {
                 let m = Message::new(id::WIFI_INFORMATION).u8(0, 2);
                 self.queue(m);
             }
+            id::START_ROUTE_GUIDANCE_UPDATES | id::STOP_ROUTE_GUIDANCE_UPDATES
+                if self.guidance.is_some() =>
+            {
+                self.on_guidance_request(&msg);
+            }
             id::START_ROUTE_GUIDANCE_UPDATES => {
-                debug!("iap2: route guidance requested; not implemented");
+                debug!("iap2: route guidance requested; switched off");
                 self.unhandled(msg);
             }
             // Actions the car asks of the phone: the daemon gets every one.
@@ -890,7 +914,7 @@ impl Iap2Session {
             0x0D00
             | 0x10DA
             | 0x4C06..=0x4C09
-            | 0x5203
+            | id::STOP_ROUTE_GUIDANCE_UPDATES
             | 0xAD00
             | 0xAD02
             | 0xAE05
@@ -993,6 +1017,9 @@ impl Iap2Session {
             Iap2StartStrategy::RejectStartSession
         };
         self.strategy = chosen;
+        if let Some(guidance) = self.guidance.as_mut() {
+            guidance.set_displays(msg);
+        }
         info!(strategy = ?chosen, "iap2: identification accepted");
         self.events
             .push_back(Iap2Event::Identified(Box::new(ident.clone())));
@@ -1271,6 +1298,46 @@ impl Iap2Session {
                 self.np_pending = false;
                 warn!(error = %e, "iap2: now playing update not built");
             }
+        }
+    }
+
+    /// The car starts (0x5200) or stops (0x5203) asking for turns.
+    fn on_guidance_request(&mut self, msg: &Message) {
+        let Some(guidance) = self.guidance.as_mut() else {
+            return;
+        };
+        let before = guidance.wanted();
+        if msg.id == id::START_ROUTE_GUIDANCE_UPDATES {
+            guidance.start(msg);
+        } else {
+            guidance.stop(msg);
+        }
+        let wanted = guidance.wanted();
+        if wanted != before {
+            info!(wanted, "iap2: turns for the car's own displays");
+            self.events.push_back(Iap2Event::RouteGuidance { wanted });
+        }
+        self.send_guidance();
+    }
+
+    /// Sends what the car's displays do not know yet. A turn list never goes
+    /// out without the turns it names: the first refusal ends the round.
+    fn send_guidance(&mut self) {
+        let Some(guidance) = self.guidance.as_mut() else {
+            return;
+        };
+        for msg in guidance.due(self.now) {
+            let Err(e) = self.send_gated(msg) else {
+                continue;
+            };
+            warn!(error = %e, "iap2: turns not sent");
+            if let Some(guidance) = self.guidance.as_mut() {
+                match e {
+                    Iap2Error::Gated(_) => guidance.give_up(),
+                    _ => guidance.retry(self.now),
+                }
+            }
+            return;
         }
     }
 

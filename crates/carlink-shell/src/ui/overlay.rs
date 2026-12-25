@@ -10,24 +10,31 @@
 //! in the side bar, so that the app stays visible and takes its touches. A question
 //! or a warning may cover a part of it until it is answered or gone.
 
-use egui::{Align2, CornerRadius, Painter, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Painter, Rect, Ui, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
-use carlink_core::{AssistantPhase, ShellCommand, ToastLevel, WaitingCall};
+use carlink_core::{AssistantPhase, CallStatus, ShellCommand, ToastLevel};
 
 use crate::app::{ShellApp, UiAction, ringing_call};
 use crate::dictation::Target;
+use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::sizes::{self, card, phone};
 use crate::theme::Palette;
+use crate::ui::search::rows;
 use crate::ui::widgets::{self, Look};
 
 /// Most messages drawn at once.
 pub const TOASTS_SHOWN: usize = 3;
-/// Most lines of the assistant's card.
-const ASSISTANT_LINES: usize = 2;
+/// Most lines of the assistant's card, and of the one over the buttons of a call.
+const ASSISTANT_LINES: usize = 3;
+const ASSISTANT_LINES_IN_CALL: usize = 2;
+/// From one of its lines to the next, in text sizes.
+const LINE_HEIGHT: f32 = 1.3;
+/// From the left edge of a card to its words.
+const CARD_INSET: f32 = 32.0;
 
 impl ShellApp {
     /// Draws everything that sits above the current screen (not the cover).
@@ -44,15 +51,17 @@ impl ShellApp {
         if self.type_sheet.is_some() {
             self.draw_type_sheet(ui, l, p, screen, now_ms);
         }
-        let card = (self.assistant_open && self.centre_is_ours())
-            .then(|| self.draw_assistant(ui, l, p, a));
+        let card = self.assistant_card(ui.painter(), l, p);
+        if let Some(card) = &card {
+            self.draw_assistant(ui, l, p, a, card);
+        }
         if self.state.arrival.is_some() {
             self.draw_arrival(ui, l, p, a, now_ms);
         }
-        if let Some((caller, second)) = ringing_call(&self.state.call) {
-            self.draw_incoming_call(ui, l, p, a, &caller, second);
+        if let Some(card) = self.call_card(l) {
+            self.draw_incoming_call(ui, l, p, a, &card);
         }
-        self.draw_toasts(ui, l, p, card);
+        self.draw_toasts(ui, l, p, card.map(|card| card.rect));
     }
 
     /// The cover drawn instead of the whole UI while the daemon is away.
@@ -94,10 +103,16 @@ impl ShellApp {
         );
     }
 
-    /// The assistant's card: the last words, at most two lines, and a way to close
-    /// it. Returns its place.
-    fn draw_assistant(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) -> Rect {
-        let painter = ui.painter();
+    /// The assistant's card while it is up: the last words, on a few lines.
+    pub(crate) fn assistant_card(
+        &self,
+        painter: &Painter,
+        l: &Layout,
+        p: &Palette,
+    ) -> Option<AssistantCard> {
+        if !self.assistant_open || !self.centre_is_ours() {
+            return None;
+        }
         let size = l.text(card::TEXT);
         let close_w = l.touch(card::CLOSE_HIT);
         let assistant = &self.state.assistant;
@@ -110,18 +125,43 @@ impl ShellApp {
             let tool = assistant.active_tool.as_deref().map(tool_words);
             (tool.unwrap_or(phase_text(assistant.phase)), p.text_dim)
         };
-        let left = l.px(32.0);
-        let room = card_width(l) - left - close_w;
-        let lines = widgets::last_lines(painter, words, size, room, ASSISTANT_LINES);
-        let line_h = size * 1.3;
-        let height = (line_h * lines.len() as f32 + l.px(44.0)).max(close_w);
-        let rect = bottom_card(l, height, 0.0);
+        let width = content_right(l) - card_left(l);
+        let room = width - l.px(CARD_INSET) - close_w;
+        let most = if self.call_on_phone_screen() {
+            ASSISTANT_LINES_IN_CALL
+        } else {
+            ASSISTANT_LINES
+        };
+        let lines = widgets::last_lines(painter, words, size, room, most);
+        let height = (size * LINE_HEIGHT * lines.len() as f32 + l.px(44.0)).max(close_w);
+        let mut rect = bottom_card(l, height, 0.0);
+        rect.max.x = rect.left() + width;
+        Some(AssistantCard {
+            rect,
+            lines,
+            colour,
+        })
+    }
+
+    /// Draws that card, with a way to close it.
+    fn draw_assistant(
+        &self,
+        ui: &Ui,
+        l: &Layout,
+        p: &Palette,
+        a: &mut Vec<UiAction>,
+        card: &AssistantCard,
+    ) {
+        let (painter, rect, lines) = (ui.painter(), card.rect, &card.lines);
+        let size = l.text(card::TEXT);
+        let (line_h, left) = (size * LINE_HEIGHT, l.px(CARD_INSET));
+        let close_w = l.touch(card::CLOSE_HIT);
         let _ = widgets::hit(ui, rect, "assistant-card");
         paint_card(painter, rect, l, p);
         let top = rect.center().y - line_h * (lines.len() as f32 - 1.0) / 2.0;
         for (i, line) in lines.iter().enumerate() {
             let at = pos2(rect.left() + left, top + line_h * i as f32);
-            widgets::text(painter, at, Align2::LEFT_CENTER, line, size, colour);
+            widgets::text(painter, at, Align2::LEFT_CENTER, line, size, card.colour);
         }
         let hit = Rect::from_min_max(
             pos2(rect.right() - close_w, rect.center().y - close_w / 2.0),
@@ -132,16 +172,13 @@ impl ShellApp {
         let button = Rect::from_center_size(hit.center(), vec2(side, side));
         painter.circle_filled(button.center(), side / 2.0, p.raised);
         icons::paint(painter, IconKind::Close, button.shrink(side * 0.1), p.text);
-        if response.is_pointer_button_down_on() {
-            painter.circle_filled(button.center(), side / 2.0, p.pressed);
-        }
+        widgets::press(&response).paint(painter, button, side / 2.0, p.pressed);
         if response.clicked() {
             a.push(UiAction::Assistant(false));
         }
-        rect
     }
 
-    /// A destination the phone sent. Go starts guidance; Dismiss drops it. The
+    /// A destination the phone sent. Go starts guidance; Not now drops it. The
     /// countdown clears it without an answer (see `ShellApp::pump`).
     fn draw_arrival(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>, now_ms: u64) {
         let Some(arrival) = &self.state.arrival else {
@@ -160,11 +197,8 @@ impl ShellApp {
             let below = format!("From {sender} · {remaining} s");
             question.paint(ui, l, p, label, &below);
         }
-        let (yes, no) = if arrival.again {
-            ("Continue", "Not now")
-        } else {
-            ("Go", "Dismiss")
-        };
+        let yes = if arrival.again { "Continue" } else { "Go" };
+        let no = "Not now";
         let size = l.text(sizes::CONTROL);
         let choices = [(yes, Look::Primary, true), (no, Look::Normal, false)];
         for ((label, look, accept), rect) in choices.into_iter().zip(question.stacked(l)) {
@@ -186,18 +220,15 @@ impl ShellApp {
         l: &Layout,
         p: &Palette,
         a: &mut Vec<UiAction>,
-        caller: &WaitingCall,
-        second: bool,
+        card: &CallCard,
     ) {
-        let question = Question::new(l, 1);
-        let who = caller.name.as_deref().or(caller.number.as_deref());
-        let below = if second {
-            "Second call: Answer holds the first"
-        } else {
-            "Incoming call"
+        let Some((caller, second)) = ringing_call(&self.state.call) else {
+            return;
         };
-        question.paint(ui, l, p, who.unwrap_or("Unknown caller"), below);
-        let (answer, decline) = question.beside(l);
+        let number = || caller.number.as_deref().map(format::phone_number);
+        let who = caller.name.clone().or_else(number);
+        card.paint(ui, l, p, who.as_deref().unwrap_or("Unknown caller"), second);
+        let (answer, decline) = (card.answer, card.decline);
         let size = l.text(sizes::CONTROL);
         let icon = Some(IconKind::Phone);
         if widgets::pill(ui, answer, "Answer", icon, Look::Ok, p, size) {
@@ -260,6 +291,7 @@ impl ShellApp {
             Some(false) => "Type or speak, then Go",
             None => "Type into the app, then Go",
         };
+        self.keyboard.confirm = "Go";
         let size = l.text(sizes::CONTROL);
         widgets::text_field(&painter, field, &shown, hint, p, size, true);
         let close = Rect::from_min_max(
@@ -312,13 +344,18 @@ impl ShellApp {
     }
 
     /// Short messages: the newest three, newest lowest, above the assistant's card
-    /// and away from the keyboard. A tap dismisses one.
+    /// and away from the keyboard. A tap dismisses one. The phone screen with a call
+    /// has its buttons there: one message then, and above it all when the assistant
+    /// has the lower edge.
     fn draw_toasts(&mut self, ui: &Ui, l: &Layout, p: &Palette, card: Option<Rect>) {
         let painter = ui.painter();
         // Over an app only what must be seen.
         let news = self.centre_is_ours();
         let count = self.state.toasts.len();
-        let mut place = Toasts::new(l, card, self.keyboard_shown(), self.question_height(l));
+        let call = self.call_on_phone_screen();
+        let above = self.keyboard_shown() || (call && card.is_some());
+        let most = if call { 1 } else { TOASTS_SHOWN };
+        let mut place = Toasts::new(l, card, above, self.question_height(l));
         let mut dismissed = None;
         for (index, toast) in self
             .state
@@ -327,7 +364,7 @@ impl ShellApp {
             .enumerate()
             .rev()
             .filter(|(_, toast)| news || toast.level != ToastLevel::Info)
-            .take(TOASTS_SHOWN)
+            .take(most)
         {
             let rect = place.next(l);
             // The id counts from the oldest toast, so it stays with its toast when a
@@ -372,16 +409,45 @@ impl ShellApp {
                 })
     }
 
+    /// The phone screen is what the driver sees, with nothing in its place.
+    pub(crate) fn phone_screen_visible(&self) -> bool {
+        self.stack.current() == Screen::Phone
+            && self.centre_is_ours()
+            && self.opening.is_none()
+            && !self.state.video_gate_closed()
+    }
+
+    /// The phone screen shows the buttons of a call.
+    fn call_on_phone_screen(&self) -> bool {
+        self.phone_screen_visible()
+            && !self.contact_filter_open
+            && self.state.call.status != CallStatus::Idle
+    }
+
+    /// The card of the call that rings. The phone screen answers a first call itself.
+    pub(crate) fn call_card(&self, l: &Layout) -> Option<CallCard> {
+        let (_, second) = ringing_call(&self.state.call)?;
+        let phone = self.phone_screen_visible() && !self.contact_filter_open;
+        (second || !phone).then(|| CallCard::new(l, self.centre_is_ours(), second))
+    }
+
+    /// The card that asks about a destination.
+    pub(crate) fn arrival_card(&self, l: &Layout) -> Option<Rect> {
+        self.state.arrival.as_ref()?;
+        Some(Question::new(l, 2).rect)
+    }
+
     /// Height of the question on the screen, 0 without one.
     fn question_height(&self, l: &Layout) -> f32 {
-        if ringing_call(&self.state.call).is_some() {
-            Question::new(l, 1).rect.height()
-        } else if self.state.arrival.is_some() {
-            Question::new(l, 2).rect.height()
-        } else {
-            0.0
-        }
+        let call = self.call_card(l).map(|card| card.rect);
+        let card = call.or_else(|| self.arrival_card(l));
+        card.map_or(0.0, |card| card.height())
     }
+}
+
+/// Right end of what our screens show.
+fn content_right(l: &Layout) -> f32 {
+    l.screen().right() - l.px(sizes::frame::RIGHT)
 }
 
 fn card_left(l: &Layout) -> f32 {
@@ -410,7 +476,112 @@ fn paint_card(painter: &Painter, rect: Rect, l: &Layout, p: &Palette) {
     painter.rect_stroke(rect, radius, line, egui::StrokeKind::Inside);
 }
 
-/// The place of a card with buttons at the top: a call that rings or an arrival.
+/// The assistant's card: its place and the words on it.
+pub(crate) struct AssistantCard {
+    pub rect: Rect,
+    lines: Vec<String>,
+    colour: Color32,
+}
+
+/// The card of a call that rings.
+pub(crate) struct CallCard {
+    pub rect: Rect,
+    pub answer: Rect,
+    pub decline: Rect,
+    /// The words and the buttons stand beside each other.
+    flat: bool,
+}
+
+impl CallCard {
+    /// `ours` for one of our own screens below it: the card is as wide as the content
+    /// there. Over a map it is small, with the buttons below the words. The card of a
+    /// `second` call has room for a line more.
+    fn new(l: &Layout, ours: bool, second: bool) -> Self {
+        let place = card::CALL;
+        let flat = ours && l.width >= l.px(sizes::SMALL_WIDTH) - 1.0;
+        if !flat {
+            let question = Question::new(l, 1);
+            let (answer, decline) = question.beside(l);
+            return Self {
+                rect: question.rect,
+                answer,
+                decline,
+                flat,
+            };
+        }
+        let height = if second {
+            card::CALL_HIGH
+        } else {
+            place.height()
+        };
+        let top = l.screen().top() + l.px(place.top());
+        let rect = Rect::from_min_max(
+            pos2(card_left(l), top),
+            pos2(content_right(l), top + l.px(height)),
+        );
+        let size = vec2(l.px(card::CALL_BUTTON.x), l.touch(card::CALL_BUTTON.y));
+        let edge = l.px(place.right() - card::CALL_BUTTONS_RIGHT);
+        let last = pos2(rect.right() - edge - size.x / 2.0, rect.center().y);
+        let decline = Rect::from_center_size(last, size);
+        let answer = decline.translate(vec2(-size.x - l.px(sizes::TOUCH_GAP), 0.0));
+        Self {
+            rect,
+            answer,
+            decline,
+            flat,
+        }
+    }
+
+    /// The card with who calls. A long name takes the place of what goes without
+    /// saying; what Answer does to a first call is always there.
+    fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, who: &str, second: bool) {
+        let below = if second {
+            "Answer holds the first call"
+        } else {
+            "Incoming call"
+        };
+        if !self.flat {
+            return Question::new(l, 1).paint(ui, l, p, who, below);
+        }
+        let _ = widgets::hit(ui, self.rect, "question");
+        let painter = ui.painter();
+        paint_card(painter, self.rect, l, p);
+        let left = self.rect.left() + l.px(card::CALL_NAME_X - card::CALL.left());
+        let room = self.answer.left() - l.px(CARD_INSET) - left;
+        let middle = self.rect.center().y;
+        let at = |y: f32| pos2(left, middle + l.px(y));
+        let side = Align2::LEFT_CENTER;
+        let who = widgets::one_line(who.chars());
+        let (hero, two) = (l.text(sizes::HERO), l.text(card::CALL_NAME_TWO_LINES));
+        let fits = |line: &str, size: f32| widgets::width_bold(painter, line, size) <= room;
+        let mut below_y = Some(40.0);
+        if fits(&who, hero) {
+            widgets::bold(painter, at(-22.0), side, &who, hero, p.text, room);
+        } else {
+            let (first, rest) = rows::split_line(&who, |line| fits(line, two));
+            let up = if second { 20.0 } else { 0.0 };
+            let ys = if rest.is_empty() {
+                [-22.0, 0.0]
+            } else {
+                below_y = second.then_some(64.0);
+                [-27.0 - up, 27.0 - up]
+            };
+            for (line, y) in [first, rest].into_iter().zip(ys) {
+                if line.is_empty() {
+                    continue;
+                }
+                widgets::bold(painter, at(y), side, line, two, p.text, room);
+            }
+        }
+        if let Some(y) = below_y {
+            let size = l.text(sizes::SMALL_TEXT);
+            let below = widgets::fit_text(painter, below, size, room);
+            widgets::text(painter, at(y), side, &below, size, p.text_dim);
+        }
+    }
+}
+
+/// The place of a card with buttons at the top: a call over a map or an arrival.
 struct Question {
     rect: Rect,
     /// Where the buttons begin.
@@ -480,9 +651,11 @@ struct Toasts {
 }
 
 impl Toasts {
-    fn new(l: &Layout, card: Option<Rect>, keyboard: bool, question: f32) -> Self {
+    /// From the top edge down when the lower part is `taken`, by a keyboard or the
+    /// buttons of a call.
+    fn new(l: &Layout, card: Option<Rect>, taken: bool, question: f32) -> Self {
         let gap = l.px(12.0);
-        if keyboard {
+        if taken {
             let below = if question > 0.0 { question + gap } else { 0.0 };
             let next = l.origin.y + l.px(card::QUESTION_TOP) + below;
             Self { next, way: 1.0 }
@@ -555,8 +728,8 @@ pub fn connecting_note<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::testing::{demo, tap};
-    use carlink_core::{CallState, CallStatus};
+    use crate::ui::testing::{demo, demo_sized, tap};
+    use carlink_core::{CallState, WaitingCall};
 
     #[test]
     fn decline_rejects_the_call_that_rings_not_the_one_that_is_up() {
@@ -576,7 +749,8 @@ mod tests {
             };
             let l = app.layout(800, 480);
             let palette = app.palette();
-            let (answer, decline) = Question::new(&l, 1).beside(&l);
+            let card = app.call_card(&l).expect("a card");
+            let (answer, decline) = (card.answer, card.decline);
             for (rect, command) in [(answer, CallCommand::Answer), (decline, expected)] {
                 let actions = tap(&l, rect.center(), |ui, a| {
                     app.draw_overlays(ui, &l, &palette, a, 0)
@@ -587,17 +761,42 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_screen_answers_a_first_call_itself() {
+        let mut app = demo();
+        let l = app.layout(1334, 882);
+        app.state.call.status = CallStatus::Incoming;
+        assert!(app.call_card(&l).is_some());
+        app.open(Screen::Phone);
+        assert!(app.call_card(&l).is_none());
+        // The keyboard hides its buttons, and so does an app.
+        app.contact_filter_open = true;
+        assert!(app.call_card(&l).is_some());
+        app.contact_filter_open = false;
+        app.state.foreground = Some(carlink_core::AppId::Waze);
+        assert!(app.call_card(&l).is_some());
+        // And so does the notice in place of a video while the car moves.
+        app.state.foreground = Some(carlink_core::AppId::YouTube);
+        app.state.gates.video_allowed = false;
+        assert!(app.centre_is_ours() && app.call_card(&l).is_some());
+        // A second call has no other place.
+        app.state.foreground = None;
+        app.state.call.status = CallStatus::Active;
+        app.state.call.waiting = Some(WaitingCall::default());
+        assert!(app.call_card(&l).is_some());
+    }
+
+    #[test]
     fn a_tap_on_an_overlay_never_reaches_the_icons_below() {
         /// Puts something over the launcher and says where to tap it.
         type Cover = fn(&mut ShellApp, &Layout) -> egui::Pos2;
         let icon: Cover = |_, l| l.home().icon_rect(1).center();
         let answer: Cover = |app, l| {
             app.state.call.status = CallStatus::Incoming;
-            Question::new(l, 1).beside(l).0.center()
+            app.call_card(l).expect("a card").answer.center()
         };
         let decline: Cover = |app, l| {
             app.state.call.status = CallStatus::Incoming;
-            Question::new(l, 1).beside(l).1.center()
+            app.call_card(l).expect("a card").decline.center()
         };
         let assistant: Cover = |app, l| {
             app.assistant_open = true;
@@ -626,6 +825,7 @@ mod tests {
                 screen: Screen::Home,
                 failures: 0,
                 there: None,
+                over_player: false,
             });
             l.home().icon_rect(1).center()
         };
@@ -692,20 +892,161 @@ mod tests {
         for w in [1334, 1920] {
             let l = Layout::new(w, 882, 0, 12.0, None);
             let bottom = bottom_card(&l, 140.0, 0.0);
-            assert_eq!((bottom.left(), bottom.width()), (160.0, 620.0));
+            assert_eq!((bottom.left(), bottom.width()), (168.0, 620.0));
             assert_eq!(bottom.bottom(), 882.0 - 24.0);
             for rows in [1, 2] {
                 let question = Question::new(&l, rows);
-                assert_eq!(question.rect.min, pos2(160.0, 16.0));
+                assert_eq!(question.rect.min, pos2(168.0, 16.0));
                 let (answer, decline) = question.beside(&l);
                 assert_eq!(answer.size(), phone::ANSWER);
                 assert!(answer.right() < decline.left());
                 let [go, dismiss] = question.stacked(&l);
-                assert_eq!(go.height(), 87.0);
+                assert_eq!(go.height(), sizes::MIN_TOUCH);
                 assert!(go.bottom() < dismiss.top());
                 let last = if rows == 1 { decline } else { dismiss };
                 assert!(question.rect.contains_rect(last), "{rows}");
             }
+        }
+    }
+
+    #[test]
+    fn nothing_covers_the_buttons_of_a_call_on_the_phone_screen() {
+        for (w, h) in [(1334, 882), (1920, 882)] {
+            for (assistant, news) in [(true, 3), (false, 3), (true, 0)] {
+                let mut app = demo_sized(&format!("{w}x{h}"));
+                app.open(Screen::Phone);
+                app.state.call.status = CallStatus::Incoming;
+                app.assistant_open = assistant;
+                app.state.assistant.assistant_text = "Lakeside Park is close. ".repeat(30);
+                for n in 0..news {
+                    app.state
+                        .push_toast(ToastLevel::Error, format!("News {n}"), 0);
+                }
+                let l = app.layout(w, h);
+                let palette = app.palette();
+                let draw = |app: &mut ShellApp, at| {
+                    crate::ui::testing::take_targets();
+                    tap(&l, at, |ui, a| {
+                        app.draw_screen(ui, &l, &palette, a, 0);
+                        app.draw_overlays(ui, &l, &palette, a, 0);
+                    })
+                };
+                draw(&mut app, pos2(-9.0, -9.0));
+                let targets = crate::ui::testing::take_targets();
+                for (name, command) in [
+                    ("Answer", CallCommand::Answer),
+                    ("Decline", CallCommand::HangUp),
+                ] {
+                    let found = targets.iter().find(|(_, what)| what.contains(name));
+                    let button = found.expect("a button").0;
+                    for at in [button.center(), button.center_bottom() - vec2(0.0, 4.0)] {
+                        let actions = draw(&mut app, at);
+                        let want = UiAction::Send(ShellCommand::Call(command.clone()));
+                        assert_eq!(actions, [want], "{w} {name} {assistant} {news}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The words of the call card with this caller, with their sizes.
+    fn call_words(w: u32, who: &str, second: bool) -> Vec<String> {
+        let mut app = demo_sized(&format!("{w}x882"));
+        let caller = Some(who.to_owned());
+        if second {
+            app.state.call.status = CallStatus::Active;
+            app.state.call.waiting = Some(WaitingCall {
+                name: caller,
+                ..WaitingCall::default()
+            });
+        } else {
+            app.state.call.status = CallStatus::Incoming;
+            app.state.call.name = caller;
+        }
+        let l = app.layout(w, 882);
+        let card = app.call_card(&l).expect("a card");
+        let ctx = egui::Context::default();
+        let palette = app.palette();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_overlays(ui, &l, &palette, &mut Vec::new(), 0);
+        });
+        out.textures_delta.clear();
+        let mut words = Vec::new();
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let place = text.visual_bounding_rect();
+                assert!(card.rect.contains_rect(place), "{:?}", text.galley.text());
+                words.push(text.galley.text().to_owned());
+            }
+        }
+        words
+    }
+
+    #[test]
+    fn a_long_name_of_a_caller_keeps_its_surname() {
+        let long = "Dr. Bartholomew Featherstonehaugh";
+        for w in [1334, 1920] {
+            for second in [false, true] {
+                let hint = "Answer holds the first call".to_owned();
+                let words = call_words(w, "Alex Demo", second);
+                assert!(words.contains(&"Alex Demo".to_owned()), "{words:?}");
+                assert_eq!(words.contains(&hint), second);
+                let words = call_words(w, long, second);
+                let whole = words.join(" ");
+                assert!(whole.contains(long), "{w}: {words:?}");
+                assert_eq!(words.contains(&hint), second, "{words:?}");
+            }
+        }
+        let words = call_words(1334, long, false);
+        assert!(!words.contains(&"Incoming call".to_owned()), "{words:?}");
+    }
+
+    #[test]
+    fn a_long_answer_begins_with_an_ellipsis_on_three_lines() {
+        for w in [1334, 1920] {
+            let mut app = demo_sized(&format!("{w}x882"));
+            app.assistant_open = true;
+            app.state.assistant.assistant_text = "Lakeside Park is close. ".repeat(40);
+            let l = app.layout(w, 882);
+            let palette = app.palette();
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let card = app.assistant_card(ui.painter(), &l, &palette);
+                let card = card.expect("a card");
+                assert_eq!(card.rect.right(), w as f32 - sizes::frame::RIGHT);
+                assert_eq!(card.lines.len(), 3);
+                let first = card.lines[0].strip_prefix('…').expect("an ellipsis");
+                let word = first.split_whitespace().next().unwrap_or_default();
+                assert!(
+                    ["Lakeside", "Park", "is", "close."].contains(&word),
+                    "{first}"
+                );
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn a_call_over_our_screens_is_as_wide_as_they_are() {
+        let l = Layout::new(1334, 882, 0, 12.0, None);
+        let card = CallCard::new(&l, true, false);
+        let near = |a: Rect, b: Rect| a.min.distance(b.min) < 0.1 && a.max.distance(b.max) < 0.1;
+        assert!(near(card.rect, card::CALL), "{:?}", card.rect);
+        for button in [card.answer, card.decline] {
+            assert_eq!(button.size(), card::CALL_BUTTON);
+            assert!(card.rect.contains_rect(button));
+        }
+        assert_eq!(card.decline.left() - card.answer.right(), sizes::TOUCH_GAP);
+        assert_eq!(card.decline.right(), card::CALL_BUTTONS_RIGHT);
+        let wide = Layout::new(1920, 882, 0, 12.0, None);
+        let high = CallCard::new(&wide, true, true);
+        assert_eq!((high.rect.left(), high.rect.right()), (168.0, 1888.0));
+        assert!((high.rect.height() - card::CALL_HIGH).abs() < 0.1);
+        // Over a map it stays small.
+        for l in [&l, &wide] {
+            let card = CallCard::new(l, false, false);
+            assert_eq!(card.rect.width(), card::WIDTH);
+            assert!(card.answer.top() > card.rect.top() + 100.0);
         }
     }
 

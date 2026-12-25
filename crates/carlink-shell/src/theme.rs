@@ -9,40 +9,46 @@ use carlink_core::config::ThemeMode;
 /// One colour set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
-    /// Screen background.
+    /// The page.
     pub background: Color32,
     /// Dock and panels.
     pub dock: Color32,
-    /// Tiles, cards, keys.
+    /// Rows and cards.
     pub surface: Color32,
-    /// Pressed or selected surface.
+    /// Keys and plain buttons; they have an [`Self::edge`].
+    pub key: Color32,
+    /// What is chosen. No coloured text on it: plain text and a sign.
     pub surface_hi: Color32,
     /// Primary text and icons.
     pub text: Color32,
     /// Secondary text.
     pub text_dim: Color32,
-    /// Accent: selected state, primary buttons.
+    /// Blue: what can be tapped or is chosen, and the main button.
     pub accent: Color32,
     /// Text drawn on the accent.
     pub on_accent: Color32,
     /// Something needs attention.
     pub warning: Color32,
-    /// Error or destructive action.
+    /// Red text and signs: missed calls and faults. Not on a key or a chosen tile.
     pub danger: Color32,
-    /// Healthy connection.
+    /// A red button; white words go on it.
+    pub danger_fill: Color32,
+    /// Green text and signs.
     pub ok: Color32,
     /// The assistant while it listens or speaks, on the clock's pill.
     pub amber: Color32,
     /// Numbers and dots for news; white text goes on it.
     pub badge: Color32,
-    /// A tile or pill on any background.
+    /// A row, card or pill. On the page it looks like [`Self::surface`]; at night
+    /// a picture shines through.
     pub raised: Color32,
-    /// Lies over a control under the finger.
+    /// Lies over a plain ground under the finger. Bright and coloured grounds have
+    /// their own, see [`Self::pressed_on`] and [`pressed_tile`].
     pub pressed: Color32,
     /// The panel of the side bar.
     pub glass: Color32,
-    /// Its edge.
-    pub glass_edge: Color32,
+    /// The thin edge of the bar and of keys, and the line between rows.
+    pub edge: Color32,
     /// Behind the name of an app on the home picture.
     pub name_pill: Color32,
     /// The curves of the home picture.
@@ -53,8 +59,28 @@ pub struct Palette {
 
 const AMBER: Color32 = Color32::from_rgb(0xF7, 0xB7, 0x31);
 
-/// Buttons that take a call, and the phone's icon. White signs go on it.
+/// The phone's icon. A white sign goes on it.
 pub const CALL: Color32 = Color32::from_rgb(0x1F, 0x9D, 0x46);
+
+/// Buttons that take a call, by day and by night. White words go on it.
+pub const ANSWER: Color32 = Color32::from_rgb(0x18, 0x70, 0x34);
+
+/// White 22 %: the line around the assistant's icon, which is close to the curves
+/// of the home picture.
+pub const ASSISTANT_EDGE: Color32 = Color32::from_rgba_premultiplied(56, 56, 56, 56);
+
+/// Black 28 %, over a bright or coloured ground under the finger.
+const PRESSED_BRIGHT: Color32 = Color32::from_black_alpha(71);
+/// Black 35 %, over the assistant's icon.
+const PRESSED_ASSISTANT: Color32 = Color32::from_black_alpha(89);
+/// White 18 %, over a dark ground.
+const PRESSED_DARK: Color32 = Color32::from_rgba_premultiplied(46, 46, 46, 46);
+/// Black 18 %, over a plain ground by day.
+const PRESSED_DAY: Color32 = Color32::from_black_alpha(46);
+/// A ground with more light than this is bright.
+const BRIGHT: f64 = 0.18;
+/// Least contrast between a pressed control and a normal one.
+pub const PRESS_CONTRAST: f64 = 1.35;
 
 /// How long day turns into night, ms.
 pub const FADE_MS: u64 = 400;
@@ -63,19 +89,57 @@ pub const FADE_MS: u64 = 400;
 pub fn app_colours(app: &AppId) -> (Color32, Color32) {
     let rgb = Color32::from_rgb;
     match app {
-        AppId::Search => (rgb(0xB3, 0x3F, 0x0C), Color32::WHITE),
+        AppId::Search => (rgb(0xB8, 0x43, 0x0C), Color32::WHITE),
         AppId::Waze => (rgb(0x33, 0xCC, 0xFF), rgb(0x0B, 0x2A, 0x36)),
         AppId::GoogleMaps => (Color32::WHITE, rgb(0x42, 0x85, 0xF4)),
         AppId::Spotify | AppId::NowPlaying => (rgb(0x1E, 0xD7, 0x60), rgb(0x08, 0x14, 0x0C)),
         AppId::YouTube => (rgb(0xFF, 0x00, 0x33), Color32::WHITE),
         AppId::Phone => (CALL, Color32::WHITE),
-        AppId::Assistant => (rgb(0x4B, 0x3B, 0x8F), Color32::WHITE),
+        AppId::Assistant => (rgb(0x6A, 0x50, 0xE8), Color32::WHITE),
         AppId::Settings => (rgb(0x5B, 0x6B, 0x73), Color32::WHITE),
         AppId::Home | AppId::Browser | AppId::Android(_) => (rgb(0x2D, 0x55, 0x65), Color32::WHITE),
     }
 }
 
+/// `wash`, or `other` where `wash` could hardly be seen on `ground`.
+fn seen_on(ground: Color32, wash: Color32, other: Color32) -> Color32 {
+    let strength = |wash| contrast(ground, ground.blend(wash));
+    if strength(wash) >= PRESS_CONTRAST || strength(wash) >= strength(other) {
+        wash
+    } else {
+        other
+    }
+}
+
+/// What lies over an app's icon under the finger. `ground` is the colour of its tile.
+pub fn pressed_tile(app: &AppId, ground: Color32) -> Color32 {
+    let wash = if *app == AppId::Assistant {
+        PRESSED_ASSISTANT
+    } else {
+        PRESSED_BRIGHT
+    };
+    seen_on(ground, wash, PRESSED_DARK)
+}
+
 impl Palette {
+    /// What lies over a control on the opaque colour `ground` under the finger.
+    pub fn pressed_on(&self, ground: Color32) -> Color32 {
+        let plain = [
+            self.background,
+            self.surface,
+            self.key,
+            self.surface_hi,
+            self.raised,
+        ];
+        if plain.contains(&ground) {
+            self.pressed
+        } else if luminance(ground) > BRIGHT {
+            seen_on(ground, PRESSED_BRIGHT, PRESSED_DARK)
+        } else {
+            seen_on(ground, PRESSED_DARK, PRESSED_BRIGHT)
+        }
+    }
+
     /// The colours on the way from `self` to `to`, `t` in `0.0..=1.0`.
     #[must_use]
     pub fn mix(&self, to: &Palette, t: f32) -> Palette {
@@ -84,6 +148,7 @@ impl Palette {
             background: m(self.background, to.background),
             dock: m(self.dock, to.dock),
             surface: m(self.surface, to.surface),
+            key: m(self.key, to.key),
             surface_hi: m(self.surface_hi, to.surface_hi),
             text: m(self.text, to.text),
             text_dim: m(self.text_dim, to.text_dim),
@@ -91,13 +156,14 @@ impl Palette {
             on_accent: m(self.on_accent, to.on_accent),
             warning: m(self.warning, to.warning),
             danger: m(self.danger, to.danger),
+            danger_fill: m(self.danger_fill, to.danger_fill),
             ok: m(self.ok, to.ok),
             amber: m(self.amber, to.amber),
             badge: m(self.badge, to.badge),
             raised: m(self.raised, to.raised),
             pressed: m(self.pressed, to.pressed),
             glass: m(self.glass, to.glass),
-            glass_edge: m(self.glass_edge, to.glass_edge),
+            edge: m(self.edge, to.edge),
             name_pill: m(self.name_pill, to.name_pill),
             curves: std::array::from_fn(|i| m(self.curves[i], to.curves[i])),
             curve_line: m(self.curve_line, to.curve_line),
@@ -108,21 +174,23 @@ impl Palette {
     pub const DARK: Palette = Palette {
         background: Color32::from_rgb(0x0B, 0x0B, 0x14),
         dock: Color32::from_rgb(0x0B, 0x0B, 0x14),
-        surface: Color32::from_rgb(0x1C, 0x1C, 0x24),
-        surface_hi: Color32::from_rgb(0x41, 0x41, 0x48),
+        surface: Color32::from_rgb(0x2C, 0x2C, 0x36),
+        key: Color32::from_rgb(0x34, 0x34, 0x3F),
+        surface_hi: Color32::from_rgb(0x4A, 0x4A, 0x58),
         text: Color32::WHITE,
-        text_dim: Color32::from_rgb(0xB0, 0xB0, 0xB3),
-        accent: Color32::from_rgb(0x5E, 0x8B, 0xFF),
+        text_dim: Color32::from_rgb(0xBE, 0xBE, 0xC4),
+        accent: Color32::from_rgb(0x82, 0xA6, 0xFF),
         on_accent: Color32::from_rgb(0x0B, 0x0B, 0x14),
         warning: AMBER,
-        danger: Color32::from_rgb(0xFF, 0x3B, 0x30),
+        danger: Color32::from_rgb(0xFF, 0x6B, 0x62),
+        danger_fill: Color32::from_rgb(0xD9, 0x2D, 0x23),
         ok: Color32::from_rgb(0x34, 0xC7, 0x59),
         amber: AMBER,
         badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
-        raised: Color32::from_rgba_premultiplied(31, 31, 31, 31),
-        pressed: Color32::from_rgba_premultiplied(31, 31, 31, 31),
+        raised: Color32::from_rgba_premultiplied(35, 35, 37, 37),
+        pressed: PRESSED_DARK,
         glass: Color32::from_rgba_premultiplied(32, 32, 48, 190),
-        glass_edge: Color32::from_rgba_premultiplied(46, 46, 46, 46),
+        edge: Color32::from_rgba_premultiplied(36, 36, 36, 36),
         name_pill: Color32::from_black_alpha(89),
         curves: [
             Color32::from_rgb(0x2A, 0x1E, 0x6E),
@@ -134,23 +202,25 @@ impl Palette {
 
     /// Day. The accents are darker here, because they carry text and signs too.
     pub const LIGHT: Palette = Palette {
-        background: Color32::from_rgb(0xF2, 0xF2, 0xF7),
-        dock: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+        background: Color32::from_rgb(0xE9, 0xE9, 0xEF),
+        dock: Color32::from_rgb(0xE9, 0xE9, 0xEF),
         surface: Color32::WHITE,
-        surface_hi: Color32::from_rgb(0xDA, 0xDA, 0xE2),
+        key: Color32::WHITE,
+        surface_hi: Color32::from_rgb(0xD6, 0xD6, 0xDE),
         text: Color32::BLACK,
-        text_dim: Color32::from_rgb(0x59, 0x59, 0x5C),
-        accent: Color32::from_rgb(0x2A, 0x5B, 0xE0),
+        text_dim: Color32::from_rgb(0x55, 0x55, 0x5A),
+        accent: Color32::from_rgb(0x24, 0x56, 0xDA),
         on_accent: Color32::WHITE,
-        warning: Color32::from_rgb(0x8A, 0x5A, 0x00),
-        danger: Color32::from_rgb(0xC8, 0x1E, 0x14),
-        ok: Color32::from_rgb(0x1B, 0x7A, 0x36),
+        warning: Color32::from_rgb(0x82, 0x54, 0x00),
+        danger: Color32::from_rgb(0xC2, 0x1A, 0x12),
+        danger_fill: Color32::from_rgb(0xC2, 0x1A, 0x12),
+        ok: Color32::from_rgb(0x18, 0x70, 0x34),
         amber: AMBER,
         badge: Color32::from_rgb(0xE0, 0x26, 0x1C),
-        raised: Color32::from_black_alpha(20),
-        pressed: Color32::from_black_alpha(31),
+        raised: Color32::WHITE,
+        pressed: PRESSED_DAY,
         glass: Color32::from_rgba_premultiplied(184, 184, 190, 190),
-        glass_edge: Color32::from_black_alpha(30),
+        edge: Color32::from_black_alpha(26),
         name_pill: Color32::from_rgba_premultiplied(170, 170, 170, 170),
         curves: [
             Color32::from_rgb(0xC6, 0xC0, 0xF3),
@@ -253,35 +323,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_is_readable_on_every_surface() {
+    fn every_text_is_readable_on_its_grounds() {
         for p in [Palette::DARK, Palette::LIGHT] {
-            assert!(contrast(p.text, p.background) >= 7.0, "text on background");
-            assert!(contrast(p.text, p.surface) >= 7.0, "text on surface");
-            assert!(
-                contrast(p.text_dim, p.surface) >= 4.5,
-                "dim text on surface"
-            );
-            assert!(contrast(p.on_accent, p.accent) >= 4.5, "label on accent");
-            assert!(contrast(p.text, p.dock) >= 7.0, "text on dock");
-            assert!(contrast(p.text_dim, p.dock) >= 4.5, "dim text on dock");
-            assert!(contrast(p.text_dim, p.background) >= 4.5, "dim text");
+            let page_and_rows = [p.background, p.dock, p.surface];
+            for ground in page_and_rows.into_iter().chain([p.key, p.surface_hi]) {
+                assert!(contrast(p.text, ground) >= 7.0, "text on {ground:?}");
+                assert!(contrast(p.text_dim, ground) >= 4.5, "dim on {ground:?}");
+            }
+            // Coloured text stands on the page and on rows only.
+            for ground in page_and_rows {
+                for ink in [p.warning, p.danger, p.ok, p.accent] {
+                    assert!(contrast(ink, ground) >= 4.5, "{ink:?} on {ground:?}");
+                }
+            }
+            for (ink, fill) in [
+                (p.on_accent, p.accent),
+                (Color32::WHITE, p.danger_fill),
+                (Color32::WHITE, ANSWER),
+                (Color32::WHITE, p.badge),
+                (Color32::BLACK, p.amber),
+            ] {
+                assert!(contrast(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
+            }
             for behind in p.curves.into_iter().chain([p.background]) {
                 let pill = behind.blend(p.name_pill);
                 assert!(contrast(p.text, pill) >= 7.0, "names on the home picture");
                 let glass = behind.blend(p.glass);
                 assert!(contrast(p.text, glass) >= 4.5, "signs in the side bar");
             }
+        }
+    }
+
+    #[test]
+    fn a_row_on_the_page_has_the_colour_of_a_card() {
+        for p in [Palette::DARK, Palette::LIGHT] {
+            assert_eq!(p.background.blend(p.raised), p.surface);
+        }
+    }
+
+    #[test]
+    fn a_press_is_seen_on_every_icon_and_ground() {
+        let seen = |ground: Color32, wash: Color32| {
+            let ratio = contrast(ground, ground.blend(wash));
             assert!(
-                contrast(Color32::WHITE, p.badge) >= 4.5,
-                "numbers on a badge"
+                ratio >= PRESS_CONTRAST,
+                "{wash:?} on {ground:?}: {ratio:.2}"
             );
-            assert!(contrast(Color32::BLACK, p.amber) >= 7.0, "the microphone");
-            // Large signs and words of 38 px.
-            for fill in [p.danger, CALL] {
-                assert!(contrast(Color32::WHITE, fill) >= 3.0, "call buttons");
+        };
+        for app in [
+            AppId::Search,
+            AppId::Waze,
+            AppId::GoogleMaps,
+            AppId::Spotify,
+            AppId::YouTube,
+            AppId::Phone,
+            AppId::Assistant,
+            AppId::Settings,
+            AppId::Browser,
+        ] {
+            let tile = app_colours(&app).0;
+            seen(tile, pressed_tile(&app, tile));
+        }
+        // An installed app brings any colour.
+        let other = AppId::Android("com.example.app".into());
+        for grey in 0..=255 {
+            let ground = Color32::from_gray(grey);
+            seen(ground, pressed_tile(&other, ground));
+        }
+        for p in [Palette::DARK, Palette::LIGHT] {
+            for ground in [p.background, p.surface, p.key, p.surface_hi] {
+                assert_eq!(p.pressed_on(ground), p.pressed);
+                seen(ground, p.pressed);
             }
-            for status in [p.warning, p.danger, p.ok, p.accent] {
-                assert!(contrast(status, p.surface) >= 4.5, "status on surface");
+            for fill in [p.accent, p.danger_fill, ANSWER, p.amber] {
+                seen(fill, p.pressed_on(fill));
             }
         }
     }

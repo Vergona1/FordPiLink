@@ -6,9 +6,12 @@
 use egui::{Align2, Rect, Ui};
 use serde_json::json;
 
+use carlink_core::apps::MediaSource;
 use carlink_core::config::ThemeMode;
 use carlink_core::ipc::{PairingCommand, SpotifyCommand};
-use carlink_core::{AssistantSpend, HomeLayout, NavApp, ShellCommand, SignInState, SpotifyAccount};
+use carlink_core::{
+    AssistantSpend, ContactsRead, HomeLayout, NavApp, ShellCommand, SignInState, SpotifyAccount,
+};
 
 use crate::app::{ShellApp, UiAction};
 use crate::format;
@@ -17,12 +20,12 @@ use crate::layout::Layout;
 use crate::screen::grid::{EDGE, Pen, area, around};
 use crate::screen::{Screen, SettingsPage};
 use crate::sizes::settings::{GROUP_RADIUS, LEFT, NAME, RIGHT, ROW, SWITCH};
-use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, SMALL_TEXT, TITLE};
+use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, SMALL_TEXT, TITLE, frame};
 use crate::theme::Palette;
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
-const FIRST: f32 = 132.0;
+const FIRST: f32 = frame::TOP;
 /// Free space at both ends of a row.
 const INSET: f32 = 30.0;
 /// How large Android apps can draw, per cent.
@@ -37,7 +40,9 @@ enum End<'a> {
     Switch(bool),
     /// The value that holds now.
     Value(&'a str),
-    /// The same, and a tap leads to a page of its own.
+    /// The same, and it says that something went wrong.
+    Trouble(&'a str),
+    /// A value, and a tap leads to a page of its own.
     Leads(&'a str),
 }
 
@@ -58,11 +63,11 @@ impl Group {
         for i in 1..count {
             let line = area(
                 r.left() + INSET,
-                top + ROW * i as f32 - 1.0,
-                r.width() - INSET,
-                2.0,
+                top + ROW * i as f32 - frame::LINE,
+                r.width() - INSET * 2.0,
+                frame::LINE,
             );
-            pen.fill(line, 0.0, pen.p.raised);
+            pen.fill(line, 0.0, pen.p.edge);
         }
         Self {
             left: r.left(),
@@ -97,12 +102,27 @@ impl Group {
         let (mut right, cy) = (r.right() - INSET, r.center().y);
         let quiet = p.text_dim;
         match end {
+            End::Trouble(value) => {
+                let room = r.width() * 0.5;
+                pen.text(
+                    right,
+                    cy,
+                    Align2::RIGHT_CENTER,
+                    value,
+                    BODY,
+                    p.warning,
+                    room,
+                );
+                right -= pen.width(value, BODY).min(room) + 38.0;
+                pen.icon(IconKind::Warning, right, cy, 44.0, p.warning);
+                right -= 22.0;
+            }
             End::Switch(on) => {
                 let track = area(right - SWITCH.x, cy - SWITCH.y / 2.0, SWITCH.x, SWITCH.y);
                 let radius = SWITCH.y / 2.0;
-                let fill = match (enabled, on) {
-                    (true, true) => p.ok,
-                    _ => p.text_dim.gamma_multiply(0.5),
+                let (fill, ink) = match (enabled, on) {
+                    (true, true) => (p.accent, p.on_accent),
+                    _ => (p.text_dim.gamma_multiply(0.5), egui::Color32::WHITE),
                 };
                 pen.fill(track, radius, fill);
                 let cx = if on {
@@ -111,7 +131,7 @@ impl Group {
                     track.left() + radius
                 };
                 let knob = around(cx, cy, SWITCH.y - 10.0, SWITCH.y - 10.0);
-                pen.fill(knob, radius, egui::Color32::WHITE);
+                pen.fill(knob, radius, ink);
                 right = track.left();
             }
             End::Value(value) | End::Leads(value) => {
@@ -225,13 +245,6 @@ impl ShellApp {
     fn draw_settings_main(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         pen.title("Settings", false, column(pen).right());
         let s = self.state.settings.clone().unwrap_or_default();
-        // The way to everything that is tedious to type in a car comes first.
-        let mut first = Group::new(pen, FIRST, 1);
-        let keys = End::Leads("Keys and sign-ins");
-        if first.row(pen, "Set up with your phone", None, keys, true) {
-            a.push(UiAction::PhoneSetup(true));
-        }
-
         let phone = match &self.state.call.phone_name {
             _ if !s.bluetooth => "Off",
             Some(name) if self.state.call.phone_connected => name,
@@ -247,7 +260,7 @@ impl ShellApp {
         let warm = self.state.vehicle.outside_temp_c.map(|t| t.value);
         let warm = warm.map(|t| format::temperature(t, self.imperial()));
         let rows = [
-            ("Bluetooth", phone, None, Some(Screen::Bluetooth)),
+            ("iPhone", phone, None, Some(Screen::Bluetooth)),
             ("Display", theme, None, Some(Screen::Display)),
             (
                 "Driving",
@@ -274,7 +287,12 @@ impl ShellApp {
                 None,
             ),
         ];
-        let mut group = Group::new(pen, FIRST + ROW + 14.0, rows.len());
+        let mut group = Group::new(pen, FIRST, rows.len() + 1);
+        // The way to everything that is tedious to type in a car comes first.
+        let keys = End::Leads("Keys and sign-ins");
+        if group.row(pen, "Set up with your phone", None, keys, true) {
+            a.push(UiAction::PhoneSetup(true));
+        }
         let mut to = None;
         for (name, value, page, screen) in rows {
             if group.row(pen, name, None, End::Leads(value), true) {
@@ -348,7 +366,7 @@ impl ShellApp {
         let account = account.unwrap_or_else(|| "No account".to_owned());
         group.row(pen, "Account", None, End::Value(&account), false);
         let r = column(pen);
-        let mut top = FIRST + ROW * 3.0 + 24.0;
+        let mut top = FIRST + ROW * 3.0 + frame::TILE_GAP;
         let words = |top: f32| area(r.left() + INSET, top, r.width() - INSET * 2.0, 110.0);
         if let Some(detail) = &spotify.detail {
             pen.paragraph(words(top), detail, BODY, pen.p.warning);
@@ -412,8 +430,106 @@ impl ShellApp {
         }
     }
 
+    /// The page of the iPhone: calls, music and contacts with what is known of each.
+    pub(crate) fn draw_iphone(
+        &mut self,
+        ui: &mut Ui,
+        l: &Layout,
+        p: &Palette,
+        a: &mut Vec<UiAction>,
+    ) {
+        let pen = &Pen::new(ui, l, p);
+        if pen.back_circle() {
+            a.push(UiAction::Back);
+        }
+        pen.title("iPhone", true, column(pen).right());
+        let rows = self.iphone_rows(crate::app::unix_ms());
+        let mut group = Group::new(pen, FIRST, rows.len());
+        for (name, value) in &rows {
+            let end = if *name == "Contacts" && self.contacts_failed() {
+                End::Trouble(value)
+            } else {
+                End::Value(value)
+            };
+            group.row(pen, name, None, end, false);
+        }
+        let top = FIRST + ROW * rows.len() as f32 + frame::GROUP_GAP;
+        let on = self.state.settings.as_ref().is_none_or(|s| s.bluetooth);
+        let end = End::Leads(if on { "On" } else { "Off" });
+        if Group::new(pen, top, 1).row(pen, "Bluetooth", None, end, true) {
+            a.push(UiAction::Open(Screen::BluetoothSwitches));
+        }
+        if let Some(hint) = self.contacts_hint().filter(|_| on) {
+            let r = column(pen);
+            let top = top + ROW + frame::TILE_GAP;
+            let words = area(r.left() + INSET, top, r.width() - INSET * 2.0, 110.0);
+            pen.paragraph(words, hint, BODY, pen.p.text_dim);
+        }
+    }
+
+    /// The last read of the contacts brought none.
+    fn contacts_failed(&self) -> bool {
+        let read = self.state.call.contacts;
+        !matches!(read, ContactsRead::NotYet | ContactsRead::Read)
+    }
+
+    /// What helps when the contacts stay away.
+    fn contacts_hint(&self) -> Option<&'static str> {
+        match self.state.call.contacts {
+            ContactsRead::Empty | ContactsRead::Refused | ContactsRead::SwitchOff => {
+                Some(SYNC_HINT)
+            }
+            ContactsRead::LinkTaken => Some(LINK_HINT),
+            _ => self.state.contacts.is_empty().then_some(SYNC_HINT),
+        }
+    }
+
+    /// The lines of the iPhone's page. Only what the shell was told.
+    fn iphone_rows(&self, now_ms: u64) -> [(&'static str, String); 4] {
+        let settings = self.state.settings.as_ref();
+        let link = if settings.is_some_and(|s| !s.bluetooth) {
+            Some("Bluetooth is off")
+        } else if !self.state.call.phone_connected {
+            Some("Not connected")
+        } else {
+            None
+        };
+        let song = self.state.now_playing.as_ref();
+        let song = song.filter(|now| now.source == MediaSource::Phone);
+        let music = match (link, song) {
+            (Some(link), _) => link,
+            _ if settings.is_some_and(|s| !s.phone_audio) => "Off",
+            (None, Some(now)) if now.playing => "Playing",
+            (None, Some(_)) => "Paused",
+            (None, None) => "Nothing playing",
+        };
+        // Contacts of an earlier drive are there before the first read.
+        let some = !self.state.contacts.is_empty();
+        let contacts = match self.state.call.contacts {
+            ContactsRead::NotYet if !some => "Not read yet",
+            ContactsRead::NotYet | ContactsRead::Read => "Ready",
+            ContactsRead::Empty => "The phone sent none",
+            ContactsRead::Refused => "The phone refused",
+            ContactsRead::SwitchOff => "Not allowed on the phone",
+            ContactsRead::LinkTaken => "The phone turned it down",
+            ContactsRead::Timeout => "No answer",
+            ContactsRead::NotReady | ContactsRead::Failed => "Failed",
+        };
+        let read = match self.state.call.contacts_at_unix_ms {
+            Some(at) => format::call_time(at, now_ms, self.imperial()),
+            None if some => "Not known".to_owned(),
+            None => "Not read yet".to_owned(),
+        };
+        [
+            ("Calls", link.unwrap_or("Ready").to_owned()),
+            ("Music", music.to_owned()),
+            ("Contacts", contacts.to_owned()),
+            ("Contacts last read", read),
+        ]
+    }
+
     /// Bluetooth itself, and what it does with the phone.
-    pub(crate) fn draw_bluetooth(
+    pub(crate) fn draw_bluetooth_switches(
         &mut self,
         ui: &mut Ui,
         l: &Layout,
@@ -464,7 +580,7 @@ impl ShellApp {
             None if call.phone_connected => "Connected",
             _ => "Not connected",
         };
-        let mut phone = Group::new(pen, FIRST + ROW * 3.0 + 24.0, 2);
+        let mut phone = Group::new(pen, FIRST + ROW * 3.0 + frame::GROUP_GAP, 2);
         phone.row(pen, "Phone", None, End::Value(state), false);
         if phone.row(pen, "Pair a phone", None, End::Leads(""), true) {
             a.push(UiAction::Open(Screen::Pairing));
@@ -490,10 +606,10 @@ impl ShellApp {
         let themes = [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark];
         let chosen = themes.iter().position(|mode| *mode == look.theme);
         let names = ["Auto", "Day", "Night"];
-        if let Some(i) = group.choices(pen, "Colours", &names, chosen) {
+        if let Some(i) = group.choices(pen, "Appearance", &names, chosen) {
             a.push(set("shell.theme", json!(["auto", "light", "dark"][i])));
         }
-        let names = APP_SIZES.map(|percent| format!("{percent} %"));
+        let names = APP_SIZES.map(|percent| format!("{percent}%"));
         let names = names.each_ref().map(String::as_str);
         let chosen = APP_SIZES
             .iter()
@@ -505,8 +621,8 @@ impl ShellApp {
         if group.row(pen, "Reduce motion", None, End::Switch(reduced), true) {
             a.push(set("shell.reduce_motion", json!(!reduced)));
         }
-        let mut apps = Group::new(pen, FIRST + ROW * 3.0 + 24.0, 1);
-        let end = End::Value("Every app where it was at first");
+        let mut apps = Group::new(pen, FIRST + ROW * 3.0 + frame::GROUP_GAP, 1);
+        let end = End::Value("Back to the original order");
         if apps.row(pen, "Reset app layout", None, end, true) {
             a.push(set("shell.home", json!(HomeLayout::default())));
         }
@@ -643,6 +759,14 @@ impl ShellApp {
     }
 }
 
+/// The switch to look at when contacts are missing.
+const SYNC_HINT: &str = "To see contacts: on the iPhone open Settings > Bluetooth > (i) and turn \
+                             on Sync Contacts";
+
+/// What may help when the iPhone turns the link for its contacts down.
+const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
+                         car's own Bluetooth";
+
 /// The way to play without signing in on the car's screen.
 const SPOTIFY_HINT: &str =
     "Or open Spotify on your phone, tap the devices icon and choose this car";
@@ -717,7 +841,8 @@ mod tests {
             take_targets();
             tap(&l, at, |ui, a| match app.stack.current() {
                 Screen::Display => app.draw_display(ui, &l, &palette, a),
-                Screen::Bluetooth => app.draw_bluetooth(ui, &l, &palette, a),
+                Screen::Bluetooth => app.draw_iphone(ui, &l, &palette, a),
+                Screen::BluetoothSwitches => app.draw_bluetooth_switches(ui, &l, &palette, a),
                 Screen::Pairing => app.draw_pairing(ui, &l, &palette, a),
                 _ => app.draw_settings(ui, &l, &palette, a),
             })
@@ -803,18 +928,20 @@ mod tests {
                 assert_eq!(app.stack.page(), SettingsPage::Main);
                 assert_eq!(app.stack.current(), Screen::Settings);
             }
-            for (row, screen) in [
-                ("Bluetooth", Screen::Bluetooth),
-                ("Display", Screen::Display),
-            ] {
+            for (row, screen) in [("iPhone", Screen::Bluetooth), ("Display", Screen::Display)] {
                 let mut app = demo();
                 app.open(Screen::Settings);
                 tap_row(&mut app, size, row);
                 assert_eq!(app.stack.current(), screen);
                 if screen == Screen::Bluetooth {
+                    tap_row(&mut app, size, "\"Bluetooth\"");
+                    assert_eq!(app.stack.current(), Screen::BluetoothSwitches);
                     tap_row(&mut app, size, "Pair a phone");
                     assert_eq!(app.stack.current(), Screen::Pairing);
                     tap_row(&mut app, size, "back-circle");
+                    assert_eq!(app.stack.current(), Screen::BluetoothSwitches);
+                    tap_row(&mut app, size, "back-circle");
+                    assert_eq!(app.stack.current(), Screen::Bluetooth);
                 }
                 tap_row(&mut app, size, "back-circle");
                 assert_eq!(app.stack.current(), Screen::Settings);
@@ -828,14 +955,14 @@ mod tests {
             let mut app = demo();
             app.open(Screen::Display);
             let sent = |percent| [UiAction::Zoom(percent)];
-            for (name, percent) in [("125 %", 125), ("150 %", 150)] {
+            for (name, percent) in [("125%", 125), ("150%", 150)] {
                 assert_eq!(tap_row(&mut app, size, name), sent(percent));
                 assert!(app.sent.contains(&ShellCommand::Zoom { percent }));
             }
-            assert!(tap_row(&mut app, size, "150 %").is_empty(), "it holds now");
+            assert!(tap_row(&mut app, size, "150%").is_empty(), "it holds now");
             app.apply(UiAction::Home);
             app.open(Screen::Display);
-            assert_eq!(tap_row(&mut app, size, "100 %"), sent(100));
+            assert_eq!(tap_row(&mut app, size, "100%"), sent(100));
         }
     }
 
@@ -862,7 +989,7 @@ mod tests {
     #[test]
     fn the_bluetooth_switches_send_their_settings() {
         let mut app = demo();
-        app.open(Screen::Bluetooth);
+        app.open(Screen::BluetoothSwitches);
         app.pump(0);
         for (name, key) in [
             ("Play phone", "phone.play_audio"),
@@ -874,6 +1001,78 @@ mod tests {
         }
         // Without Bluetooth the other two have nothing to switch.
         assert!(tap_row(&mut app, SIZES[0], "Play phone").is_empty());
+    }
+
+    #[test]
+    fn the_page_of_the_iphone_tells_only_what_is_known() {
+        let mut app = demo();
+        const NOW: u64 = 1_800_000_000_000;
+        app.state.contacts.clear();
+        app.state.call.contacts = ContactsRead::NotYet;
+        app.state.call.contacts_at_unix_ms = None;
+        let known = |app: &ShellApp| app.iphone_rows(NOW).map(|(_, value)| value);
+        let not_yet = "Not read yet";
+        // The song of the demo is Spotify's, not the phone's.
+        let first = ["Ready", "Nothing playing", not_yet, not_yet];
+        assert_eq!(known(&app), first);
+        app.open(Screen::Bluetooth);
+        app.pump(0);
+        assert_eq!(known(&app)[2..], ["Ready", "Not known"]);
+        let now = app.state.now_playing.as_mut().expect("a song");
+        (now.source, now.playing) = (MediaSource::Phone, true);
+        assert_eq!(known(&app)[1], "Playing");
+        app.state.settings.as_mut().unwrap().phone_audio = false;
+        assert_eq!(known(&app)[1], "Off");
+        // How the last read ended, and when one brought something.
+        app.state.call.contacts_at_unix_ms = Some(NOW);
+        assert_eq!(known(&app)[3], format::clock_text(NOW, app.imperial()));
+        assert_eq!(app.contacts_hint(), None);
+        for (read, value, hint) in [
+            (ContactsRead::Refused, "The phone refused", Some(SYNC_HINT)),
+            (ContactsRead::Empty, "The phone sent none", Some(SYNC_HINT)),
+            (
+                ContactsRead::LinkTaken,
+                "The phone turned it down",
+                Some(LINK_HINT),
+            ),
+            (ContactsRead::Timeout, "No answer", None),
+            (ContactsRead::Read, "Ready", None),
+        ] {
+            app.state.call.contacts = read;
+            assert_eq!(app.contacts_failed(), read != ContactsRead::Read);
+            assert_eq!(value_colour(&mut app, value), {
+                let p = app.palette();
+                Some(if app.contacts_failed() {
+                    p.warning
+                } else {
+                    p.text_dim
+                })
+            });
+            assert_eq!(
+                (known(&app)[2].as_str(), app.contacts_hint()),
+                (value, hint)
+            );
+        }
+        app.state.call.phone_connected = false;
+        assert_eq!(known(&app)[..2], ["Not connected"; 2]);
+        app.state.settings.as_mut().unwrap().bluetooth = false;
+        assert_eq!(known(&app)[..2], ["Bluetooth is off"; 2]);
+    }
+
+    /// The colour of the first of these words on the page of the iPhone.
+    fn value_colour(app: &mut ShellApp, words: &str) -> Option<egui::Color32> {
+        let (l, palette) = (app.layout(1334, 882), app.palette());
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_iphone(ui, &l, &palette, &mut Vec::new());
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == words => {
+                Some(t.galley.job.sections[0].format.color)
+            }
+            _ => None,
+        })
     }
 
     #[test]

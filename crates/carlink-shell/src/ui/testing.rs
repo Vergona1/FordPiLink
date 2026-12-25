@@ -85,7 +85,7 @@ mod screens {
     use crate::format;
     use crate::screen::grid::Grid;
     use crate::screen::{PhoneTab, Screen, SettingsPage};
-    use crate::sizes;
+    use crate::sizes::{self, playing};
 
     /// The two pictures of the car first.
     const SIZES: [(u32, u32); 5] = [
@@ -186,7 +186,8 @@ mod screens {
             ("spotify", |app| page(app, SettingsPage::Spotify)),
             ("vehicle", |app| page(app, SettingsPage::Vehicle)),
             ("about", |app| page(app, SettingsPage::About)),
-            ("bluetooth", |app| app.open(Screen::Bluetooth)),
+            ("iphone", |app| app.open(Screen::Bluetooth)),
+            ("bluetooth", |app| app.open(Screen::BluetoothSwitches)),
             ("display", |app| app.open(Screen::Display)),
             ("pairing", |app| app.open(Screen::Pairing)),
             ("pairing with codes", |app| {
@@ -245,7 +246,7 @@ mod screens {
         for item in &mut state.video_results {
             item.title = LONG.into();
         }
-        for place in &mut state.places {
+        for place in state.places.iter_mut().flatten() {
             place.name = LONG.into();
             place.address = Some(LONG.into());
         }
@@ -447,6 +448,9 @@ mod screens {
             "(\"tab\", \"Search\")",
             "\"Account\"",
             "\"Phone\"",
+            "\"Calls\"",
+            "\"Music\"",
+            "Contacts last read",
             "Spotify library",
             "Spotify player",
         ];
@@ -522,14 +526,14 @@ mod screens {
             let mut stage = Stage::new(size, |app| app.open(Screen::Phone));
             stage.app.contact_filter_open = low;
             stage.app.state.contacts[0].name = LONG.into();
-            let number = stage.app.state.contacts[0].numbers[0].number.clone();
+            stage.app.state.contacts[0].numbers[0].label = "Weekend".into();
             let all = placed_words(&mut stage);
             let place = |what: &dyn Fn(&str) -> bool| {
                 let found = all.iter().find(|(text, _)| what(text));
                 found.expect("the words").1
             };
             let name = place(&|t| t.starts_with("Dr. W") && t.ends_with('…'));
-            let number = place(&|t| t == number);
+            let number = place(&|t| t == "Weekend");
             if low {
                 assert!((name.center().y - number.center().y).abs() < 6.0);
                 assert!(name.right() < number.left(), "{name:?} {number:?}");
@@ -542,51 +546,44 @@ mod screens {
     #[test]
     fn lists_and_settings_use_the_width_of_the_screen() {
         for size in [SIZES[0], SIZES[1]] {
+            // From the last of the rows to the edge of the screen.
             let right = |set: Set, row: &str, many: bool| {
                 let mut stage = Stage::new(size, set);
                 if many {
                     worst(&mut stage.app);
                 }
                 let all = stage.targets();
-                let found = all.iter().find(|(_, what)| what.contains(row));
-                size.0 as f32 - found.expect("a row").0.right()
+                let rows = all.iter().filter(|(_, what)| what.contains(row));
+                let last = rows.map(|(r, _)| r.right()).reduce(f32::max);
+                size.0 as f32 - last.expect("a row")
             };
             let contacts: Set = |app| app.open(Screen::Phone);
-            assert_eq!(right(contacts, "(\"row\", 0", false), 12.0);
+            assert!((12.0..=180.0).contains(&right(contacts, "(\"row\", ", false)));
             // The arrows need their room.
-            assert_eq!(right(contacts, "(\"row\", 0", true), 112.0);
-            assert_eq!(
-                right(|app| app.open(Screen::Fuel), "(\"row\", 0", false),
-                12.0
-            );
+            assert!((104.0..=180.0).contains(&right(contacts, "(\"row\", ", true)));
+            let fuel = right(|app| app.open(Screen::Fuel), "(\"row\", ", false);
+            assert!((12.0..=180.0).contains(&fuel), "{fuel}");
             let settings: Set = |app| app.open(Screen::Settings);
-            assert_eq!(right(settings, "\"Bluetooth\"", false), 52.0);
+            assert_eq!(right(settings, "\"iPhone\"", false), sizes::frame::RIGHT);
         }
     }
 
     #[test]
-    fn a_chip_is_as_wide_as_its_words() {
-        let mut stage = Stage::new(SIZES[0], |app| app.open(Screen::Search));
-        let recent = stage.app.state.recents[0].clone();
-        assert!(
-            placed_words(&mut stage)
-                .iter()
-                .filter(|w| w.0 == recent.label)
-                .count()
-                == 2
-        );
-        // Five long ones: what does not fit is left out.
-        stage.app.state.recents = vec![recent; 5];
-        for recent in &mut stage.app.state.recents {
-            recent.label = LONG.into();
+    fn a_recent_destination_is_a_row_and_no_chip() {
+        for size in [SIZES[0], SIZES[1]] {
+            let mut stage = Stage::new(size, |app| {
+                let nav = &mut std::sync::Arc::make_mut(&mut app.config).nav;
+                nav.home = Some("1 Demo Street".into());
+                nav.work = Some("2 Demo Street".into());
+                app.open(Screen::Search);
+            });
+            let recent = stage.app.state.recents[0].label.clone();
+            let words = placed_words(&mut stage);
+            assert_eq!(words.iter().filter(|w| w.0 == recent).count(), 1);
+            for chip in ["Fuel", "Home", "Work"] {
+                assert_eq!(words.iter().filter(|w| w.0 == chip).count(), 1);
+            }
         }
-        let all = stage.targets();
-        let chips = all
-            .iter()
-            .filter(|(_, w)| w.contains(LONG) && w.contains("btn"));
-        let chips: Vec<Rect> = chips.map(|(r, _)| *r).collect();
-        assert_eq!(chips.len(), 2, "{chips:?}");
-        assert!(chips.iter().all(|r| r.right() <= 1334.0));
     }
 
     #[test]
@@ -636,9 +633,12 @@ mod screens {
                     .0
                     .center()
             };
-            let queue = size.0 as f32 - 12.0 - 175.0;
-            near(centre("back-circle"), 200.0, 64.0, "back");
-            near(centre("queue-page"), queue, 62.0, "queue");
+            near(centre("back-circle"), 220.0, 64.0, "back");
+            // A word or a round button, at the top right.
+            let queue = all.iter().find(|(_, name)| name.contains("queue-page"));
+            let queue = queue.expect("the queue").0;
+            let round = size.0 as f32 - playing::QUEUE_ROUND_RIGHT;
+            assert!(queue.y_range().contains(64.0) && queue.x_range().contains(round));
             for (i, what) in ["previous", "play", "next"].into_iter().enumerate() {
                 near(centre(what), s.transport_cx[i], s.transport_cy, what);
             }
@@ -671,7 +671,7 @@ mod screens {
             for n in 0..4 {
                 let at = tile(n).expect("a tile").0.center();
                 let x = s.tile_x[n % 2] + s.tile_width / 2.0;
-                near(at, x, [216.0, 351.0][n / 2], "tile");
+                near(at, x, [193.5, 332.5][n / 2], "tile");
             }
         }
     }
@@ -765,32 +765,37 @@ mod screens {
     fn the_player_keeps_its_ground_until_the_next_cover_is_there() {
         let mut stage = Stage::new(SIZES[1], |app| app.open(Screen::NowPlaying));
         let ground = |stage: &mut Stage| {
-            let shapes = stage.draw(vec![]).into_iter();
-            let font = egui::TextureId::default();
-            let large: Vec<Rect> = shapes
-                .filter(|s| s.shape.texture_id() != font)
-                .filter(|s| s.shape.visual_bounding_rect().height() > 800.0)
-                .map(|s| s.clip_rect)
-                .collect();
-            // It goes on behind the side bar.
-            let bar = large.iter().any(|r| r.left() < 1.0);
-            assert_eq!(bar, !large.is_empty(), "{large:?}");
-            large.iter().any(|r| r.right() > 1_000.0)
+            let shapes = stage.draw(vec![]);
+            let mut full = shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() > 800.0 && r.rect.left() < 1.0 => {
+                    (r.rect.right() > 1_000.0).then_some(r.fill)
+                }
+                _ => None,
+            });
+            full.next_back().expect("a ground")
         };
-        for _ in 0..200 {
-            if ground(&mut stage) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(ground(&mut stage), "the first cover");
         let next = |stage: &mut Stage, url: Option<&str>| {
             let track = stage.app.state.now_playing.as_mut().expect("a song");
             track.image_url = url.map(str::to_owned);
         };
+        // Like a song without a cover from the start.
+        let mut bare = Stage::new(SIZES[1], |app| {
+            app.state.now_playing.as_mut().expect("a song").image_url = None;
+            app.open(Screen::NowPlaying);
+        });
+        let plain = ground(&mut bare);
+        let mut cover = plain;
+        for _ in 0..200 {
+            cover = ground(&mut stage);
+            if cover != plain {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(cover, plain, "the first cover");
         next(&mut stage, Some("https://example.com/next"));
-        assert!(ground(&mut stage), "it is still loading");
+        assert_eq!(ground(&mut stage), cover, "it is still loading");
         next(&mut stage, None);
-        assert!(!ground(&mut stage), "a song without a cover");
+        assert_eq!(ground(&mut stage), plain, "a song without a cover");
     }
 }

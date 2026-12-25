@@ -286,11 +286,26 @@ step_network() {
     run systemctl restart avahi-daemon
 }
 
+# From 5.86 on, BlueZ has a hands-free part of its own that competes with the one
+# of PipeWire. Only a warning: which version is installed is the owner's choice.
+check_bluez() { # <version of the Debian package>
+    if [[ ! $1 =~ ^([0-9]+:)?([0-9]{1,4})\.([0-9]{1,4})([^0-9].*)?$ ]]; then
+        say "the version of BlueZ could not be read, so it was not checked"
+        return 0
+    fi
+    local major=$((10#${BASH_REMATCH[2]})) minor=$((10#${BASH_REMATCH[3]}))
+    if [ "$major" -gt 5 ] || { [ "$major" = 5 ] && [ "$minor" -ge 86 ]; }; then
+        warn "BlueZ $major.$minor competes with PipeWire for calls, they may have no sound; see Problems in deploy/README.md"
+    fi
+}
+
 bluetooth_conf() {
     # 0x200408: audio service, hands-free device. The name comes from carlinkd.
     ini_set General Class 0x200408 | ini_set General FastConnectable true | ini_set Policy AutoEnable true
 }
 step_bluetooth() {
+    # shellcheck disable=SC2016 # filled in by dpkg-query
+    check_bluez "$(dpkg-query -W -f '${Version}' bluez 2>/dev/null || true)"
     edit_file /etc/bluetooth/main.conf bluetooth_conf
     put 0644 root:root "$DEPLOY/systemd/keep-running/system.conf" /etc/systemd/system/bluetooth.service.d/50-carlink.conf
     run systemctl daemon-reload

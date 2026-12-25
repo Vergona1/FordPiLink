@@ -13,7 +13,7 @@ use crate::screen::Screen;
 use crate::sizes::{self, home as size};
 use crate::theme::{self, Palette};
 use crate::tiles::{self, Tile};
-use crate::ui::widgets::{self, Look, hit};
+use crate::ui::widgets::{self, Look, Press, hit};
 
 /// How fast a page settles after a swipe, ms.
 const SETTLE_MS: f32 = 70.0;
@@ -72,6 +72,8 @@ pub struct Opening {
     pub failures: u64,
     /// When it came to the front, ms. The picture stays for a moment longer.
     pub there: Option<u64>,
+    /// It was started from the player: the colours stay dark until it is there.
+    pub over_player: bool,
 }
 
 /// Draws an app's icon: its own one, or its glyph on a rounded square in the
@@ -92,6 +94,10 @@ pub(crate) fn paint_app(
     painter.rect_filled(rect, radius, tile.gamma_multiply(opacity));
     if tile == Color32::WHITE {
         let edge = Stroke::new(1.0, p.surface_hi.gamma_multiply(opacity));
+        painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
+    }
+    if *app == AppId::Assistant {
+        let edge = Stroke::new(1.0, theme::ASSISTANT_EDGE.gamma_multiply(opacity));
         painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
     }
     if let Some(own) = own {
@@ -194,6 +200,23 @@ impl ShellApp {
         home.page = home.page.min(pages - 1);
         let behind = ui.painter().with_clip_rect(l.beside_dock());
         home.wallpaper.paint(&behind, l.screen(), p);
+        // What the cards cover is left out: half an icon or a name says nothing.
+        let questions = [
+            self.call_card(l).map(|card| card.rect),
+            self.arrival_card(l),
+        ];
+        let measure = ui.painter().clone();
+        let covered = |app: &AppId, centre: Pos2| {
+            let title = tiles.iter().find(|t| t.id == *app).map(|t| &t.title);
+            let title = title.map_or("", String::as_str);
+            let icon = Rect::from_center_size(centre, vec2(g.icon, g.icon));
+            let name = name_pill(&measure, &g, l, title, centre).1;
+            questions
+                .iter()
+                .any(|r| covers(*r, icon) || covers(*r, name))
+        };
+        let assistant = self.assistant_card(ui.painter(), l, p);
+        let assistant = assistant.map(|card| card.rect);
 
         // The finger.
         let response = ui.interact(
@@ -230,6 +253,9 @@ impl ShellApp {
             let index = g.cells.iter().position(|c| c.contains(at - shift))?;
             let app = shown.get(page.max(0.0) as usize * per_page + index)?;
             let icon = g.icon_rect(index).translate(shift);
+            if covered(app, icon.center()) {
+                return None;
+            }
             let side = l.touch(sizes::MIN_TOUCH);
             let corner = Rect::from_center_size(icon.left_top(), vec2(side, side));
             Some(Under {
@@ -247,6 +273,10 @@ impl ShellApp {
             home.gestures.frame(touch, now_ms, editing, under);
         }
         let outcome = home.gestures.frame(finger, now_ms, editing, under);
+        let tapped = match &outcome {
+            Some(Outcome::Tap(app)) => Some(app.clone()),
+            _ => None,
+        };
         if let Some(arranging) = &mut home.arranging
             && ui.input(|i| i.pointer.any_down())
         {
@@ -358,15 +388,20 @@ impl ShellApp {
             {
                 continue;
             }
-            let pressed = home.gestures.pressed() == Some(app);
+            if covered(app, centre) {
+                continue;
+            }
+            let down = home.gestures.pressed() == Some(app);
+            let press = widgets::press_state(ui.ctx(), id, down, tapped.as_ref() == Some(app));
             let hidden = layout.hidden.contains(app);
             let entry = Entry {
                 tile,
                 centre,
-                pressed,
+                press,
                 editing,
                 hidden,
                 news: self.news(app),
+                card: assistant,
             };
             paint_entry(&painter, &g, &entry, l, p);
         }
@@ -385,7 +420,7 @@ impl ShellApp {
         }
 
         if pages > 1 {
-            draw_dots(home, ui, &g, pages, l, p);
+            draw_dots(home, ui, &g, pages, l, p, assistant);
         }
         if editing {
             self.draw_arrange_bar(home, ui, g.bar, l, p, a);
@@ -458,8 +493,7 @@ impl ShellApp {
         let painter = ui.painter().clone();
         painter.rect_filled(area, 0.0, p.background);
         let side = l.px(size::ICON);
-        let middle = area.center() - vec2(0.0, l.px(90.0));
-        let icon = Rect::from_center_size(middle, vec2(side, side));
+        let icon = Rect::from_center_size(area.center(), vec2(side, side));
         let tiles = tiles::launcher_tiles(&self.state.apps);
         let tile = tiles.iter().find(|tile| tile.id == opening.app);
         let kind = tile.map_or(IconKind::App, |tile| tile.icon);
@@ -498,6 +532,11 @@ impl ShellApp {
     }
 }
 
+/// A card lies on `r`.
+fn covers(card: Option<Rect>, r: Rect) -> bool {
+    card.is_some_and(|card| card.intersects(r))
+}
+
 /// `true` for a point over the grid rather than the side bar.
 fn beside(at: Pos2, g: &HomeGeometry) -> bool {
     g.grid.x_range().contains(at.x)
@@ -507,15 +546,18 @@ fn beside(at: Pos2, g: &HomeGeometry) -> bool {
 struct Entry<'a> {
     tile: &'a Tile,
     centre: Pos2,
-    pressed: bool,
+    press: Press,
     editing: bool,
     hidden: bool,
     news: u32,
+    /// The card of the assistant: a name below it is not drawn.
+    card: Option<Rect>,
 }
 
 fn paint_entry(painter: &Painter, g: &HomeGeometry, entry: &Entry<'_>, l: &Layout, p: &Palette) {
     let (tile, centre) = (entry.tile, entry.centre);
     let rect = Rect::from_center_size(centre, vec2(g.icon, g.icon));
+    let rect = entry.press.shrink(rect);
     let radius = g.icon * size::ICON_RADIUS / size::ICON;
     let opacity = if !tile.available || entry.hidden {
         0.45
@@ -523,9 +565,7 @@ fn paint_entry(painter: &Painter, g: &HomeGeometry, entry: &Entry<'_>, l: &Layou
         1.0
     };
     paint_app(painter, &tile.id, tile.icon, rect, opacity, p);
-    if entry.pressed {
-        painter.rect_filled(rect, radius, p.pressed);
-    }
+    entry.press.paint_app(painter, &tile.id, rect, radius);
     if entry.editing {
         let line = Stroke::new(2.0, p.text.gamma_multiply(0.6));
         painter.rect_stroke(rect.expand(3.0), radius, line, egui::StrokeKind::Outside);
@@ -537,22 +577,32 @@ fn paint_entry(painter: &Painter, g: &HomeGeometry, entry: &Entry<'_>, l: &Layou
     } else if entry.news > 0 {
         paint_news(painter, rect, entry.news, l, p);
     }
+    let (title, pill) = name_pill(painter, g, l, &tile.title, centre);
+    if covers(entry.card, pill) {
+        return;
+    }
+    painter.rect_filled(pill, l.px(size::NAME_RADIUS), p.name_pill);
+    let (middle, text_size) = (Align2::CENTER_CENTER, l.text(sizes::SMALL_TEXT));
+    widgets::text(painter, pill.center(), middle, &title, text_size, p.text);
+}
+
+/// The name of an icon as it fits below it, and its ground.
+fn name_pill(
+    painter: &Painter,
+    g: &HomeGeometry,
+    l: &Layout,
+    title: &str,
+    centre: Pos2,
+) -> (String, Rect) {
     let text_size = l.text(sizes::SMALL_TEXT);
     let padding = l.px(size::NAME_PADDING);
-    let title = widgets::fit_text(
-        painter,
-        &tile.title,
-        text_size,
-        g.name_width - padding * 2.0,
-    );
+    let title = widgets::fit_text(painter, title, text_size, g.name_width - padding * 2.0);
     let width = widgets::width_of(painter, &title, text_size) + padding * 2.0;
     let pill = Rect::from_center_size(
         centre + vec2(0.0, l.px(size::NAME_BELOW)),
         vec2(width, l.px(size::NAME_HEIGHT)),
     );
-    painter.rect_filled(pill, l.px(size::NAME_RADIUS), p.name_pill);
-    let middle = Align2::CENTER_CENTER;
-    widgets::text(painter, pill.center(), middle, &title, text_size, p.text);
+    (title, pill)
 }
 
 /// The dots of the pages. A tap left or right of their middle turns the page.
@@ -563,6 +613,7 @@ fn draw_dots(
     pages: usize,
     l: &Layout,
     p: &Palette,
+    card: Option<Rect>,
 ) {
     let pitch = l.px(size::DOT_PITCH);
     let half = (pitch * pages as f32 / 2.0)
@@ -586,6 +637,12 @@ fn draw_dots(
         };
         let centre = pos2(left + pitch * page as f32, g.dots_c.y);
         let radius = l.px(size::DOT) / 2.0;
+        if covers(
+            card,
+            Rect::from_center_size(centre, vec2(radius, radius) * 2.0),
+        ) {
+            continue;
+        }
         ui.painter().circle_filled(centre, radius, colour);
     }
 }
@@ -685,12 +742,13 @@ mod tests {
             app.pump(1_600);
             play(&mut app, &ctx, &l, 1_600, vec![button(waze, false)]);
             assert!(!launched(&app));
-            // Beside the card the icons still work.
+            // Below the card the icons still work.
+            let settings = l.home().icon_rect(7).center();
             app.pump(1_700);
-            play(&mut app, &ctx, &l, 1_700, vec![button(waze, true)]);
+            play(&mut app, &ctx, &l, 1_700, vec![button(settings, true)]);
             app.pump(1_800);
-            play(&mut app, &ctx, &l, 1_800, vec![button(waze, false)]);
-            assert!(launched(&app));
+            play(&mut app, &ctx, &l, 1_800, vec![button(settings, false)]);
+            assert_eq!(app.stack.current(), Screen::Settings);
         }
     }
 

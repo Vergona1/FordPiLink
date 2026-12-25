@@ -95,6 +95,10 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
 * **Calls:** first remove the iPhone's Bluetooth pairing with the truck (or switch it off), or two
   car kits fight over every call. Then pair from the FordPiLink screen, Settings. Turn on
   "Sync Contacts" for FordPiLink on the iPhone.
+* **Contacts do not load:** Settings, iPhone tells how the last read ended. Unlock the iPhone, open
+  Settings, Bluetooth and the (i) beside FordPiLink, and turn on "Sync Contacts". If there is no such
+  switch, remove the pairing on both sides and pair again with this version running. If the phone turns
+  the link down, disconnect it from the truck's own Bluetooth.
 * **Phone audio:** what the iPhone plays comes out of the car, and it connects by itself when the car
   starts. Settings, Bluetooth has a switch for each, and one for Bluetooth itself.
 * **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
@@ -152,6 +156,17 @@ Google Play refuses to work until *you* register that ID with your Google accoun
 `google.com/android/uncertified`; the script only prints the steps. If the Android window stays
 black, run `configure --software-gl`: it works but is slow. `status` shows which GPU is in use.
 Back to the normal kernel: `kernel-undo`.
+
+`configure` also switches off Android's zoom effect when an app opens or closes. Movement inside the
+apps, such as the map of Waze, stays as it is (`animator_duration_scale` is not touched). To get the
+effect back, with an Android app open on the FordPiLink screen:
+
+```sh
+for s in window transition; do sudo waydroid shell -- settings put global ${s}_animation_scale 1; done
+```
+
+An Android that was set up earlier gets the change the same way with `0` instead of `1`, or by
+running `configure` again with the same `--density` as before.
 
 After the change to the 4 KiB kernel, repeat the USB role check of `fordpilink status`.
 
@@ -236,6 +251,10 @@ sudo fordpilink logs        # live log
 * **No sound in calls:** set `bluez5.enable-msbc = false` in
   `/var/lib/carlink/.config/wireplumber/wireplumber.conf.d/50-carlink.conf` and reboot. The next
   `install.sh` run puts the file back, so change `deploy/audio/` too.
+* **Calls without sound after a system update:** BlueZ 5.86 and newer has a hands-free part of its own
+  that competes with PipeWire for the calls. `install.sh` warns about it and changes nothing.
+  `dpkg-query -W bluez` shows the version; trixie's own is 5.82. Do not take `bluez` from Debian
+  testing.
 * **No music from the phone:** after an update of these files reboot once, so that every sound server
   reads them. On the iPhone, choose FordPiLink in the list of loudspeakers.
 * **No picture from the screen session:** `journalctl -u carlink-compositor`.

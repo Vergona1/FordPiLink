@@ -44,10 +44,10 @@ pub mod vehicle;
 
 pub use apps::{
     AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallState, CallStatus,
-    Contact, DictationPhase, DictationState, HomeLayout, MediaSource, MusicItem, MusicKind,
-    MusicPage, MusicSection, MusicTarget, NowPlaying, PhoneNumber, PickUp, RepeatMode, SeekTo,
-    SignInState, SpotifyAccount, SpotifyStatus, TextField, VideoItem, VideoStatus, VideoTarget,
-    WaitingCall,
+    Contact, ContactsRead, DictationPhase, DictationState, HomeLayout, MediaSource, MusicItem,
+    MusicKind, MusicPage, MusicSection, MusicTarget, NowPlaying, PhoneNumber, PickUp, RepeatMode,
+    SeekTo, SignInState, SpotifyAccount, SpotifyStatus, TextField, VideoItem, VideoStatus,
+    VideoTarget, WaitingCall,
 };
 pub use config::Config;
 pub use error::{CoreError, ServiceError, ServiceResult};

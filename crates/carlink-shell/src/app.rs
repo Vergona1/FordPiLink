@@ -18,8 +18,8 @@ use carlink_core::ipc::{
 };
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
-    AppId, AssistantPhase, CallState, CallStatus, DisplayInfo, NavAction, NavApp, NavDelivery,
-    NavOutcome, Place, ServiceError, ShellCommand, TextField, ToastLevel, WaitingCall,
+    AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DisplayInfo, NavAction, NavApp,
+    NavDelivery, NavOutcome, Place, ServiceError, ShellCommand, TextField, ToastLevel, WaitingCall,
 };
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
@@ -65,6 +65,8 @@ const DOCK_LINGER_MS: u64 = 5_000;
 const ANIMATION_REPAINT_MS: u64 = 250;
 /// Redraw interval while a key is held for repeat, ms.
 const KEY_REPEAT_REPAINT_MS: u64 = 40;
+/// Between two pictures of something that moves: the car shows 30 a second.
+const STEP: Duration = Duration::from_nanos(33_333_333);
 /// After a `Hello`, how long the shell waits for the daemon's `Foreground` replay
 /// before it reports its own screen, ms. Reporting earlier could tell a daemon
 /// that has Waze in front that the launcher is.
@@ -189,6 +191,8 @@ pub struct ShellApp {
     pub(crate) call_keypad: bool,
     pub(crate) contact_filter: String,
     pub(crate) contact_filter_open: bool,
+    /// The contact whose numbers are listed, to pick one.
+    pub(crate) contact_shown: Option<carlink_core::Contact>,
     pub(crate) music_query: String,
     pub(crate) video_query: String,
     /// The music screen: where it is, and the pictures it shows.
@@ -212,8 +216,10 @@ pub struct ShellApp {
     pub(crate) home: HomeView,
     /// An app that was started, until it is in front.
     pub(crate) opening: Option<Opening>,
-    /// An external app was in front as of the last pump.
-    seen_external: bool,
+    /// An external app showed through as of the last pump.
+    seen_uncovered: bool,
+    /// The window is marked as see-through. It is made that way.
+    see_through: bool,
     /// The apps in the side bar.
     pub(crate) recents: Recents,
     /// The app that was noted there last.
@@ -222,6 +228,8 @@ pub struct ShellApp {
     pub(crate) home_press: HomePress,
     /// The colours a fade started from, the ones it goes to, and since when.
     fade: (Palette, Palette, u64),
+    /// The player was in front when these colours were chosen.
+    fade_player: bool,
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
@@ -283,6 +291,7 @@ impl ShellApp {
             call_keypad: false,
             contact_filter: String::new(),
             contact_filter_open: false,
+            contact_shown: None,
             music_query: String::new(),
             video_query: String::new(),
             music: crate::ui::music::MusicView::default(),
@@ -297,11 +306,13 @@ impl ShellApp {
             started: Instant::now(),
             home: HomeView::default(),
             opening: None,
-            seen_external: false,
+            seen_uncovered: false,
+            see_through: true,
             recents: Recents::default(),
             seen_app: None,
             home_press: HomePress::Up,
             fade: (Palette::DARK, Palette::DARK, 0),
+            fade_player: false,
             external_mode: options.external_mode,
             window_external: false,
             dock_until: None,
@@ -447,18 +458,28 @@ impl ShellApp {
 
     /// The colours for the current theme choice and car night mode.
     pub fn palette(&self) -> Palette {
-        // The music is dark by day too, for its covers.
-        if self.stack.current() == Screen::NowPlaying && self.centre_is_ours() {
+        if self.player_in_front() {
             return Palette::DARK;
         }
         Palette::select(self.look().theme, self.state.night)
     }
 
-    /// The colours to draw with now: on a change they cross over once.
+    /// The player is on the screen. It is dark by day too, for its cover.
+    fn player_in_front(&self) -> bool {
+        if let Some(opening) = &self.opening {
+            return opening.over_player;
+        }
+        self.stack.current() == Screen::NowPlaying && self.centre_is_ours() && self.player_shown()
+    }
+
+    /// The colours to draw with now: between day and night they cross over once,
+    /// with the player they change at once.
     fn faded_palette(&mut self, now_ms: u64) -> Palette {
         let to = self.palette();
-        if self.fade.2 == 0 {
-            // The first colours are simply there.
+        let player = self.player_in_front();
+        let moved = std::mem::replace(&mut self.fade_player, player) != player;
+        // The first colours are simply there.
+        if self.fade.2 == 0 || moved {
             self.fade = (to, to, now_ms.max(1));
         } else if to != self.fade.1 {
             self.fade = (self.fade.1, to, now_ms.max(1));
@@ -495,6 +516,7 @@ impl ShellApp {
                         screen: self.stack.current(),
                         failures: self.state.launch_failures,
                         there: None,
+                        over_player: self.player_in_front(),
                     });
                 }
                 self.send(ShellCommand::Launch { app });
@@ -505,12 +527,15 @@ impl ShellApp {
     /// Shows the picture of an app that comes to the front in place of our own
     /// screen, tapped or not, and ends it when the app is there or will not come.
     fn watch_opening(&mut self, now_ms: u64) {
-        let external = self.state.external_foreground();
-        let came = external && !std::mem::replace(&mut self.seen_external, external);
+        // With the video gate closed our notice is there instead of the app.
+        let external = !self.centre_is_ours();
+        let was = std::mem::replace(&mut self.seen_uncovered, external);
+        let came = external && !was;
         if came && let Some(app) = self.state.foreground.clone() {
-            let since = match &self.opening {
-                Some(opening) if opening.app == app => opening.since,
-                _ => now_ms,
+            // Without a tap the last picture tells what it replaces.
+            let (since, over_player) = match &self.opening {
+                Some(opening) if opening.app == app => (opening.since, opening.over_player),
+                _ => (now_ms, self.fade_player),
             };
             self.opening = Some(Opening {
                 app,
@@ -518,10 +543,12 @@ impl ShellApp {
                 screen: self.stack.current(),
                 failures: self.state.launch_failures,
                 there: Some(now_ms),
+                over_player,
             });
         }
         let over = self.opening.as_ref().is_some_and(|o| {
             !self.state.connected
+                || self.state.video_gate_closed()
                 || match o.there {
                     Some(there) => !external || now_ms.saturating_sub(there) >= OPENING_HOLD_MS,
                     None => {
@@ -648,6 +675,7 @@ impl ShellApp {
             }
             ShellCommand::Video(VideoCommand::Search { request_id, .. }) => {
                 self.state.expected.videos = Some(*request_id);
+                self.state.no_videos = false;
             }
             ShellCommand::Call(CallCommand::FindContacts { request_id, .. }) => {
                 self.state.expected.contacts = Some(*request_id);
@@ -680,6 +708,7 @@ impl ShellApp {
             // The first picture decides between the player and the start page.
             self.music.leave();
         }
+        self.contact_shown = None;
         self.list_offset = 0;
         self.stack.push(screen);
     }
@@ -689,13 +718,18 @@ impl ShellApp {
     fn entry_commands(&mut self, screen: Screen) {
         match screen {
             Screen::Search => self.send(ShellCommand::GetRecents),
-            Screen::Fuel => {
-                let request_id = self.request_id();
-                self.send(ShellCommand::FindFuel { request_id });
-            }
             Screen::Phone => {
                 let request_id = self.request_id();
                 let query = self.contact_filter.trim().to_owned();
+                self.send(ShellCommand::Call(CallCommand::FindContacts {
+                    request_id,
+                    query,
+                }));
+            }
+            // Its page tells whether there are contacts.
+            Screen::Bluetooth => {
+                let request_id = self.request_id();
+                let query = String::new();
                 self.send(ShellCommand::Call(CallCommand::FindContacts {
                     request_id,
                     query,
@@ -706,11 +740,12 @@ impl ShellApp {
                 self.send(ShellCommand::Spotify(SpotifyCommand::GetStatus));
             }
             Screen::Home
-            // It asks for its page itself.
+            // They ask for their pages themselves.
+            | Screen::Fuel
             | Screen::NowPlaying
             | Screen::Video
             | Screen::Display
-            | Screen::Bluetooth
+            | Screen::BluetoothSwitches
             | Screen::Pairing => {}
         }
     }
@@ -757,8 +792,15 @@ impl ShellApp {
                     // Back from an app shows the shell screen it was opened from,
                     // such as Settings after a sign-in page.
                     self.leave_external();
-                } else if self.stack.current() != Screen::NowPlaying || !self.music.back() {
-                    self.stack.back();
+                } else {
+                    let inside = match self.stack.current() {
+                        Screen::NowPlaying => self.music.back(),
+                        Screen::Phone => self.contact_shown.take().is_some(),
+                        _ => false,
+                    };
+                    if !inside {
+                        self.stack.back();
+                    }
                 }
                 self.list_offset = 0;
             }
@@ -1170,6 +1212,24 @@ impl ShellApp {
                 .any(|t| t.level != ToastLevel::Info)
     }
 
+    /// An external app is uncovered, or is about to be: below its opening picture the
+    /// window is see-through already.
+    fn uncovers(&self) -> bool {
+        self.state.ready() && (!self.centre_is_ours() || self.opening.is_some())
+    }
+
+    /// Tells the compositor whether the window lets anything through. Behind an
+    /// opaque one an app that moves may cost no pictures.
+    fn sync_see_through(&mut self, ctx: &egui::Context) {
+        let through = self.uncovers();
+        if through != self.see_through {
+            self.see_through = through;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(through));
+            // It counts from the next picture on.
+            ctx.request_repaint();
+        }
+    }
+
     /// Hands the tap limits to egui: how far a finger may move and how long it may
     /// stay down and still click. egui's defaults (6 px, 0.8 s) suit a mouse on a
     /// desk; on a car screen they drop most taps. The distance follows the layout
@@ -1315,6 +1375,20 @@ impl ShellApp {
                 self.open(Screen::Settings);
                 self.stack.open_page(page);
             }
+            (None, "iphone") => self.open(Screen::Bluetooth),
+            (None, "iphone-no-contacts") => {
+                self.open(Screen::Bluetooth);
+                // The newest answer counts, and nobody has this name.
+                let (request_id, query) = (self.request_id(), "#".to_owned());
+                let find = CallCommand::FindContacts { request_id, query };
+                self.send(ShellCommand::Call(find));
+                self.state.call.contacts = ContactsRead::Refused;
+                self.state.call.contacts_at_unix_ms = None;
+            }
+            (None, "bluetooth-switches") => {
+                self.open(Screen::Bluetooth);
+                self.open(Screen::BluetoothSwitches);
+            }
             (None, "phone-keypad") => {
                 self.open(Screen::Phone);
                 self.stack.phone = PhoneTab::Keypad;
@@ -1398,10 +1472,12 @@ impl ShellApp {
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));
         }
+        let wait = Duration::from_millis(wait);
         if self.fade.0 != self.fade.1 && now_ms.saturating_sub(self.fade.2) < theme::FADE_MS {
-            wait = wait.min(KEY_REPEAT_REPAINT_MS);
+            wait.min(STEP)
+        } else {
+            wait
         }
-        Duration::from_millis(wait)
     }
 }
 
@@ -1520,6 +1596,7 @@ impl eframe::App for ShellApp {
             Palette::DARK
         };
         self.apply_tap_options(&ctx, &layout);
+        self.sync_see_through(&ctx);
 
         // Until the daemon has said hello, only the cover is drawn: nothing
         // underneath can be tapped.
@@ -1986,6 +2063,7 @@ mod tests {
                 Screen::Phone,
                 Screen::Settings,
                 Screen::Bluetooth,
+                Screen::BluetoothSwitches,
                 Screen::Pairing,
             ] {
                 for busy in [false, true] {
@@ -2242,9 +2320,35 @@ mod tests {
             screen: Screen::Home,
             failures: 0,
             there: None,
+            over_player: false,
         });
         app.open(Screen::Phone);
         assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));
+    }
+
+    #[test]
+    fn an_app_opened_from_the_player_keeps_its_dark_colours_until_it_is_there() {
+        for tapped in [true, false] {
+            let mut app = demo();
+            app.pump(0);
+            let look = app.state.settings.as_mut().expect("settings");
+            look.look.theme = carlink_core::config::ThemeMode::Light;
+            app.open(Screen::NowPlaying);
+            app.pump(0);
+            assert!(app.player_shown());
+            assert_eq!(app.faded_palette(0), Palette::DARK);
+            if tapped {
+                app.apply(UiAction::OpenApp(AppId::Waze));
+                assert_eq!(app.palette(), Palette::DARK);
+            }
+            inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+            app.pump(1_000);
+            assert!(app.opening.is_some());
+            assert_eq!(app.palette(), Palette::DARK, "{tapped}");
+            app.pump(1_000 + OPENING_HOLD_MS);
+            assert!(app.opening.is_none());
+            assert_eq!(app.palette(), Palette::LIGHT);
+        }
     }
 
     #[test]
@@ -2275,6 +2379,22 @@ mod tests {
             inject(&mut app, ShellEvent::Foreground { app: next });
             app.pump(2_000);
             assert!(app.opening.is_none() && !app.window_needs_full());
+        }
+    }
+
+    #[test]
+    fn the_opening_picture_ends_every_time_an_app_is_opened() {
+        let mut app = demo();
+        app.pump(0);
+        for round in 1..=3 {
+            let now = round * 10_000;
+            app.apply(UiAction::OpenApp(AppId::Waze));
+            app.pump(now);
+            assert!(app.opening.is_some(), "{round}");
+            app.pump(now + OPENING_HOLD_MS);
+            assert!(app.opening.is_none(), "{round}: Waze shows");
+            app.apply(UiAction::Home);
+            app.pump(now + 5_000);
         }
     }
 
@@ -2344,7 +2464,7 @@ mod tests {
         // Beside an app only the side bar gets the new height.
         app.window_external = true;
         app.state.foreground = Some(AppId::Waze);
-        app.seen_external = true;
+        app.seen_uncovered = true;
         let display = DisplayInfo::new(1920, 882, 30);
         inject(&mut app, ShellEvent::Display { display });
         assert_eq!(sizes(&mut app), [egui::vec2(148.0, 882.0)]);
@@ -3110,6 +3230,24 @@ mod tests {
     }
 
     #[test]
+    fn by_day_only_the_player_is_dark_and_it_changes_at_once() {
+        let mut app = demo();
+        app.pump(0);
+        app.state.night = false;
+        let day = app.faded_palette(1);
+        assert_ne!(day, Palette::DARK);
+        app.open(Screen::NowPlaying);
+        assert!(app.player_shown());
+        assert_eq!(app.faded_palette(1_000), Palette::DARK);
+        app.open_music_page(carlink_core::MusicPage::HOME);
+        assert_eq!(app.faded_palette(2_000), day, "beside a list too");
+        // The evening comes slowly.
+        app.state.night = true;
+        assert_eq!(app.faded_palette(3_000), day);
+        assert_ne!(app.faded_palette(3_200), day);
+    }
+
+    #[test]
     fn a_closed_keyboard_gate_blocks_the_keyboard() {
         let mut config = Config::default();
         config.safety.allow_keyboard_in_motion = false;
@@ -3185,6 +3323,129 @@ mod tests {
             app.next_repaint(0),
             Duration::from_millis(ANIMATION_REPAINT_MS)
         );
+    }
+
+    /// What the window is told and when it wants its next picture.
+    fn window_frame(
+        app: &mut ShellApp,
+        ctx: &egui::Context,
+        time: f64,
+    ) -> (Vec<bool>, Duration, f32) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            time: Some(time),
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        out.textures_delta.clear();
+        let window = out.viewport_output.into_values().next().expect("a window");
+        let through = window.commands.iter().filter_map(|c| match c {
+            egui::ViewportCommand::Transparent(through) => Some(*through),
+            _ => None,
+        });
+        let clear = app.clear_color(&egui::Visuals::dark())[3];
+        (through.collect(), window.repaint_delay, clear)
+    }
+
+    #[test]
+    fn the_window_is_opaque_until_an_app_is_about_to_show_through() {
+        let mut app = demo();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut told = |app: &mut ShellApp| {
+            time += 0.05;
+            window_frame(app, &ctx, time)
+        };
+        assert_eq!(told(&mut app).0, [false], "home");
+        for screen in [Screen::NowPlaying, Screen::Phone, Screen::Settings] {
+            app.open(screen);
+            for _ in 0..3 {
+                assert!(told(&mut app).0.is_empty(), "{screen:?}");
+            }
+        }
+        app.apply(UiAction::Home);
+        told(&mut app);
+        for by_voice in [true, false] {
+            if by_voice {
+                inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+            } else {
+                app.apply(UiAction::OpenApp(AppId::Waze));
+            }
+            let (through, next, clear) = told(&mut app);
+            assert_eq!(through, [true]);
+            assert_eq!(clear, 1.0, "the opening picture still covers the app");
+            assert_eq!(next, Duration::ZERO, "it counts from the next picture on");
+            told(&mut app);
+            std::thread::sleep(Duration::from_millis(OPENING_HOLD_MS + 20));
+            let (through, _, clear) = told(&mut app);
+            assert_eq!((through, clear), (vec![], 0.0), "told once, before");
+            app.apply(UiAction::Home);
+            assert_eq!(told(&mut app).0, [false]);
+        }
+    }
+
+    #[test]
+    fn a_video_that_may_be_seen_again_is_uncovered_like_an_app_that_opens() {
+        let mut app = demo();
+        app.pump(0);
+        let gates = |video_allowed| ShellEvent::Gates {
+            keyboard_allowed: true,
+            video_allowed,
+        };
+        inject(&mut app, gates(false));
+        app.apply(UiAction::OpenApp(AppId::YouTube));
+        inject(
+            &mut app,
+            ShellEvent::Foreground {
+                app: AppId::YouTube,
+            },
+        );
+        app.state.gates.video_allowed = false;
+        app.pump(1_000);
+        assert!(app.opening.is_none(), "the notice is there instead");
+        assert!(app.centre_is_ours() && !app.uncovers());
+        app.state.gates.video_allowed = true;
+        app.pump(2_000);
+        assert!(app.opening.is_some() && app.uncovers());
+        app.pump(2_000 + OPENING_HOLD_MS);
+        assert!(app.opening.is_none() && app.uncovers());
+    }
+
+    #[test]
+    fn an_idle_home_asks_for_no_picture_for_five_seconds() {
+        let mut app = demo();
+        app.pump(0);
+        let (commands, _queue) = tokio::sync::mpsc::channel(8);
+        app.transport = Transport::Daemon {
+            commands,
+            inbox: inbox::shared(),
+            _thread: std::thread::spawn(|| {}),
+        };
+        let ctx = egui::Context::default();
+        for i in 0..5 {
+            window_frame(&mut app, &ctx, f64::from(i));
+        }
+        // Only the clock may turn before that.
+        let minute = Duration::from_millis(MINUTE_MS - unix_ms() % MINUTE_MS);
+        let (_, next, _) = window_frame(&mut app, &ctx, 5.0);
+        assert!(next >= minute.min(Duration::from_secs(5)), "{next:?}");
+    }
+
+    #[test]
+    fn day_turns_into_night_in_steps_of_a_thirtieth_of_a_second() {
+        let mut app = demo();
+        app.pump(0);
+        app.state.night = false;
+        app.faded_palette(1);
+        app.state.night = true;
+        app.faded_palette(1_000);
+        assert_eq!(app.next_repaint(1_010), STEP);
+        assert!((STEP.as_secs_f64() - 1.0 / 30.0).abs() < 1e-6);
+        assert!(app.next_repaint(1_000 + theme::FADE_MS) > STEP);
     }
 
     #[test]

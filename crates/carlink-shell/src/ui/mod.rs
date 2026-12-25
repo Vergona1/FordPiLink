@@ -57,12 +57,15 @@ impl ShellApp {
             Screen::Home => self.draw_home(ui, layout, palette, actions, now_ms),
             Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
             Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
-            Screen::NowPlaying => self.draw_music(ui, layout, actions, now_ms),
+            Screen::NowPlaying => self.draw_music(ui, layout, palette, actions, now_ms),
             Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
             Screen::Display => self.draw_display(ui, layout, palette, actions),
-            Screen::Bluetooth => self.draw_bluetooth(ui, layout, palette, actions),
+            Screen::Bluetooth => self.draw_iphone(ui, layout, palette, actions),
+            Screen::BluetoothSwitches => {
+                self.draw_bluetooth_switches(ui, layout, palette, actions);
+            }
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
         }
     }

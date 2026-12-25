@@ -1,7 +1,7 @@
 //! Text for numbers, times and units. Internal values are metric; this module
 //! converts for display only (`general.units`).
 
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local, NaiveDate, Timelike};
 
 const METRES_PER_MILE: f64 = 1609.344;
 const METRES_PER_FOOT: f64 = 0.3048;
@@ -119,6 +119,48 @@ pub fn phone_digits(input: &str) -> String {
         .collect()
 }
 
+/// A phone number for reading: `"(512) 555-0123"` for one of ten digits, with or
+/// without the 1 before it. Any other stays as it is.
+pub fn phone_number(input: &str) -> String {
+    let digits = phone_digits(input);
+    let ten = digits.strip_prefix("+1").unwrap_or(&digits);
+    let ten = ten
+        .strip_prefix('1')
+        .filter(|d| d.len() == 10)
+        .unwrap_or(ten);
+    if ten.len() == 10 && ten.bytes().all(|b| b.is_ascii_digit()) {
+        format!("({}) {}-{}", &ten[..3], &ten[3..6], &ten[6..])
+    } else {
+        input.trim().to_owned()
+    }
+}
+
+/// When a call was: `"6:12 PM"` today, `"Yesterday, 6:12 PM"`, `"Dec 3, 6:12 PM"`.
+pub fn call_time(unix_ms: u64, now_ms: u64, twelve_hour: bool) -> String {
+    let clock = clock_text(unix_ms, twelve_hour);
+    let day = |ms: u64| -> Option<NaiveDate> {
+        let utc = DateTime::from_timestamp_millis(ms as i64)?;
+        Some(utc.with_timezone(&Local).date_naive())
+    };
+    let (Some(then), Some(today)) = (day(unix_ms), day(now_ms)) else {
+        return clock;
+    };
+    match (today - then).num_days() {
+        0 => clock,
+        1 => format!("Yesterday, {clock}"),
+        _ => format!("{}, {clock}", then.format("%b %-d")),
+    }
+}
+
+/// How old something is: `"Updated just now"`, `"Updated 2 min ago"`.
+pub fn updated_ago(age_ms: u64) -> String {
+    match age_ms / 60_000 {
+        0 => "Updated just now".to_owned(),
+        min @ 1..60 => format!("Updated {min} min ago"),
+        min => format!("Updated {} h ago", min / 60),
+    }
+}
+
 /// Six-digit pairing code grouped for reading aloud: `"428 193"`.
 pub fn pairing_code(code: &str) -> String {
     if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
@@ -169,6 +211,33 @@ mod tests {
         let twelve = clock_text(1_700_000_000_000, true);
         assert!(twelve.ends_with("AM") || twelve.ends_with("PM"));
         assert_eq!(clock_text(u64::MAX / 2, false), "--:--");
+    }
+
+    #[test]
+    fn numbers_and_ages_for_reading() {
+        for number in ["+15125550123", "15125550123", "512-555-0123"] {
+            assert_eq!(phone_number(number), "(512) 555-0123");
+        }
+        for other in ["911", "+445555550123", "*31#", "Unknown"] {
+            assert_eq!(phone_number(other), other);
+        }
+        assert_eq!(updated_ago(59_000), "Updated just now");
+        assert_eq!(updated_ago(150_000), "Updated 2 min ago");
+        assert_eq!(updated_ago(7_300_000), "Updated 2 h ago");
+    }
+
+    #[test]
+    fn a_call_says_its_day_when_it_was_not_today() {
+        use chrono::TimeZone;
+        let at = |day, hour, minute| {
+            let time = Local.with_ymd_and_hms(2026, 3, day, hour, minute, 0);
+            time.single().expect("a time").timestamp_millis() as u64
+        };
+        let now = at(20, 0, 5);
+        assert_eq!(call_time(at(20, 0, 1), now, true), "12:01 AM");
+        // Minutes ago, and yesterday all the same.
+        assert_eq!(call_time(at(19, 23, 59), now, true), "Yesterday, 11:59 PM");
+        assert_eq!(call_time(at(3, 18, 12), now, true), "Mar 3, 6:12 PM");
     }
 
     #[test]

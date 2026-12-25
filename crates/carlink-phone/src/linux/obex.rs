@@ -14,16 +14,21 @@
 //! would almost never see that value. The `PropertiesChanged` signals of the
 //! session are subscribed before `PullAll`; a slow poll is the fallback and
 //! treats a vanished transfer object as finished (see [`crate::pbap`]).
+//!
+//! obexd takes its bus name before it offers `Client1`, so the name alone does
+//! not mean that it can be used. While it runs, it also announces the Pi to
+//! phones as a reader of phone books. [`start_service`] therefore starts it with
+//! the daemon and not with the first read.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use carlink_core::{Contact, ServiceError, ServiceResult, Shutdown};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use zbus::message::Type;
 use zbus::wire::{OwnedObjectPath, OwnedVariant, Str, Variant};
@@ -33,7 +38,7 @@ use super::pipewire::prop_str;
 use super::{bounded, bus_error};
 use crate::hfp::HfpEvent;
 use crate::once::SeenOnce;
-use crate::pbap::{self, TransferEnd};
+use crate::pbap::{self, Outcome, Pull, Source, TransferEnd};
 use crate::service::COMMAND_TIMEOUT;
 use crate::vcard::{self, MAX_VCARD_BYTES};
 
@@ -43,7 +48,11 @@ const CLIENT_IFACE: &str = "org.bluez.obex.Client1";
 const PBAP_IFACE: &str = "org.bluez.obex.PhonebookAccess1";
 const TRANSFER_IFACE: &str = "org.bluez.obex.Transfer1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 
+/// Longest the daemon tries to start obexd ahead of the first read. The session
+/// bus may come up after the daemon.
+const START_WAIT: Duration = Duration::from_secs(120);
 /// Longest obexd may take to open the session: it connects to the phone first.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The service in the text of a timeout.
@@ -114,47 +123,124 @@ async fn remove_session(conn: &Connection, path: OwnedObjectPath) {
     }
 }
 
-/// Downloads the phone book of `address` after `delay` and sends it to the
-/// actor. Waits while a call is up (spec 4.7: never during a call). An empty
-/// book (Sync Contacts off on the phone) is not sent, so a cache is kept.
-/// Failures are logged without detail and end the attempt; `read` is set when
-/// there was a book.
+/// obexd as the source of one phone's book.
+struct ObexBook {
+    address: String,
+    runtime_dir: PathBuf,
+    /// The session bus, connected at the first use.
+    bus: OnceCell<Connection>,
+}
+
+impl ObexBook {
+    fn new(address: String, runtime_dir: PathBuf) -> Self {
+        Self {
+            address,
+            runtime_dir,
+            bus: OnceCell::new(),
+        }
+    }
+
+    async fn bus(&self) -> ServiceResult<&Connection> {
+        self.bus
+            .get_or_try_init(|| {
+                bounded(COMMAND_TIMEOUT, "the session bus", async {
+                    Connection::session().await.map_err(bus_error)
+                })
+            })
+            .await
+            .map_err(|_| ServiceError::unavailable("no session bus"))
+    }
+}
+
+#[async_trait]
+impl Source for ObexBook {
+    async fn offered(&self) -> bool {
+        match self.bus().await {
+            Ok(conn) => offers_client(conn).await,
+            Err(_) => false,
+        }
+    }
+
+    async fn read(&self) -> ServiceResult<Vec<Contact>> {
+        download(self.bus().await?, &self.address, &self.runtime_dir).await
+    }
+}
+
+/// `true` when obexd can open sessions. The question starts it.
+async fn offers_client(conn: &Connection) -> bool {
+    bounded(COMMAND_TIMEOUT, WHAT, async {
+        Proxy::new(conn, OBEX, CLIENT_PATH, INTROSPECTABLE)
+            .await
+            .map_err(bus_error)?
+            .call::<_, _, String>("Introspect", &())
+            .await
+            .map_err(bus_error)
+    })
+    .await
+    .is_ok_and(|xml| xml.contains(CLIENT_IFACE))
+}
+
+/// Starts obexd, so that a phone that pairs or connects can see that this
+/// device reads phone books, and the first read finds it running.
+pub(crate) async fn start_service(mut shutdown: Shutdown) {
+    let obexd = ObexBook::new(String::new(), PathBuf::new());
+    tokio::select! {
+        offered = pbap::wait_until_offered(&obexd, START_WAIT) => {
+            if offered {
+                tracing::info!("phone book service ready");
+            } else {
+                tracing::warn!("phone book service not available; is bluez-obexd installed?");
+            }
+        }
+        _ = shutdown.wait() => {}
+    }
+}
+
+/// Reads the phone book of `address` after `delay` and sends it to the actor.
+/// Never during a call (spec 4.7). An empty book is not sent, so a cache is
+/// kept. The log gets the reason of a failure, without address or names.
+/// `None` when the daemon stops.
 pub(crate) async fn sync_phonebook(
     address: String,
     runtime_dir: PathBuf,
     events: mpsc::Sender<HfpEvent>,
     delay: Duration,
-    mut busy: watch::Receiver<bool>,
-    read: Arc<AtomicBool>,
+    busy: watch::Receiver<bool>,
     mut shutdown: Shutdown,
-) {
+) -> Option<Outcome> {
     let attempt = async {
-        // Only one download runs at a time (the run loop aborts the previous
-        // one first), so any download file found now is a leftover.
+        // Only one download runs at a time (`pbap::Reader`), so any download
+        // file found now is a leftover.
         let dir = runtime_dir.clone();
         match tokio::task::spawn_blocking(move || remove_stale_downloads(&dir)).await {
             Ok(0) | Err(_) => {}
             Ok(removed) => tracing::info!(removed, "stale phone book downloads removed"),
         }
-        tokio::time::sleep(delay).await;
-        if busy.wait_for(|b| !*b).await.is_err() {
-            return;
-        }
-        match download(&address, &runtime_dir).await {
+        let book = ObexBook::new(address, runtime_dir);
+        let outcome = match pbap::read_once(&book, delay, busy).await? {
             Ok(contacts) if contacts.is_empty() => {
                 tracing::info!("phone book empty (Sync Contacts off?)");
+                Outcome::Empty
             }
             Ok(contacts) => {
                 tracing::info!(count = contacts.len(), "phone book read");
-                read.store(true, Ordering::SeqCst);
                 let _ = events.send(HfpEvent::PhoneBook(contacts)).await;
+                Outcome::Read
             }
-            Err(e) => tracing::info!(error = %e, "phone book not available"),
+            Err(e) => {
+                let reason = pbap::reason(&e);
+                tracing::info!(?reason, error = %pbap::loggable(&e), "phone book not read: {reason}");
+                Outcome::Failed(reason)
+            }
+        };
+        if outcome != Outcome::Read {
+            let _ = events.send(HfpEvent::NoPhoneBook(outcome.into())).await;
         }
+        Some(outcome)
     };
     tokio::select! {
-        _ = attempt => {}
-        _ = shutdown.wait() => {}
+        outcome = attempt => outcome,
+        _ = shutdown.wait() => None,
     }
 }
 
@@ -177,15 +263,15 @@ fn remove_stale_downloads(dir: &Path) -> usize {
 }
 
 /// One complete PBAP session: create, pull, close, parse.
-async fn download(address: &str, runtime_dir: &Path) -> ServiceResult<Vec<Contact>> {
-    let conn = bounded(COMMAND_TIMEOUT, "the session bus", async {
-        Connection::session().await.map_err(bus_error)
-    })
-    .await?;
+async fn download(
+    conn: &Connection,
+    address: &str,
+    runtime_dir: &Path,
+) -> ServiceResult<Vec<Contact>> {
     let mut options: HashMap<String, OwnedVariant> = HashMap::new();
     options.insert("Target".into(), OwnedVariant::from(Str::from("pbap")));
     let path: OwnedObjectPath = bounded(SESSION_TIMEOUT, WHAT, async {
-        Proxy::new(&conn, OBEX, CLIENT_PATH, CLIENT_IFACE)
+        Proxy::new(conn, OBEX, CLIENT_PATH, CLIENT_IFACE)
             .await
             .map_err(bus_error)?
             .call("CreateSession", &(address, options))
@@ -201,7 +287,7 @@ async fn download(address: &str, runtime_dir: &Path) -> ServiceResult<Vec<Contac
     // From here on the file may exist. The guard removes it when this future
     // is dropped at any await below, and after parsing otherwise.
     let target = TempFile(next_target(runtime_dir));
-    let pulled = pull(&conn, path.as_str(), &target.0).await;
+    let pulled = pull(conn, path.as_str(), &pbap::CONTACTS, &target.0).await;
     session.close().await;
 
     // Parsing a large file is CPU and disk work: it stays off the async workers.
@@ -221,13 +307,13 @@ fn next_target(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(pbap::download_file_name(std::process::id(), n))
 }
 
-/// Pulls the main phone book into `target`.
-async fn pull(conn: &Connection, session: &str, target: &Path) -> ServiceResult<()> {
+/// Pulls what `wanted` names into `target`.
+async fn pull(conn: &Connection, session: &str, wanted: &Pull, target: &Path) -> ServiceResult<()> {
     let pbap = Proxy::new(conn, OBEX, session.to_owned(), PBAP_IFACE)
         .await
         .map_err(bus_error)?;
     bounded(COMMAND_TIMEOUT, WHAT, async {
-        pbap.call_method("Select", &("int", "pb"))
+        pbap.call_method("Select", &(wanted.location, wanted.folder))
             .await
             .map_err(bus_error)
     })
@@ -236,14 +322,15 @@ async fn pull(conn: &Connection, session: &str, target: &Path) -> ServiceResult<
     let target_text = target.to_string_lossy().into_owned();
     let mut filters: HashMap<String, OwnedVariant> = HashMap::new();
     filters.insert("Format".into(), OwnedVariant::from(Str::from("vcard30")));
-    let fields: Vec<String> = ["N", "FN", "TEL", "ADR"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let fields: Vec<String> = wanted.fields.iter().map(|s| (*s).to_owned()).collect();
     filters.insert(
         "Fields".into(),
         OwnedVariant::try_from(Variant::from(fields)).map_err(bus_error)?,
     );
+
+    if let Some(max) = wanted.max {
+        filters.insert("MaxCount".into(), OwnedVariant::from(max));
+    }
 
     // Subscribed before PullAll: the transfer object lives under the session
     // path, and a short transfer can complete before PullAll's reply is read.
@@ -398,4 +485,187 @@ fn read_and_parse(path: &Path) -> ServiceResult<Vec<Contact>> {
     let bytes = std::fs::read(path).map_err(bus_error)?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(vcard::parse_vcards(&text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use zbus::connection::{AuthMechanism, Builder};
+    use zbus::fdo;
+
+    const SESSION: &str = "/org/bluez/obex/client/session0";
+    const TRANSFER: &str = "/org/bluez/obex/client/session0/transfer0";
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana\r\nTEL:5550102030\r\nEND:VCARD\r\n";
+
+    /// What the stand-in for obexd saw.
+    #[derive(Default)]
+    struct Seen {
+        opened: u32,
+        closed: u32,
+        files: Vec<PathBuf>,
+        filters: Vec<String>,
+    }
+
+    struct Client {
+        seen: Arc<Mutex<Seen>>,
+        refuse: Option<&'static str>,
+    }
+
+    #[zbus::interface(name = "org.bluez.obex.Client1")]
+    impl Client {
+        fn create_session(
+            &self,
+            _destination: String,
+            _options: HashMap<String, OwnedVariant>,
+        ) -> fdo::Result<OwnedObjectPath> {
+            if let Some(text) = self.refuse {
+                return Err(fdo::Error::Failed(text.to_owned()));
+            }
+            self.seen.lock().unwrap().opened += 1;
+            Ok(OwnedObjectPath::try_from(SESSION).unwrap())
+        }
+
+        fn remove_session(&self, _session: OwnedObjectPath) {
+            self.seen.lock().unwrap().closed += 1;
+        }
+    }
+
+    struct Book {
+        seen: Arc<Mutex<Seen>>,
+        status: &'static str,
+    }
+
+    #[zbus::interface(name = "org.bluez.obex.PhonebookAccess1")]
+    impl Book {
+        fn select(&self, _location: String, _folder: String) {}
+
+        fn pull_all(
+            &self,
+            target: String,
+            filters: HashMap<String, OwnedVariant>,
+        ) -> (OwnedObjectPath, HashMap<String, OwnedVariant>) {
+            std::fs::write(&target, CARD).unwrap();
+            let mut seen = self.seen.lock().unwrap();
+            seen.files.push(target.into());
+            seen.filters = filters.into_keys().collect();
+            seen.filters.sort();
+            let status = OwnedVariant::from(Str::from(self.status));
+            (
+                OwnedObjectPath::try_from(TRANSFER).unwrap(),
+                HashMap::from([("Status".to_owned(), status)]),
+            )
+        }
+    }
+
+    /// A transfer that never ends.
+    struct Transfer;
+
+    #[zbus::interface(name = "org.bluez.obex.Transfer1")]
+    impl Transfer {
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "active".to_owned()
+        }
+    }
+
+    /// A stand-in for obexd that does not offer `Client1` yet, and the
+    /// connection to it. `status` is what a new transfer reports.
+    async fn obexd(status: &'static str) -> (Connection, Connection, Arc<Mutex<Seen>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        for stream in [&ours, &theirs] {
+            stream.set_nonblocking(true).unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let book = Book {
+            seen: Arc::clone(&seen),
+            status,
+        };
+        let service = Builder::tcp_stream(theirs)
+            .server(zbus::Guid::generate())
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .serve_at(SESSION, book)
+            .serve_at(TRANSFER, Transfer)
+            .build();
+        let client = Builder::tcp_stream(ours)
+            .p2p()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .build();
+        let (service, client) = tokio::try_join!(service, client).unwrap();
+        (service, client, seen)
+    }
+
+    async fn offer(service: &Connection, seen: &Arc<Mutex<Seen>>, refuse: Option<&'static str>) {
+        let client = Client {
+            seen: Arc::clone(seen),
+            refuse,
+        };
+        let server = service.object_server();
+        server.at(CLIENT_PATH, client).await.unwrap();
+    }
+
+    fn book(conn: Connection, dir: &Path) -> ObexBook {
+        ObexBook {
+            address: "AA:BB:CC:DD:EE:01".into(),
+            runtime_dir: dir.to_path_buf(),
+            bus: OnceCell::new_with(Some(conn)),
+        }
+    }
+
+    /// Waits until `done` holds for what the stand-in saw.
+    async fn wait_for(seen: &Mutex<Seen>, done: impl Fn(&Seen) -> bool) {
+        let wait = async {
+            while !done(&seen.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(COMMAND_TIMEOUT, wait).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_client_is_noticed_once_it_is_there_and_then_the_book_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, conn, seen) = obexd("complete").await;
+        let book = book(conn, dir.path());
+        assert!(!book.offered().await);
+        let early = book.read().await.unwrap_err();
+        assert_eq!(pbap::reason(&early), pbap::Reason::ServiceNotReady);
+
+        offer(&service, &seen, None).await;
+        assert!(book.offered().await);
+        assert_eq!(book.read().await.unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.opened, seen.closed), (1, 1));
+        assert_eq!(seen.filters, ["Fields", "Format"]);
+        assert!(!seen.files[0].exists());
+    }
+
+    #[tokio::test]
+    async fn the_answer_of_the_phone_becomes_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, conn, seen) = obexd("complete").await;
+        offer(&service, &seen, Some("OBEX Connect failed with 0x41")).await;
+        let error = book(conn, dir.path()).read().await.unwrap_err();
+        assert_eq!(pbap::reason(&error), pbap::Reason::Refused);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_is_dropped_leaves_no_file_and_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, conn, seen) = obexd("active").await;
+        offer(&service, &seen, None).await;
+        let book = book(conn, dir.path());
+        let read = tokio::spawn(async move { book.read().await });
+        wait_for(&seen, |seen| !seen.files.is_empty()).await;
+        let file = seen.lock().unwrap().files[0].clone();
+        assert!(file.exists());
+        read.abort();
+        assert!(read.await.is_err());
+        assert!(!file.exists());
+        wait_for(&seen, |seen| seen.closed == 1).await;
+    }
 }

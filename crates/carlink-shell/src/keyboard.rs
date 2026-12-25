@@ -102,12 +102,25 @@ pub enum KeyOutcome {
 }
 
 /// Keyboard state: current layer and shift.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keyboard {
     layer: Layer,
     shift: bool,
     /// Every space counts, as in a password.
     pub verbatim: bool,
+    /// What the key that confirms does here: "Go", "Search" or "Done".
+    pub confirm: &'static str,
+}
+
+impl Default for Keyboard {
+    fn default() -> Self {
+        Self {
+            layer: Layer::Letters,
+            shift: false,
+            verbatim: false,
+            confirm: "Go",
+        }
+    }
 }
 
 const LETTER_ROW_0: &str = "qwertyuiop";

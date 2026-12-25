@@ -29,9 +29,9 @@ use async_trait::async_trait;
 use carlink_core::config::PhoneConfig;
 use carlink_core::task::{catch, keep_running};
 use carlink_core::{
-    AudioFormat, CallState, CallStatus, Contact, CoreEvent, EventBus, LocalAudio, ServiceError,
-    ServiceResult, Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind, SpeechRequest,
-    SpeechStream, Telephony, ToastLevel,
+    AudioFormat, CallState, CallStatus, Contact, ContactsRead, CoreEvent, EventBus, LocalAudio,
+    ServiceError, ServiceResult, Shutdown, SpeechAudio, SpeechCloseReason, SpeechKind,
+    SpeechRequest, SpeechStream, Telephony, ToastLevel,
 };
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
@@ -321,6 +321,8 @@ struct Actor {
     toast_shown: bool,
     /// The audio link to the phone is up, when the backend reports it.
     link: Option<bool>,
+    /// How the last read of the contacts ended, and when contacts came last.
+    contacts: (ContactsRead, Option<u64>),
     route: Route,
     /// The first bridge failure of the current call has been logged at info.
     bridge_failure_logged: bool,
@@ -391,6 +393,7 @@ pub fn spawn(
         audio_since: None,
         toast_shown: false,
         link: None,
+        contacts: (ContactsRead::NotYet, None),
         route: Route::default(),
         bridge_failure_logged: false,
         bridge_block_logged: None,
@@ -682,9 +685,14 @@ impl Actor {
             HfpEvent::PhoneBook(contacts) => {
                 // The count is logged; the names never are.
                 tracing::info!(count = contacts.len(), "phone book downloaded");
+                self.contacts = (ContactsRead::Read, Some(unix_ms()));
                 self.book.replace(contacts);
                 self.save_book();
                 self.fill_names();
+                return;
+            }
+            HfpEvent::NoPhoneBook(why) => {
+                self.contacts.0 = why;
                 return;
             }
             other => other,
@@ -693,6 +701,7 @@ impl Actor {
             HfpEvent::PhoneConnected { .. } => tracing::info!("phone connected"),
             HfpEvent::PhoneDisconnected => {
                 self.link = None;
+                self.contacts.0 = ContactsRead::NotYet;
                 tracing::info!("phone disconnected");
             }
             HfpEvent::AudioLink(up) => {
@@ -932,6 +941,7 @@ impl Actor {
 
     fn publish(&mut self) {
         let mut snapshot = self.tracker.snapshot();
+        (snapshot.contacts, snapshot.contacts_at_unix_ms) = self.contacts;
         snapshot.can_hold = self.tracker.call_count() == 1
             && self.tracker.has_active_or_held()
             && self.backend.holds_one_call();
@@ -2504,6 +2514,30 @@ mod tests {
         assert_eq!(state.name.as_deref(), Some("Ana"));
         // The cache is written from a blocking task; wait for it.
         until(|| ContactBook::load(&h._dir.path().join("contacts.json")).len() == 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_phone_book_read_is_told() {
+        use crate::pbap::{Outcome, Reason};
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = h.telephony.watch_calls();
+        h.events.send(phone()).await.unwrap();
+        let refused = Outcome::Failed(Reason::Refused).into();
+        h.events.send(HfpEvent::NoPhoneBook(refused)).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.contacts == ContactsRead::Refused).await;
+        assert_eq!(state.contacts_at_unix_ms, None);
+        let book = HfpEvent::PhoneBook(vec![contact("Ana", "555-010-2030")]);
+        h.events.send(book).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.contacts == ContactsRead::Read).await;
+        let at = state.contacts_at_unix_ms;
+        assert!(at.is_some());
+        // A later failure keeps the time, and the next connection starts anew.
+        let empty = HfpEvent::NoPhoneBook(ContactsRead::Empty);
+        h.events.send(empty).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.contacts == ContactsRead::Empty).await;
+        assert_eq!(state.contacts_at_unix_ms, at);
+        h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
+        wait_state(&mut calls, |s| s.contacts == ContactsRead::NotYet).await;
     }
 
     #[tokio::test]

@@ -21,19 +21,19 @@ const KEPT: usize = 90;
 const EDGE: u32 = 640;
 /// Largest picture that is unpacked, px per edge.
 const LARGEST: u32 = 3_000;
-/// Edge of the soft copy that fills the background, px.
-const SOFT_EDGE: u32 = 48;
-/// The brightest spot of the soft copy, as a luminance: also the paler second line
-/// has a contrast of 4.5 on it.
-const SOFT_PEAK: f64 = 0.09;
+/// Edge of the small copy that the ground is taken from, px.
+const SMALL_EDGE: u32 = 48;
+/// Most light of the ground, as a luminance: also the paler second line has a
+/// contrast of 4.5 on it.
+const GROUND_LIGHT: f64 = 0.08;
 
 /// A picture that is ready to draw.
 #[derive(Clone)]
 pub struct Cover {
     /// The picture.
     pub sharp: TextureHandle,
-    /// The same, blurred and dark.
-    pub soft: TextureHandle,
+    /// One dark colour of it, for the ground behind text.
+    pub ground: Color32,
 }
 
 impl std::fmt::Debug for Cover {
@@ -57,7 +57,7 @@ struct Entry {
 
 struct Unpacked {
     url: String,
-    images: Option<(ColorImage, ColorImage)>,
+    images: Option<(ColorImage, Color32)>,
 }
 
 /// The pictures by address.
@@ -179,13 +179,10 @@ impl Covers {
                 continue;
             };
             entry.slot = match images {
-                Some((sharp, soft)) => {
-                    let load = |image| ctx.load_texture("cover", image, TextureOptions::LINEAR);
-                    Slot::Ready(Cover {
-                        sharp: load(sharp),
-                        soft: load(soft),
-                    })
-                }
+                Some((sharp, ground)) => Slot::Ready(Cover {
+                    sharp: ctx.load_texture("cover", sharp, TextureOptions::LINEAR),
+                    ground,
+                }),
                 None => Slot::Failed(now_ms),
             };
         }
@@ -198,8 +195,8 @@ impl Covers {
     }
 }
 
-/// The picture in a size to keep, and its soft copy.
-fn unpack(bytes: &[u8]) -> Option<(ColorImage, ColorImage)> {
+/// The picture in a size to keep, and its ground.
+fn unpack(bytes: &[u8]) -> Option<(ColorImage, Color32)> {
     let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -218,35 +215,34 @@ fn unpack(bytes: &[u8]) -> Option<(ColorImage, ColorImage)> {
         let (w, h) = (edge(picture.width()), edge(picture.height()));
         picture = imageops::resize(&picture, w, h, FilterType::Triangle);
     }
-    let small = imageops::resize(&picture, SOFT_EDGE, SOFT_EDGE, FilterType::Triangle);
-    Some((to_egui(&picture), to_egui(&soften(&small))))
+    let small = imageops::resize(&picture, SMALL_EDGE, SMALL_EDGE, FilterType::Triangle);
+    Some((to_egui(&picture), ground_of(&small)))
 }
 
-/// Blurred, with its colours kept, and dark enough for text.
-fn soften(small: &RgbImage) -> RgbImage {
-    let mut soft = imageops::blur(small, 4.5);
-    for pixel in soft.pixels_mut() {
-        let [r, g, b] = pixel.0.map(f32::from);
-        let grey = 0.299 * r + 0.587 * g + 0.114 * b;
-        // Blurring greys colours out; this brings them back.
-        let vivid = |c: f32| (grey + (c - grey) * 1.35).clamp(0.0, 255.0);
-        pixel.0 = [r, g, b].map(|c| vivid(c) as u8);
+/// The colour of a cover, dark enough for text. Its vivid parts count more than its
+/// greys, which would turn every mixture into mud.
+fn ground_of(small: &RgbImage) -> Color32 {
+    let (mut sum, mut all) = ([0.0_f32; 3], 0.0_f32);
+    for pixel in small.pixels() {
+        let rgb = pixel.0.map(f32::from);
+        let most = rgb.into_iter().fold(0.0, f32::max);
+        let least = rgb.into_iter().fold(255.0, f32::min);
+        let weight = 4.0 + (most - least);
+        for (sum, c) in sum.iter_mut().zip(rgb) {
+            *sum += c * weight;
+        }
+        all += weight;
     }
-    let dimmed = |pixel: &image::Rgb<u8>, by: f32| pixel.0.map(|c| (f32::from(c) * by) as u8);
-    let mut dim = 1.0;
-    let bright = |dim: f32| {
-        soft.pixels().any(|pixel| {
-            let [r, g, b] = dimmed(pixel, dim);
-            crate::theme::luminance(Color32::from_rgb(r, g, b)) > SOFT_PEAK
-        })
+    let mean = sum.map(|c| c / all.max(1.0));
+    let dimmed = |by: f32| {
+        let [r, g, b] = mean.map(|c| (c * by) as u8);
+        Color32::from_rgb(r, g, b)
     };
-    while bright(dim) {
-        dim *= 0.95;
+    let mut dim = 1.0;
+    while crate::theme::luminance(dimmed(dim)) > GROUND_LIGHT {
+        dim *= 0.97;
     }
-    for pixel in soft.pixels_mut() {
-        pixel.0 = dimmed(pixel, dim);
-    }
-    soft
+    dimmed(dim)
 }
 
 fn to_egui(picture: &RgbImage) -> ColorImage {
@@ -334,20 +330,27 @@ mod tests {
     }
 
     #[test]
-    fn text_stands_out_on_the_soft_copy_of_every_cover() {
-        use crate::theme::contrast;
+    fn text_stands_out_on_the_ground_of_every_cover() {
+        use crate::theme::{contrast, luminance};
         let second_line = Color32::from_rgb(0xC8, 0xCA, 0xCE);
-        for colour in [[255; 3], [230, 20, 30], [250, 230, 20], [40, 90, 250]] {
-            let (_, soft) = unpack(&png(300, 300, colour)).expect("a picture");
-            for ground in soft.pixels() {
-                assert!(contrast(Color32::WHITE, *ground) >= 4.5, "{ground:?}");
-                assert!(contrast(second_line, *ground) >= 4.5, "{ground:?}");
-            }
+        for colour in [
+            [255; 3],
+            [230, 20, 30],
+            [250, 230, 20],
+            [40, 90, 250],
+            [0; 3],
+        ] {
+            let (_, ground) = unpack(&png(300, 300, colour)).expect("a picture");
+            assert!(luminance(ground) <= 0.08, "{ground:?}");
+            assert!(contrast(Color32::WHITE, ground) >= 7.0, "{ground:?}");
+            assert!(contrast(second_line, ground) >= 4.5, "{ground:?}");
         }
-        // A colour stays one.
-        let (_, red) = unpack(&png(30, 30, [230, 20, 30])).expect("a picture");
-        let red = red.pixels()[red.pixels().len() / 2];
-        assert!(red.r() > 100 && red.g() < 40, "{red:?}");
+        // A colour stays one, also when most of the cover is white.
+        let picture = RgbImage::from_fn(60, 60, |x, _| {
+            image::Rgb(if x < 15 { [230, 20, 30] } else { [250; 3] })
+        });
+        let red = ground_of(&picture);
+        assert!(red.r() > red.g() * 2 && red.r() > 60, "{red:?}");
         assert!(unpack(b"not a picture").is_none());
     }
 }

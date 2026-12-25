@@ -20,7 +20,6 @@ pub mod pipewire;
 mod player;
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,21 +28,18 @@ use carlink_core::config::{CurrentConfig, TelephonyBackend};
 use carlink_core::task::keep_running;
 use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
 use crate::hfp::{HfpEvent, HfpSnapshot, diff};
 use crate::music::{KeyPress, PhoneMusicState};
 use crate::once::Outage;
-use crate::pbap::refresh_due;
+use crate::pbap::Reader;
 use crate::service::{COMMAND_TIMEOUT, CallBackend};
 
 /// How often the snapshot is read even without a bus signal.
 const POLL: Duration = Duration::from_secs(2);
 /// Pause before reconnecting to a telephony service that went away.
 const RETRY: Duration = Duration::from_secs(3);
-/// Delay between a phone connecting and its phone book being downloaded.
-const PBAP_DELAY: Duration = Duration::from_secs(5);
 
 /// The Hands-Free service UUID of the Audio Gateway (remote phone side).
 pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
@@ -89,35 +85,6 @@ pub(crate) trait Session: Send + Sync {
     /// See [`CallBackend::holds_one_call`].
     fn holds_one_call(&self) -> bool {
         false
-    }
-}
-
-/// A phone-book download. Dropping it aborts the task, so a download never
-/// outlives the phone it was started for.
-struct Download {
-    address: String,
-    started: Instant,
-    /// Downloads before this one that brought nothing, in a row.
-    failed_before: u32,
-    /// This one brought a phone book.
-    read: Arc<AtomicBool>,
-    task: JoinHandle<()>,
-}
-
-impl Download {
-    /// Downloads in a row that brought nothing; this one counts once it ended.
-    fn failures(&self) -> u32 {
-        if self.read.load(Ordering::SeqCst) {
-            0
-        } else {
-            self.failed_before.saturating_add(1)
-        }
-    }
-}
-
-impl Drop for Download {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -195,7 +162,10 @@ impl DbusBackend {
         // A run before this one may have ended in a panic.
         self.go_down();
         let mut last = HfpSnapshot::default();
-        let mut download: Option<Download> = None;
+        let mut phone_book = Reader::new(self.cfg.phone.contacts_refresh_min);
+        if self.cfg.phone.pbap_enabled {
+            tokio::spawn(obex::start_service(shutdown.clone()));
+        }
         // The last reason no telephony service was reached, so the same reason
         // is reported once at warn and not every retry.
         let mut outage = Outage::default();
@@ -264,44 +234,18 @@ impl DbusBackend {
                     up: phone.is_some(),
                     address: phone.and_then(|p| p.address.clone()),
                 });
-                match snap.phone.as_ref().and_then(|p| p.address.clone()) {
-                    Some(addr) => {
-                        // Downloaded when the phone connects and again every
-                        // `contacts_refresh_min` (sooner a few times when it
-                        // brought nothing), and only while no call is up:
-                        // a poll that sees a call leaves the download for later.
-                        let earlier = download.as_ref().filter(|d| d.address == addr);
-                        let failures = earlier.map_or(0, Download::failures);
-                        let due = match earlier {
-                            Some(d) => refresh_due(
-                                d.started.elapsed(),
-                                d.task.is_finished(),
-                                failures,
-                                self.cfg.phone.contacts_refresh_min,
-                            ),
-                            None => true,
-                        };
-                        if due && self.cfg.phone.pbap_enabled && snap.calls.is_empty() {
-                            let read = Arc::new(AtomicBool::new(false));
-                            let task = tokio::spawn(obex::sync_phonebook(
-                                addr.clone(),
-                                self.cfg.general.runtime_dir.clone(),
-                                events.clone(),
-                                PBAP_DELAY,
-                                busy_rx.clone(),
-                                Arc::clone(&read),
-                                shutdown.clone(),
-                            ));
-                            download = Some(Download {
-                                address: addr,
-                                started: Instant::now(),
-                                failed_before: failures,
-                                read,
-                                task,
-                            });
-                        }
-                    }
-                    None => download = None,
+                if self.cfg.phone.pbap_enabled {
+                    let address = phone.and_then(|p| p.address.as_deref());
+                    phone_book.poll(address, !snap.calls.is_empty(), |address, delay| {
+                        obex::sync_phonebook(
+                            address,
+                            self.cfg.general.runtime_dir.clone(),
+                            events.clone(),
+                            delay,
+                            busy_rx.clone(),
+                            shutdown.clone(),
+                        )
+                    });
                 }
                 last = snap;
                 tokio::select! {
@@ -320,7 +264,7 @@ impl DbusBackend {
             // The service went away: its calls and the phone with them.
             self.go_down();
             busy_tx.send_replace(false);
-            download = None;
+            phone_book.stop();
             for ev in diff(&last, &HfpSnapshot::default()) {
                 if events.send(ev).await.is_err() {
                     return;

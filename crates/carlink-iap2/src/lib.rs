@@ -16,6 +16,7 @@
 //! * [`session`]: [`Iap2Session`], the phone-role control session.
 //! * [`features`]: NMEA checks, vehicle status, now playing, call and
 //!   communications answers, CarPlay start parsing.
+//! * `guidance`: the next turns for the car's own displays.
 //! * [`identification`]: [`CarIdentification`], the car's self-description.
 //! * `driver`: [`run`], a thin tokio task that pumps a session over a
 //!   [`carlink_core::BytePipe`]. It also owns the files of `[iap2]`: the
@@ -26,6 +27,7 @@
 
 use bytes::Bytes;
 use carlink_core::config::Iap2StartStrategy;
+use carlink_core::nav::Guidance;
 use carlink_core::{
     CallStatus, CarCallCommand, CarHidMessage, CarPlayStartHint, Iap2VehicleStatus, SeekTo,
 };
@@ -39,6 +41,7 @@ pub mod session;
 pub mod testing;
 
 mod driver;
+mod guidance;
 mod persist;
 
 pub use driver::{run, run_with_tunables};
@@ -171,6 +174,12 @@ pub enum Iap2Event {
     Seek(SeekTo),
     /// 0x6800, 0x6802 and 0x6803: HID from the car over iAP2.
     Hid(CarHidMessage),
+    /// 0x5200 and 0x5203: the car wants the next turns, or no longer. Only
+    /// with `iap2.guidance` or `iap2.guidance_demo`.
+    RouteGuidance {
+        /// At least one display wants them.
+        wanted: bool,
+    },
     /// A message this crate does not act on, or one it could not decode: id
     /// and raw bytes, once per id and session.
     Unhandled {
@@ -197,6 +206,10 @@ pub enum Iap2Command {
         /// `true` when the wired CarPlay path is available.
         wired: bool,
     },
+    /// The next turns, or no route. Ignored unless `iap2.guidance` or
+    /// `iap2.guidance_demo` is on. A route that is not sent again within 8 s
+    /// is taken off the car's displays.
+    RouteGuidance(Option<Guidance>),
     /// Stop the session.
     RequestStop,
 }

@@ -15,9 +15,11 @@ use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::screen::Screen;
-use crate::screen::grid::Pen;
-use crate::sizes::{HEADING, TITLE};
+use crate::screen::grid::{Grid, Pen};
+use crate::sizes::settings::GROUP_RADIUS;
+use crate::sizes::{BODY, CONTROL, TITLE, frame};
 use crate::theme::Palette;
+use crate::ui::search::rows;
 use crate::ui::widgets::{self, Look};
 
 /// How long the daemon has to answer before the sheet says what is wrong, ms.
@@ -49,6 +51,17 @@ enum View {
     Expired,
     /// A phone paired.
     Connected,
+}
+
+impl View {
+    /// The button that helps, if one does.
+    fn helps(self) -> Option<&'static str> {
+        match self {
+            Self::NoWifi | Self::NoCode => Some("Try again"),
+            Self::Expired => Some("New code"),
+            Self::Waiting | Self::Code | Self::Connected => None,
+        }
+    }
 }
 
 /// The open sheet. It has no `Debug`, so the link cannot end up in a log.
@@ -140,7 +153,7 @@ fn encode(link: &str) -> Option<QrCode> {
     code
 }
 
-/// The largest square in the middle of `room` that a code of `modules` fills with
+/// The largest square in the top left corner of `room` that a code of `modules` fills with
 /// its margin, and the size of a module: both in whole pixels, so every edge is
 /// sharp. `None` when not even one pixel per module fits.
 fn place_code(room: Rect, modules: i32) -> Option<(Rect, f32)> {
@@ -150,7 +163,7 @@ fn place_code(room: Rect, modules: i32) -> Option<(Rect, f32)> {
         return None;
     }
     let side = module * count;
-    let corner = (room.center() - vec2(side, side) / 2.0).round();
+    let corner = room.min.ceil();
     Some((Rect::from_min_size(corner, vec2(side, side)), module))
 }
 
@@ -182,36 +195,33 @@ fn paint_code(painter: &egui::Painter, room: Rect, code: &QrCode) {
 
 /// Where things are on the sheet.
 struct Geometry {
-    sheet: Rect,
     close: Rect,
     /// Room for the code, a square.
     code: Rect,
     /// The words beside it.
     words: Rect,
-    /// "New code" or "Try again", at the bottom of the words.
+    /// "New code" or "Try again", in the place of the code below what is the matter.
     again: Rect,
 }
 
 fn geometry(l: &Layout) -> Geometry {
-    let sheet = l.content_rect();
-    let inner = sheet.shrink(l.gap * 2.0);
-    let close = Rect::from_min_max(
-        pos2(inner.right() - l.touch_px * 1.6, inner.top()),
-        pos2(inner.right(), inner.top() + l.touch_px),
+    let (sheet, g) = (rows::content(l), Grid::new(l));
+    let close = Rect::from_center_size(
+        pos2(
+            sheet.right() - l.touch_px * 0.8,
+            g.at(0.0, frame::TITLE_CY).y,
+        ),
+        vec2(l.touch_px * 1.6, l.touch_px),
     );
-    let top = close.bottom() + l.gap;
-    let side = (inner.bottom() - top).min(inner.width() * 0.52);
-    let code = Rect::from_min_size(
-        pos2(inner.left(), (top + inner.bottom() - side) / 2.0),
-        vec2(side, side),
-    );
-    let words = Rect::from_min_max(pos2(code.right() + l.gap * 2.0, top), inner.max);
-    let again = Rect::from_min_max(
-        pos2(words.left(), words.bottom() - l.touch_px),
-        words.right_bottom(),
+    let top = g.at(0.0, frame::TOP).y.max(close.bottom() + l.gap);
+    let side = (sheet.bottom() - top).min(sheet.width() * 0.52);
+    let code = Rect::from_min_size(pos2(sheet.left(), top), vec2(side, side));
+    let words = Rect::from_min_max(pos2(code.right() + l.gap * 3.0, top), sheet.max);
+    let again = Rect::from_center_size(
+        code.center() + vec2(0.0, l.touch_px * 0.8),
+        vec2((side - l.gap * 4.0).min(g.px(360.0)), l.touch_px),
     );
     Geometry {
-        sheet,
         close,
         code,
         words,
@@ -280,14 +290,12 @@ impl ShellApp {
         all.min.x += l.dock_w;
         let _ = widgets::hit(ui, all, "setup-backdrop");
         painter.rect_filled(all, 0.0, p.background);
-        painter.rect_filled(g.sheet, l.touch_px * 0.28, p.surface);
 
         let title = "Set up with your phone";
         let pen = &Pen::new(ui, l, p);
-        let (code, close) = (pen.g.back(g.code), pen.g.back(g.close));
-        let (x, cy, left) = (code.left(), close.center().y, Align2::LEFT_CENTER);
-        pen.bold(x, cy, left, title, TITLE, p.text, close.left() - x - 20.0);
-        let size = l.body_text;
+        let close = pen.g.back(g.close);
+        pen.title(title, false, close.left() - 20.0);
+        let size = pen.g.text(BODY);
         if pen.button(close, "Close", None, Look::Ghost, true) {
             a.push(UiAction::PhoneSetup(false));
         }
@@ -305,9 +313,12 @@ impl ShellApp {
         match (message, &sheet.qr) {
             (None, Some(code)) => paint_code(&painter, g.code, code),
             (message, _) => {
-                widgets::card(&painter, g.code, p.background);
+                pen.fill(pen.g.back(g.code), GROUP_RADIUS, p.raised);
                 let text = message.unwrap_or_default();
-                let middle = g.code.center();
+                let mut middle = g.code.center();
+                if view.helps().is_some() {
+                    middle.y -= l.touch_px * 0.4;
+                }
                 if view == View::Connected {
                     let mark = Rect::from_center_size(
                         middle - vec2(0.0, l.touch_px * 0.8),
@@ -316,7 +327,7 @@ impl ShellApp {
                     icons::paint(&painter, IconKind::Check, mark, p.ok);
                 }
                 // On as many lines as it needs.
-                let size = pen.g.text(HEADING);
+                let size = pen.g.text(CONTROL);
                 let mut job = LayoutJob::simple(
                     text.to_owned(),
                     widgets::bold_font(&painter, size),
@@ -343,7 +354,7 @@ impl ShellApp {
             y += size * 0.4;
             y
         };
-        let again = match view {
+        match view {
             View::Waiting | View::Code => {
                 let first = match wifi {
                     Some(name) => format!("1. Join the same Wi-Fi as the car: {name}"),
@@ -352,7 +363,6 @@ impl ShellApp {
                 say(&first, p.text);
                 say("2. Point the phone's camera at the code", p.text);
                 say("3. Replace keys and sign in there", p.text);
-                None
             }
             View::NoWifi => {
                 say(
@@ -360,21 +370,16 @@ impl ShellApp {
                      already knows. It joins by itself.",
                     p.text,
                 );
-                Some("Try again")
             }
             View::NoCode => {
                 say("The car did not give a code. Wait a moment.", p.text);
-                Some("Try again")
             }
-            View::Expired => {
-                say("Each code works only for a short time.", p.text);
-                Some("New code")
-            }
+            // The sentence in the place of the code says it all.
+            View::Expired => {}
             View::Connected => {
                 say("Go on with the setup on your phone.", p.text);
-                None
             }
-        };
+        }
         if view == View::Code
             && let (Some(url), Some(code)) = (&pairing.http_url, &pairing.http_code)
         {
@@ -385,14 +390,14 @@ impl ShellApp {
                 pos2(g.words.left(), y),
                 Align2::LEFT_TOP,
                 &format::pairing_code(code),
-                l.title_text,
+                pen.g.text(TITLE),
                 p.text,
             );
             if let Some(end) = sheet.ends_ms {
                 let left = end.saturating_sub(now_ms).div_ceil(1000);
                 widgets::text(
                     &painter,
-                    pos2(g.words.right(), y + l.title_text * 0.65),
+                    pos2(g.words.right(), y + pen.g.text(TITLE) * 0.65),
                     Align2::RIGHT_CENTER,
                     &format!("{} left", format::duration_s(left as f64)),
                     size,
@@ -400,7 +405,7 @@ impl ShellApp {
                 );
             }
         }
-        if let Some(label) = again
+        if let Some(label) = view.helps()
             && pen.button(pen.g.back(g.again), label, None, Look::Primary, true)
         {
             a.push(UiAction::PhoneSetup(true));
@@ -468,7 +473,7 @@ mod tests {
                     assert!(square.height() >= h as f32 * 0.4, "{what}");
                     assert!(g.code.expand(1.0).contains_rect(square), "{what}");
                     assert!(!g.words.intersects(g.code), "{what}");
-                    assert!(l.content_rect().contains_rect(g.words), "{what}");
+                    assert!(rows::content(&l).contains_rect(g.words), "{what}");
                 }
             }
         }
@@ -625,6 +630,21 @@ mod tests {
     }
 
     #[test]
+    fn the_sheet_stands_in_the_frame_of_every_screen() {
+        for width in [1334, 1920] {
+            let l = Layout::new(width, 882, 0, 12.0, None);
+            let g = geometry(&l);
+            assert_eq!(g.code.min, pos2(frame::LEFT, frame::TOP));
+            assert_eq!(g.words.top(), g.code.top());
+            assert_eq!(g.close.center().y, frame::TITLE_CY);
+            assert!((g.again.center().x - g.code.center().x).abs() < 0.1);
+            assert!(g.code.contains_rect(g.again));
+            let (square, _) = place_code(g.code, 33).expect("room");
+            assert_eq!(square.min, g.code.min);
+        }
+    }
+
+    #[test]
     fn a_long_network_name_leaves_the_words_on_the_sheet() {
         for (w, h) in SIZES {
             let mut app = opened();
@@ -637,7 +657,7 @@ mod tests {
                 app.draw_setup(ui, &l, &palette, &mut Vec::new(), 0);
             });
             out.textures_delta.clear();
-            let sheet = l.content_rect();
+            let sheet = rows::content(&l).expand(1.0);
             for shape in &out.shapes {
                 if let Shape::Text(text) = &shape.shape {
                     let rect = text.visual_bounding_rect();

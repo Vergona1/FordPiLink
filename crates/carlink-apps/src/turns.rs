@@ -286,6 +286,24 @@ impl Reading {
         }
     }
 
+    /// The apps round: "0.4 mi" stands for a while, although we counted on. The
+    /// distance to the same turn does not grow then, as long as the rounding
+    /// explains the difference.
+    fn steady(&self, next: &mut Guidance) {
+        let same = !next.turns.is_empty() && next.turns.first() == self.guidance.turns.first();
+        let (Some(from), Some(driven)) = (self.guidance.metres_to_turn, self.driven_m) else {
+            return;
+        };
+        if let Some(told) = next.metres_to_turn.filter(|_| same) {
+            // Tenths of a mile or a kilometre; below that 50 ft or 50 m.
+            let step = if told >= 160 { 100 } else { 25 };
+            let counted = (f64::from(from) - driven).max(0.0).round() as u32;
+            if counted < told && told - counted <= 2 * step {
+                next.metres_to_turn = Some(counted.max(told - step.min(told)));
+            }
+        }
+    }
+
     /// Counts the way up to `now`.
     fn count(&mut self, now: Instant, speed: Option<f64>, heading: Option<f32>) {
         let passed = now.duration_since(self.counted_to).as_secs_f64();
@@ -439,7 +457,10 @@ impl Turns {
                 let has_room =
                     state.readings.len() < MAX_NOTICES || state.readings.contains_key(&slot);
                 match (read, now.checked_sub(age)) {
-                    (Ok(guidance), Some(at)) if has_room => {
+                    (Ok(mut guidance), Some(at)) if has_room => {
+                        if let Some(old) = state.readings.get(&slot) {
+                            old.steady(&mut guidance);
+                        }
                         state.readings.insert(slot, Reading::new(guidance, at));
                     }
                     // It has no turn any more, or nobody knows since when.
@@ -780,6 +801,37 @@ mod tests {
         // A new report brings it back.
         turns.hear(&shown("com.waze", "a", "300 m", 0));
         assert_eq!(metres(&turns), Some(300));
+    }
+
+    #[test]
+    fn a_rounded_distance_does_not_make_the_turn_go_away_again() {
+        let guidance = |road: &str, metres| Guidance {
+            turns: vec![carlink_core::nav::Turn {
+                kind: TurnKind::Right,
+                road: Some(road.into()),
+                metres: None,
+            }],
+            metres_to_turn: Some(metres),
+            ..Guidance::default()
+        };
+        let mut old = Reading::new(guidance("Elm Ave", 644), Instant::now());
+        old.driven_m = Some(62.0);
+        let after = |road: &str, told| {
+            let mut next = guidance(road, told);
+            old.steady(&mut next);
+            next.metres_to_turn.unwrap()
+        };
+        assert_eq!(after("Elm Ave", 644), 582);
+        // More than the rounding explains, but not another way.
+        assert_eq!(after("Elm Ave", 720), 620);
+        // Nearer, a detour, and another turn: as the app says.
+        assert_eq!(after("Elm Ave", 483), 483);
+        assert_eq!(after("Elm Ave", 1_600), 1_600);
+        assert_eq!(after("Oak St", 644), 644);
+        old.driven_m = None;
+        let mut next = guidance("Elm Ave", 644);
+        old.steady(&mut next);
+        assert_eq!(next.metres_to_turn, Some(644));
     }
 
     #[tokio::test(start_paused = true)]

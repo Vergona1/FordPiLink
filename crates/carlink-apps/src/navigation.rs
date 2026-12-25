@@ -45,6 +45,9 @@ use crate::uri;
 use crate::waydroid::{AndroidHost, Fired};
 use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
 
+mod confirm;
+mod lost;
+
 /// Default result count for place and fuel searches.
 const DEFAULT_LIMIT: usize = 5;
 
@@ -1510,6 +1513,12 @@ impl Navigator for NavigationService {
             Ok(control) if replaces => timeout(FRONT, control.waze().glance()).await,
             _ => Ok(None),
         };
+        let link = confirm::Link {
+            app,
+            uri: uri_text.clone(),
+            to: dest.id,
+            mine,
+        };
         let sent = match self.send(app, uri_text, dest.id, mine, until).await {
             Ok(sent) => sent,
             Err(e @ (ServiceError::Timeout(_) | ServiceError::Unavailable(_))) => {
@@ -1546,6 +1555,7 @@ impl Navigator for NavigationService {
         }
         let opening = sent.fired == Fired::Opening;
         let slow = opening.then(|| sent.clone());
+        let watched = navigating.then(|| sent.clone());
         if replaces && navigating && self.control().is_ok() {
             self.confirm_new_drive(turn, before.ok().flatten(), sent);
         }
@@ -1555,6 +1565,9 @@ impl Navigator for NavigationService {
             s.navigating = navigating;
             s.destination = Some(stored);
         });
+        if let Some(sent) = watched {
+            self.confirm_guidance(link, sent);
+        }
         if let Some(sent) = slow {
             self.show_when_there(sent, app);
         } else {

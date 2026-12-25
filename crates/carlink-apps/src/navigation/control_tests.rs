@@ -54,6 +54,8 @@ struct State {
     wakes: Option<(Duration, bool)>,
     /// Android has not started yet.
     boots: bool,
+    /// So many links are taken and forgotten: Waze has only just started.
+    loses: u32,
     /// Android takes no link.
     refuses: bool,
     /// The page that Waze shows from then on.
@@ -88,6 +90,7 @@ impl Car {
             opens: Duration::ZERO,
             wakes: None,
             boots: false,
+            loses: 0,
             refuses: false,
             comes: None,
         })))
@@ -289,6 +292,11 @@ impl AndroidHost for Car {
         }
         s.fired.push(uri_text.to_owned());
         s.hangs = false;
+        if s.loses > 0 {
+            s.loses -= 1;
+            s.page = Page::Map;
+            return Ok(Fired::Opened);
+        }
         let behind = s.behind;
         if app == NavApp::Waze {
             let start = uri_text.contains("navigate=yes");
@@ -1031,4 +1039,103 @@ async fn a_new_destination_wins_over_the_last_route() {
     assert_eq!(b.car.state().fired.len(), 1);
     let status = b.nav.status().await.unwrap();
     assert_eq!(status.destination.unwrap().label, "Lake");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_a_starting_waze_forgot_is_sent_once_more() {
+    let minutes = Duration::from_secs(300);
+    let b = bench(None);
+    b.car.state().driving = false;
+    b.car.state().loses = 1;
+    b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+    // Waze loads for a while first.
+    b.car.state().page = Page::Search;
+    let loaded = tokio::time::Instant::now() + Duration::from_secs(20);
+    b.car.state().comes = Some((loaded, Page::Map));
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(b.car.state().fired.len(), 1);
+    tokio::time::sleep(minutes).await;
+    let fired = b.car.state().fired.clone();
+    assert_eq!(fired.len(), 2);
+    assert!(fired[1].starts_with("waze://?"));
+    let query = |uri: &str| uri.split_once('?').unwrap().1.to_owned();
+    assert_eq!(query(&fired[0]), query(&fired[1]));
+    assert!(b.nav.is_navigating());
+
+    // One that began is left alone, also when it is over soon.
+    b.car.state().driving = false;
+    tokio::time::sleep(minutes).await;
+    assert_eq!(b.car.state().fired.len(), 2);
+
+    // It is never sent a third time, and then nothing says that a route runs.
+    b.car.state().loses = 5;
+    b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    tokio::time::sleep(minutes).await;
+    assert_eq!(b.car.state().fired.len(), 4);
+    assert!(!b.nav.is_navigating());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_is_not_sent_again_after_a_cancel_or_when_nobody_can_look() {
+    for linked in [true, false] {
+        let b = bench(None);
+        b.car.state().driving = false;
+        b.car.state().loses = 1;
+        b.car.state().linked = linked;
+        b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+        if linked {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = b.nav.cancel().await;
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(b.car.state().fired.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_of_google_maps_is_confirmed_too() {
+    let b = bench(None);
+    b.car.state().maps = vec!["Search here"];
+    b.drive(NavApp::GoogleMaps, at("Lake", 30.5, -97.5)).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(b.car.state().fired.len(), 2);
+    b.car.state().lines = vec!["0.5 mi".into(), "15 min \u{b7} 2.4 mi".into()];
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(b.car.state().fired.len(), 2);
+    assert!(b.nav.is_navigating());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_that_android_lost_is_offered_unless_there_is_a_newer_one() {
+    let b = bench(None);
+    b.car.state().driving = false;
+    b.car.state().loses = 5;
+    b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+    let lost = b.nav.note_android_lost().unwrap();
+    assert!(!b.nav.is_navigating() && b.nav.note_android_lost().is_none());
+    // The old link is not sent again into the new Android.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(b.car.state().fired.len(), 1);
+    b.nav.offer_lost(lost).await;
+    assert_eq!(b.nav.pending_count(), 1);
+
+    b.drive(NavApp::Waze, at("Park", 30.6, -97.6)).await;
+    let lost = b.nav.note_android_lost().unwrap();
+    b.drive(NavApp::Waze, at("Camp", 30.7, -97.7)).await;
+    b.nav.offer_lost(lost).await;
+    assert_eq!(b.nav.pending_count(), 1, "only the one from before");
+}
+
+#[tokio::test(start_paused = true)]
+async fn whether_a_route_runs_is_seen_in_the_app_and_not_guessed() {
+    let b = bench(None);
+    b.car.state().driving = false;
+    assert_eq!(b.nav.has_route(NavApp::Waze).await, Some(false));
+    // Started by hand: the daemon does not know it.
+    b.car.state().driving = true;
+    assert_eq!(b.nav.has_route(NavApp::Waze).await, Some(true));
+    b.car.state().page = Page::Away;
+    assert_eq!(b.nav.has_route(NavApp::Waze).await, None);
+    b.car.state().linked = false;
+    assert_eq!(b.nav.has_route(NavApp::Waze).await, None);
 }

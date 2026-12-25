@@ -74,6 +74,8 @@ pub struct RecordingHost {
     unlinked: AtomicUsize,
     /// How many more starts of the app fail.
     companion_failures: AtomicUsize,
+    /// Apps do not open yet: Android starts.
+    launches_wait: AtomicBool,
     /// The Spotify app plays.
     pub music_plays: AtomicBool,
     /// How many more times it cannot be paused.
@@ -112,6 +114,11 @@ impl RecordingHost {
     /// Makes the next `times` starts of our location app fail.
     pub fn fail_companion(&self, times: usize) {
         self.companion_failures.store(times, Ordering::SeqCst);
+    }
+
+    /// Apps wait for Android, or open from now on.
+    pub fn hold_launches(&self, wait: bool) {
+        self.launches_wait.store(wait, Ordering::SeqCst);
     }
 
     /// Our location app is of a version without a link.
@@ -175,6 +182,9 @@ impl AndroidHost for RecordingHost {
     }
 
     async fn launch(&self, _: &str) -> Result<(), ServiceError> {
+        while self.launches_wait.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         Ok(())
     }
 

@@ -581,6 +581,11 @@ pub enum ShellEvent {
         /// The apps.
         apps: Vec<AppId>,
     },
+    /// Android starts anew: the shell opens this app again, as if it was tapped.
+    OpenAgain {
+        /// The app that was in front.
+        app: AppId,
+    },
     /// Now playing; `None` when nothing is loaded.
     NowPlaying {
         /// The record.
@@ -923,6 +928,7 @@ mod tests {
             ShellEvent::RecentApps {
                 apps: vec![AppId::Waze, AppId::Android("com.example".into())],
             },
+            ShellEvent::OpenAgain { app: AppId::Waze },
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),
             ShellEvent::Call(CallState {

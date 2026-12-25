@@ -1029,6 +1029,11 @@ impl ShellApp {
         }
         self.watch_state(now_ms);
         self.watch_setup(now_ms);
+        if self.state.ready()
+            && let Some(app) = self.state.open_again.take()
+        {
+            self.open_app(app);
+        }
         self.watch_opening(now_ms);
         self.watch_recents();
         self.watch_arranging(now_ms);
@@ -2120,6 +2125,25 @@ mod tests {
         )));
         assert!(app.state.nav.navigating, "the demo daemon starts guidance");
         assert!(app.state.arrival.is_none());
+    }
+
+    #[test]
+    fn an_app_opens_again_as_if_it_was_tapped() {
+        let mut app = demo();
+        app.pump(0);
+        inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+        app.pump(1_000);
+        app.sent.clear();
+        inject(&mut app, ShellEvent::Foreground { app: AppId::Home });
+        inject(&mut app, ShellEvent::OpenAgain { app: AppId::Waze });
+        // The demo daemon opens it at the next step.
+        app.pump(2_000);
+        let launch = ShellCommand::Launch { app: AppId::Waze };
+        let launches = |app: &ShellApp| app.sent.iter().filter(|c| **c == launch).count();
+        assert!(app.opening.as_ref().is_some_and(|o| o.app == AppId::Waze));
+        assert_eq!(launches(&app), 1);
+        app.pump(3_000);
+        assert_eq!(launches(&app), 1);
     }
 
     #[test]

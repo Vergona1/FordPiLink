@@ -146,6 +146,9 @@ sudo bash deploy/waydroid-setup.sh certify         # shows an ID and what to do 
 sudo bash deploy/waydroid-setup.sh location        # the app that passes on the truck's position
 ```
 
+While `location` runs, look at the FordPiLink screen: Google Play Protect may ask there whether the
+app may be installed, also for an update, and the command waits for the answer.
+
 After the steps that `certify` shows, sign in to Google Play and install Waze and Google Maps there.
 
 Build the location app first (`android/location-helper/README.md`, section Build). The daemon does
@@ -156,6 +159,17 @@ Google Play refuses to work until *you* register that ID with your Google accoun
 `google.com/android/uncertified`; the script only prints the steps. If the Android window stays
 black, run `configure --software-gl`: it works but is slow. `status` shows which GPU is in use.
 Back to the normal kernel: `kernel-undo`.
+
+Android draws a smaller picture and enlarges it: that makes the maps smoother, and everything keeps
+its size. To change it, set `render_scale_pct` (80) and, for the wide part of the car's screen,
+`render_scale_wide_pct` (70) under `[apps.waydroid]`, 60 to 100, and restart the Pi. While an app is
+open, a change between the two parts of the screen keeps the scale, because another one could end a
+route. When Waze or Google Maps is in front and shows its map without a route, the scale of the new
+part is taken after some seconds, and the app builds its screen once more.
+
+When the screen session or Android itself breaks down, `carlinkd` starts Android again and opens the
+app that was in front. A route that ran is lost with it: a card asks whether it goes on. After three tries without success it waits for a tap on an app. Follow it with
+`journalctl -u carlinkd | grep -i android`.
 
 `configure` also switches off Android's zoom effect when an app opens or closes. Movement inside the
 apps, such as the map of Waze, stays as it is (`animator_duration_scale` is not touched). To get the

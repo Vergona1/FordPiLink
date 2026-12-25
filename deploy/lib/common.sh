@@ -207,3 +207,31 @@ as_carlink() {
         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
         WAYLAND_DISPLAY=wayland-carlink XDG_SESSION_TYPE=wayland "$@"
 }
+
+# When an Android app was installed or last updated; empty when it is not there,
+# "unknown" without an answer. "waydroid app list" leaves out apps without an icon.
+android_app_time() { # package
+    local text
+    text=$(waydroid shell -- pm path android 2>/dev/null) || text=
+    if [[ $text != *package:* ]]; then echo unknown; return; fi
+    text=$(waydroid shell -- dumpsys package "$1" 2>/dev/null) || text=
+    awk '/lastUpdateTime=/ && !n++ { sub(/^[ \t]*/, ""); print }' <<<"$text"
+}
+
+# Waits until an app is installed or updated, and says what stands in the way if not.
+wait_for_app() { # package time-before seconds
+    local now end=$((SECONDS + $3)) hint
+    hint="A question of Google Play Protect may still wait on the FordPiLink screen: answer it, then run this again."
+    while :; do
+        now=$(android_app_time "$1")
+        if [ -n "$now" ] && [ "$now" != unknown ] && [ "$now" != "$2" ]; then return 0; fi
+        [ "$SECONDS" -lt "$end" ] || break
+        sleep 2
+    done
+    case $now in
+        unknown) say "Android does not answer, so it is not known whether the app is there. Wait a minute, then run this again." ;;
+        '') say "Android does not have the app yet. $hint" ;;
+        *) say "Android still has the app as it was before. $hint" ;;
+    esac
+    return 1
+}

@@ -10,7 +10,7 @@ use crate::app_screen::{AppScreen, Screen};
 use crate::waze::{Waze, WazeOptions};
 
 /// Reads and presses the navigation apps.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NavControl {
     screen: Arc<dyn AppScreen>,
     /// One for everything: it does one task at a time and counts the minute

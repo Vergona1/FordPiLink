@@ -27,6 +27,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub mod accounts;
+pub mod android_health;
+pub mod android_size;
+mod android_watch;
 pub mod app_link;
 pub mod app_screen;
 pub mod cdp;
@@ -422,6 +425,7 @@ pub async fn start(
                 )
             },
         ));
+        android_watch::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, link, shutdown.clone());
     }

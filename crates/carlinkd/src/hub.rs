@@ -58,6 +58,8 @@ pub struct Snapshot {
     pub apps: Vec<AppInfo>,
     /// The apps of the last drive.
     pub recent_apps: Vec<AppId>,
+    /// The app to open again after Android has started anew.
+    pub open_again: Option<AppId>,
     pub arrival: Option<Waiting>,
     /// What the driver answered to the card about the route of the last drive.
     pub continued: Option<bool>,
@@ -125,6 +127,9 @@ impl Snapshot {
             out.push(ShellEvent::RecentApps {
                 apps: self.recent_apps.clone(),
             });
+        }
+        if let Some(app) = self.open_again.clone() {
+            out.push(ShellEvent::OpenAgain { app });
         }
         if let Some(waiting) = &self.arrival {
             let whole = if waiting.again {
@@ -285,6 +290,7 @@ impl Hub {
                 put(&mut now.nav, v.clone())
             }
             ShellEvent::RecentApps { apps } => put(&mut now.recent_apps, apps.clone()),
+            ShellEvent::OpenAgain { app } => put(&mut now.open_again, Some(app.clone())),
             ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
             ShellEvent::Video(v) => put(&mut now.video, v.clone()),
             ShellEvent::SignInField { field } => put(&mut now.sign_in_field, field.clone()),
@@ -350,6 +356,8 @@ impl Hub {
             CoreEvent::Spotify(v) => ShellEvent::Spotify(v),
             CoreEvent::Foreground(app) => {
                 let mut inner = self.lock();
+                // It is there, or the driver wants something else.
+                inner.now.open_again = None;
                 if inner.own_screens.front() == Some(&app) {
                     inner.own_screens.pop_front();
                     inner.now.foreground = Some(app);
@@ -358,6 +366,7 @@ impl Hub {
                 }
                 return;
             }
+            CoreEvent::OpenAgain(app) => ShellEvent::OpenAgain { app },
             CoreEvent::Assistant(v) => ShellEvent::Assistant(AssistantUiState::clone(&v)),
             CoreEvent::Dictation(v) => ShellEvent::Dictation((*v).clone()),
             CoreEvent::Toast { level, text } => ShellEvent::Toast { level, text },
@@ -434,6 +443,19 @@ mod tests {
             ..NavStatus::default()
         }));
         assert!(hub.read(|s| s.arrival.is_none()));
+    }
+
+    #[test]
+    fn an_app_to_open_again_is_repeated_until_something_is_in_front() {
+        let hub = Hub::new(20);
+        let again = ShellEvent::OpenAgain { app: AppId::Waze };
+        for front in [AppId::Waze, AppId::Home] {
+            hub.on_core(CoreEvent::Foreground(AppId::Home));
+            hub.on_core(CoreEvent::OpenAgain(AppId::Waze));
+            assert!(hub.attach().0.contains(&again));
+            hub.on_core(CoreEvent::Foreground(front));
+            assert!(!hub.attach().0.contains(&again));
+        }
     }
 
     #[test]

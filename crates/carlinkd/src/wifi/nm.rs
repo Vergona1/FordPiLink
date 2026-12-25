@@ -68,8 +68,13 @@ pub struct Nm {
     known: Vec<Stored>,
 }
 
-fn failed(e: impl std::fmt::Display) -> ServiceError {
-    ServiceError::backend(e)
+/// The words of NetworkManager can hold the name of a network, and errors are logged:
+/// only what kind of error it was goes on.
+fn failed(e: zbus::Error) -> ServiceError {
+    match e {
+        zbus::Error::MethodError(kind, ..) => ServiceError::backend(kind.as_str()),
+        e => ServiceError::backend(e),
+    }
 }
 
 /// zbus has no reply timeout of its own.

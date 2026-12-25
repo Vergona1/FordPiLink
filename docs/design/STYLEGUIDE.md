@@ -119,7 +119,8 @@ Apple's icons, fonts and wallpapers are not used.
 ## 5. Side bar
 
 148 px wide, a glass panel with everything centred at x 74. From top to bottom: the arrows for the
-other size of the picture (only when the car offers one), the clock, signal and Wi-Fi, four fixed apps,
+other size of the picture (only when the car offers one; they run from top left to bottom right,
+outwards in the small size and inwards in the big one), the clock, signal and Wi-Fi, four fixed apps,
 the next turn, End or Back, Home. Each has a place of its own on every screen and beside every app: when a
 turn, End or Back comes or goes, nothing else moves.
 

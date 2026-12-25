@@ -137,9 +137,12 @@ pub struct GeneralConfig {
     pub units: Units,
     /// IETF language tag for the UI and prompts.
     pub locale: String,
-    /// After a power cut, open the app of the last drive again, go on with the
-    /// music and offer the route that was active.
+    /// After a power cut, open the app of the last drive again and offer the route
+    /// that was active.
     pub pick_up: bool,
+    /// After each start of the car, go on with the last song of the built-in Spotify
+    /// player.
+    pub play_at_start: bool,
 }
 
 impl Default for GeneralConfig {
@@ -154,6 +157,7 @@ impl Default for GeneralConfig {
             units: Units::Imperial,
             locale: "en-US".into(),
             pick_up: true,
+            play_at_start: true,
         }
     }
 }

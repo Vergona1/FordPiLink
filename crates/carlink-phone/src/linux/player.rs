@@ -249,7 +249,7 @@ async fn follow(
             state.send_replace(seen.state.clone());
         }
         let up = link.borrow().clone();
-        match keeper.step(Instant::now(), wanted, up.up, connected) {
+        match keeper.step(Instant::now(), wanted, up.up, connected, up.in_call) {
             Some(true) => {
                 if let Some(address) = &up.address {
                     set_profile(&conn, device_path(&adapter, address), true);

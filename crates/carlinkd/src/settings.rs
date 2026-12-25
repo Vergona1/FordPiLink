@@ -34,6 +34,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
             cfg.safety.allow_keyboard_in_motion = typed(key, value)?;
         }
         "general.pick_up" => cfg.general.pick_up = typed(key, value)?,
+        "general.play_at_start" => cfg.general.play_at_start = typed(key, value)?,
         "general.units" => cfg.general.units = typed::<Units>(key, value)?,
         "nav.default_app" => cfg.nav.default_app = typed(key, value)?,
         "phone.bluetooth" => cfg.phone.bluetooth = typed(key, value)?,

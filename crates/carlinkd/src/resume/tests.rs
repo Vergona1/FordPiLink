@@ -25,10 +25,6 @@ struct FakeAndroid {
     broken: AtomicBool,
     music: StdMutex<AndroidMusic>,
     asked: AtomicUsize,
-    /// How often the play key does not reach Spotify yet.
-    absent: AtomicUsize,
-    /// How often it takes the key and does not play.
-    deaf: AtomicUsize,
     /// How many launches fail because Android still starts.
     starts: AtomicUsize,
 }
@@ -86,17 +82,7 @@ impl AndroidHost for FakeAndroid {
         Ok(*self.music.lock().unwrap())
     }
     async fn play_music(&self) -> ServiceResult<bool> {
-        let left = self.absent.load(Ordering::SeqCst);
-        if left > 0 {
-            self.absent.store(left - 1, Ordering::SeqCst);
-            return Ok(false);
-        }
         self.log.lock().unwrap().push("play key".into());
-        let left = self.deaf.load(Ordering::SeqCst);
-        self.deaf.store(left.saturating_sub(1), Ordering::SeqCst);
-        if left == 0 {
-            *self.music.lock().unwrap() = AndroidMusic::Playing;
-        }
         Ok(true)
     }
     async fn set_location(&self, _: GeoPoint, _: f64) -> ServiceResult<String> {
@@ -141,6 +127,13 @@ struct FakeMusic {
     log: Log,
     /// How often it is not connected yet.
     offline: AtomicUsize,
+    /// It is connected, and Spotify plays nothing.
+    refuses: AtomicBool,
+    /// It has not noticed yet that its connection is dead: nothing answers.
+    dead: AtomicBool,
+    /// It noticed.
+    lost: AtomicBool,
+    asked: AtomicUsize,
 }
 
 #[async_trait]
@@ -157,13 +150,31 @@ impl MusicPlayer for FakeMusic {
     async fn resume(&self) -> ServiceResult<()> {
         Ok(())
     }
+    fn is_connected(&self) -> bool {
+        !self.lost.load(Ordering::SeqCst)
+    }
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(ServiceError::unavailable("not connected"));
+        }
         let left = self.offline.load(Ordering::SeqCst);
         if left > 0 {
             self.offline.store(left - 1, Ordering::SeqCst);
             return Err(ServiceError::unavailable("not connected"));
         }
-        let uri = music.uri.unwrap_or_default();
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.refuses.load(Ordering::SeqCst) {
+            sleep(Duration::from_secs(9)).await;
+            return Err(ServiceError::denied("Spotify does not play that"));
+        }
+        if self.dead.load(Ordering::SeqCst) {
+            sleep(Duration::from_secs(16)).await;
+            return Err(ServiceError::timeout("Spotify does not answer"));
+        }
+        let Some(uri) = music.uri else {
+            // What the player holds, or the last song of the account.
+            return Ok(());
+        };
         let line = format!("song {uri} at {}", music.position_ms);
         self.log.lock().unwrap().push(line);
         Ok(())
@@ -256,6 +267,7 @@ struct Bench {
     car: Arc<FakeCar>,
     clock: Arc<FakeClock>,
     sounds: Arc<AtomicBool>,
+    wishes: Wishes,
     /// A destination is being sent.
     under_way: Arc<AtomicBool>,
     boot: String,
@@ -279,17 +291,20 @@ impl Bench {
                 broken: AtomicBool::new(false),
                 music: StdMutex::default(),
                 asked: AtomicUsize::new(0),
-                absent: AtomicUsize::new(0),
-                deaf: AtomicUsize::new(0),
                 starts: AtomicUsize::new(0),
             }),
             music: Arc::new(FakeMusic {
                 log: log.clone(),
                 offline: AtomicUsize::new(0),
+                refuses: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                lost: AtomicBool::new(false),
+                asked: AtomicUsize::new(0),
             }),
             car: Arc::default(),
             clock: Arc::default(),
             sounds: Arc::default(),
+            wishes: Wishes::default(),
             under_way: Arc::default(),
             boot: "new".into(),
             log,
@@ -335,6 +350,7 @@ impl Bench {
             car: self.car.clone(),
             clock: self.clock.clone(),
             sounds: self.sounds.clone(),
+            wishes: self.wishes.clone(),
             boot: Some(self.boot.clone()),
         });
         (stop, tokio::spawn(resume.run(shutdown)))
@@ -353,6 +369,17 @@ impl Bench {
     fn answer(&self, accept: bool) {
         self.touch();
         self.hub.arrival_done(accept);
+    }
+
+    async fn set(&self, key: &str, on: bool) {
+        let value = serde_json::json!(on);
+        self.settings.set(key, value).await.unwrap();
+    }
+
+    fn songs(&self) -> Vec<String> {
+        let mut log = self.log();
+        log.retain(|l| l.starts_with("song"));
+        log
     }
 
     fn log(&self) -> Vec<String> {
@@ -419,6 +446,7 @@ fn playing(uri: &str, position_ms: u64, on: bool) -> NowPlaying {
 fn a_damaged_or_foreign_file_is_a_normal_start() {
     let saved = Saved {
         music: song(Player::Spotify),
+        song: song(Player::Spotify).map(|m| m.item),
         route: route(Some(NOON)),
         ..last(AppId::Waze)
     };
@@ -436,13 +464,14 @@ fn small_moves_are_written_seldom_and_changes_soon() {
     let s = Duration::from_secs;
     let old = Saved {
         music: song(Player::Spotify),
+        song: song(Player::Spotify).map(|m| m.item),
         route: route(Some(NOON)),
         ..last(AppId::Waze)
     };
     let mut new = old.clone();
     new.saved_unix_ms = Some(NOON);
     assert!(!new.is_due(&old, s(3_600)), "the time alone is no change");
-    new.music.as_mut().unwrap().item.position_ms += 1_000;
+    new.song.as_mut().unwrap().position_ms += 1_000;
     assert!(!new.is_due(&old, s(29)) && new.is_due(&old, s(30)));
     let mut new = old.clone();
     new.route.as_mut().unwrap().at_unix_ms = Some(NOON + 1);
@@ -474,6 +503,11 @@ async fn an_older_file_with_the_apps_of_the_side_bar_still_counts() {
         ..last(AppId::Waze)
     };
     let mut file = serde_json::to_value(&old).unwrap();
+    file.as_object_mut().unwrap().remove("song");
+    let old = Saved {
+        song: song(Player::Spotify).map(|m| m.item),
+        ..old
+    };
     file["recent"] = serde_json::json!([AppId::Waze, AppId::Spotify]);
     let bytes = serde_json::to_vec(&file).unwrap();
     assert!(Saved::read(&bytes).unwrap() == old);
@@ -503,7 +537,7 @@ async fn an_app_of_android_comes_back_and_nothing_covers_it() {
     pass(8).await;
     assert_eq!(b.log(), ["start com.waze", "front Waze"]);
     // Trusted only after a while.
-    assert_eq!(b.saved().trying, [AppId::Waze]);
+    assert!(b.saved().trying.contains(&AppId::Waze));
     pass(30).await;
     assert!(b.saved().trying.is_empty());
     assert_eq!(b.saved().front, AppId::Waze);
@@ -549,7 +583,7 @@ async fn the_screen_speaks_of_the_last_app_only_while_it_will_come() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nothing_opens_or_sounds_after_a_touch() {
+async fn after_a_touch_nothing_opens_and_the_music_still_comes() {
     let b = Bench::new();
     b.save(&Saved {
         music: song(Player::Spotify),
@@ -560,7 +594,8 @@ async fn nothing_opens_or_sounds_after_a_touch() {
     pass(1).await;
     b.touch();
     pass(120).await;
-    assert!(b.log().is_empty(), "{:?}", b.log());
+    // The first tap is often the way to the map.
+    assert_eq!(b.log(), ["song spotify:track:one at 61000"]);
     // And this drive is followed from then on.
     assert_eq!(b.saved().front, AppId::Home);
 }
@@ -612,7 +647,7 @@ async fn a_short_drive_that_ends_while_android_starts_is_no_crash() {
     b.streams(true);
     for _ in 0..30 {
         pass(1).await;
-        assert!(b.saved().trying.is_empty());
+        assert!(!b.saved().trying.contains(&AppId::Waze));
     }
 }
 
@@ -641,19 +676,18 @@ async fn after_two_the_apps_are_left_out_once_and_their_state_is_kept() {
     let (stop, task) = b.start();
     b.streams(true);
     pass(150).await;
-    // The card starts nothing by itself.
-    assert_eq!(b.log(), ["card"]);
+    // The card starts nothing by itself. A power cut says nothing about the song.
+    assert_eq!(b.log(), ["song spotify:track:one at 61000", "card"]);
     let kept = b.saved();
     assert!(kept.trying.is_empty() && kept.breaks == 0);
     assert!(kept.front == AppId::Waze);
-    assert!(kept.music.unwrap().playing);
     stop.trigger();
     task.await.unwrap();
     // The next start tries again.
     b.boot = "newer".into();
     let (_stop, _task) = b.start();
     pass(60).await;
-    assert!(b.said("front Waze") && b.said("play key"));
+    assert!(b.said("front Waze") && !b.said("com.spotify"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -669,46 +703,301 @@ async fn an_app_that_is_only_refused_is_no_crash() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_song_goes_on_where_it_was_once_the_player_is_connected() {
+async fn the_song_waits_for_the_internet_as_long_as_it_takes() {
     let b = Bench::new();
     b.save(&Saved {
         music: song(Player::Spotify),
         ..last(AppId::Home)
     });
-    b.music.offline.store(3, Ordering::SeqCst);
+    b.music.offline.store(usize::MAX, Ordering::SeqCst);
     let (_stop, _task) = b.start();
     b.streams(true);
-    pass(80).await;
-    let songs: Vec<_> = b
-        .log()
-        .into_iter()
-        .filter(|l| l.starts_with("song"))
-        .collect();
-    assert_eq!(songs, ["song spotify:track:one at 61000"]);
+    pass(25 * 60).await;
+    assert!(b.songs().is_empty());
+    b.music.offline.store(0, Ordering::SeqCst);
+    pass(11).await;
+    assert_eq!(b.songs(), ["song spotify:track:one at 61000"]);
+    pass(300).await;
+    assert_eq!(b.songs().len(), 1, "once for each start");
 }
 
 #[tokio::test(start_paused = true)]
-async fn paused_music_and_music_of_the_phone_stay_quiet() {
+async fn another_wish_for_music_ends_the_wait() {
+    for how in ["pause or play", "phone", "video"] {
+        let b = Bench::new();
+        b.save(&Saved {
+            music: song(Player::Spotify),
+            ..last(AppId::Home)
+        });
+        b.music.offline.store(usize::MAX, Ordering::SeqCst);
+        let (_stop, _task) = b.start();
+        b.streams(true);
+        pass(60).await;
+        let phone = || Some(playing("", 0, true));
+        let video = |playing| {
+            b.events
+                .publish(CoreEvent::Video(carlink_core::VideoStatus {
+                    open: true,
+                    playing,
+                    ..Default::default()
+                }));
+        };
+        match how {
+            "phone" => b.hub.phone(phone()),
+            "video" => video(true),
+            _ => b.wishes.note(),
+        }
+        pass(20).await;
+        b.hub.phone(None);
+        video(false);
+        b.music.offline.store(0, Ordering::SeqCst);
+        pass(120).await;
+        assert!(b.songs().is_empty(), "{how}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_start_of_the_car_plays_even_when_the_pi_stayed_on() {
+    let b = Bench::new();
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(1).await;
+    b.wishes.note();
+    let now = |on| {
+        let now = playing("spotify:track:two", 10_000, on);
+        b.events.publish(CoreEvent::NowPlaying(Some(now.into())));
+        b.sounds.store(on, Ordering::SeqCst);
+    };
+    now(true);
+    pass(20).await;
+    now(false);
+    pass(20).await;
+    assert!(b.songs().is_empty());
+    // The link drops for a moment: that is no start.
+    b.streams(false);
+    pass(60).await;
+    b.streams(true);
+    pass(60).await;
+    assert!(b.songs().is_empty());
+    // The truck was off, and Spotify lost its connection with it.
+    b.streams(false);
+    b.events.publish(CoreEvent::NowPlaying(None));
+    pass(600).await;
+    b.streams(true);
+    pass(4).await;
+    assert!(b.songs().is_empty(), "the first seconds are the picture's");
+    pass(4).await;
+    let songs = b.songs();
+    assert_eq!(songs.len(), 1);
+    assert!(songs[0].starts_with("song spotify:track:two at "));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_player_still_holds_goes_on_without_loading_it_again() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    let held = playing("spotify:track:one", 70_000, false);
+    b.events.publish(CoreEvent::NowPlaying(Some(held.into())));
+    b.streams(true);
+    pass(10).await;
+    assert!(b.songs().is_empty());
+    assert_eq!(b.music.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_song_of_ours_the_last_one_of_the_account_plays() {
+    let b = Bench::new();
+    b.save(&last(AppId::Home));
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(30).await;
+    assert_eq!(b.music.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_of_the_daemon_alone_goes_on_only_with_what_played() {
+    let paused = song(Player::Spotify).map(|m| Music {
+        playing: false,
+        ..m
+    });
+    for (music, trying, heard) in [
+        (song(Player::Spotify), Vec::new(), true),
+        (paused, Vec::new(), false),
+        // It broke off right after the song began.
+        (song(Player::Spotify), vec![AppId::Spotify], false),
+    ] {
+        let mut b = Bench::new();
+        b.boot = "old".into();
+        b.save(&Saved {
+            music,
+            trying,
+            ..last(AppId::Home)
+        });
+        let (_stop, _task) = b.start();
+        b.streams(true);
+        pass(60).await;
+        assert_eq!(b.said("song"), heard);
+        assert!(b.saved().trying.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_song_that_spotify_does_not_start_is_left() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    b.music.refuses.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(600).await;
+    assert_eq!(b.music.asked.load(Ordering::SeqCst), REFUSALS as usize);
+    // The next connection gets its own chance.
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(5).await;
+    b.music.refuses.store(false, Ordering::SeqCst);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_died_unnoticed_does_not_use_up_the_tries() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    b.music.dead.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(5 * 60).await;
+    assert!(b.songs().is_empty());
+    assert!(b.music.asked.load(Ordering::SeqCst) > REFUSALS as usize);
+    b.music.dead.store(false, Ordering::SeqCst);
+    pass(30).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_song_that_ran_dry_starts_again_with_the_next_connection() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(10).await;
+    assert_eq!(b.songs().len(), 1);
+    // What was loaded played on a dead connection, and now the player knows.
+    pass(60).await;
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(240).await;
+    assert_eq!(b.songs().len(), 1);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 2);
+    // One that held is left alone, also when the connection goes later.
+    pass(200).await;
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(20).await;
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(60).await;
+    assert_eq!(b.songs().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_truck_may_go_while_the_song_is_still_waited_for() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    b.music.lost.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(60).await;
+    b.streams(false);
+    pass(140).await;
+    b.streams(true);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_two_switches_do_not_need_each_other() {
+    let saved = || Saved {
+        music: song(Player::Spotify),
+        route: route(Some(NOON)),
+        ..last(AppId::Waze)
+    };
+    // No music, but the rest.
+    let b = Bench::new();
+    b.save(&saved());
+    b.set("general.play_at_start", false).await;
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(60).await;
+    assert!(b.said("front Waze") && b.said("card") && !b.said("song"));
+    // Only the music. Where the drive went is not kept.
+    let b = Bench::new();
+    b.save(&saved());
+    b.set("general.pick_up", false).await;
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(60).await;
+    assert_eq!(b.log(), ["song spotify:track:one at 61000"]);
+    let kept = b.saved();
+    assert!(kept.route.is_none() && kept.front == AppId::Home && kept.song.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_song_goes_on_whatever_was_heard_at_the_end() {
     let mut paused = song(Player::Spotify);
     paused.as_mut().unwrap().playing = false;
-    let mut in_android = song(Player::SpotifyApp);
-    in_android.as_mut().unwrap().playing = false;
+    let other = |player| {
+        Some(Music {
+            player,
+            item: Item::default(),
+            playing: true,
+        })
+    };
     for music in [
         paused,
-        in_android,
-        song(Player::Phone),
-        song(Player::YouTube),
+        other(Player::SpotifyApp),
+        other(Player::Phone),
+        other(Player::YouTube),
     ] {
         let b = Bench::new();
         b.save(&Saved {
             music,
+            song: song(Player::Spotify).map(|m| m.item),
             ..last(AppId::Home)
         });
         let (_stop, _task) = b.start();
         b.streams(true);
         pass(100).await;
-        assert!(!b.said("song") && !b.said("play key"));
+        assert_eq!(b.songs(), ["song spotify:track:one at 61000"]);
+        // Never the Spotify app of Android.
+        assert!(!b.said("play key") && !b.said("com.spotify"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_spotify_app_in_front_becomes_the_page_of_the_built_in_player() {
+    let b = Bench::new();
+    b.save(&last(AppId::Android(SPOTIFY.into())));
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(40).await;
+    assert!(b.said("front Spotify") && !b.said("com.spotify"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -739,7 +1028,7 @@ async fn no_sound_during_a_call_or_over_the_radio() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn after_a_minute_and_a_half_music_no_longer_starts() {
+async fn the_song_waits_until_the_radio_makes_room() {
     let b = Bench::new();
     b.save(&Saved {
         music: song(Player::Spotify),
@@ -748,63 +1037,22 @@ async fn after_a_minute_and_a_half_music_no_longer_starts() {
     let (_stop, _task) = b.start();
     b.car.radio.store(true, Ordering::SeqCst);
     b.streams(true);
-    pass(100).await;
-    b.car.radio.store(false, Ordering::SeqCst);
-    pass(60).await;
+    pass(200).await;
     assert!(!b.said("song"));
+    b.car.radio.store(false, Ordering::SeqCst);
+    pass(11).await;
+    assert!(b.said("song"));
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_spotify_app_gets_the_play_key_when_it_is_up() {
+async fn a_slow_android_still_gets_its_app() {
     let b = Bench::new();
-    b.save(&Saved {
-        music: song(Player::SpotifyApp),
-        ..last(AppId::Waze)
-    });
-    b.android.absent.store(2, Ordering::SeqCst);
-    let (_stop, _task) = b.start();
-    b.streams(true);
-    pass(60).await;
-    assert_eq!(
-        b.log(),
-        [
-            "behind com.spotify.music",
-            "start com.waze",
-            "front Waze",
-            "play key"
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_play_key_is_sent_again_when_spotify_did_not_take_it() {
-    for (deaf, keys) in [(1, 2), (9, 3)] {
-        let b = Bench::new();
-        b.save(&Saved {
-            music: song(Player::SpotifyApp),
-            ..last(AppId::Home)
-        });
-        b.android.deaf.store(deaf, Ordering::SeqCst);
-        let (_stop, _task) = b.start();
-        b.streams(true);
-        pass(100).await;
-        let sent = b.log().iter().filter(|l| *l == "play key").count();
-        assert_eq!(sent, keys);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_slow_android_still_gets_its_app_and_its_music() {
-    let b = Bench::new();
-    b.save(&Saved {
-        music: song(Player::SpotifyApp),
-        ..last(AppId::Waze)
-    });
+    b.save(&last(AppId::Waze));
     b.android.slow_ms.store(40_000, Ordering::SeqCst);
     let (_stop, _task) = b.start();
     b.streams(true);
     pass(110).await;
-    assert!(b.said("front Waze") && b.said("play key"), "{:?}", b.log());
+    assert!(b.said("front Waze"), "{:?}", b.log());
 }
 
 #[tokio::test(start_paused = true)]
@@ -831,32 +1079,22 @@ async fn after_two_minutes_the_screen_no_longer_changes_by_itself() {
 
 #[tokio::test(start_paused = true)]
 async fn answering_the_card_does_not_stop_the_music() {
-    for (accept, player, heard) in [
-        (true, Player::SpotifyApp, "play key"),
-        (false, Player::SpotifyApp, "play key"),
-        (true, Player::Spotify, "song"),
-    ] {
+    for accept in [true, false] {
         let b = Bench::new();
         b.save(&Saved {
-            music: song(player),
+            music: song(Player::Spotify),
             route: route(Some(NOON)),
             ..last(AppId::Home)
         });
-        // Neither player is ready before the answer.
-        b.android.slow_ms.store(15_000, Ordering::SeqCst);
         b.music.offline.store(5, Ordering::SeqCst);
         let (_stop, _task) = b.start();
         b.streams(true);
         pass(14).await;
-        assert!(b.said("card") && !b.said(heard));
+        assert!(b.said("card") && !b.said("song"));
         b.answer(accept);
         b.under_way.store(accept, Ordering::SeqCst);
         pass(60).await;
-        assert!(b.said(heard), "{accept} {:?}", b.log());
-        if player == Player::SpotifyApp {
-            // After "Continue" Waze comes with its route, not from here.
-            assert_eq!(b.said("behind com.waze"), !accept);
-        }
+        assert!(b.said("song"), "{accept} {:?}", b.log());
     }
 }
 
@@ -864,17 +1102,16 @@ async fn answering_the_card_does_not_stop_the_music() {
 async fn another_touch_while_the_card_is_there_is_the_driver() {
     let b = Bench::new();
     b.save(&Saved {
-        music: song(Player::Spotify),
         route: route(Some(NOON)),
-        ..last(AppId::Home)
+        ..last(AppId::Waze)
     });
-    b.music.offline.store(5, Ordering::SeqCst);
+    b.android.starts.store(1, Ordering::SeqCst);
     let (_stop, _task) = b.start();
     b.streams(true);
     pass(14).await;
     b.touch();
     pass(60).await;
-    assert!(b.said("card") && !b.said("song"));
+    assert!(b.said("card") && !b.said("front"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1128,10 +1365,8 @@ async fn turned_off_nothing_is_kept_and_nothing_comes_back() {
         route: route(Some(NOON)),
         ..last(AppId::Waze)
     });
-    b.settings
-        .set("general.pick_up", serde_json::json!(false))
-        .await
-        .unwrap();
+    b.set("general.pick_up", false).await;
+    b.set("general.play_at_start", false).await;
     // The power was cut in a write.
     let cut_off = b.dir.path().join("last_drive.json.tmp");
     std::fs::write(&cut_off, b"{").unwrap();

@@ -409,6 +409,7 @@ impl FakeDaemon {
                 clock_unsure: false,
                 version: env!("CARGO_PKG_VERSION").into(),
                 pick_up: true,
+                play_at_start: true,
                 look: Default::default(),
             },
             pairing: PairingState::default(),
@@ -1106,6 +1107,8 @@ impl FakeDaemon {
                 self.pairing.bluetooth_passkey = None;
                 self.pairing.bluetooth_candidate = None;
             }
+            // The phone of the demo says no again.
+            PairingCommand::ConnectBluetooth => return,
             PairingCommand::ForgetBluetoothDevice { address } => {
                 self.pairing
                     .bluetooth_devices
@@ -1147,6 +1150,7 @@ impl FakeDaemon {
             "phone.bluetooth" => put(&mut self.settings.bluetooth, value),
             "phone.auto_connect" => put(&mut self.settings.phone_auto_connect, value),
             "general.pick_up" => put(&mut self.settings.pick_up, value),
+            "general.play_at_start" => put(&mut self.settings.play_at_start, value),
             "phone.play_audio" => put(&mut self.settings.phone_audio, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),
             "shell.map_quality" => put(&mut self.settings.look.map_quality, value),

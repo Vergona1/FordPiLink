@@ -8,7 +8,7 @@ const DID_NOT_WORK: &str = "That did not work";
 
 /// Reasons that the driver can do something about, by a word in them, and how that is
 /// said. The first one counts.
-const HELP: [(&str, &str); 25] = [
+const HELP: [(&str, &str); 26] = [
     ("no internet", "There is no internet"),
     ("no phone", "Connect your iPhone first"),
     ("premium", "It needs Spotify Premium"),
@@ -29,6 +29,7 @@ const HELP: [(&str, &str); 25] = [
     ("already in progress", "There is a call already"),
     ("hold or swap", "Use your iPhone for that"),
     ("phone refused", "Your iPhone refused"),
+    ("not heard here", "Mute it on your iPhone"),
     ("already ended", "The call is over"),
     ("no connected call", "The call is over"),
     ("no incoming call", "The call is over"),

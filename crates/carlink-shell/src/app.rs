@@ -207,6 +207,8 @@ pub struct ShellApp {
     pub(crate) call_keypad: bool,
     /// Somebody is looked for to call beside the call that is up.
     pub(crate) adding_call: bool,
+    /// Asks an iPhone that refuses its calls again, from its page.
+    pub(crate) connect_ask: crate::ui::settings::ConnectAsk,
     /// Somebody tapped a tab of the phone: it opens there again.
     pub(crate) phone_tab_chosen: bool,
     /// The phone book in its order, and who has which number.
@@ -342,6 +344,7 @@ impl ShellApp {
             phone_digits: String::new(),
             call_keypad: false,
             adding_call: false,
+            connect_ask: Default::default(),
             phone_tab_chosen: false,
             book: crate::ui::people::Book::default(),
             contact_filter: String::new(),
@@ -440,6 +443,15 @@ impl ShellApp {
     /// Stops the clock at `ms`, to see one moment of something that moves.
     pub fn set_clock(&mut self, ms: u64) {
         self.clock = Some(ms);
+    }
+
+    /// Nothing happens in the demo by itself. It runs by the real time, and a test on
+    /// a busy PC would get its call or its drive in the middle.
+    #[cfg(test)]
+    pub(crate) fn still_demo(&mut self) {
+        if let Transport::Demo { last_tick, .. } = &mut self.transport {
+            *last_tick = Instant::now() + Duration::from_secs(86_400);
+        }
     }
 
     /// The layout for a window of `window_w` x `window_h` pixels. The car's safe
@@ -1699,6 +1711,11 @@ impl ShellApp {
                 });
             }
             (None, "iphone") => self.open(Screen::Bluetooth),
+            (None, "iphone-turned-down") => {
+                self.open(Screen::Bluetooth);
+                self.state.call.phone_connected = false;
+                self.state.pairing.bluetooth_turned_down = true;
+            }
             (None, "iphone-no-contacts") => {
                 self.open(Screen::Bluetooth);
                 // The newest answer counts, and nobody has this name.

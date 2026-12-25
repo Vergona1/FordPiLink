@@ -4,6 +4,14 @@
 //! A phone brings the audio link up by itself for a call that starts or is
 //! answered on the hands-free side. For a call answered on the phone it does not,
 //! so the link is asked for here.
+//!
+//! A link that ends in the middle of a call was ended by somebody: the driver chose
+//! another place for the sound on the phone, or another car kit took it. It stays
+//! there. Only after a sign of a fault it is asked for again: Bluetooth was lost, the
+//! link reported an error, or the car closed its stream first.
+//!
+//! While CarPlay is away the car plays nothing, and with the link up the phone does
+//! not either. So the sound is sent to the phone for that time.
 
 use std::time::Duration;
 
@@ -18,6 +26,8 @@ const ASK_LIMIT: u8 = 4;
 /// A link that stood this long and then ends was taken away on purpose. A shorter
 /// one is the phone changing over as the call is answered.
 const SETTLED: Duration = Duration::from_secs(3);
+/// How long the car may be without call audio before the phone gets the sound.
+const NOBODY_HEARS: Duration = Duration::from_secs(3);
 /// Longest the link may stay up after the audio was sent to the phone.
 const LEAVE_LIMIT: Duration = Duration::from_secs(12);
 
@@ -32,6 +42,8 @@ pub struct Seen {
     pub link: bool,
     /// The car takes call audio, so asking for it makes sense.
     pub car_ready: bool,
+    /// The car should take call audio, but there is none to be had from it now.
+    pub car_away: bool,
 }
 
 /// What to do next.
@@ -41,12 +53,14 @@ pub enum Step {
     Ask,
     /// Asked often enough: the audio stays on the phone.
     GiveUp,
-    /// The driver took the audio back on the phone.
+    /// Somebody took the audio away on the phone.
     Taken,
     /// The audio has left the car, or the call ended: let the phone bring it again.
     Welcome,
     /// The audio was sent to the phone but the link stayed.
     Stuck,
+    /// Nobody hears the call: the phone is to have its sound until the car is back.
+    Park,
 }
 
 /// The audio route of the current call.
@@ -57,12 +71,19 @@ pub struct Route {
     leaving: Option<Instant>,
     up_since: Option<Instant>,
     down_since: Option<Instant>,
-    /// The link that ended had settled.
-    dropped: bool,
+    /// The link was ended on the other side, and that was no fault.
+    taken: bool,
+    /// The link is lost, or about to be, because something broke.
+    broken: bool,
     /// We closed the audio ourselves, so a link that ends is nobody's choice.
     closed_here: bool,
     asks: u8,
     next_ask: Option<Instant>,
+    /// Since when the car plays nothing although the link is up.
+    unheard: Option<Instant>,
+    /// The phone has the sound because the car was away.
+    parked: bool,
+    car_was_ready: bool,
 }
 
 impl Route {
@@ -71,10 +92,27 @@ impl Route {
         self.on_phone
     }
 
+    /// The phone has the sound, and nothing is tried now to change that.
+    pub fn phone_has_it(&self) -> bool {
+        self.on_phone || self.parked || self.asks > ASK_LIMIT
+    }
+
+    /// The sound is on its way to the car or to the phone.
+    pub fn is_moving(&self) -> bool {
+        let asks = self.car_was_ready && (1..=ASK_LIMIT).contains(&self.asks);
+        self.parked || self.leaving.is_some() || asks
+    }
+
+    /// The link is lost because something broke, not because somebody chose that.
+    pub fn broke(&mut self) {
+        self.broken = true;
+    }
+
     /// The driver wants the audio in the car. The caller sends the first request.
     pub fn choose_car(&mut self, now: Instant) {
         *self = Self {
             up_since: self.up_since,
+            car_was_ready: self.car_was_ready,
             asks: 1,
             next_ask: Some(now + ASK_RETRY),
             ..Self::default()
@@ -84,6 +122,7 @@ impl Route {
     /// The driver wants the audio on the phone.
     pub fn choose_phone(&mut self, now: Instant) {
         self.on_phone = true;
+        self.parked = false;
         self.leaving = Some(now);
     }
 
@@ -101,34 +140,59 @@ impl Route {
     /// Takes in the present state; called regularly.
     pub fn step(&mut self, now: Instant, seen: Seen) -> Option<Step> {
         if !seen.in_call {
-            let left = self.leaving.is_some();
+            let left = self.leaving.is_some() || self.parked;
             *self = Self::default();
             return left.then_some(Step::Welcome);
         }
+        if seen.car_ready && !self.car_was_ready {
+            // The car is back: whatever was tried before it went counts no more.
+            self.asks = 0;
+            self.next_ask = None;
+        }
+        self.car_was_ready = seen.car_ready;
         if seen.link {
-            return self.link_is_up(now, seen.active);
+            return self.link_is_up(now, seen);
+        }
+        self.unheard = None;
+        if self.parked {
+            self.up_since = None;
+            self.taken = false;
+            if !seen.car_ready || !seen.active {
+                return None;
+            }
+            // The request lets the phone bring its sound again, too.
+            self.parked = false;
+            self.asks = 1;
+            self.next_ask = Some(now + ASK_RETRY);
+            return Some(Step::Ask);
         }
 
-        let settled = self
+        // One that was asked for and ends at once was not wanted either.
+        let stood = self
             .up_since
             .take()
-            .is_some_and(|since| now.duration_since(since) >= SETTLED);
+            .is_some_and(|since| now.duration_since(since) >= SETTLED || self.asks > 0);
         if self.leaving.take().is_some() {
             return Some(Step::Welcome);
         }
         if !seen.active {
             // A phone may drop the link while a call is on hold.
             self.down_since = None;
-            self.dropped = false;
+            self.taken = false;
             self.asks = 0;
             return None;
         }
-        self.dropped |= settled && !self.closed_here;
+        if stood {
+            self.taken = !self.closed_here && !self.broken;
+            if !self.taken {
+                self.asks = 0;
+            }
+        }
         let since = *self.down_since.get_or_insert(now);
         if self.on_phone || now.duration_since(since) < ASK_AFTER {
             return None;
         }
-        if std::mem::take(&mut self.dropped) {
+        if std::mem::take(&mut self.taken) {
             self.on_phone = true;
             return Some(Step::Taken);
         }
@@ -143,9 +207,29 @@ impl Route {
         Some(Step::Ask)
     }
 
-    fn link_is_up(&mut self, now: Instant, active: bool) -> Option<Step> {
+    fn link_is_up(&mut self, now: Instant, seen: Seen) -> Option<Step> {
+        let active = seen.active;
         self.down_since = None;
-        self.dropped = false;
+        self.taken = false;
+        self.broken = false;
+        if self.parked {
+            // The phone brought it back, or has not let go yet.
+            if !seen.car_ready {
+                return None;
+            }
+            self.parked = false;
+            return Some(Step::Welcome);
+        }
+        if seen.car_away && active && self.leaving.is_none() {
+            let since = *self.unheard.get_or_insert(now);
+            if now.duration_since(since) >= NOBODY_HEARS {
+                self.unheard = None;
+                self.parked = true;
+                return Some(Step::Park);
+            }
+        } else {
+            self.unheard = None;
+        }
         if let Some(since) = self.leaving {
             if now.duration_since(since) < LEAVE_LIMIT {
                 return None;
@@ -184,6 +268,12 @@ mod tests {
         active: true,
         link: false,
         car_ready: true,
+        car_away: false,
+    };
+    const NO_CAR: Seen = Seen {
+        car_ready: false,
+        car_away: true,
+        ..DOWN
     };
     const UP: Seen = Seen { link: true, ..DOWN };
     const HELD: Seen = Seen {
@@ -221,19 +311,88 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_breaks_is_asked_for_again() {
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        for _ in 0..3 {
+            run(&mut r, &mut now, 60_000, UP);
+            r.broke();
+            assert_eq!(run(&mut r, &mut now, 1500, DOWN), [Step::Ask]);
+            assert!(!r.on_phone());
+        }
+        // The phone does not bring it: not for ever.
+        let rest = run(&mut r, &mut now, 60_000, DOWN);
+        assert_eq!(rest, [Step::Ask, Step::Ask, Step::Ask, Step::GiveUp]);
+    }
+
+    #[test]
+    fn without_the_car_the_phone_gets_the_sound_until_it_is_back() {
+        let up = Seen {
+            link: true,
+            ..NO_CAR
+        };
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        run(&mut r, &mut now, 30_000, UP);
+        assert_eq!(run(&mut r, &mut now, 2_000, up), [], "a short loss");
+        run(&mut r, &mut now, 1_000, UP);
+        assert_eq!(run(&mut r, &mut now, 6_000, up), [Step::Park]);
+        assert_eq!(run(&mut r, &mut now, 90_000, NO_CAR), []);
+        assert_eq!(run(&mut r, &mut now, 250, DOWN), [Step::Ask]);
+        run(&mut r, &mut now, 30_000, UP);
+        assert!(!r.on_phone());
+
+        // The car is back before the phone let go.
+        assert_eq!(run(&mut r, &mut now, 4_000, up), [Step::Park]);
+        assert_eq!(run(&mut r, &mut now, 1_000, UP), [Step::Welcome]);
+        // The call ends meanwhile: the phone must not stay locked out.
+        assert_eq!(run(&mut r, &mut now, 4_000, up), [Step::Park]);
+        assert_eq!(run(&mut r, &mut now, 500, ENDED), [Step::Welcome]);
+    }
+
+    #[test]
+    fn requests_that_were_used_up_come_back_with_the_car() {
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        run(&mut r, &mut now, 60_000, DOWN);
+        assert_eq!(run(&mut r, &mut now, 10_000, NO_CAR), []);
+        assert_eq!(run(&mut r, &mut now, 250, DOWN), [Step::Ask]);
+    }
+
+    #[test]
     fn audio_taken_back_on_the_phone_stays_there() {
         let (mut r, mut now) = (Route::default(), Instant::now());
-        run(&mut r, &mut now, 5000, UP);
-        assert_eq!(run(&mut r, &mut now, 30_000, DOWN), [Step::Taken]);
-        assert!(r.on_phone());
+        // One tap is enough, and nothing pulls the sound back.
+        let take = |r: &mut Route, now: &mut Instant| {
+            run(r, now, 25_000, UP);
+            assert_eq!(run(r, now, 60_000, DOWN), [Step::Taken]);
+            assert!(r.on_phone() && r.phone_has_it() && !r.is_moving());
+        };
+        take(&mut r, &mut now);
         // Until the phone brings it back, or the button does.
         run(&mut r, &mut now, 250, UP);
         assert!(!r.on_phone());
-        run(&mut r, &mut now, 5000, UP);
-        assert_eq!(run(&mut r, &mut now, 5000, DOWN), [Step::Taken]);
+        take(&mut r, &mut now);
         r.choose_car(now);
         assert!(!r.on_phone());
         assert_eq!(run(&mut r, &mut now, 2500, DOWN), [Step::Ask]);
+        // Also right after it came: two car kits must not pull at one call.
+        run(&mut r, &mut now, 1000, UP);
+        assert_eq!(run(&mut r, &mut now, 30_000, DOWN), [Step::Taken]);
+    }
+
+    #[test]
+    fn sound_on_its_way_is_told_from_sound_that_stays_away() {
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        run(&mut r, &mut now, 1500, DOWN);
+        assert!(r.is_moving() && !r.phone_has_it());
+        run(&mut r, &mut now, 30_000, DOWN);
+        assert!(!r.is_moving() && r.phone_has_it(), "asked often enough");
+        run(&mut r, &mut now, 5_000, UP);
+        assert!(!r.is_moving() && !r.phone_has_it());
+        let up = Seen {
+            link: true,
+            ..NO_CAR
+        };
+        run(&mut r, &mut now, 4_000, up);
+        assert!(r.is_moving() && r.phone_has_it(), "parked");
     }
 
     #[test]

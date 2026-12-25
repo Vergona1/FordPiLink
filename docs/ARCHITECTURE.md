@@ -392,7 +392,7 @@ until the daemon restarts. Left or right is often only a picture in Waze and is 
 
 `carlinkd::resume`, switch `general.pick_up` ("Pick up where I left off"). The power goes without
 warning, so `<data_dir>/last_drive.json` (0600, replaced as a whole) follows the drive: app in
-front, music, active route. The apps of the side bar are not in it: their places are a setting
+front, music, the last song of the built-in player, active route. The apps of the side bar are not in it: their places are a setting
 (`shell.home`). A change is written at most every 3 s, the
 position in the song every 30 s, the time of the route every 60 s. A damaged file is a normal
 start. Its content is never logged.
@@ -402,25 +402,39 @@ After the car shows its first picture:
 | From | What | Only when |
 |---|---|---|
 | 2 s | our own screen that was in front | nothing was touched, home is in front |
-| 5 s | the song in our own player, at its position (`MusicPlayer::pick_up`) | it was playing; no touch, call, assistant, other sound or car radio; up to 90 s |
-| 10 s | the Android app or YouTube that was in front; behind one of our own screens Waze and Spotify | Android is on; no touch; no destination on its way; up to 2 min |
+| 5 s | the last song of our own player, at its position (`MusicPlayer::pick_up`) | `general.play_at_start`; see below |
+| 10 s | the Android app or YouTube that was in front; behind one of our own screens Waze | Android is on; no touch; no destination on its way; up to 2 min |
 | 12 s | the card "Continue to ...?" (`ShellEvent::ContinueRoute`), for 60 s | the route is less than 2 h old, no route runs |
-| then | the play key for the Spotify app (`carlink-intent music-play`) | as for the song, up to 90 s after Spotify was started and 3 min in all; where it goes on is up to Spotify |
+
+The music has a switch of its own, `general.play_at_start` ("Play music at startup", on), and does not need
+`pick_up`. With only this one on, the file holds no app and no route.
+
+- The last song goes on also when it was paused, or when the phone or a video played after it. Without a stored
+  song the account's last one plays.
+- It waits for the internet without a limit (a try every 3 s, after 90 s every 10 s; the player itself connects
+  again at least every 10 s), and for the end of a call, the assistant and the car's radio. A touch does not
+  stop it. The song counts only once it plays: `pick_up` answers `Denied` when Spotify itself answered and played
+  nothing, and anything else is tried again. After three such answers it waits for the next connection to Spotify.
+  For 3 minutes after the song began, a connection that is lost starts it again when it is back.
+  Another wish for music does stop it (`carlink_apps::focus::Wishes`: play, pause, the phone, a video), and so
+  does music that plays already.
+- "Each start" is also a car that showed no picture for 2 minutes while the Pi stayed on. After a shorter gap the
+  guard in `carlink-apps` goes on with what played.
+- When only the daemon starts again, only music that was playing goes on, and not when the daemon ended right
+  after a song began.
+- The Spotify app in Android is never started from here. Was it in front, the built-in page opens.
 
 - The Pi has no battery for its clock. The age of a route counts only with the time of the car's
   GPS or a clock that the network has set; it is waited for up to 3 minutes. Without it there is
   no card.
-- All of Android has one window, so nothing is started behind an Android app that is in front. When
-  Spotify was playing it is started before that app.
-- The tap that answers the card does not count as the driver taking over. Any other touch does.
+- All of Android has one window, so nothing is started behind an Android app that is in front.
+- The tap that answers the card does not count as the driver taking over. Any other touch does, for the apps.
 - A tap on Continue brings Waze to the front first and watches it for up to 15 s. When Waze guides by
   itself again, no second route is sent. The question that Waze itself may ask after a start is not
   known to the label table yet (UNCONFIRMED). The route stays in the file until it runs, 3 min at most.
 - Every app is written down before it is brought back and struck out after a healthy minute. After
   two starts in a row that broke off in that time the apps are left out once. Their route is kept for
-  the start after that, and the app in front and the music until the driver touches the screen.
-- Without a player that has sounded since its start, Android gives the play key to the one that had
-  it last. The helper sends it only when that is Spotify (UNCONFIRMED on the Pi).
+  the start after that, and the app in front until the driver touches the screen.
 - When only the daemon starts again (same boot id), there is no card and nothing is started behind
   the screen.
 
@@ -947,6 +961,28 @@ finds its own record of the same call in the history. The phone may be in anothe
 two clocks count only when at least two calls agree on them. `CallState::phone` changes when another phone
 connects; the shell then drops the calls it has seen itself.
 
+Nothing of ours ends a call. While one runs, Bluetooth stays on whatever the car link does (and at a start of the
+daemon while a phone is connected), and no list, profile or other phone is asked for. A call that is missing in one
+answer of the telephony service is looked up again before it counts as over. When the phone is out of reach the call stays with
+`CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. Only the phone that had
+it (by its Bluetooth address) can bring it back or say that it is over, and no other phone is asked meanwhile. Within
+8 s after it is back it must list the call; how long it takes is in the log ("the phone is back and lists its call").
+
+An audio link that ends in a call was ended by somebody, on the phone or by another car kit, and is not asked for
+again: two car kits must not pull at one call. It is asked for after a sign of a fault only: Bluetooth was lost, the
+link has the state "error", or the car closed its stream first. While the car plays no call audio the phone gets it.
+`CallState::muted` speaks of the car's microphone and is false while another one is heard. A wish to mute outlives a
+short loss, and ends when the sound stays on the phone.
+
+A phone that refuses the hands-free link is asked less and less often. `PairingCommand::ConnectBluetooth` asks at once;
+the shell sends it from the page of the iPhone. The addresses whose owner was told of the refusals are kept beside the
+contacts (`phones-told`, 0600) until the link has worked, so that the note is not repeated at every start.
+
+Each call ends with one line "call over" in the log: why (the words of `carlink-phone/src/call_log.rs`), how
+long it was, and how often the links were lost. Lines with "call state", "call audio link", "audio link of the phone" (with
+the codec), "car link during a call" and "a phone disconnected" (with the reason of BlueZ) tell the rest. None has a
+name or a number.
+
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.
 
@@ -1224,7 +1260,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 
 | Section | Owner crate | What it holds |
 |---|---|---|
-| `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale`, `pick_up = true` (go on where the last drive stopped) |
+| `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale`, `pick_up = true` (go on where the last drive stopped), `play_at_start = true` (the last song after each start of the car) |
 | `[safety]` | daemon, shell, assistant, apps | `allow_video_in_motion = true`, `allow_keyboard_in_motion = true`, `moving_threshold_mps` |
 | `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, `reattach_wait_ms`, `reattach_max`, `transfer_retries`, `known_cars_path`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |

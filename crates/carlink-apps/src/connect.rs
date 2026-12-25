@@ -101,6 +101,9 @@ const SPIRC_GOODBYE: Duration = Duration::from_secs(3);
 /// How long Spotify may take to answer a token request.
 const TOKEN_BUDGET: Duration = Duration::from_secs(20);
 
+/// Longest wait for a connection to Spotify.
+const CONNECT_BUDGET: Duration = Duration::from_secs(40);
+
 /// What the stored refresh token gave.
 enum Refreshed {
     Credentials(Credentials),
@@ -671,7 +674,7 @@ impl ConnectDevice {
                     _ = shutdown.wait() => return,
                     _ = self.signed_in.notified() => continue,
                     _ = self.anew.notified() => continue,
-                    _ = tokio::time::sleep(plan::reconnect_delay(failures)), if try_again => continue,
+                    _ = tokio::time::sleep(plan::network_delay(failures)), if try_again => continue,
                 }
             };
             told_owner = false;
@@ -692,6 +695,7 @@ impl ConnectDevice {
             self.stopped();
             // The mark is still there when the sign-in was not stored yet.
             let unproven = new && self.mark_trying(false).await;
+            let lost = matches!(end, SessionEnd::Lost);
             match end {
                 SessionEnd::Shutdown => return,
                 SessionEnd::Replaced => {
@@ -736,7 +740,10 @@ impl ConnectDevice {
                     }
                 }
             }
-            let wait = plan::reconnect_delay(failures);
+            let wait = match lost {
+                true => plan::network_delay(failures),
+                false => plan::reconnect_delay(failures),
+            };
             tracing::info!(wait_s = wait.as_secs(), "Spotify device reconnects");
             tokio::select! {
                 _ = shutdown.wait() => return,
@@ -797,32 +804,40 @@ impl ConnectDevice {
             disable_volume: true,
             ..ConnectConfig::default()
         };
-        let (spirc, spirc_task) =
-            match Spirc::new(connect_config, session.clone(), credentials, player, mixer).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    // Only the kind: the message can carry account details.
-                    let kind = e.kind;
-                    let refused = matches!(
-                        kind,
-                        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated
-                    );
-                    let say = lock(&self.patience).failed(false);
-                    match say {
-                        _ if refused => tracing::warn!(?kind, "Spotify device could not connect"),
-                        Say::Info => tracing::info!(?kind, "Spotify device cannot connect yet"),
-                        Say::Warn => tracing::warn!(?kind, "Spotify device could not connect"),
-                        Say::Quiet => tracing::debug!(?kind, "Spotify device still cannot connect"),
-                    }
-                    session.shutdown();
-                    return match e.kind {
-                        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
-                            SessionEnd::AuthFailed
-                        }
-                        _ => SessionEnd::Lost,
-                    };
+        // A network without internet may swallow the connection for minutes.
+        let connecting = Spirc::new(connect_config, session.clone(), credentials, player, mixer);
+        let Ok(connected) = tokio::time::timeout(CONNECT_BUDGET, connecting).await else {
+            if let Say::Warn = lock(&self.patience).failed(false) {
+                tracing::warn!("Spotify does not answer");
+            }
+            session.shutdown();
+            return SessionEnd::Lost;
+        };
+        let (spirc, spirc_task) = match connected {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Only the kind: the message can carry account details.
+                let kind = e.kind;
+                let refused = matches!(
+                    kind,
+                    ErrorKind::PermissionDenied | ErrorKind::Unauthenticated
+                );
+                let say = lock(&self.patience).failed(false);
+                match say {
+                    _ if refused => tracing::warn!(?kind, "Spotify device could not connect"),
+                    Say::Info => tracing::info!(?kind, "Spotify device cannot connect yet"),
+                    Say::Warn => tracing::warn!(?kind, "Spotify device could not connect"),
+                    Say::Quiet => tracing::debug!(?kind, "Spotify device still cannot connect"),
                 }
-            };
+                session.shutdown();
+                return match e.kind {
+                    ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
+                        SessionEnd::AuthFailed
+                    }
+                    _ => SessionEnd::Lost,
+                };
+            }
+        };
         lock(&self.patience).over();
         tracing::info!(device = %spotify_cfg.device_name, "Spotify Connect device is online");
         *lock(&self.spirc) = Some(spirc);

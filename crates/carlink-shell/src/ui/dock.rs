@@ -28,6 +28,8 @@ use crate::ui::widgets;
 pub enum Slot {
     /// Ends the call.
     End,
+    /// Opens the page of a call whose phone is out of reach.
+    LostCall,
     /// Away from the app in front, or back on its page.
     Back,
 }
@@ -278,7 +280,9 @@ impl ShellApp {
     /// What the place above Home is for now.
     pub(crate) fn dock_slot(&self) -> Option<Slot> {
         if self.call_in_dock() {
-            Some(Slot::End)
+            // Out of reach there is nothing to end. Its page says so, and closes it.
+            let lost = self.state.call.link_lost;
+            Some(if lost { Slot::LostCall } else { Slot::End })
         } else {
             self.state.external_foreground().then_some(Slot::Back)
         }
@@ -289,6 +293,13 @@ impl ShellApp {
         let hit = l.bar_hit(bar::SLOT_CY, bar::SLOT.y);
         let place = l.bar_place(bar::SLOT_CY, bar::END);
         let (salt, icon, fill, ink, action) = match slot {
+            Slot::LostCall => (
+                "dock-call",
+                IconKind::Phone,
+                Color32::TRANSPARENT,
+                p.text,
+                UiAction::Open(Screen::Phone),
+            ),
             Slot::End => (
                 "dock-end",
                 IconKind::HangUp,

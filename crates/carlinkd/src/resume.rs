@@ -4,9 +4,13 @@
 //! Instead a small file (`<data_dir>/last_drive.json`) follows what goes on:
 //! the app in front, the music and the active route.
 //! After the next start the app comes back, Waze is started
-//! behind the screen, the music goes on, and one card asks about the route.
+//! behind the screen, and one card asks about the route.
 //!
-//! What the driver does always comes first: after the first touch nothing here
+//! The last song in the built-in Spotify player goes on after each start of the car
+//! (`general.play_at_start`), also when it was paused. It waits for the internet, and
+//! only another wish for music stops it. The Spotify app in Android is never started.
+//!
+//! What the driver does always comes first: after the first touch no app
 //! opens, starts or covers anything any more. Only the tap that answers the card
 //! does not count. Nothing here is waited for by the car's connection or its
 //! first picture.
@@ -14,12 +18,13 @@
 //! The file says where the driver was going. Its content is never logged.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use carlink_apps::DestinationRouter;
+use carlink_apps::focus::Wishes;
 use carlink_apps::waydroid::{AndroidHost, AndroidMusic};
 use carlink_core::apps::{AssistantPhase, PickUp};
 use carlink_core::fsutil::{self, read_optional, write_atomic_private};
@@ -71,36 +76,38 @@ const ASK_EVERY: Duration = Duration::from_secs(60);
 /// How long after the first picture our own screens come back.
 const FRONT_AFTER: Duration = Duration::from_secs(2);
 
-/// ... the music of our own player goes on.
+/// ... the last song goes on.
 const MUSIC_AFTER: Duration = Duration::from_secs(5);
 
 /// ... Android gets work. Its start takes much of the Pi.
 const ANDROID_AFTER: Duration = Duration::from_secs(10);
 
-/// ... the route is asked about. By then Spotify is on its way, so that Waze comes
-/// after it and stays in front.
+/// ... the route is asked about.
 const CARD_AFTER: Duration = Duration::from_secs(12);
 
 /// ... an app still comes to the front by itself.
 const FRONT_UNTIL: Duration = Duration::from_secs(120);
 
-/// Pause after an app was started, before the next one.
+/// Pause before an app is tried again.
 const SETTLE: Duration = Duration::from_secs(5);
 
-/// The music has to go on within this long after the first picture, or after the
-/// Spotify app was started. Later it would only surprise.
-const MUSIC_UNTIL: Duration = Duration::from_secs(90);
-
-/// The same for the Spotify app, counted from the first picture.
-const ANDROID_MUSIC_UNTIL: Duration = Duration::from_secs(180);
-
-/// After the play key it is looked whether Spotify plays, and the key is sent no
-/// more often than this.
-const KEY_WORKS: Duration = Duration::from_secs(5);
-const KEYS: u32 = 3;
-
-/// Pause between two tries to start it.
+/// Pause between two tries to start the last song, at first and later. The internet
+/// can come long after the car.
 const MUSIC_RETRY: Duration = Duration::from_secs(3);
+const MUSIC_RETRY_LATER: Duration = Duration::from_secs(10);
+const SOON: Duration = Duration::from_secs(90);
+
+/// Spotify answered and did not play it this often: then it is left until the player
+/// has another connection.
+const REFUSALS: u32 = 3;
+
+/// A connection that is still there this long after the song began was a good one. It
+/// takes the player a while to notice a dead one.
+const PROVEN: Duration = Duration::from_secs(180);
+
+/// The car was off when it shows no picture for this long. The guard of the players
+/// in `carlink-apps` goes on by itself after a shorter gap.
+const CAR_AWAY: Duration = Duration::from_secs(120);
 
 /// How long the right time is waited for: from the car's GPS or the network.
 const CLOCK_UNTIL: Duration = Duration::from_secs(180);
@@ -178,6 +185,8 @@ struct Saved {
     boot: Option<String>,
     front: AppId,
     music: Option<Music>,
+    /// The last song in the player of this process, whoever played after it.
+    song: Option<Item>,
     route: Option<Route>,
     /// Apps that are being brought back. What is still here at the next start
     /// did not survive that.
@@ -194,6 +203,7 @@ impl Default for Saved {
             boot: None,
             front: AppId::Home,
             music: None,
+            song: None,
             route: None,
             trying: Vec::new(),
             breaks: 0,
@@ -209,6 +219,13 @@ impl Saved {
             return None;
         }
         saved.route = saved.route.filter(|r| r.destination.validate().is_ok());
+        // An older version kept only the last player.
+        if saved.song.is_none()
+            && let Some(music) = &saved.music
+            && music.item.uri.is_some()
+        {
+            saved.song = Some(music.item.clone());
+        }
         Some(saved)
     }
 
@@ -218,6 +235,9 @@ impl Saved {
         still.saved_unix_ms = None;
         if let Some(music) = &mut still.music {
             music.item.position_ms = 0;
+        }
+        if let Some(song) = &mut still.song {
+            song.position_ms = 0;
         }
         if let Some(route) = &mut still.route {
             route.at_unix_ms = None;
@@ -230,7 +250,7 @@ impl Saved {
         if since < WRITE_GAP || self == written {
             return false;
         }
-        let position = |s: &Self| s.music.as_ref().map(|m| m.item.position_ms);
+        let position = |s: &Self| s.song.as_ref().map(|song| song.position_ms);
         let at = |s: &Self| s.route.as_ref().and_then(|r| r.at_unix_ms);
         self.still() != written.still()
             || (since >= POSITION_EVERY && position(self) != position(written))
@@ -433,6 +453,8 @@ pub struct Deps {
     pub clock: Arc<dyn Clock>,
     /// Something is heard on the way to the car's media sound.
     pub sounds: Arc<AtomicBool>,
+    /// Changes when the driver chooses who plays.
+    pub wishes: Wishes,
     pub boot: Option<String>,
 }
 
@@ -453,7 +475,7 @@ pub struct Resume {
     store: Store,
     /// Only the first run brings anything back.
     began: AtomicBool,
-    /// The app and the music are back, or will not come.
+    /// The app is back, or will not come.
     hands_off: AtomicBool,
     /// The route was asked about, or will not be.
     asked: AtomicBool,
@@ -487,13 +509,14 @@ impl Resume {
     /// Brings the last drive back and follows this one, until shutdown.
     pub async fn run(self: Arc<Self>, mut stop: Shutdown) {
         let first = !self.began.swap(true, Ordering::SeqCst);
-        let last = if first && self.is_on() {
+        let last = if first && self.keeps() {
             Some(self.store.load().await)
         } else {
             None
         };
+        let music = self.play_at_each_start(last.clone());
         let back = async {
-            if let Some(last) = last {
+            if let Some(last) = last.filter(|_| self.is_on()) {
                 self.bring_back(last).await;
             }
             self.hands_off.store(true, Ordering::SeqCst);
@@ -502,9 +525,9 @@ impl Resume {
         };
         tokio::select! {
             () = stop.wait() => {}
-            ((), (), ()) = async { tokio::join!(back, self.follow(), self.ask_android()) } => {}
+            _ = async { tokio::join!(back, music, self.follow(), self.ask_android()) } => {}
         }
-        if self.is_on() {
+        if self.keeps() {
             // A regular stop: nothing crashed.
             self.store.change(Saved::went_well).await;
         }
@@ -512,6 +535,15 @@ impl Resume {
 
     fn is_on(&self) -> bool {
         self.d.settings.current().general.pick_up
+    }
+
+    fn music_at_start(&self) -> bool {
+        self.d.settings.current().general.play_at_start
+    }
+
+    /// Something of this drive is needed after the next start.
+    fn keeps(&self) -> bool {
+        self.is_on() || self.music_at_start()
     }
 
     fn has_android(&self) -> bool {
@@ -563,8 +595,8 @@ impl Resume {
         let mut was_on = true;
         loop {
             tick.tick().await;
-            let on = self.is_on();
-            if !on {
+            let (on, keeps) = (self.is_on(), self.keeps());
+            if !keeps {
                 if was_on {
                     self.store.forget().await;
                 }
@@ -589,11 +621,14 @@ impl Resume {
             let boot = self.d.boot.clone();
             self.store
                 .update(|saved| {
-                    if hands_off {
+                    ear.hear(&seen, sounds, android, saved);
+                    if !on {
+                        // Only the music is kept, not where the driver goes.
+                        (saved.front, saved.route) = (AppId::Home, None);
+                    } else if hands_off {
                         saved.see_front(&seen.front);
-                        ear.hear(&seen, sounds, android, &mut saved.music);
                     }
-                    match seen.route {
+                    match seen.route.filter(|_| on) {
                         Some((app, destination)) => {
                             saved.route = Some(Route {
                                 app,
@@ -639,7 +674,7 @@ impl Resume {
             if asked.is_some_and(|at| at.elapsed() < every)
                 || (own && heard && front == asked_in)
                 || other
-                || !self.is_on()
+                || !self.keeps()
                 || !self.has_android()
                 || !self.d.car.streams()
                 || !self.d.android.is_ready().await
@@ -685,26 +720,7 @@ impl Resume {
         }
         let start = Instant::now();
         let hands = async {
-            let own = async {
-                if let Some(music) = &last.music
-                    && music.player == Player::Spotify
-                    && !skip.contains(&AppId::Spotify)
-                {
-                    self.play_here(music, start).await;
-                }
-            };
-            let android = async {
-                let app = AppId::Android(SPOTIFY.into());
-                let music = last.music.as_ref();
-                let plays = music.is_some_and(|m| m.playing && m.player == Player::SpotifyApp)
-                    && !skip.contains(&app);
-                self.bring_apps(&last.front, &skip, plays, same_boot, start)
-                    .await;
-                if plays && self.has_android() {
-                    self.play_in_android(start).await;
-                }
-            };
-            tokio::join!(own, android);
+            self.bring_apps(&last.front, &skip, same_boot, start).await;
             self.hands_off.store(true, Ordering::SeqCst);
             self.trust_when_healthy().await;
         };
@@ -719,24 +735,16 @@ impl Resume {
     }
 
     /// Brings the app of the last drive to the front. Behind our own screens Waze
-    /// is started too. The Spotify app in Android only comes back when it played: the
-    /// built-in player needs no start.
+    /// is started too. The Spotify app in Android is never started: the built-in
+    /// player takes its place.
     ///
     /// All of Android has one window: what is opened last is what it shows. So
-    /// nothing is started behind an app of Android, and Spotify comes before it
-    /// when its music has to go on.
-    async fn bring_apps(
-        &self,
-        front: &AppId,
-        skip: &[AppId],
-        plays: bool,
-        same_boot: bool,
-        start: Instant,
-    ) {
-        let front = if skip.contains(front) {
-            &AppId::Home
-        } else {
-            front
+    /// nothing is started behind an app of Android.
+    async fn bring_apps(&self, front: &AppId, skip: &[AppId], same_boot: bool, start: Instant) {
+        let front = match front {
+            front if skip.contains(front) => &AppId::Home,
+            AppId::Android(package) if package == SPOTIFY => &AppId::Spotify,
+            front => front,
         };
         sleep_until(start + FRONT_AFTER).await;
         if front.is_shell_screen() && *front != AppId::Home && self.still_home().await {
@@ -753,29 +761,14 @@ impl Resume {
         if !self.has_android() {
             return;
         }
-        let spotify = AppId::Android(SPOTIFY.into());
-        let package = package_of(front);
-        let behind = match (package, plays) {
-            (None, true) => vec![spotify, AppId::Waze],
-            (None, false) => vec![AppId::Waze],
-            (Some(_), true) => vec![spotify],
-            (Some(_), false) => Vec::new(),
-        };
-        for app in behind {
-            let Some(name) = package_of(&app) else {
-                continue;
-            };
-            if same_boot || skip.contains(&app) || package == Some(name) {
-                continue;
-            }
+        let Some(name) = package_of(front) else {
+            let waze = AppId::Waze;
             // It would cover what the driver looks at.
-            if self.is_taken().await || self.is_leaving() || !self.front().is_shell_screen() {
-                return;
+            let covers =
+                self.is_taken().await || self.is_leaving() || !self.front().is_shell_screen();
+            if !same_boot && !skip.contains(&waze) && !covers {
+                self.start_app(&waze, NavApp::Waze.package(), None).await;
             }
-            self.start_app(&app, name, None).await;
-            sleep(SETTLE).await;
-        }
-        let Some(name) = package else {
             return;
         };
         while start.elapsed() < FRONT_UNTIL && self.still_home().await && !self.is_leaving() {
@@ -933,71 +926,183 @@ impl Resume {
             && !self.d.car.audio_is_cars()
     }
 
-    /// Goes on with the song in the player of this process, where it was.
-    async fn play_here(&self, music: &Music, start: Instant) {
-        if !music.playing {
-            return;
+    /// Plays the last song after each start of the car. The Pi may have started with
+    /// it, or stayed on in between. `last` is what the first start goes on with.
+    async fn play_at_each_start(&self, mut last: Option<Saved>) {
+        let began = Instant::now();
+        while !self.d.car.streams() {
+            sleep(Duration::from_millis(250)).await;
         }
-        let item = &music.item;
-        let player = self.d.music.clone();
-        let wanted = PickUp {
-            uri: item.uri.clone(),
-            context_uri: item.context_uri.clone(),
-            position_ms: item.position_ms,
-        };
-        let until = start + MUSIC_UNTIL;
-        self.play(start, until, &AppId::Spotify, move || {
-            let (player, wanted) = (player.clone(), wanted.clone());
-            async move { player.pick_up(wanted).await.map(|()| true) }
-        })
-        .await;
-    }
-
-    /// Presses play in the Spotify app. Where it goes on is up to that app. After
-    /// "Continue" it may not have been started here; then the key can still reach it.
-    async fn play_in_android(&self, start: Instant) {
-        let app = AppId::Android(SPOTIFY.into());
-        let until = (Instant::now() + MUSIC_UNTIL).min(start + ANDROID_MUSIC_UNTIL);
-        let keys = AtomicU32::new(0);
-        self.play(start, until, &app, || async {
-            let android = &self.d.android;
-            if !android.is_ready().await || !android.play_music().await? {
-                return Ok(false);
+        let mut play = false;
+        if let Some(last) = last.take() {
+            // Only the daemon started again, in the middle of a drive: music that
+            // the driver had stopped stays quiet, and so does a song that began
+            // right before a crash. After a power cut the song is no suspect.
+            let same_boot = last.boot.is_some() && last.boot == self.d.boot;
+            let suspect = last.trying.contains(&AppId::Spotify);
+            if suspect {
+                self.unmark(&AppId::Spotify).await;
             }
-            let sent = keys.fetch_add(1, Ordering::SeqCst) + 1;
-            // The key may come before Spotify can take it.
-            sleep(KEY_WORKS).await;
-            let plays = matches!(android.music().await, Ok(AndroidMusic::Playing));
-            Ok(plays || sent >= KEYS || self.d.sounds.load(Ordering::SeqCst))
-        })
-        .await;
+            let played = last
+                .music
+                .is_some_and(|m| m.playing && m.player == Player::Spotify);
+            play = !same_boot || (played && !suspect) || began.elapsed() >= CAR_AWAY;
+        }
+        loop {
+            // The car may have gone while the song was still waited for.
+            let mut there = if play {
+                self.play_last_song().await
+            } else {
+                Instant::now()
+            };
+            // After a shorter gap the players go on by themselves with what played.
+            loop {
+                if self.d.car.streams() {
+                    if there.elapsed() >= CAR_AWAY {
+                        break;
+                    }
+                    there = Instant::now();
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+            play = true;
+        }
     }
 
-    /// Tries `begin` while the music may start.
-    async fn play<F>(&self, start: Instant, until: Instant, app: &AppId, begin: impl Fn() -> F)
-    where
-        F: Future<Output = Result<bool, ServiceError>>,
-    {
-        sleep_until(start + MUSIC_AFTER).await;
-        while Instant::now() < until && !self.is_taken().await {
-            if self.may_sound() {
-                // Written once, however many tries it takes.
-                self.mark(app).await;
-                match begin().await {
-                    Ok(true) => {
-                        tracing::info!(?app, "the music goes on");
-                        return;
+    /// Somebody else plays already, or the driver chose otherwise since `wishes`.
+    fn music_is_decided(&self, wishes: u64) -> bool {
+        self.d.wishes.count() != wishes
+            || *self.android_music.borrow() == AndroidMusic::Playing
+            || self.d.hub.read(|s| {
+                s.phone.is_some()
+                    || s.local.as_ref().is_some_and(|n| n.playing)
+                    || (s.video.open && s.video.playing)
+            })
+    }
+
+    /// Goes on with the last song in the player of this process, where it was. It
+    /// waits for the internet as long as that takes, and ends when the driver does
+    /// something else with music, or the car goes for longer than a moment. Returns
+    /// when the car was there last.
+    async fn play_last_song(&self) -> Instant {
+        let start = Instant::now();
+        let mut wishes = self.d.wishes.count();
+        let mut streamed = start;
+        let mut marked = false;
+        let mut refused = 0;
+        sleep(MUSIC_AFTER).await;
+        while self.music_at_start() {
+            if self.d.car.streams() {
+                streamed = Instant::now();
+            } else if streamed.elapsed() >= CAR_AWAY {
+                break;
+            }
+            if !self.d.music.is_connected() {
+                // The next connection may play what this one did not.
+                refused = 0;
+            }
+            // It was asked for before, and came late.
+            let late = marked && self.local_plays() && self.d.wishes.count() == wishes;
+            if !late && self.music_is_decided(wishes) {
+                tracing::info!("the last song is not started: other music was chosen");
+                break;
+            }
+            let mut pause = if refused >= REFUSALS {
+                LOOK
+            } else if start.elapsed() < SOON {
+                MUSIC_RETRY
+            } else {
+                MUSIC_RETRY_LATER
+            };
+            let mut plays = late;
+            if !late && refused < REFUSALS && self.may_sound() {
+                if !marked {
+                    self.mark(&AppId::Spotify).await;
+                    marked = true;
+                }
+                let tried = Instant::now();
+                match self.d.music.pick_up(self.last_song().await).await {
+                    Ok(()) => plays = true,
+                    Err(e) => {
+                        tracing::debug!(kind = e.kind(), "the last song does not start yet");
+                        refused += u32::from(is_refusal(&e));
+                        if refused == REFUSALS {
+                            tracing::info!(
+                                "Spotify answers and does not play the last song; it is left \
+                                 until the player connects again"
+                            );
+                        }
+                        // It may still start, and asking too soon could stop it again.
+                        if tried.elapsed() >= Duration::from_secs(1) {
+                            pause = MUSIC_RETRY_LATER;
+                        }
                     }
-                    Ok(false) => {}
-                    // It may still start. Asking twice could stop it again.
-                    Err(ServiceError::Timeout(_)) => return,
-                    Err(e) => tracing::debug!(?app, kind = e.kind(), "no music yet"),
                 }
             }
-            sleep(MUSIC_RETRY).await;
+            if !plays {
+                sleep(pause).await;
+                continue;
+            }
+            let after_s = start.elapsed().as_secs();
+            tracing::info!(after_s, "the last song goes on");
+            wishes = self.d.wishes.count();
+            self.mark(&AppId::Spotify).await;
+            let holds = self.song_holds(wishes).await;
+            streamed = Instant::now();
+            if holds {
+                break;
+            }
+            tracing::info!("the player lost its connection; the last song waits for the next one");
         }
-        tracing::info!(?app, "the music did not go on");
-        self.unmark(app).await;
+        if marked {
+            self.unmark(&AppId::Spotify).await;
+        }
+        streamed
+    }
+
+    /// Watches the song that has just begun. `false` when the player loses its
+    /// connection soon after: it was dead already, and only what was loaded played.
+    async fn song_holds(&self, wishes: u64) -> bool {
+        let start = Instant::now();
+        let mut healthy = false;
+        while start.elapsed() < PROVEN {
+            sleep(LOOK).await;
+            // What is too much shows soon after the first sound.
+            if !healthy && start.elapsed() >= HEALTHY {
+                healthy = true;
+                self.unmark(&AppId::Spotify).await;
+            }
+            if !self.d.car.streams() || self.d.wishes.count() != wishes {
+                return true;
+            }
+            if !self.d.music.is_connected() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn local_plays(&self) -> bool {
+        let plays = |s: &Snapshot| s.local.as_ref().is_some_and(|n| n.playing);
+        self.d.hub.read(plays)
+    }
+
+    /// What [`MusicPlayer::pick_up`] has to play. Empty: what the player holds, or
+    /// what the account played last.
+    async fn last_song(&self) -> PickUp {
+        let song = self.store.inner.lock().await.now.song.clone();
+        let held = self
+            .d
+            .hub
+            .read(|s| s.local.as_ref().and_then(|n| n.uri.clone()));
+        match song {
+            Some(song) if song.uri.is_some() && song.uri != held => PickUp {
+                uri: song.uri,
+                context_uri: song.context_uri,
+                position_ms: song.position_ms,
+            },
+            _ => PickUp::default(),
+        }
     }
 
     /// Shows the card about the route, once, when it is certain that the route
@@ -1043,6 +1148,11 @@ impl Resume {
             sleep(LOOK).await;
         }
     }
+}
+
+/// Spotify answered, and will not play it. Everything else may be the internet.
+fn is_refusal(e: &ServiceError) -> bool {
+    matches!(e.kind(), "denied" | "invalid_argument" | "not_supported")
 }
 
 /// What came of starting an app.
@@ -1127,13 +1237,7 @@ impl Ear {
         self.silent_since = None;
     }
 
-    fn hear(
-        &mut self,
-        seen: &Seen,
-        sounds: bool,
-        android: AndroidMusic,
-        music: &mut Option<Music>,
-    ) {
+    fn hear(&mut self, seen: &Seen, sounds: bool, android: AndroidMusic, saved: &mut Saved) {
         let position_ms = self.position(seen.here.as_ref());
         if seen.talks {
             self.disturbed();
@@ -1156,7 +1260,7 @@ impl Ear {
         } else {
             let since = *self.silent_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= STOPPED_FOR
-                && let Some(music) = music
+                && let Some(music) = &mut saved.music
             {
                 music.playing = false;
             }
@@ -1170,7 +1274,10 @@ impl Ear {
             context_uri: now.context_uri.clone(),
             position_ms,
         });
-        *music = Some(Music {
+        if item.as_ref().is_some_and(|i| i.uri.is_some()) {
+            saved.song.clone_from(&item);
+        }
+        saved.music = Some(Music {
             player,
             item: item.unwrap_or_default(),
             playing: true,

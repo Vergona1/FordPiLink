@@ -13,6 +13,8 @@
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
 //! folder with `Inter-Regular.otf` and `Inter-SemiBold.otf`.
 //!
+//! With `SNAPSHOT_UNDER=map.ppm` that picture of the same size is behind it, as an app is.
+//!
 //! With `SNAPSHOT_DRAG=-150` a finger moves the list of the screen up by that many pixels.
 //!
 //! With `SNAPSHOT_FILM=8` it writes the first 8 pictures of the way to that screen,
@@ -251,11 +253,22 @@ fn main() -> anyhow::Result<()> {
                 ..CallState::default()
             }));
         }
+        if i == 12
+            && screen == "call-lost-map"
+            && let Some((call, _)) = call(screen)
+        {
+            app.show_event(ShellEvent::Call(call));
+        }
         if i == 12 && screen.starts_with("toast") {
             let words = [
                 "No route in Google Maps. Choose the destination again",
                 "Phone connected",
             ];
+            let truck = "Your iPhone refuses calls here. See Settings, iPhone";
+            let words = match screen == "toast-truck" {
+                true => [truck, ""],
+                false => words,
+            };
             for text in words
                 .into_iter()
                 .take(if screen == "toast" { 2 } else { 1 })
@@ -305,7 +318,13 @@ fn main() -> anyhow::Result<()> {
                 app.show_event(ShellEvent::Foreground { app: AppId::Waze });
             }
             if i == 3 {
-                app.show_event(ShellEvent::Call(state));
+                // Beside the map it gets out of reach later, with a note.
+                let near = screen == "call-lost-map";
+                app.show_event(ShellEvent::Call(CallState {
+                    link_lost: state.link_lost && !near,
+                    phone_connected: state.phone_connected || near,
+                    ..state
+                }));
             }
             if i == 5 && screen == "call-home" {
                 app.apply(UiAction::Home);
@@ -396,6 +415,13 @@ fn write_picture(
     h: usize,
 ) -> anyhow::Result<()> {
     let mut picture = vec![[0.0_f32; 3]; w * h];
+    if let Some(under) = std::env::var_os("SNAPSHOT_UNDER") {
+        let file = std::fs::read(under)?;
+        let at = file.len().checked_sub(w * h * 3).context("under: size")?;
+        for (pixel, rgb) in picture.iter_mut().zip(file[at..].as_chunks::<3>().0) {
+            *pixel = rgb.map(f32::from);
+        }
+    }
     for clipped in shapes {
         let Primitive::Mesh(mesh) = &clipped.primitive else {
             continue;
@@ -461,15 +487,17 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 36] = [
+const PAGES: [&str; 38] = [
     "cover",
     "layout-reset",
     "forget-asks",
     "toast",
     "toast-app",
+    "toast-truck",
     "unsure",
     "side-bar",
     "iphone",
+    "iphone-turned-down",
     "iphone-no-contacts",
     "videos",
     "phone-numbers",
@@ -551,13 +579,16 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
         "incoming" | "incoming-map" | "ring" => CallStatus::Incoming,
         "held" => CallStatus::Held,
         "active" | "muted" | "long" | "unknown" | "keypad" | "add" | "home" | "two" | "waiting"
-        | "three" | "map" | "waiting-map" => CallStatus::Active,
+        | "three" | "map" | "waiting-map" | "phone" | "two-phone" | "lost" | "lost-map" => {
+            CallStatus::Active
+        }
         _ => return None,
     };
     let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
     let connected = matches!(status, CallStatus::Active | CallStatus::Held);
     let call = CallState {
-        phone_connected: true,
+        phone_connected: !word.starts_with("lost"),
+        link_lost: word.starts_with("lost"),
         status,
         name: match word {
             "unknown" => None,
@@ -565,9 +596,9 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
             _ => Some("Alex Demo".into()),
         },
         muted: word == "muted",
-        audio_in_car: (status == CallStatus::Active).then_some(word != "muted"),
+        audio_in_car: (status == CallStatus::Active).then_some(!word.ends_with("phone")),
         active_since_unix_ms: connected.then_some(since),
-        held: matches!(word, "two" | "second" | "three")
+        held: matches!(word, "two" | "two-phone" | "second" | "three")
             .then(|| party("Sam Sample"))
             .flatten(),
         waiting: match word {

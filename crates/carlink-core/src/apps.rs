@@ -660,6 +660,9 @@ pub struct CallState {
     /// The sound of the connected call is in the car, not on the phone. `None` when
     /// the phone link cannot move it.
     pub audio_in_car: Option<bool>,
+    /// The link to the phone was lost in this call. It may go on at the phone, which
+    /// is being connected again; until then it cannot be ended from here.
+    pub link_lost: bool,
     /// How the last read of the contacts of this phone ended.
     pub contacts: ContactsRead,
     /// When contacts were read last since the start, ms since the Unix epoch.

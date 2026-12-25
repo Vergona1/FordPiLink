@@ -557,6 +557,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         car: Arc::new(carplay.clone()),
         clock,
         sounds: media_sounds,
+        wishes: apps.wishes.clone(),
         boot: resume::boot_id(),
     });
     let stop_rx = shutdown.clone();

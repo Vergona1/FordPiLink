@@ -1000,6 +1000,7 @@ async fn pairing(to: &Services, command: PairingCommand) -> ServiceResult<()> {
         PairingCommand::ConfirmBluetoothPasskey { accept } => {
             to.bluetooth.confirm_passkey(accept).await
         }
+        PairingCommand::ConnectBluetooth => to.bluetooth.connect().await,
         PairingCommand::ForgetBluetoothDevice { address } => to.bluetooth.forget(&address).await,
     }
 }

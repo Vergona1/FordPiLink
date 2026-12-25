@@ -110,6 +110,10 @@ impl MusicPlayer for FocusedMusic {
         Ok(())
     }
 
+    fn is_connected(&self) -> bool {
+        self.music.is_connected()
+    }
+
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
         self.wishes.unless_failed(self.music.pick_up(music)).await?;
         self.yield_video().await;

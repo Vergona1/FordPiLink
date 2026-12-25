@@ -144,6 +144,38 @@ pub async fn resume(player: &dyn LocalPlayer) -> ServiceResult<()> {
     })
 }
 
+/// Goes on with the music after a start of the car, and waits until it plays: a player
+/// whose connection has died still takes the command.
+pub async fn go_on(player: &dyn LocalPlayer) -> ServiceResult<()> {
+    let command = match player.now() {
+        Some(_) => LocalCommand::Resume,
+        None => LocalCommand::TakeOver,
+    };
+    pick_up(player, command).await
+}
+
+/// Starts music of an earlier drive. `Denied` when Spotify answers and plays nothing.
+pub async fn pick_up(player: &dyn LocalPlayer, command: LocalCommand) -> ServiceResult<()> {
+    player.send(command)?;
+    if started(player, |_| true).await.is_some() {
+        return Ok(());
+    }
+    if answers(player).await {
+        Err(ServiceError::denied("Spotify does not play that"))
+    } else {
+        Err(ServiceError::timeout("Spotify does not answer"))
+    }
+}
+
+/// Whether Spotify answers a question right now.
+async fn answers(player: &dyn LocalPlayer) -> bool {
+    let Some(catalog) = player.catalog() else {
+        return false;
+    };
+    let answer = tokio::time::timeout(START_WAIT, catalog.played()).await;
+    matches!(answer, Ok(Ok(_) | Err(ServiceError::NotFound(_))))
+}
+
 /// The context that plays the results of a search.
 pub fn search_uri(query: &str) -> String {
     let words: Vec<String> = query.split_whitespace().map(crate::uri::enc).collect();
@@ -286,7 +318,7 @@ pub(crate) mod fake {
     pub(crate) struct FakeLocal {
         pub(crate) state: Mutex<Playback>,
         pub(crate) sent: Mutex<Vec<LocalCommand>>,
-        /// `TakeOver` and `Play` have no effect.
+        /// `TakeOver`, `Resume` and `Play` have no effect.
         pub(crate) deaf: bool,
         pub(crate) offline: std::sync::atomic::AtomicBool,
         pub(crate) playing: watch::Sender<bool>,
@@ -372,7 +404,7 @@ pub(crate) mod fake {
                 LocalCommand::Pause => {
                     self.state.lock().unwrap().moved(0, false);
                 }
-                LocalCommand::Resume => {
+                LocalCommand::Resume if !self.deaf => {
                     self.state.lock().unwrap().moved(0, true);
                 }
                 _ => {}
@@ -486,5 +518,32 @@ mod tests {
             deaf.sent.lock().unwrap().last(),
             Some(&LocalCommand::TakeOver)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_of_the_last_drive_counts_only_once_it_plays() {
+        use crate::spotify_pages::fake::FakeCatalog;
+        let from = || LocalCommand::PlayFrom {
+            context: None,
+            uri: "spotify:track:a".into(),
+            position_ms: 5_000,
+        };
+        // The song is still loaded, and the connection is dead.
+        let mut dead = FakeLocal::new(true);
+        dead.load("spotify:track:a", false);
+        assert_eq!(go_on(&dead).await.unwrap_err().kind(), "timeout");
+        let told = dead.sent.lock().unwrap().last().cloned();
+        assert_eq!(told, Some(LocalCommand::Resume));
+        assert_eq!(pick_up(&dead, from()).await.unwrap_err().kind(), "timeout");
+        // Spotify answers and does not play it.
+        dead.catalog = Some(Arc::new(FakeCatalog::default()));
+        assert_eq!(pick_up(&dead, from()).await.unwrap_err().kind(), "denied");
+
+        let good = FakeLocal::new(false);
+        go_on(&good).await.unwrap();
+        good.send(LocalCommand::Pause).unwrap();
+        go_on(&good).await.unwrap();
+        pick_up(&good, from()).await.unwrap();
+        assert!(good.now().unwrap().playing);
     }
 }

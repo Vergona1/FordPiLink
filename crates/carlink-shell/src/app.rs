@@ -40,6 +40,7 @@ use crate::ui::dock::HomePress;
 use crate::ui::home::HomeView;
 use crate::ui::opening::Opening;
 use crate::ui::overlay::assistant_active;
+use crate::ui::roll::List;
 
 /// Where a finger is lifted that must not tap anything.
 const NOWHERE: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
@@ -223,7 +224,10 @@ pub struct ShellApp {
     pub(crate) mic: Option<crate::dictation::Dictation>,
     /// Places of an ambiguous navigation, to pick from on the search screen.
     pub(crate) nav_choices: Vec<Place>,
-    pub(crate) list_offset: usize,
+    /// The list of the screen, and how far it is moved.
+    pub(crate) list: List,
+    /// How far the contacts were moved when one of them was opened.
+    pub(crate) contacts_at: f32,
     pub(crate) started: Instant,
     /// A time that stands still, for tests and for pictures of the demo.
     clock: Option<u64>,
@@ -339,7 +343,8 @@ impl ShellApp {
             seen_field: None,
             mic: None,
             nav_choices: Vec::new(),
-            list_offset: 0,
+            list: List::default(),
+            contacts_at: 0.0,
             started: Instant::now(),
             clock: None,
             motion: Motion::default(),
@@ -837,7 +842,7 @@ impl ShellApp {
             self.music.leave();
         }
         self.contact_shown = None;
-        self.list_offset = 0;
+        self.list = List::default();
         if screen == Screen::Phone && self.stack.current() != screen {
             // Whoever is called most is one tap away.
             self.stack.phone = PhoneTab::Calls;
@@ -931,11 +936,14 @@ impl ShellApp {
                         Screen::Phone => self.contact_shown.take().is_some(),
                         _ => false,
                     };
+                    self.list = List::default();
                     if !inside {
                         self.stack.back();
+                    } else if self.stack.current() == Screen::Phone {
+                        // The contacts are where they were left.
+                        self.list = List::at(self.contacts_at);
                     }
                 }
-                self.list_offset = 0;
             }
             UiAction::SwitchSize => {
                 let now_ms = self.now_ms();
@@ -967,7 +975,7 @@ impl ShellApp {
                     self.leave_external();
                 }
                 self.stack.home();
-                self.list_offset = 0;
+                self.list = List::default();
             }
             UiAction::Assistant(open) => {
                 self.assistant_open = open;
@@ -1082,6 +1090,7 @@ impl ShellApp {
                 if !choices.is_empty() && self.stack.current() != Screen::Search {
                     self.open(Screen::Search);
                 }
+                self.list = List::default();
                 self.nav_choices = choices;
                 let (level, text) = match outcome.status {
                     NavDelivery::Started => {

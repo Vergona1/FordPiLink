@@ -2,16 +2,18 @@
 //! is nothing to list.
 
 use std::hash::Hash;
-use std::ops::Range;
 use std::time::Duration;
 
-use egui::{Align2, Color32, CornerRadius, Rect, Response, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, pos2, vec2};
 
 use crate::icons::IconKind;
 use crate::layout::{Layout, SearchGeometry};
 use crate::screen::grid::{EDGE, Grid, Pen, area};
 use crate::sizes::settings::GROUP_RADIUS;
-use crate::sizes::{BODY, CONTROL, HERO, HERO_TWO_LINES, MAIN_TOUCH, frame, phone};
+use crate::sizes::{
+    BODY, CONTROL, HERO, HERO_TWO_LINES, MAIN_TOUCH, SCALED_MIN_TOUCH, frame, lists, phone,
+};
+use crate::ui::roll::{Frame, Lying};
 use crate::ui::widgets::{self, Look};
 
 /// Free edge above a field and below a keyboard. A field of 100 then has the middle
@@ -68,14 +70,18 @@ pub(crate) struct Row {
     pub last: bool,
     /// The second line is a warning.
     pub warns: bool,
+    /// The part that takes the tap, if any.
+    pub reach: Option<Rect>,
 }
 
 impl Row {
     /// Row `index` of `count` in a card with this top left corner.
     pub(crate) fn of(card: Rect, height: f32, index: usize, count: usize) -> Self {
         let top = card.top() + height * index as f32;
+        let rect = area(card.left(), top, card.width(), height);
         Self {
-            rect: area(card.left(), top, card.width(), height),
+            rect,
+            reach: Some(rect),
             first: index == 0,
             last: index + 1 >= count,
             warns: false,
@@ -85,6 +91,12 @@ impl Row {
     /// The same with a second line that is a warning, if `on`.
     pub(crate) fn warning(self, on: bool) -> Self {
         Self { warns: on, ..self }
+    }
+
+    /// The same in a list that moves: what is cut takes no tap.
+    pub(crate) fn lying(self, list: &Lying) -> Self {
+        let reach = list.reach(self.rect);
+        Self { reach, ..self }
     }
 
     /// The line above it.
@@ -127,10 +139,12 @@ impl Row {
         sign: Option<IconKind>,
         salt: impl Hash + std::fmt::Debug,
     ) -> bool {
-        let response = pen.hit(self.rect, salt);
-        self.press(pen, self.rect, &response);
+        let response = self.reach.map(|part| pen.hit(part, salt));
+        if let Some(response) = &response {
+            self.press(pen, self.rect, response);
+        }
         self.show(pen, title, detail, colour, sign);
-        response.clicked()
+        response.is_some_and(|r| r.clicked())
     }
 
     /// The same without the finger.
@@ -177,11 +191,11 @@ pub(crate) struct Columns {
 }
 
 impl Columns {
-    /// Draws the grounds of `count` rows, of `all` in the list.
-    pub(crate) fn new(pen: &Pen<'_>, top: f32, height: f32, count: usize, all: usize) -> Self {
+    /// Draws the grounds of `count` rows. A `long` list has the arrows beside it.
+    pub(crate) fn new(pen: &Pen<'_>, top: f32, height: f32, count: usize, long: bool) -> Self {
         let s = pen.g.sizes;
         let high = |n: usize| height * n as f32;
-        let (second, width) = if all > count {
+        let (second, width) = if long {
             (s.tile_x[1], s.tile_width)
         } else {
             let gap = s.tile_x[1] - s.tile_x[0] - s.tile_width;
@@ -212,23 +226,27 @@ pub(crate) fn page_rows(g: &Grid, top: f32) -> usize {
     (((g.height - EDGE - top) / phone::ROW).floor().max(1.0)) as usize * 2
 }
 
-/// The part of a list that shows, with the arrows that move it by a page.
-pub(crate) fn page(
+/// The room of `count` rows between a field and the keyboard and, when they do not
+/// fit, the places of the arrows (see [`Pen::arrows_at`]). They stand at the right
+/// edge of the screen as in every list, beside each other when the room is low.
+pub(crate) fn beside_arrows(
     pen: &Pen<'_>,
-    offset: &mut usize,
+    room: Rect,
+    height: f32,
     count: usize,
-    capacity: usize,
-) -> Range<usize> {
-    let start = widgets::window(*offset, count, capacity).start;
-    // Nothing changes its column.
-    let start = start.next_multiple_of(2).min(count);
-    let range = start..(start + capacity).min(count);
-    match pen.arrows(range.start > 0, range.end < count) {
-        0 => {}
-        1 => *offset = range.end,
-        _ => *offset = range.start.saturating_sub(capacity),
+) -> (Rect, Option<[Pos2; 2]>) {
+    if !Frame::within(room).of(height, count).is_long() {
+        return (room, None);
     }
-    range
+    let hit = lists::ARROW_HIT.max(SCALED_MIN_TOUCH / pen.g.px(1.0));
+    let (left, cy) = (pen.g.width - hit, room.center().y);
+    let places = if room.height() < hit * 2.0 {
+        [pos2(left - hit, cy), pos2(left, cy)]
+    } else {
+        let apart = (room.height() - hit) / 2.0;
+        [pos2(left, cy - apart), pos2(left, cy + apart)]
+    };
+    (room.with_max_x(places[0].x - EDGE), Some(places))
 }
 
 /// What is shown in place of something that was asked for.
@@ -416,7 +434,7 @@ mod tests {
     #[test]
     fn the_rows_of_both_columns_touch_and_round_the_ends_of_their_card() {
         with_pen(1334, |pen| {
-            let columns = Columns::new(pen, 136.0, 110.0, 5, 12);
+            let columns = Columns::new(pen, 136.0, 110.0, 5, true);
             let rows: Vec<Row> = (0..5).map(|n| columns.row(n)).collect();
             assert_eq!(rows[0].rect, area(168.0, 136.0, 516.0, 110.0));
             assert_eq!(rows[1].rect, area(708.0, 136.0, 516.0, 110.0));
@@ -431,24 +449,11 @@ mod tests {
     fn a_list_without_arrows_ends_at_the_right_margin() {
         for (width, each) in [(1334, 555.0), (1920, 848.0)] {
             with_pen(width, |pen| {
-                let columns = Columns::new(pen, 136.0, 110.0, 4, 4);
+                let columns = Columns::new(pen, 136.0, 110.0, 4, false);
                 let (first, second) = (columns.row(0).rect, columns.row(1).rect);
                 assert_eq!((first.width(), second.width()), (each, each));
                 assert_eq!(second.left() - first.right(), frame::TILE_GAP);
                 assert_eq!(second.right(), width as f32 - frame::RIGHT);
-            });
-        }
-    }
-
-    #[test]
-    fn paging_reaches_the_last_row_and_keeps_the_columns() {
-        for count in [0, 1, 10, 11, 24, 25] {
-            with_pen(1334, |pen| {
-                let mut offset = count;
-                let range = page(pen, &mut offset, count, 10);
-                assert_eq!(range.end, count);
-                assert_eq!(range.start % 2, 0, "{count}");
-                assert!(range.len() <= 10 && range.len() >= count.min(9));
             });
         }
     }

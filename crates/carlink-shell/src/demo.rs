@@ -122,6 +122,9 @@ const CONTACTS: &[(&str, &str)] = &[
     ("Maximiliana Exampleton-Featherstonehaugh", "+15125550142"),
 ];
 
+/// Contacts after them that have only a number in their name.
+const MORE_CONTACTS: usize = 24;
+
 /// The favourites of the made-up iPhone, and what they are called there.
 const FAVOURITES: &[(&str, &str, &str)] = &[
     ("Alex Demo", "mobile", "+15125550123"),
@@ -997,14 +1000,18 @@ impl FakeDaemon {
             }
             CallCommand::FindContacts { request_id, query } => {
                 let q = query.to_lowercase();
-                let items = CONTACTS
-                    .iter()
-                    .filter(|(name, _)| q.is_empty() || name.to_lowercase().contains(&q))
+                let known = CONTACTS.iter().map(|(n, d)| ((*n).into(), (*d).into()));
+                // More of them than the screen has room for.
+                let more = (1..=MORE_CONTACTS)
+                    .map(|n| (format!("Demo Person {n}"), format!("+151255502{n:02}")));
+                let items = known
+                    .chain(more)
+                    .filter(|(name, _): &(String, String)| name.to_lowercase().contains(&q))
                     .map(|(name, number)| Contact {
-                        name: (*name).into(),
+                        name,
                         numbers: vec![PhoneNumber {
                             label: "mobile".into(),
-                            number: (*number).into(),
+                            number,
                         }],
                         address: None,
                     })

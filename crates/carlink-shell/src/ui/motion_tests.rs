@@ -5,15 +5,16 @@ use std::time::Duration;
 use carlink_core::config::ThemeMode;
 use carlink_core::ipc::MusicCommand;
 use carlink_core::{
-    AppId, AppInfo, CallState, CallStatus, Destination, DestinationSource, DisplayInfo, MusicPage,
-    ShellCommand, ShellEvent, ToastLevel,
+    AppId, AppInfo, CallRecord, CallState, CallStatus, Contact, Destination, DestinationSource,
+    DisplayInfo, GeoPoint, MusicPage, PhoneNumber, Place, ShellCommand, ShellEvent, ToastLevel,
+    VideoItem,
 };
 use eframe::App as _;
 use egui::{Color32, Event, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
 
 use crate::app::{OPENING_HOLD_MS, ShellApp, UiAction};
 use crate::motion::{MOST, STEP};
-use crate::screen::Screen;
+use crate::screen::{PhoneTab, Screen};
 use crate::sizes::bar;
 use crate::state::ShellInput;
 use crate::theme::Palette;
@@ -692,6 +693,215 @@ fn a_finger_beside_a_list_does_not_stop_its_roll() {
     reel.finger(on, None);
     assert!(!reel.app.music.rolling());
     assert_eq!(reel.app.music.rolled(), held);
+}
+
+/// Opens a list, or fills it again.
+type Fill = fn(&mut ShellApp);
+
+/// Every list that is not the music's, long enough to move, and one of its rows.
+fn long_lists() -> Vec<(&'static str, Fill)> {
+    /// Once it is open, what was there is only replaced.
+    fn open(app: &mut ShellApp, screen: Screen) {
+        if app.stack.current() != screen {
+            app.open(screen);
+        }
+    }
+    fn phone(app: &mut ShellApp, tab: PhoneTab) {
+        open(app, Screen::Phone);
+        app.stack.phone = tab;
+        let number = |n: usize| PhoneNumber {
+            label: format!("phone {n}"),
+            number: format!("55501{n:05}"),
+        };
+        let contact = |n: usize| Contact {
+            name: format!("Person {n}"),
+            numbers: vec![number(n)],
+            address: None,
+        };
+        app.state.contacts = (0..300).map(contact).collect();
+        let calls = (0..40).map(|n| CallRecord {
+            number: Some(number(n).number),
+            name: Some(format!("Person {n}")),
+            ..CallRecord::default()
+        });
+        app.state.phone_lists.calls = calls.collect();
+    }
+    vec![
+        ("(\"row\", 2", |app| phone(app, PhoneTab::Contacts)),
+        ("(\"call\", 0", |app| phone(app, PhoneTab::Calls)),
+        ("(\"favourite\", 0", |app| phone(app, PhoneTab::Calls)),
+        ("(\"row\", 0", |app| {
+            phone(app, PhoneTab::Contacts);
+            app.contact_filter_open = true;
+        }),
+        ("(\"number\", 2", |app| {
+            phone(app, PhoneTab::Contacts);
+            let contacts = &app.state.contacts;
+            let numbers = contacts.iter().take(40);
+            let numbers = numbers.flat_map(|c| c.numbers.clone()).collect();
+            app.contact_shown = Some(Contact {
+                name: "Everybody".into(),
+                numbers,
+                address: None,
+            });
+        }),
+        ("(\"row\", 0", |app| {
+            open(app, Screen::Search);
+            let known = |n: usize| {
+                Destination::from_query(format!("Place {n}"), DestinationSource::Shortcut)
+            };
+            app.state.recents = (0..30).map(known).collect();
+        }),
+        ("(\"row\", 0", |app| {
+            open(app, Screen::Search);
+            app.nav_choices = (0..30).map(place_named).collect();
+        }),
+        ("(\"row\", 2", |app| {
+            open(app, Screen::Fuel);
+            app.state.places = Some((0..40).map(place_named).collect());
+        }),
+        ("(\"row\", 0", |app| {
+            open(app, Screen::Video);
+            let video = |n: usize| VideoItem {
+                id: format!("v{n}"),
+                title: format!("Video {n}"),
+                channel: None,
+                duration_s: None,
+                url: String::new(),
+            };
+            app.state.video_results = (0..30).map(video).collect();
+        }),
+        ("(\"bar-choice\", Some(", |app| {
+            open(app, Screen::SideBar);
+            let more = (0..30).map(|n| AppInfo {
+                id: AppId::Android(format!("org.example.app{n}")),
+                title: format!("App {n}"),
+                available: true,
+                running: false,
+            });
+            app.state.apps.extend(more);
+        }),
+    ]
+}
+
+fn place_named(n: usize) -> Place {
+    let place = serde_json::json!({
+        "name": format!("Place {n}"),
+        "location": GeoPoint::new(30.0, -97.0),
+    });
+    serde_json::from_value(place).expect("a place")
+}
+
+#[test]
+fn every_list_follows_the_finger_and_no_scroll_dials_or_opens() {
+    for (i, (row, set)) in long_lists().into_iter().enumerate() {
+        let mut reel = Reel::new();
+        // It draws once before the list is there, as after an answer.
+        set(&mut reel.app);
+        reel.rest();
+        set(&mut reel.app);
+        reel.rest();
+        let target = |reel: &mut Reel, row: &str| {
+            take_targets();
+            reel.step();
+            let all = take_targets();
+            let found = all.iter().find(|(_, name)| name.contains(row));
+            found
+                .unwrap_or_else(|| panic!("{i}: no {row} in {all:?}"))
+                .0
+        };
+        let mut at = target(&mut reel, row).center();
+        let page = |reel: &Reel| {
+            let app = &reel.app;
+            (
+                format!("{:?} {:?}", app.stack, app.contact_shown),
+                app.sent.len(),
+                app.bar_place,
+            )
+        };
+        let before = page(&reel);
+        let (start, from) = (at, reel.app.list.y());
+        reel.finger(at, Some(true));
+        reel.drag(&mut at, vec2(0.0, -20.0), 1);
+        assert_eq!(reel.app.list.y(), from, "{i}: it may still be a tap");
+        reel.drag(&mut at, vec2(0.0, -30.0), 6);
+        // One to one, from where the finger was no longer a tap.
+        let moved = reel.app.list.y() - from;
+        assert!((150.0..=200.0).contains(&moved), "{i}: {moved}");
+        let held = reel.app.list.y();
+        reel.drag(&mut at, vec2(0.0, -30.0), 1);
+        assert!((reel.app.list.y() - held - 30.0).abs() < 0.1, "{i}");
+        reel.finger(at, Some(false));
+        reel.step();
+        assert!(reel.app.list.rolls(), "{i}: it rolls on");
+        assert!(reel.app.list.y() > held + 30.0, "{i}");
+        assert_eq!(page(&reel), before, "{i}: a scroll does nothing else");
+        // A finger that stops it does nothing else either.
+        reel.finger(start, Some(true));
+        let stopped = reel.app.list.y();
+        reel.finger(start, None);
+        reel.finger(start, Some(false));
+        assert!(!reel.app.list.rolls(), "{i}");
+        assert_eq!(reel.app.list.y(), stopped, "{i}");
+        reel.rest();
+        assert_eq!(page(&reel), before, "{i}: the touch only stopped it");
+        // Back to the start against its end, and there it stands still.
+        let mut at = start;
+        reel.finger(at, Some(true));
+        reel.drag(&mut at, vec2(0.0, 45.0), 5);
+        reel.finger(at, Some(false));
+        reel.rest_for(90);
+        // As often as it takes from far down.
+        for _ in 0..20 {
+            let mut at = start;
+            reel.finger(at, Some(true));
+            reel.drag(&mut at, vec2(0.0, 45.0), 5);
+            reel.finger(at, Some(false));
+            reel.rest_for(90);
+        }
+        assert!(reel.app.list.y() < 0.01, "{i}");
+        assert_eq!(page(&reel), before, "{i}");
+        // The arrows are still there.
+        let down = target(&mut reel, "list-down").center();
+        reel.finger(down, Some(true));
+        reel.finger(down, Some(false));
+        reel.step();
+        assert!(reel.app.list.y() > 50.0, "{i}: {}", reel.app.list.y());
+        assert_eq!(page(&reel), before, "{i}");
+    }
+}
+
+#[test]
+fn the_contacts_are_where_they_were_left() {
+    let mut reel = Reel::new();
+    for _ in 0..2 {
+        long_lists()[0].1(&mut reel.app);
+        reel.rest();
+    }
+    let two = |n: &str| PhoneNumber {
+        label: n.into(),
+        number: format!("555010{n}"),
+    };
+    for contact in &mut reel.app.state.contacts {
+        contact.numbers = vec![two("1"), two("2")];
+    }
+    let mut at = pos2(700.0, 700.0);
+    reel.finger(at, Some(true));
+    reel.drag(&mut at, vec2(0.0, -45.0), 8);
+    reel.finger(at, Some(false));
+    reel.rest_for(90);
+    let left = reel.app.list.y();
+    assert!(left > 300.0);
+    let on = pos2(400.0, 600.0);
+    reel.finger(on, Some(true));
+    reel.finger(on, Some(false));
+    reel.rest();
+    assert!(reel.app.contact_shown.is_some());
+    assert_eq!(reel.app.list.y(), 0.0);
+    reel.app.apply(UiAction::Back);
+    reel.rest();
+    assert!(reel.app.contact_shown.is_none());
+    assert_eq!(reel.app.list.y(), left);
 }
 
 #[test]

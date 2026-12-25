@@ -100,6 +100,19 @@ mod screens {
     const LONG: &str = "Dr. Wilhelmina WWWWWWWWW von und zu Hohenschwangau-Neuschwanstein, the \
                         third of that name, with everything that goes with it";
 
+    /// Screens with a list that moves under the finger.
+    const LISTS: [&str; 9] = [
+        "music",
+        "contact",
+        "favourites",
+        "recent calls",
+        "side bar",
+        "search",
+        "fuel",
+        "video",
+        "numbers",
+    ];
+
     struct Stage {
         app: ShellApp,
         ctx: egui::Context,
@@ -346,7 +359,7 @@ mod screens {
                 app.stack,
                 app.music.spot(),
                 field,
-                app.list_offset,
+                app.list.y(),
                 app.contact_filter_open,
                 app.call_keypad,
                 app.phone_digits,
@@ -390,7 +403,7 @@ mod screens {
                             say(&format!("is {smallest} px of {least}"));
                         }
                         // Lists run out below the screen and on a shelf to the right.
-                        let list = name.starts_with("music")
+                        let list = LISTS.iter().any(|list| name.starts_with(list))
                             && shape.clip_rect.width() < window.width() - l.dock_w - 1.0;
                         if !list
                             && !window

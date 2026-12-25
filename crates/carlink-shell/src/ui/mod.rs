@@ -12,6 +12,7 @@ pub(crate) mod music;
 pub mod opening;
 pub mod overlay;
 pub mod phone;
+pub(crate) mod roll;
 pub mod search;
 pub mod settings;
 mod settings_bar;

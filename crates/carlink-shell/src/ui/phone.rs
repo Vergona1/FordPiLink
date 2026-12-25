@@ -23,6 +23,7 @@ use crate::sizes::search::{FIELD_HEIGHT, ROW as FILTER_ROW};
 use crate::sizes::{CONTROL, HERO, SMALL_TEXT, TOUCH_GAP, frame};
 use crate::theme::Palette;
 use crate::ui::calls;
+use crate::ui::roll::{Frame, List, TOP_BAR};
 use crate::ui::search::rows::{self, Columns, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
@@ -140,7 +141,7 @@ impl ShellApp {
         let motion = &mut self.motion;
         if let Some(tapped) = widgets::tabs(pen, motion, "phone", &names, chosen, width) {
             self.stack.phone = tabs[tapped];
-            self.list_offset = 0;
+            self.list = List::default();
         }
         match self.stack.phone {
             PhoneTab::Contacts => self.draw_contacts(pen, a, now_ms),
@@ -179,18 +180,22 @@ impl ShellApp {
             }
             self.keyboard = crate::keyboard::Keyboard::new();
             self.repeat.release();
-            self.list_offset = 0;
+            self.list = List::default();
         }
 
         if contacts.is_empty() {
             self.draw_no_contacts(pen, a, &mut page, connected, now_ms);
         }
         ctx.data_mut(|d| d.insert_temp(memory, page));
-        let capacity = rows::page_rows(&pen.g, CONTACTS_TOP);
-        let range = rows::page(pen, &mut self.list_offset, contacts.len(), capacity);
-        let columns = Columns::new(pen, CONTACTS_TOP, ROW, range.len(), contacts.len());
-        for (slot, index) in range.enumerate() {
-            if draw_contact(pen, columns.row(slot), &contacts[index], index) {
+        let count = contacts.len();
+        let frame = Frame::down(pen, LEFT, field.bottom() + EDGE, CONTACTS_TOP);
+        let frame = frame.of(ROW, count.div_ceil(2));
+        let list = self.roll_list(pen, frame, None);
+        let ink = &pen.clipped(list.seen);
+        let columns = Columns::new(ink, list.first(), ROW, count, frame.is_long());
+        for index in list.shown_pairs(count) {
+            let row = columns.row(index).lying(&list);
+            if draw_contact(ink, row, &contacts[index], index) {
                 self.choose_contact(&contacts[index], a);
             }
         }
@@ -204,7 +209,8 @@ impl ShellApp {
             [number] => self.dial(number.number.clone(), a),
             _ => {
                 self.contact_shown = Some(contact.clone());
-                self.list_offset = 0;
+                self.contacts_at = self.list.y();
+                self.list = List::default();
             }
         }
     }
@@ -216,10 +222,12 @@ impl ShellApp {
         }
         pen.title(&contact.name, true, rows::right(&pen.g));
         let numbers = numbers_of(contact);
-        let capacity = rows::page_rows(&pen.g, frame::TOP);
-        let range = rows::page(pen, &mut self.list_offset, numbers.len(), capacity);
-        let columns = Columns::new(pen, frame::TOP, ROW, range.len(), numbers.len());
-        for (slot, index) in range.enumerate() {
+        let count = numbers.len();
+        let frame = Frame::down(pen, LEFT, TOP_BAR, frame::TOP).of(ROW, count.div_ceil(2));
+        let list = self.roll_list(pen, frame, None);
+        let ink = &pen.clipped(list.seen);
+        let columns = Columns::new(ink, list.first(), ROW, count, frame.is_long());
+        for index in list.shown_pairs(count) {
             let number = numbers[index];
             let shown = format::phone_number(&number.number);
             let label = first_large(&number.label);
@@ -228,8 +236,8 @@ impl ShellApp {
             } else {
                 (&label, Some(shown.as_str()))
             };
-            let (row, ink) = (columns.row(slot), pen.p.text);
-            if row.draw(pen, title, below, ink, None, ("number", index)) {
+            let (row, colour) = (columns.row(index).lying(&list), pen.p.text);
+            if row.draw(ink, title, below, colour, None, ("number", index)) {
                 self.dial(number.number.clone(), a);
             }
         }
@@ -328,25 +336,26 @@ impl ShellApp {
             pos2(field.left(), (field.bottom() + EDGE).max(frame::TOP)),
             pos2(keyboard.right(), keyboard.top() - EDGE),
         );
-        let capacity = (list.height().max(0.0) / FILTER_ROW).floor() as usize;
-        let matches: Vec<(usize, Contact)> = self
-            .state
-            .contacts
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| name_matches(&c.name, &self.contact_filter))
-            .take(capacity)
-            .map(|(i, c)| (i, c.clone()))
+        // Taken and put back: a whole phone book is not copied for every picture.
+        let contacts = std::mem::take(&mut self.state.contacts);
+        let matches: Vec<usize> = (0..contacts.len())
+            .filter(|i| name_matches(&contacts[*i].name, &self.contact_filter))
             .collect();
-        let high = FILTER_ROW * matches.len() as f32;
-        let card = rows::card(pen, list.left(), list.top(), list.width(), high);
-        for (slot, (index, contact)) in matches.iter().enumerate() {
-            let row = Row::of(card, FILTER_ROW, slot, matches.len());
-            if draw_contact(pen, row, contact, *index) {
+        let count = matches.len();
+        let (list, arrows) = rows::beside_arrows(pen, list, FILTER_ROW, count);
+        let rolled = self.roll_list(pen, Frame::within(list).of(FILTER_ROW, count), arrows);
+        let ink = &pen.clipped(rolled.seen);
+        let high = FILTER_ROW * count as f32;
+        let card = rows::card(ink, list.left(), rolled.first(), list.width(), high);
+        for slot in rolled.shown() {
+            let row = Row::of(card, FILTER_ROW, slot, count).lying(&rolled);
+            let contact = &contacts[matches[slot]];
+            if draw_contact(ink, row, contact, matches[slot]) {
                 self.choose_contact(contact, a);
                 close = true;
             }
         }
+        self.state.contacts = contacts;
 
         let mut text = self.contact_filter.clone();
         self.keyboard.confirm = "Done";
@@ -362,6 +371,7 @@ impl ShellApp {
             now_ms,
         );
         if out.edited {
+            self.list = List::default();
             self.contact_filter = text;
         }
         if out.submit || close {
@@ -568,7 +578,8 @@ impl ShellApp {
     /// Hides the filter keyboard and asks for the filtered list.
     fn close_contact_filter(&mut self, a: &mut Vec<UiAction>) {
         self.contact_filter_open = false;
-        self.list_offset = 0;
+        self.list = List::default();
+        self.contacts_at = 0.0;
         self.repeat.release();
         self.state.no_contacts = false;
         self.search_contacts(a);

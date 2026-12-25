@@ -137,6 +137,8 @@ pub enum CoreEvent {
     /// The car plays its own sound through MainAudio, the radio say, and ours is
     /// not heard (`true`), or ours is heard again (`false`).
     CarSound(bool),
+    /// The internet can be reached again. Whoever waits before the next try tries now.
+    InternetBack,
 }
 
 /// Default capacity of the event bus.
@@ -175,6 +177,20 @@ impl EventBus {
             level,
             text: text.into(),
         });
+    }
+
+    /// Resolves with the next [`CoreEvent::InternetBack`] after this call.
+    pub fn internet_back(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut news = self.subscribe();
+        async move {
+            loop {
+                match news.recv().await {
+                    Ok(CoreEvent::InternetBack) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                }
+            }
+        }
     }
 
     /// A new subscriber; it sees events published after this call.
@@ -221,6 +237,20 @@ mod tests {
             Err(broadcast::error::RecvError::Lagged(3))
         ));
         assert!(matches!(rx.recv().await, Ok(CoreEvent::Link(s)) if s.attempt == 3));
+    }
+
+    #[tokio::test]
+    async fn only_news_of_the_internet_wakes_who_waits_for_it() {
+        let bus = EventBus::new(2);
+        bus.publish(CoreEvent::InternetBack);
+        let back = tokio::spawn(bus.internet_back());
+        for night in [true, false, true, false] {
+            bus.publish(CoreEvent::NightMode(night));
+        }
+        tokio::task::yield_now().await;
+        assert!(!back.is_finished(), "the news from before is old");
+        bus.publish(CoreEvent::InternetBack);
+        back.await.unwrap();
     }
 
     #[test]

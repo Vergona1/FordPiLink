@@ -668,6 +668,10 @@ impl ConnectDevice {
                     _ = shutdown.wait() => return,
                     _ = self.signed_in.notified() => continue,
                     _ = tokio::time::sleep(plan::reconnect_delay(failures)), if try_again => continue,
+                    _ = self.events.internet_back(), if try_again => {
+                        failures = 0;
+                        continue;
+                    }
                 }
             };
             told_owner = false;
@@ -738,6 +742,8 @@ impl ConnectDevice {
                 _ = shutdown.wait() => return,
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.signed_in.notified() => {}
+                // Not up to a minute later: the music is to go on with the Wi-Fi.
+                _ = self.events.internet_back() => failures = 0,
             }
         }
     }

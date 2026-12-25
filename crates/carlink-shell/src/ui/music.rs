@@ -394,9 +394,10 @@ impl ShellApp {
         }
     }
 
-    /// Starts with what plays, or else with the start page.
+    /// Starts with the song of Spotify, or else with its start page. What the phone plays
+    /// is not Spotify's: the small player on the pages leads to it.
     fn start_music(&mut self) {
-        if self.song().is_some() {
+        if self.song().is_some() && !self.phone_plays() {
             self.music.push(Spot::Player);
         } else {
             self.open_music_page(MusicPage::HOME);
@@ -464,8 +465,13 @@ impl ShellApp {
     pub(crate) fn player_shown(&self) -> bool {
         match self.music.spots.last() {
             Some(spot) => *spot == Spot::Player,
-            None => self.song().is_some(),
+            None => self.song().is_some() && !self.phone_plays(),
         }
+    }
+
+    /// The song is one of the phone's own player ("Phone audio").
+    pub(crate) fn phone_plays(&self) -> bool {
+        self.song().is_some_and(|t| t.source == MediaSource::Phone)
     }
 
     /// The song that is loaded in Spotify or on the phone, if any.

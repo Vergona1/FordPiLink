@@ -631,6 +631,10 @@ impl ShellApp {
                 if screen == Screen::Phone {
                     self.adding_call = false;
                 }
+                if screen == Screen::NowPlaying && self.player_shown() && self.phone_plays() {
+                    // The icon is Spotify's, not that of the phone's player.
+                    self.music.leave();
+                }
                 if self.stack.current() != screen || self.state.external_foreground() {
                     self.open(screen);
                 }

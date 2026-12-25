@@ -578,6 +578,38 @@ fn long_times_stay_beside_the_bar() {
 }
 
 #[test]
+fn the_icon_opens_spotify_also_while_the_phone_plays() {
+    let icon = || UiAction::OpenApp(carlink_core::AppId::Spotify);
+    for width in WIDTHS {
+        let mut stage = Stage::new(width, |app| {
+            let now = app.state.now_playing.as_mut().expect("a song");
+            (now.source, now.playing) = (carlink_core::MediaSource::Phone, true);
+        });
+        stage.app.apply(icon());
+        assert!(!stage.app.player_shown(), "not in the first picture either");
+        stage.draw(vec![]);
+        assert!(!stage.app.player_shown());
+        assert!(stage.has("\"tile\""));
+
+        // What plays on the phone is one tap away, and the icon leads back.
+        let mini = stage.target("mini-player").center();
+        stage.tap(mini);
+        assert!(stage.app.player_shown() && stage.app.phone_plays());
+        stage.app.apply(icon());
+        stage.draw(vec![]);
+        assert!(!stage.app.player_shown());
+
+        // A song of Spotify has its player at once.
+        let now = stage.app.state.now_playing.as_mut().expect("a song");
+        now.source = carlink_core::MediaSource::Spotify;
+        stage.app.apply(UiAction::Home);
+        stage.app.apply(icon());
+        stage.draw(vec![]);
+        assert!(stage.app.player_shown());
+    }
+}
+
+#[test]
 fn the_player_without_music_offers_some_and_nothing_else() {
     for width in WIDTHS {
         let mut stage = Stage::new(width, |app| app.open(Screen::NowPlaying));

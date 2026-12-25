@@ -131,7 +131,8 @@ turn, End or Back comes or goes, nothing else moves.
   themselves. Icons of 80 px, centres at y 238, 330, 422 and 514, hit areas of 148 x 92.
 - The app in front has a mark of 6 x 40 px in the colour of `text` at its left. One without a place in the
   bar shows small (28 px) inside the sign of Home, because it was opened from there; nothing else changes.
-- Spotify is the built-in player, as on the home screen. The Android app is an entry of its own and can have
+- Spotify is the built-in player, as on the home screen. Its icon opens the song of Spotify or the start page,
+  also while the phone plays something else; "Phone audio" is behind the small player on those pages. The Android app is an entry of its own and can have
   a place too.
 - An app that is not installed leaves its place empty. It is back there when it returns.
 - The next turn has the room from y 560 to 676 (see "Next turn"), End or Back the 90 px from 676 to 766, and

@@ -274,6 +274,8 @@ step_sysctl() {
 
 step_network() {
     put 0644 root:root "$DEPLOY/network/90-carlink.conf" /etc/NetworkManager/conf.d/90-carlink.conf
+    # carlinkd chooses the network, as the user carlink and without sudo.
+    put 0644 root:root "$DEPLOY/polkit/50-carlink-wifi.rules" /etc/polkit-1/rules.d/50-carlink-wifi.rules
     put 0644 root:root "$DEPLOY/network/10-carlink-tap.link" /etc/systemd/network/10-carlink-tap.link
     put 0644 root:root "$DEPLOY/network/10-carlink-ncm.link" /etc/systemd/network/10-carlink-ncm.link
     # carlinkd answers mDNS on the car link itself; a second responder there

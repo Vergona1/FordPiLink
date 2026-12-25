@@ -1312,8 +1312,18 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
 * **Voice control of Waze has never met the real Waze.** Its labels come from help pages and other
   projects. Until the first test (section 10, row 17) expect some of them to be wrong; a wrong one makes
   a task fail, not press something else.
-* **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
-  there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
+* **Wi-Fi** belongs to NetworkManager, which also keeps the passwords. `carlinkd/src/wifi` watches it
+  over D-Bus and starts what NetworkManager stopped trying: a known network in range is joined 4 s
+  after it shows up, the one last chosen on the screen first, then the strongest. Without one it asks
+  for a scan every 10 s for 5 min, every 30 s up to 30 min, and every 60 s for ever. A link that works
+  is left alone, and nothing is looked for during a call. A link without the internet is kept, unless
+  its router does not answer for 90 s (`/proc/net/arp`); then it is built anew, every 5 min at most.
+  `CoreEvent::InternetBack` wakes whoever waits before the next try (the Spotify device).
+  The car screen joins networks with `WifiCommand`; a password goes from the shell to the daemon only.
+  A new network is a new profile, which is deleted when it does not work; then the one before is
+  started again. Its UUID is in `<data_dir>/wifi.json` meanwhile, for the case that the power goes.
+  Pages to sign in (captive portals) and networks with a user name are not supported. **The D-Bus
+  part is only type-checked, it has not met the real NetworkManager yet.**
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the
   Windows machine the video path is exercised with the test pattern and a stub encoder only.
 * "Looks like CarPlay" means the design language (icon grid, dock, large targets, light/dark),

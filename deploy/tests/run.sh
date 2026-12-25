@@ -291,6 +291,14 @@ done
 check "sound and picture may go before the apps" 1 "$(grep -c '^LimitNICE=-11$' "$root/etc/systemd/system/carlinkd.service")"
 check "dock width that differs from the settings is told" 1 "$(grep -c 'dock_px under .* is 148, but the dock is 120 wide' "$work/log1")"
 check "sudoers has one rule" 'carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent' "$(grep NOPASSWD "$root/etc/sudoers.d/carlink-intent")"
+nm=$root/etc/NetworkManager/conf.d/90-carlink.conf
+check "the Wi-Fi is tried for ever" $'[main]\nautoconnect-retries-default=0' "$(grep -A9 '^\[main\]' "$nm" | grep -v '^#' | head -n 2)"
+check "the Wi-Fi saves no power" $'[connection-carlink]\nwifi.powersave=2' "$(grep -A9 '^\[connection-carlink\]' "$nm" | grep -v '^#')"
+polkit=$root/etc/polkit-1/rules.d/50-carlink-wifi.rules
+check "carlink may do four things with the network" "enable-disable-wifi network-control settings.modify.system wifi.scan " \
+    "$(sed -n 's/.*case "org\.freedesktop\.NetworkManager\.\(.*\)":.*/\1/p' "$polkit" | sort | tr '\n' ' ')"
+check "and nothing else, and nobody else may" "1 1 4" \
+    "$(grep -c 'Result\.YES' "$polkit") $(grep -c 'subject.user !== "carlink"' "$polkit") $(grep -c 'case ' "$polkit")"
 check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes)"
 for d in system/bluetooth system/avahi-daemon user/pipewire user/pipewire-pulse user/wireplumber; do
     check_ok "$d has the restart drop-in" test -f "$root/etc/systemd/$d.service.d/50-carlink.conf"
@@ -366,6 +374,21 @@ have() { if command -v "$1" >/dev/null; then return 0; fi; echo "skip  $1 is not
 if have shellcheck; then check_ok shellcheck shellcheck -x install.sh uninstall.sh waydroid-setup.sh lib/*.sh bin/* tests/run.sh; fi
 if have dtc; then check_ok "dtc overlay" dtc -q -@ -I dts -O dtb -o "$work/o.dtbo" overlays/carlink-dwc2.dts; fi
 if have visudo; then check_ok "visudo" visudo -c -q -f sudoers/carlink-intent; fi
+if have node; then
+    # The rule itself, with a stand-in for polkit.
+    check "polkit rule" "yes yes yes yes - - -" "$(node -e '
+        let rule;
+        const polkit = { Result: { YES: "yes", NOT_HANDLED: "-" }, addRule: (f) => { rule = f; } };
+        new Function("polkit", require("fs").readFileSync("polkit/50-carlink-wifi.rules", "utf8"))(polkit);
+        const nm = "org.freedesktop.NetworkManager.";
+        const ask = (user, id) => rule({ id }, { user });
+        console.log([
+            ask("carlink", nm + "wifi.scan"), ask("carlink", nm + "network-control"),
+            ask("carlink", nm + "settings.modify.system"), ask("carlink", nm + "enable-disable-wifi"),
+            ask("carlink", nm + "settings.modify.hostname"), ask("carlink", "org.freedesktop.login1.reboot"),
+            ask("somebody", nm + "wifi.scan"),
+        ].join(" "));')"
+fi
 if have xmllint; then check_ok "rc.xml is well-formed" xmllint --noout labwc/rc.xml; fi
 if have systemd-analyze; then
     # Programs and the user do not exist here, so only syntax complaints count.

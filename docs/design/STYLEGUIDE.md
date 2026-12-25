@@ -229,16 +229,34 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   it. By day and by night like every other screen.
 - **Every list** follows the finger and rolls on like those of the music: calls, contacts, the numbers of a
   contact, places, fuel stops, videos and the apps for the side bar. The arrows stay, and bring the row that was cut
-  to the top. A finger that moved a list or stopped one taps nothing, and neither does a row of which less
+  to the top. Only the pages of the phone have none: a bar of 6 px at the right edge shows how much there is, while
+  the list moves and for 0.9 s after that. A finger that moved a list or stopped one taps nothing, and neither does a row of which less
   than 90 px are seen. Back from the numbers the contacts are where they were left.
-- **Phone**: opens on Calls, the first of the tabs Calls, Contacts and Keypad. Calls has up to six favorites
-  in rows of three, 170 high and 24 apart: name, which phone rings, and from 420 wide the initials in a circle.
-  One tap calls. Below them the last calls, the missed ones red with their sign. The tiles move away with the calls.
-  Grey shapes keep the places while the iPhone is asked, 30 s at most. For half a second after the page
-  moved by itself, or shows somebody else in the same place, a tap calls nobody. After "Ask again" it says
-  "Asking your iPhone" until the answer is there, 45 s at most. A list that the iPhone does not share says so in one calm sentence with
-  the way to its switch, and the other list stays. On all tabs: rows of 110; round keys of 130.
-  A contact with one number is called at once, one with more shows them to pick from.
+- **Phone**: four tabs over the width of the content, each with its sign: Favorites, Recents, Contacts, Keypad.
+  It opens on Favorites, on Recents when the iPhone has no favorites or a call was missed, and else on the tab that was
+  tapped last. Nothing stands in boxes: people on the plain ground, one below the other.
+- **People** are a round picture with the first letters of the first and the last name, white and bold on one of
+  eight calm colours that run a little darker downwards. A name always has the same colour. None of them is a red or
+  the green of Answer, and white has at least 4.5:1 on all. A number, "Office" and other places have a grey picture
+  with a person. There are no photos: they make the read of the phone slow.
+- **Favorites**: pictures of 160, three beside each other and five in the wide picture, 320 from row to row. Below
+  each the name (38) and which phone rings (34, `text dim`). One tap calls.
+- **Recents**: one column, rows of 100 with a picture of 76, the name, and below it the sign for the way of the
+  call and which phone it was, or "Missed", "Incoming", "Outgoing" when that is not known. A missed call has name and
+  sign in red. At the right the time, "Yesterday", the day of the week, or the date after a week. Calls with the same
+  person after each other are one row: "Mom (3)". Lines begin where the names do.
+- **Contacts**: a round field to search, then the names under their letters. The letter of the names at the top stays
+  in sight until the next one pushes it away; it takes no tap for the name below it. The strip at the right edge is
+  110 wide for the finger: a letter for every third, with dots between. The finger slides over it, the list follows
+  at once, and a circle of 150 beside it shows the letter. It never calls. One number is called at once; "2 numbers"
+  leads to a page with the picture (220) and the name at the left and the numbers at the right.
+- **Keypad**: in the middle, round keys of 110 with their letters, the green key below them. The number (52) and who has
+  it above; the key that takes a digit away is there only with a number, and goes on while it is held. 0 becomes a plus
+  after 0.5 s, only as the first sign.
+- **Nobody to show**: a sign of 108, a title, one sentence, and one button if something helps, in the middle of the page.
+  Pale shapes keep the places while the iPhone is asked, 30 s at most, and what comes stands where they were. For half a second after a page moved by itself, or
+  shows somebody else in the same place, a tap calls nobody. After "Ask again" it says "Asking your iPhone" until the
+  answer is there, 45 s at most. A list that the iPhone does not share says the way to its switch.
 - **Call**: a plain ground, the name large in the middle, below it only the running time ("00:10"), or a word
   while it does not run ("Calling…", "Ringing…", "On hold", "Incoming call"). No picture, no circle with letters.
   Below that one row of round buttons of 150 with their names (38), at most 300 apart: End first, filled red, then
@@ -250,7 +268,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
   they are in the row then, the sound as "To phone" or "To car", and the keypad is not there.
-- **Add Call** opens the pages of the phone (Calls, Contacts, Keypad) while the call goes on. "Back to call", in the
+- **Add Call** opens the pages of the phone while the call goes on. "Back to call", in the
   accent colour, is at the top right, and End is in the side bar. Whoever is chosen is called at once, and the first
   call goes on hold. Until the phone has begun with the new one all buttons are off: End could mean the first.
   A call that rings, and the end of the first one, close these pages.
@@ -258,7 +276,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   this order on every card too.
 - With the keypad open the keys have the left half, and name, End, Mute and Keypad the right one.
 - Tabs are always all there, also when a list is empty: nothing moves under a finger.
-- Two columns run to the right margin when the list has no arrows.
+- Two columns run to the right margin when the list has no arrows. The phone has only one.
 - **Fuel stops**: the distance, and "Closed" in the colour of a warning when that is known. Closed ones come
   last. An open page asks again when its list is five minutes old.
 - **Settings**: one column, one level per page. Display > Side bar is the way without dragging: the four
@@ -354,6 +372,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | Icon in the hand that comes over the side bar, or leaves it | Its size, 170 to 80 px | 133 ms |
 | List under the finger | 1:1 with it, from where it is no tap any more. It stands still at its ends | |
 | List let go | One decay for all, 3.2 per second | to rest |
+| Bar beside a list without arrows | It goes with a fade, 0.9 s after the last movement | 300 ms |
 | New song | The words change at once; cover and ground cross over | 233 ms |
 | Clock's pill, when the assistant begins or ends | Colour only | 167 ms |
 | Picture of an app that opens | A fade | 133 ms |

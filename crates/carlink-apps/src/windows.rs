@@ -117,6 +117,15 @@ impl AndroidPlace {
         place
     }
 
+    /// The window has a place in which the app is beside the dock.
+    pub fn fits(dock: u32, window: u32, app: u32) -> bool {
+        let x = window_x(dock, window, app);
+        let usual = i64::from(dock / 2);
+        [usual, usual - LEFT_BY]
+            .iter()
+            .any(|at| (x - at).abs() <= 1)
+    }
+
     /// The key that moves it there, with Super and Ctrl (`deploy/labwc/rc.xml`).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     const fn key(self) -> &'static str {

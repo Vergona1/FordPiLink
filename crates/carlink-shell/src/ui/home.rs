@@ -1,52 +1,125 @@
 //! The launcher: pages of app icons over a still picture, and arranging them.
 
-use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use carlink_core::{AppId, HomeLayout, ToastLevel};
 
-use crate::app::{ShellApp, UiAction};
+use crate::app::{OPENING_HOLD_MS, ShellApp, UiAction};
 use crate::arrange::{self, Arranging, Finger, Gestures, Outcome, Under};
 use crate::background::Wallpaper;
 use crate::icons::{self, IconKind};
 use crate::layout::{HomeGeometry, Layout};
+use crate::motion::{self, Motion, Spring, Trail};
+use crate::pins;
 use crate::screen::Screen;
 use crate::sizes::{self, home as size};
 use crate::theme::{self, Palette};
 use crate::tiles::{self, Tile};
+use crate::ui::bar_apps::BarView;
 use crate::ui::widgets::{self, Look, Press, hit};
 
-/// How fast a page settles after a swipe, ms.
-const SETTLE_MS: f32 = 70.0;
+/// A swipe that ends this fast turns the page, however short it was, px/s in a
+/// picture 882 px high.
+const FLICK: f32 = 700.0;
 /// How often a finger that rests is looked at.
 const GESTURE_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
-/// Icons moving aside, s.
-const REORDER_S: f32 = 0.18;
 /// An app that is not there after this long gets its name on the screen, ms.
-const OPENING_LABEL_MS: u64 = 400;
+const OPENING_LABEL_MS: u64 = 2_000;
 /// After this long the user is offered a way out, ms.
-const OPENING_SLOW_MS: u64 = 10_000;
+const OPENING_SLOW_MS: u64 = 8_000;
+/// How much of the ground of an app that opens is the colour of the night; the rest
+/// is the colour of the app.
+const OPENING_DARK: f32 = 0.85;
 
 /// What the launcher remembers between frames.
 #[derive(Debug, Default)]
 pub struct HomeView {
-    gestures: Gestures,
+    pub(super) gestures: Gestures,
     /// Set while apps are being arranged.
     pub(crate) arranging: Option<Arranging>,
     pub(super) page: usize,
     /// The page shown, with the part of a swipe.
     pub(super) scroll: f32,
-    last_ms: u64,
+    /// Where the page was held when a swipe began.
+    grip: Option<f32>,
+    trail: Trail,
+    /// The page on its way after a swipe, px.
+    settling: Option<Spring>,
+    /// Since when a page is there that turned without a finger, ms.
+    turned: Option<u64>,
     /// Icons on a page, as drawn last.
     per_page: usize,
     pub(super) wallpaper: Wallpaper,
-    /// The side bar's places for pinned apps, as drawn last while arranging.
-    pub(crate) pin_slots: Vec<Rect>,
+    /// The side bar while arranging.
+    pub(super) bar: BarView,
 }
 
 impl HomeView {
     /// Forgets a finger on the icons: lifting it opens and drops nothing.
     pub(crate) fn let_go(&mut self) {
         self.gestures.cancel();
+        // Its speed turns no page either: the page goes back to its place.
+        self.trail = Trail::default();
+    }
+
+    /// The page follows the finger from where it was taken. Let go, it goes on with
+    /// the speed of the finger to its place. A page that turns by itself is there at
+    /// once and fades in.
+    fn move_page(&mut self, width: f32, pages: usize, l: &Layout, motion: &mut Motion) {
+        let (now, last) = (motion.now(), pages as f32 - 1.0);
+        let swiped = self.gestures.swiped();
+        if swiped != 0.0 || (self.grip.is_some() && self.gestures.active()) {
+            let scroll = self.scroll;
+            if self.grip.is_none() {
+                self.trail = Trail::default();
+            }
+            let grip = *self.grip.get_or_insert_with(|| {
+                // What it took to tell a swipe from a tap does not move the page.
+                let slop = l.tap_slop();
+                scroll + swiped.clamp(-slop, slop) / width
+            });
+            self.settling = None;
+            // Where there is no other page nothing moves.
+            self.scroll = (grip - swiped / width).clamp(0.0, last);
+            self.trail.add(now, -swiped);
+            return;
+        }
+        if self.grip.take().is_some() && !motion.reduced() {
+            let speed = self.trail.speed(now);
+            let since = self.trail.last().unwrap_or(now);
+            let (from, to) = (self.scroll * width, self.page as f32 * width);
+            self.settling = Some(Spring::new(from, to, speed, since));
+        }
+        let place = self.page as f32;
+        match self.settling.filter(|s| s.to() == place * width) {
+            Some(spring) if !spring.rests(now) => {
+                self.scroll = (spring.at(now) / width).clamp(0.0, last);
+                motion.moves();
+            }
+            Some(_) => (self.scroll, self.settling) = (place, None),
+            None => {
+                if self.scroll != place {
+                    self.turned = Some(now);
+                }
+                (self.scroll, self.settling) = (place, None);
+            }
+        }
+    }
+
+    /// The pages to turn after a fast swipe, however short: to the next one from
+    /// what is seen, the way the finger went last. So a swipe that is taken back
+    /// ends where it began.
+    fn flicked(&self, now: u64, l: &Layout) -> Option<i32> {
+        let speed = self.trail.speed(now);
+        if self.grip.is_none() || self.gestures.active() || speed.abs() < l.px(FLICK) {
+            return None;
+        }
+        let to = if speed > 0.0 {
+            self.scroll.ceil()
+        } else {
+            self.scroll.floor()
+        };
+        Some((to as i32 - self.page as i32).clamp(-1, 1))
     }
 
     /// Another size of screen has other pages: stays with the icons that were shown.
@@ -55,6 +128,9 @@ impl HomeView {
         if was != 0 && was != per_page {
             self.page = self.page * was / per_page;
             self.scroll = self.page as f32;
+            // A finger that is down holds a place among the old pages.
+            self.let_go();
+            (self.grip, self.settling) = (None, None);
         }
     }
 }
@@ -64,53 +140,58 @@ impl HomeView {
 pub struct Opening {
     /// The app.
     pub app: AppId,
-    /// When it was tapped, ms.
+    /// When it was asked for last, ms.
     pub since: u64,
+    /// When its picture appears, if the app is not in front before, ms.
+    pub from: u64,
     /// The screen it was started from.
     pub screen: Screen,
     /// `ShellState::launch_failures` at that time.
     pub failures: u64,
     /// When it came to the front, ms. The picture stays for a moment longer.
     pub there: Option<u64>,
-    /// It was started from the player: the colours stay dark until it is there.
-    pub over_player: bool,
 }
 
-/// Draws an app's icon: its own one, or its glyph on a rounded square in the
-/// app's colour.
-pub(crate) fn paint_app(
-    painter: &Painter,
-    app: &AppId,
-    icon: IconKind,
-    rect: Rect,
-    opacity: f32,
-    p: &Palette,
-) {
-    let (tile, glyph) = theme::app_colours(app);
-    let side = rect.width();
-    let radius = CornerRadius::same((side * 0.237).clamp(4.0, 90.0) as u8);
+impl Opening {
+    /// How much one sees of its picture. An app that was fast gets none.
+    pub(crate) fn share(&self, now_ms: u64) -> f32 {
+        if self.there.is_some_and(|there| there <= self.from) {
+            0.0
+        } else {
+            motion::opening(self.from, now_ms)
+        }
+    }
+
+    /// How long until something changes on it, ms.
+    pub(crate) fn next_ms(&self, now_ms: u64) -> Option<u64> {
+        let share = self.share(now_ms);
+        let fades = (share > 0.0 && share < 1.0).then_some(motion::STEP.as_millis() as u64);
+        let times = match self.there {
+            Some(there) => [self.from, there + OPENING_HOLD_MS, 0],
+            None => [
+                self.from,
+                self.since + OPENING_LABEL_MS,
+                self.since + OPENING_SLOW_MS,
+            ],
+        };
+        let next = times.into_iter().filter(|at| *at > now_ms).min();
+        let next = next.map(|at| at - now_ms);
+        // It is due when it is over.
+        let over = self.there.is_some_and(|t| t + OPENING_HOLD_MS <= now_ms);
+        fades.into_iter().chain(next).chain(over.then_some(0)).min()
+    }
+}
+
+/// Draws an app's icon: its own one on a plain tile, or our tile with its glyph. The
+/// shadow of the tile lies outside of `rect`.
+pub(crate) fn paint_app(painter: &Painter, app: &AppId, icon: IconKind, rect: Rect, opacity: f32) {
     let own = crate::app_icons::get(painter.ctx(), app);
-    let tile = own.as_ref().map_or(tile, |own| own.edge);
-    painter.rect_filled(rect, radius, tile.gamma_multiply(opacity));
-    if tile == Color32::WHITE {
-        let edge = Stroke::new(1.0, p.surface_hi.gamma_multiply(opacity));
-        painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
-    }
-    if *app == AppId::Assistant {
-        let edge = Stroke::new(1.0, theme::ASSISTANT_EDGE.gamma_multiply(opacity));
-        painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
-    }
+    let look = tiles::look_for(app, icon, own.as_ref().map(|own| own.edge));
+    icons::paint_tile(painter, rect, look, opacity);
     if let Some(own) = own {
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let white = Color32::WHITE.gamma_multiply(opacity);
         painter.image(own.picture.id(), rect, whole, white);
-        return;
-    }
-    let inner = Rect::from_center_size(rect.center(), vec2(side, side) * 0.74);
-    if *app == AppId::GoogleMaps {
-        icons::paint_colour_map(painter, inner, opacity);
-    } else {
-        icons::paint(painter, icon, inner, glyph.gamma_multiply(opacity));
     }
 }
 
@@ -200,6 +281,8 @@ impl ShellApp {
         home.page = home.page.min(pages - 1);
         let behind = ui.painter().with_clip_rect(l.beside_dock());
         home.wallpaper.paint(&behind, l.screen(), p);
+        // The picture stays while the icons come in.
+        let page = motion::mark(ui);
         // What the cards cover is left out: half an icon or a name says nothing.
         let questions = [
             self.call_card(l).map(|card| card.rect),
@@ -218,7 +301,8 @@ impl ShellApp {
         let assistant = self.assistant_card(ui.painter(), l, p);
         let assistant = assistant.map(|card| card.rect);
 
-        // The finger.
+        // The finger, here or on the side bar.
+        let bar_apps = self.places(&layout);
         let response = ui.interact(
             g.grid,
             ui.scope_id().with("home-grid"),
@@ -230,9 +314,17 @@ impl ShellApp {
         });
         // egui lets go of a finger that rests too long for a click; here it still
         // holds the icon.
-        let down = response.is_pointer_button_down_on() || (home.gestures.active() && touching);
+        let down = response.is_pointer_button_down_on()
+            || home.bar.down
+            || (home.gestures.active() && touching);
+        if !home.gestures.active() {
+            home.bar.finger_down(ui.input(|i| i.time));
+        }
+        let grabbed = home.bar.grabbed;
         let margin = l.touch_px * 0.5;
-        let edge = if at.x >= g.grid.left() && at.x < g.grid.left() + margin {
+        let edge = if grabbed {
+            0
+        } else if at.x >= g.grid.left() && at.x < g.grid.left() + margin {
             -1
         } else {
             i32::from(at.x > g.grid.right() - margin)
@@ -247,6 +339,9 @@ impl ShellApp {
         // What is seen under the finger, also while a page still slides in.
         let scrolled = home.scroll * g.grid.width();
         let under = |at: Pos2| {
+            if grabbed {
+                return home.bar.under(at, &bar_apps);
+            }
             let along = at.x - g.grid.left() + scrolled;
             let page = (along / g.grid.width().max(1.0)).floor();
             let shift = vec2(page * g.grid.width() - scrolled, 0.0);
@@ -264,7 +359,7 @@ impl ShellApp {
                 centre: icon.center(),
             })
         };
-        if !down && !home.gestures.active() && response.clicked() {
+        if !down && !home.gestures.active() && (response.clicked() || home.bar.tapped) {
             // The whole tap fell between two frames.
             let touch = Finger {
                 down: true,
@@ -272,7 +367,11 @@ impl ShellApp {
             };
             home.gestures.frame(touch, now_ms, editing, under);
         }
-        let outcome = home.gestures.frame(finger, now_ms, editing, under);
+        let mut outcome = home.gestures.frame(finger, now_ms, editing, under);
+        // The speed says more than how far the finger went.
+        if let Some(by) = home.flicked(self.motion.now(), l) {
+            outcome = Some(Outcome::Page(by));
+        }
         let tapped = match &outcome {
             Some(Outcome::Tap(app)) => Some(app.clone()),
             _ => None,
@@ -282,7 +381,21 @@ impl ShellApp {
         {
             arranging.touched_ms = now_ms;
         }
+        let badge = matches!(outcome, Some(Outcome::Badge(_)));
+        if outcome.is_some() {
+            // The side bar of this frame is drawn already.
+            ui.ctx().request_repaint();
+        }
         match outcome {
+            // Its badge is small, so the whole icon takes it off.
+            Some(Outcome::Tap(app)) if grabbed => {
+                if let Some(arranging) = &mut home.arranging
+                    && !home.bar.again
+                {
+                    arranging.change(|l| pins::take_off(l, &app));
+                    home.bar.tap_changed(ui.input(|i| i.time));
+                }
+            }
             Some(Outcome::Tap(app)) if !editing => {
                 if let Some(tile) = tiles.iter().find(|t| t.id == app) {
                     if tile.available {
@@ -293,15 +406,16 @@ impl ShellApp {
                     }
                 }
             }
-            // A hidden app comes back wherever it is tapped.
-            Some(Outcome::Tap(app)) if layout.hidden.contains(&app) => {
-                if let Some(arranging) = &mut home.arranging {
+            // A tap on a badge hides an app or brings it back. A hidden one comes
+            // back wherever it is tapped.
+            Some(Outcome::Tap(app) | Outcome::Badge(app))
+                if badge || layout.hidden.contains(&app) =>
+            {
+                if let Some(arranging) = &mut home.arranging
+                    && !home.bar.again
+                {
                     arranging.change(|l| arrange::toggle(l, &ids, &app));
-                }
-            }
-            Some(Outcome::Badge(app)) => {
-                if let Some(arranging) = &mut home.arranging {
-                    arranging.change(|l| arrange::toggle(l, &ids, &app));
+                    home.bar.tap_changed(ui.input(|i| i.time));
                 }
             }
             Some(Outcome::Pick(_)) if !editing => {
@@ -312,11 +426,13 @@ impl ShellApp {
                 home.page = to.clamp(0, pages as i32 - 1) as usize;
             }
             Some(Outcome::Drop(app, centre)) => {
-                let slot = home.pin_slots.iter().position(|s| s.contains(centre));
+                let slot = home.bar.slot(at).filter(|_| grabbed || ids.contains(&app));
+                let there = |app: &AppId| pins::is_there(&self.state.apps, app);
                 let index = home.page * per_page + g.nearest(centre);
                 if let Some(arranging) = &mut home.arranging {
                     arranging.change(|l| match slot {
-                        Some(slot) => arrange::pin(l, &app, slot),
+                        Some(slot) => pins::drop_on(l, &app, slot, there),
+                        None if grabbed => pins::take_off(l, &app),
                         None if beside(centre, &g) => {
                             l.hidden.retain(|h| *h != app);
                             l.move_to(&ids, &app, index);
@@ -331,8 +447,11 @@ impl ShellApp {
             layout = arranging.layout.clone();
         }
         // While an icon is in the hand, the others make room where it would go.
+        // One that is over the side bar, or comes from there, leaves the grid alone.
         let held = home.gestures.drag.clone();
-        if let Some(drag) = &held
+        let on_bar = held.is_some() && home.bar.slot(at).is_some();
+        let from_grid = held.as_ref().filter(|_| !grabbed && !on_bar);
+        if let Some(drag) = from_grid
             && beside(drag.centre, &g)
         {
             layout.hidden.retain(|h| *h != drag.app);
@@ -341,22 +460,7 @@ impl ShellApp {
         }
         shown = entries(&layout);
 
-        // The page follows the finger, and settles when it is let go.
-        let dt = now_ms.saturating_sub(home.last_ms) as f32;
-        home.last_ms = now_ms;
-        let swiped = home.gestures.swiped() / g.grid.width().max(1.0);
-        if swiped != 0.0 {
-            // Where there is no other page nothing moves.
-            home.scroll = (home.page as f32 - swiped).clamp(0.0, pages as f32 - 1.0);
-        } else {
-            let left = home.page as f32 - home.scroll;
-            if look.reduce_motion || left.abs() < 0.002 {
-                home.scroll = home.page as f32;
-            } else {
-                home.scroll += left * (1.0 - (-dt.min(100.0) / SETTLE_MS).exp());
-                ui.ctx().request_repaint();
-            }
-        }
+        home.move_page(g.grid.width().max(1.0), pages, l, &mut self.motion);
         if home.gestures.active() {
             // A finger that rests picks an icon up, or turns the page at the edge.
             ui.ctx().request_repaint_after(GESTURE_WAIT);
@@ -365,11 +469,8 @@ impl ShellApp {
         let painter = ui.painter().with_clip_rect(
             Rect::from_x_y_ranges(g.grid.x_range(), l.screen().y_range()).intersect(ui.clip_rect()),
         );
-        let slide_s = if editing && !look.reduce_motion {
-            REORDER_S
-        } else {
-            0.0
-        };
+        let icons = motion::mark(ui);
+        let scrolled = (home.scroll * g.grid.width()).round();
         for (index, app) in shown.iter().enumerate() {
             let Some(tile) = tiles.iter().find(|t| t.id == *app) else {
                 continue;
@@ -377,13 +478,9 @@ impl ShellApp {
             let (page, cell) = (index / per_page, index % per_page);
             let place = g.icon_rect(cell).center() + vec2(page as f32 * g.grid.width(), 0.0);
             let id = ui.scope_id().with(("home-icon", app));
-            let slide =
-                |axis: &str, to: f32| ui.ctx().animate_value_with_time(id.with(axis), to, slide_s);
-            let centre = pos2(
-                slide("x", place.x) - home.scroll * g.grid.width(),
-                slide("y", place.y),
-            );
-            if held.as_ref().is_some_and(|d| d.app == *app)
+            let (off, share) = self.motion.icon(app, place, editing);
+            let centre = place - vec2(scrolled, 0.0);
+            if from_grid.is_some_and(|d| d.app == *app)
                 || (centre.x - g.grid.center().x).abs() > g.grid.width()
             {
                 continue;
@@ -391,7 +488,8 @@ impl ShellApp {
             if covered(app, centre) {
                 continue;
             }
-            let down = home.gestures.pressed() == Some(app);
+            // What is in the hand is not pressed here: its copy stays as it is.
+            let down = held.is_none() && !grabbed && home.gestures.pressed() == Some(app);
             let press = widgets::press_state(ui.ctx(), id, down, tapped.as_ref() == Some(app));
             let hidden = layout.hidden.contains(app);
             let entry = Entry {
@@ -403,35 +501,65 @@ impl ShellApp {
                 news: self.news(app),
                 card: assistant,
             };
+            let mark = motion::mark(ui);
             paint_entry(&painter, &g, &entry, l, p);
+            motion::shift(ui, mark, off, share);
+        }
+        if let Some(since) = home.turned {
+            let share = self.motion.turned(since);
+            motion::shift(ui, icons, Vec2::ZERO, share);
+            home.turned = home.turned.filter(|_| share < 1.0);
         }
 
+        // In the side bar the held icon has the size of the bar.
+        let small = grabbed || on_bar;
+        let bar_side = l.px(sizes::bar::APP_ICON);
+        let full = if small { bar_side } else { g.icon };
+        let share = self.motion.held(small, held.is_none() || grabbed);
+        let side = egui::lerp(g.icon..=bar_side, share);
         if let Some(drag) = &held
             && let Some(tile) = tiles.iter().find(|t| t.id == drag.app)
         {
-            let size = vec2(g.icon, g.icon) * 1.08;
-            let rect = Rect::from_center_size(drag.centre, size);
+            let grip = drag.centre - at;
+            let grip = if grabbed {
+                grip
+            } else {
+                grip * (side / g.icon)
+            };
             // Over everything, the side bar included.
             let top = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::unique("held-icon"),
             ));
-            paint_app(&top, &drag.app, tile.icon, rect, 0.92, p);
+            let mark = motion::mark_on(&top);
+            let rect = Rect::from_center_size(at + grip, vec2(full, full) * 1.08);
+            paint_app(&top, &drag.app, tile.icon, rect, 0.92);
+            if grabbed && !on_bar {
+                paint_badge(&top, rect, IconKind::Minus, l, p);
+            }
+            // On its way it is stretched: a new picture for each size takes time.
+            motion::scale(&top, mark, rect.center(), side / full);
         }
 
         if pages > 1 {
             draw_dots(home, ui, &g, pages, l, p, assistant);
         }
         if editing {
-            self.draw_arrange_bar(home, ui, g.bar, l, p, a);
+            let hint = match (&held, on_bar, grabbed) {
+                (Some(_), true, _) => "Let go to put it here",
+                (Some(_), false, true) => "Let go to take it off the bar",
+                _ => "Drag apps, also to the side bar",
+            };
+            self.draw_arrange_bar(home, ui, (g.bar, hint), l, p, a);
         }
+        self.motion.enter(ui, page);
     }
 
     fn draw_arrange_bar(
         &self,
         home: &mut HomeView,
         ui: &mut Ui,
-        bar: Rect,
+        (bar, hint): (Rect, &str),
         l: &Layout,
         p: &Palette,
         a: &mut Vec<UiAction>,
@@ -440,12 +568,14 @@ impl ShellApp {
         let _ = hit(ui, bar, "arrange-bar");
         widgets::card(&painter, bar, p.surface);
         let w = l.px(200.0);
+        // Both take taps over the whole height of the bar.
         let place = |n: f32| {
             Rect::from_min_size(
                 pos2(bar.right() - (w + l.gap) * n, bar.top()),
                 vec2(w, bar.height()),
             )
         };
+        let inset = vec2(0.0, l.px(size::ARRANGE_INSET));
         let text_x = bar.left() + l.gap * 2.0;
         let text_size = l.text(sizes::CONTROL);
         let room = place(2.0).left() - l.gap - text_x;
@@ -453,61 +583,56 @@ impl ShellApp {
             &painter,
             pos2(text_x, bar.center().y),
             Align2::LEFT_CENTER,
-            &widgets::fit_text(&painter, "Drag apps to arrange", text_size, room),
+            &widgets::fit_text(&painter, hint, text_size, room),
             text_size,
             p.text,
         );
         let can_undo = home.arranging.as_ref().is_some_and(Arranging::can_undo);
-        if widgets::button(
-            ui,
-            place(2.0),
-            "Undo",
-            None,
-            Look::Normal,
-            can_undo,
-            p,
-            text_size,
-        ) && let Some(arranging) = &mut home.arranging
+        let (at, look) = (place(2.0), Look::Normal);
+        let undo = at.shrink2(inset);
+        if widgets::pill_in(ui, undo, at, "Undo", None, look, can_undo, p, text_size)
+            && let Some(arranging) = &mut home.arranging
         {
             arranging.undo();
         }
-        let look = Look::Primary;
-        if widgets::pill(ui, place(1.0), "Done", None, look, p, text_size) {
+        let (at, look) = (place(1.0), Look::Primary);
+        let done = at.shrink2(inset);
+        if widgets::pill_in(ui, done, at, "Done", None, look, true, p, text_size) {
             a.push(UiAction::Home);
         }
     }
 
-    /// The picture between a tap on an app and the app itself. It is there at once,
-    /// and says what is opening when that takes long.
-    pub(crate) fn draw_opening(
-        &self,
-        ui: &mut Ui,
-        l: &Layout,
-        p: &Palette,
-        a: &mut Vec<UiAction>,
-        now_ms: u64,
-    ) {
+    /// The picture between a tap on an app and the app itself, in the colour of the
+    /// app: always a dark one, like the strip beside it. It says what is opening when
+    /// that takes long. Until it is there our screen shows, and takes no taps.
+    pub(crate) fn draw_opening(&self, ui: &mut Ui, l: &Layout, a: &mut Vec<UiAction>, now_ms: u64) {
         let Some(opening) = &self.opening else { return };
         let area = l.beside_dock();
         let _ = hit(ui, area, "opening");
-        let painter = ui.painter().clone();
-        painter.rect_filled(area, 0.0, p.background);
+        let share = opening.share(self.motion.now());
+        if share <= 0.0 {
+            return;
+        }
+        let (p, painter) = (&Palette::DARK, ui.painter().clone());
+        let mark = motion::mark(ui);
+        painter.rect_filled(area, 0.0, opening_ground(&painter, &opening.app));
         let side = l.px(size::ICON);
         let icon = Rect::from_center_size(area.center(), vec2(side, side));
         let tiles = tiles::launcher_tiles(&self.state.apps);
         let tile = tiles.iter().find(|tile| tile.id == opening.app);
         let kind = tile.map_or(IconKind::App, |tile| tile.icon);
-        paint_app(&painter, &opening.app, kind, icon, 1.0, p);
+        paint_app(&painter, &opening.app, kind, icon, 1.0);
+        motion::shift(ui, mark, Vec2::ZERO, share);
         let age = now_ms.saturating_sub(opening.since);
         if age < OPENING_LABEL_MS || opening.there.is_some() {
             return;
         }
-        let title = tile.map_or("the app", |tile| tile.title.as_str());
+        let title = tile.map(|tile| tile.title.as_str());
         let slow = age >= OPENING_SLOW_MS;
         let text = if slow {
-            format!("{title} is taking a while")
+            format!("{} is taking longer than usual", title.unwrap_or("The app"))
         } else {
-            format!("Opening {title}")
+            format!("Opening {}", title.unwrap_or("the app"))
         };
         let text_size = l.text(sizes::HEADING);
         let room = area.width() - l.px(80.0);
@@ -520,16 +645,27 @@ impl ShellApp {
             p.text,
         );
         if slow {
-            let close = Rect::from_center_size(
-                pos2(area.center().x, icon.bottom() + l.px(180.0)),
-                vec2(l.px(260.0), l.touch(sizes::MAIN_TOUCH)),
-            );
+            let each = vec2(l.px(260.0), l.touch(sizes::MAIN_TOUCH));
+            let aside = vec2((each.x + l.px(sizes::TOUCH_GAP)) / 2.0, 0.0);
+            let middle = pos2(area.center().x, icon.bottom() + l.px(180.0));
             let size = l.text(sizes::CONTROL);
-            if widgets::button(ui, close, "Close", None, Look::Normal, true, p, size) {
+            let again = Rect::from_center_size(middle - aside, each);
+            if widgets::pill(ui, again, "Try again", None, Look::Primary, p, size) {
+                a.push(UiAction::OpenApp(opening.app.clone()));
+            }
+            let home = Rect::from_center_size(middle + aside, each);
+            if widgets::pill(ui, home, "Home", None, Look::Normal, p, size) {
                 a.push(UiAction::Home);
             }
         }
     }
+}
+
+/// The ground of the picture of an app that opens.
+fn opening_ground(painter: &Painter, app: &AppId) -> Color32 {
+    let own = crate::app_icons::get(painter.ctx(), app);
+    let tile = own.map_or(theme::app_colours(app).0, |own| own.edge);
+    tile.lerp_to_gamma(Palette::DARK.background, OPENING_DARK)
 }
 
 /// A card lies on `r`.
@@ -558,17 +694,16 @@ fn paint_entry(painter: &Painter, g: &HomeGeometry, entry: &Entry<'_>, l: &Layou
     let (tile, centre) = (entry.tile, entry.centre);
     let rect = Rect::from_center_size(centre, vec2(g.icon, g.icon));
     let rect = entry.press.shrink(rect);
-    let radius = g.icon * size::ICON_RADIUS / size::ICON;
     let opacity = if !tile.available || entry.hidden {
         0.45
     } else {
         1.0
     };
-    paint_app(painter, &tile.id, tile.icon, rect, opacity, p);
-    entry.press.paint_app(painter, &tile.id, rect, radius);
+    paint_app(painter, &tile.id, tile.icon, rect, opacity);
+    entry.press.paint_app(painter, &tile.id, rect);
     if entry.editing {
         let line = Stroke::new(2.0, p.text.gamma_multiply(0.6));
-        painter.rect_stroke(rect.expand(3.0), radius, line, egui::StrokeKind::Outside);
+        icons::paint_tile_line(painter, rect.expand(4.0), line);
         if entry.hidden {
             paint_badge(painter, rect, IconKind::Plus, l, p);
         } else if HomeLayout::can_hide(&tile.id) {
@@ -863,7 +998,7 @@ mod tests {
         let waze = g.icon_rect(0).center();
         frame(&mut app, &ctx, &l, 1_900, waze, true);
         frame(&mut app, &ctx, &l, 2_500, waze, true);
-        let pin = app.home.pin_slots[0].center();
+        let pin = app.home.bar.slots[0].center();
         frame(&mut app, &ctx, &l, 2_600, pin, true);
         frame(&mut app, &ctx, &l, 2_700, pin, false);
         // YouTube's badge hides it.

@@ -1,0 +1,896 @@
+//! What moves on the whole shell, on a clock of its own.
+
+use std::time::Duration;
+
+use carlink_core::config::ThemeMode;
+use carlink_core::ipc::MusicCommand;
+use carlink_core::{
+    AppId, AppInfo, CallState, CallStatus, Destination, DestinationSource, DisplayInfo, MusicPage,
+    ShellCommand, ShellEvent, ToastLevel,
+};
+use eframe::App as _;
+use egui::{Color32, Event, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
+
+use crate::app::{OPENING_HOLD_MS, ShellApp, UiAction};
+use crate::motion::{MOST, STEP};
+use crate::screen::Screen;
+use crate::sizes::bar;
+use crate::state::ShellInput;
+use crate::theme::Palette;
+use crate::ui::testing::{demo_sized, take_targets};
+
+const SIZE: (f32, f32) = (1334.0, 882.0);
+const STEP_MS: u64 = 33;
+
+/// The shell, picture by picture.
+struct Reel {
+    app: ShellApp,
+    ctx: egui::Context,
+    frame: eframe::Frame,
+    now: u64,
+    shapes: Vec<Shape>,
+    wait: Duration,
+    size: (f32, f32),
+}
+
+impl Reel {
+    fn new() -> Self {
+        let mut reel = Self {
+            app: demo_sized("1334x882"),
+            ctx: egui::Context::default(),
+            frame: eframe::Frame::_new_kittest(),
+            now: 10_000,
+            shapes: Vec::new(),
+            wait: Duration::ZERO,
+            size: SIZE,
+        };
+        reel.app.motion.set_instant(false);
+        reel.rest();
+        reel
+    }
+
+    /// The picture `ms` after the last one.
+    fn draw(&mut self, ms: u64, events: Vec<Event>) {
+        self.now += ms;
+        self.app.set_clock(self.now);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size.into())),
+            time: Some(self.now as f64 / 1_000.0),
+            events,
+            ..RawInput::default()
+        };
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        out.textures_delta.clear();
+        self.wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.shapes = out.shapes.into_iter().map(|s| s.shape).collect();
+    }
+
+    fn step(&mut self) {
+        self.draw(STEP_MS, vec![]);
+    }
+
+    /// Pictures until all that began is over.
+    fn rest(&mut self) {
+        for _ in 0..30 {
+            self.step();
+        }
+        assert!(self.app.motion.wait().is_none(), "it never rests");
+        assert!(self.wait > STEP * 2, "{:?}", self.wait);
+    }
+
+    /// Where a text is and how much one sees of it.
+    fn find(&self, words: &str) -> Option<(Pos2, f32)> {
+        fn look(shape: &Shape, words: &str) -> Option<(Pos2, f32)> {
+            match shape {
+                Shape::Vec(all) => all.iter().rev().find_map(|s| look(s, words)),
+                Shape::Text(t) if t.galley.text() == words => Some((t.pos, t.opacity_factor)),
+                _ => None,
+            }
+        }
+        self.shapes.iter().rev().find_map(|s| look(s, words))
+    }
+
+    fn at(&self, words: &str) -> Pos2 {
+        self.find(words).unwrap_or_else(|| panic!("no {words}")).0
+    }
+
+    /// Films a text until it rests. It comes nearer with every picture, from no
+    /// further than allowed, and asks for no picture afterwards.
+    fn comes(&mut self, words: &str) -> Vec<(Pos2, f32)> {
+        let mut way = Vec::new();
+        for _ in 0..20 {
+            self.step();
+            let seen = self.find(words).unwrap_or_else(|| panic!("no {words}"));
+            way.push(seen);
+            if self.app.motion.wait().is_none() {
+                break;
+            }
+            assert!(self.wait <= STEP, "{:?}", self.wait);
+        }
+        let (end, sight) = way[way.len() - 1];
+        assert!((sight - 1.0).abs() < 1e-3, "{sight}");
+        self.rest();
+        assert_eq!(self.at(words), end, "it moved after its end");
+        for pair in way.windows(2) {
+            assert!((pair[1].0 - end).length() <= (pair[0].0 - end).length());
+            assert!(pair[1].1 >= pair[0].1);
+        }
+        assert!((way[0].0 - end).length() <= MOST, "{way:?}");
+        assert!(way[0].1 > 0.0 && way[0].1 < 1.0, "{way:?}");
+        way
+    }
+
+    fn arrival(&mut self) {
+        self.app.show_event(ShellEvent::Arrival {
+            destination: Destination::from_query("Lakeside Park", DestinationSource::Shortcut),
+            timeout_s: 60,
+        });
+    }
+
+    fn reduce(&mut self) {
+        let (key, value) = ("shell.reduce_motion".into(), true.into());
+        self.app.send(ShellCommand::SetSetting { key, value });
+    }
+
+    /// Enough apps for two pages.
+    fn two_pages() -> Self {
+        Self::with_apps(6)
+    }
+
+    /// Three pages, with the one in the middle on the screen.
+    fn three_pages() -> Self {
+        let mut reel = Self::with_apps(12);
+        reel.app.home.page = 1;
+        reel.rest();
+        assert_eq!(reel.app.home.scroll, 1.0);
+        reel
+    }
+
+    fn with_apps(more: usize) -> Self {
+        let mut reel = Self::new();
+        let mut apps: Vec<AppInfo> = reel.app.state.apps.clone();
+        for i in 0..more {
+            apps.push(AppInfo {
+                id: AppId::Android(format!("org.example.app{i}")),
+                title: format!("App {i}"),
+                available: true,
+                running: false,
+            });
+        }
+        reel.app.show_event(ShellEvent::Apps { apps });
+        reel.rest();
+        reel
+    }
+
+    /// The car gives the picture its whole width.
+    fn grow(&mut self) {
+        self.size.0 = 1_920.0;
+        let display = DisplayInfo::new(1_920, 882, 30);
+        self.app.show_event(ShellEvent::Display { display });
+    }
+
+    fn call(&mut self, status: CallStatus) {
+        self.app.show_event(ShellEvent::Call(CallState {
+            phone_connected: true,
+            status,
+            ..CallState::default()
+        }));
+    }
+
+    /// Pictures of something that never quite rests, such as a running call.
+    fn rest_for(&mut self, pictures: usize) {
+        for _ in 0..pictures {
+            self.step();
+        }
+    }
+
+    /// Moves a finger that is down by `by` in each of `steps` pictures.
+    fn drag(&mut self, at: &mut Pos2, by: egui::Vec2, steps: usize) {
+        for _ in 0..steps {
+            *at += by;
+            self.finger(*at, None);
+        }
+    }
+
+    fn finger(&mut self, at: Pos2, pressed: Option<bool>) {
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        if pressed == Some(false) {
+            events.push(Event::PointerGone);
+        }
+        self.draw(STEP_MS, events);
+    }
+}
+
+#[test]
+fn a_deeper_screen_comes_from_the_right_and_the_one_before_from_the_left() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::Settings);
+    let way = reel.comes("Settings");
+    assert!(way[0].0.x > way[way.len() - 1].0.x, "{way:?}");
+    assert!(way.len() as u64 * STEP_MS <= 200 + STEP_MS, "{}", way.len());
+    reel.app.open(Screen::Display);
+    reel.comes("Reduce motion");
+    reel.app.apply(UiAction::Back);
+    let way = reel.comes("Settings");
+    assert!(way[0].0.x < way[way.len() - 1].0.x, "{way:?}");
+    assert!(way.len() as u64 * STEP_MS <= 133 + STEP_MS, "{}", way.len());
+}
+
+#[test]
+fn a_late_picture_shows_the_right_place() {
+    let film = |steps: &[u64]| {
+        let mut reel = Reel::new();
+        reel.app.open(Screen::Settings);
+        reel.step();
+        for ms in steps {
+            reel.draw(*ms, vec![]);
+        }
+        reel.find("Settings").expect("the title")
+    };
+    assert_eq!(film(&[33, 33, 33]), film(&[99]));
+    let end = film(&[500]);
+    assert_eq!(film(&[33; 15]), end);
+}
+
+#[test]
+fn cards_come_from_their_edge_and_go_back_to_it() {
+    let mut reel = Reel::new();
+    reel.arrival();
+    let way = reel.comes("Not now");
+    let end = way[way.len() - 1].0;
+    assert!(way[0].0.y < end.y && way[0].0.x == end.x, "{way:?}");
+    reel.app.apply(UiAction::ResolveArrival { accept: false });
+    let mut last = (end, 1.0);
+    for _ in 0..6 {
+        reel.step();
+        let Some(seen) = reel.find("Not now") else {
+            break;
+        };
+        assert!(seen.0.y <= last.0.y && seen.1 < last.1, "{seen:?} {last:?}");
+        assert!(end.y - seen.0.y <= MOST);
+        last = seen;
+    }
+    assert!(reel.find("Not now").is_none(), "it stays");
+    assert!(last.1 < 1.0, "it went at once");
+    reel.rest();
+}
+
+#[test]
+fn a_card_that_is_called_back_goes_on_from_where_it_is() {
+    let mut reel = Reel::new();
+    reel.arrival();
+    reel.step();
+    reel.step();
+    let before = reel.find("Not now").expect("the card");
+    reel.app.apply(UiAction::ResolveArrival { accept: false });
+    reel.step();
+    let after = reel.find("Not now").expect("the card");
+    assert!(
+        (after.0.y - before.0.y).abs() <= 24.0,
+        "{before:?} {after:?}"
+    );
+    assert!(after.1 < before.1);
+    reel.arrival();
+    reel.step();
+    let again = reel.find("Not now").expect("the card");
+    assert!(again.1 > after.1 && again.1 < 1.0, "{after:?} {again:?}");
+    reel.rest();
+}
+
+#[test]
+fn a_message_comes_and_goes_and_a_card_that_leaves_takes_no_taps() {
+    let mut reel = Reel::new();
+    let now = reel.now;
+    reel.app
+        .state
+        .push_toast(ToastLevel::Info, "Saved".into(), now);
+    reel.comes("Saved");
+    reel.arrival();
+    reel.comes("Not now");
+    let button = reel.at("Not now") + vec2(4.0, 4.0);
+    reel.app.apply(UiAction::ResolveArrival { accept: false });
+    reel.step();
+    assert!(reel.find("Not now").is_some());
+    let sent = |reel: &Reel| {
+        let answer = |c: &&ShellCommand| matches!(c, ShellCommand::ResolveArrival { .. });
+        reel.app.sent.iter().filter(answer).count()
+    };
+    let before = sent(&reel);
+    crate::ui::testing::take_targets();
+    reel.finger(button, Some(true));
+    reel.finger(button, Some(false));
+    reel.step();
+    assert_eq!(sent(&reel), before);
+}
+
+#[test]
+fn nothing_moves_over_a_map() {
+    let mut reel = Reel::new();
+    reel.app
+        .show_event(ShellEvent::Foreground { app: AppId::Waze });
+    reel.step();
+    reel.draw(OPENING_HOLD_MS + 10, vec![]);
+    reel.rest();
+    reel.arrival();
+    reel.step();
+    let first = reel.find("Not now").expect("the card");
+    assert_eq!(first.1, 1.0);
+    reel.rest();
+    assert_eq!(reel.find("Not now"), Some(first));
+    reel.app.apply(UiAction::ResolveArrival { accept: false });
+    reel.step();
+    assert!(reel.find("Not now").is_none());
+}
+
+#[test]
+fn less_motion_leaves_only_the_fades() {
+    let mut reel = Reel::new();
+    reel.reduce();
+    reel.rest();
+    reel.app.open(Screen::Settings);
+    let way = reel.comes("Settings");
+    assert!(way.iter().all(|w| w.0 == way[0].0), "{way:?}");
+    reel.arrival();
+    let way = reel.comes("Not now");
+    assert!(way.iter().all(|w| w.0 == way[0].0), "{way:?}");
+}
+
+#[test]
+fn between_two_tabs_the_content_is_cut() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::NowPlaying);
+    reel.app.open_music_page(MusicPage::HOME);
+    reel.rest();
+    reel.app.open_music_page(MusicPage::LIBRARY);
+    reel.step();
+    let first = reel.find("Playlists").expect("the page");
+    assert_eq!(first.1, 1.0);
+    // Only the pill is on its way.
+    assert_eq!(reel.app.motion.wait(), Some(STEP));
+    reel.rest();
+    assert_eq!(reel.find("Playlists"), Some(first));
+}
+
+#[test]
+fn a_page_follows_the_finger_and_goes_on_with_its_speed() {
+    let mut reel = Reel::two_pages();
+    let home = reel.at("Waze").x;
+    let mut finger = pos2(1_100.0, 420.0);
+    reel.finger(finger, Some(true));
+    let mut last = home;
+    for i in 0..5 {
+        finger.x -= 60.0;
+        reel.finger(finger, None);
+        let at = reel.at("Waze").x;
+        if i > 1 {
+            assert!((last - at - 60.0).abs() <= 1.0, "{i}: {last} to {at}");
+        }
+        last = at;
+    }
+    reel.finger(finger, Some(false));
+    // It goes on at once, and never back.
+    let mut pictures = 0;
+    while reel.app.motion.wait().is_some() {
+        if let Some((at, _)) = reel.find("Waze") {
+            assert!(at.x < last, "{last} to {}", at.x);
+            last = at.x;
+        }
+        pictures += 1;
+        assert!(pictures < 20, "it never rests");
+        reel.step();
+    }
+    assert!((5..=14).contains(&pictures), "{pictures}");
+    assert_eq!(reel.app.home.page, 1);
+    assert_eq!(reel.app.home.scroll, 1.0);
+    reel.rest();
+}
+
+#[test]
+fn a_finger_that_catches_a_page_holds_it_where_it_is() {
+    let mut reel = Reel::two_pages();
+    let mut finger = pos2(1_100.0, 420.0);
+    reel.finger(finger, Some(true));
+    for _ in 0..5 {
+        finger.x -= 60.0;
+        reel.finger(finger, None);
+    }
+    reel.finger(finger, Some(false));
+    reel.step();
+    reel.step();
+    let before = reel.app.home.scroll;
+    assert!(before > 0.0 && before < 1.0, "{before}");
+    let mut finger = pos2(500.0, 420.0);
+    reel.finger(finger, Some(true));
+    let mut last = reel.app.home.scroll;
+    for _ in 0..4 {
+        finger.x += 30.0;
+        reel.finger(finger, None);
+        let step = (reel.app.home.scroll - last).abs();
+        assert!(step < 0.2, "{last} to {}", reel.app.home.scroll);
+        last = reel.app.home.scroll;
+    }
+    reel.finger(finger, Some(false));
+    reel.rest();
+}
+
+#[test]
+fn the_words_of_a_new_song_are_there_before_its_cover() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::NowPlaying);
+    for _ in 0..20 {
+        reel.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reel.rest();
+    let send = ShellCommand::Music(MusicCommand::Next);
+    reel.app.send(send);
+    reel.step();
+    let title = reel.app.song().expect("a song").title.clone();
+    assert_eq!(reel.find(&title).expect("the title").1, 1.0);
+    for _ in 0..20 {
+        reel.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reel.draw(1_100, vec![]);
+    reel.rest();
+}
+
+#[test]
+fn the_colours_of_the_day_wait_for_the_finger() {
+    let mut reel = Reel::new();
+    let theme = |reel: &mut Reel, mode| {
+        let value = serde_json::to_value(mode).expect("a word");
+        let key = "shell.theme".into();
+        reel.app.send(ShellCommand::SetSetting { key, value });
+    };
+    let ground = |reel: &Reel| reel.app.fade_at(reel.now).background;
+    theme(&mut reel, ThemeMode::Dark);
+    reel.rest();
+    let dark = ground(&reel);
+    let finger = pos2(1_300.0, 860.0);
+    reel.finger(finger, Some(true));
+    theme(&mut reel, ThemeMode::Light);
+    for _ in 0..5 {
+        reel.step();
+        assert_eq!(ground(&reel), dark);
+    }
+    reel.finger(finger, Some(false));
+    for _ in 0..4 {
+        reel.step();
+    }
+    let half = ground(&reel);
+    assert_ne!(half, dark);
+    // Called back half way, they go back from there.
+    theme(&mut reel, ThemeMode::Dark);
+    reel.step();
+    let next = ground(&reel);
+    assert!(next.r().abs_diff(half.r()) < 20, "{half:?} {next:?}");
+    reel.rest();
+    assert_eq!(ground(&reel), dark);
+}
+
+/// How much one sees of the opening picture.
+fn picture(reel: &Reel) -> f32 {
+    reel.app.opening_share()
+}
+
+#[test]
+fn an_app_that_is_fast_opens_without_a_picture() {
+    let mut reel = Reel::new();
+    reel.app.apply(UiAction::OpenApp(AppId::Waze));
+    // The demo starts an app at once.
+    for _ in 0..8 {
+        reel.step();
+        assert_eq!(picture(&reel), 0.0);
+        let home = reel.find("Google Maps").is_some();
+        assert!(home || reel.app.opening.is_none(), "an empty screen");
+    }
+    reel.draw(OPENING_HOLD_MS, vec![]);
+    assert!(reel.app.opening.is_none());
+    reel.rest();
+}
+
+/// An app that was asked for and does not come.
+fn slow() -> Reel {
+    let mut reel = Reel::new();
+    // Tapped, but the daemon says nothing.
+    reel.app.show_page("opening");
+    let now = reel.now;
+    let opening = reel.app.opening.as_mut().expect("the opening");
+    (opening.since, opening.from) = (now, now + crate::app::OPENING_WAIT_MS);
+    reel
+}
+
+#[test]
+fn a_slow_app_says_so_and_then_offers_a_way_out() {
+    let mut reel = slow();
+    reel.draw(100, vec![]);
+    assert_eq!(picture(&reel), 0.0);
+    assert!(reel.wait <= Duration::from_millis(50), "{:?}", reel.wait);
+    reel.draw(50, vec![]);
+    let first = picture(&reel);
+    assert!(first > 0.0 && first < 1.0, "{first}");
+    reel.draw(150, vec![]);
+    assert_eq!(picture(&reel), 1.0);
+    assert!(reel.find("Google Maps").is_none(), "home is still drawn");
+    assert!(reel.find("Opening Waze").is_none());
+    // Nothing until the words come.
+    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    assert_eq!(next, Some(1_700));
+    reel.draw(1_700, vec![]);
+    assert!(reel.find("Opening Waze").is_some());
+    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    assert_eq!(next, Some(6_000));
+    reel.draw(6_000, vec![]);
+    assert!(reel.find("Waze is taking longer than usual").is_some());
+    let next = reel.app.opening.as_ref().expect("it").next_ms(reel.now);
+    assert_eq!(next, None);
+    // Another try starts from the beginning, below the same picture.
+    let launches = |reel: &Reel| {
+        let launch = |c: &&ShellCommand| matches!(c, ShellCommand::Launch { app: AppId::Waze });
+        reel.app.sent.iter().filter(launch).count()
+    };
+    let before = launches(&reel);
+    let again = reel.at("Try again") + vec2(4.0, 4.0);
+    reel.finger(again, Some(true));
+    reel.finger(again, Some(false));
+    assert_eq!(launches(&reel), before + 1);
+    assert_eq!(picture(&reel), 1.0);
+    reel.step();
+    assert!(reel.find("Try again").is_none());
+}
+
+#[test]
+fn home_leaves_an_app_that_does_not_come() {
+    let mut reel = slow();
+    reel.draw(8_010, vec![]);
+    reel.draw(200, vec![]);
+    let home = reel.at("Home") + vec2(4.0, 4.0);
+    reel.finger(home, Some(true));
+    reel.finger(home, Some(false));
+    reel.step();
+    assert!(reel.app.opening.is_none());
+    assert!(reel.find("Google Maps").is_some());
+    reel.rest();
+}
+
+#[test]
+fn a_swipe_that_is_taken_back_turns_no_page() {
+    // Left and back again, before and after the point where a slow one turns.
+    for (there, back) in [(8, 6), (14, 5)] {
+        let mut reel = Reel::three_pages();
+        let mut at = pos2(1_200.0, 420.0);
+        reel.finger(at, Some(true));
+        reel.drag(&mut at, vec2(-50.0, 0.0), there);
+        reel.drag(&mut at, vec2(45.0, 0.0), back);
+        let scroll = reel.app.home.scroll;
+        assert!(scroll > 1.0 && scroll < 2.0, "{scroll}");
+        reel.finger(at, Some(false));
+        reel.rest();
+        assert_eq!(reel.app.home.page, 1, "from {scroll}");
+        assert_eq!(reel.app.home.scroll, 1.0);
+    }
+    // A short fast one still turns, to both sides.
+    for (by, page) in [(-45.0, 2), (45.0, 0)] {
+        let mut reel = Reel::three_pages();
+        let mut at = pos2(700.0, 420.0);
+        reel.finger(at, Some(true));
+        reel.drag(&mut at, vec2(by, 0.0), 3);
+        reel.finger(at, Some(false));
+        reel.rest();
+        assert_eq!(reel.app.home.page, page);
+    }
+}
+
+#[test]
+fn a_call_that_rings_during_a_swipe_turns_no_page() {
+    let mut reel = Reel::three_pages();
+    let mut at = pos2(1_100.0, 420.0);
+    reel.finger(at, Some(true));
+    reel.drag(&mut at, vec2(-45.0, 0.0), 4);
+    reel.call(CallStatus::Incoming);
+    reel.drag(&mut at, vec2(-45.0, 0.0), 2);
+    assert_eq!(reel.app.home.page, 1);
+    reel.finger(at, Some(false));
+    reel.rest();
+    assert_eq!((reel.app.home.page, reel.app.home.scroll), (1, 1.0));
+}
+
+#[test]
+fn another_size_ends_a_swipe() {
+    let mut reel = Reel::three_pages();
+    let mut at = pos2(1_100.0, 420.0);
+    reel.finger(at, Some(true));
+    reel.drag(&mut at, vec2(-45.0, 0.0), 4);
+    assert!(reel.app.home.scroll > 1.0);
+    reel.grow();
+    for _ in 0..3 {
+        reel.drag(&mut at, vec2(-45.0, 0.0), 1);
+        assert_eq!(reel.app.home.scroll, reel.app.home.page as f32);
+    }
+    let page = reel.app.home.page;
+    reel.finger(at, Some(false));
+    reel.rest();
+    assert_eq!(reel.app.home.page, page);
+}
+
+#[test]
+fn a_finger_beside_a_list_does_not_stop_its_roll() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::NowPlaying);
+    reel.app.open_music_page(MusicPage::LIKED);
+    reel.rest();
+    let roll = |reel: &mut Reel| {
+        let mut at = pos2(700.0, 640.0);
+        reel.finger(at, Some(true));
+        reel.drag(&mut at, vec2(0.0, -45.0), 5);
+        reel.finger(at, Some(false));
+        reel.step();
+        assert!(reel.app.music.rolling());
+        reel.app.music.rolled()
+    };
+    let mut last = roll(&mut reel);
+    let aside = pos2(700.0, 5.0);
+    reel.finger(aside, Some(true));
+    for _ in 0..5 {
+        reel.finger(aside, None);
+        let now = reel.app.music.rolled();
+        assert!(now > last && now - last < 100.0, "{last} to {now}");
+        assert_eq!(reel.app.motion.wait(), Some(STEP));
+        last = now;
+    }
+    reel.finger(aside, Some(false));
+    assert!(reel.app.music.rolled() - last < 100.0);
+    reel.rest_for(90);
+    assert!(!reel.app.music.rolling());
+    // On the list it does.
+    let mut reel = Reel::new();
+    reel.app.open(Screen::NowPlaying);
+    reel.app.open_music_page(MusicPage::LIKED);
+    reel.rest();
+    roll(&mut reel);
+    let on = pos2(700.0, 420.0);
+    reel.finger(on, Some(true));
+    let held = reel.app.music.rolled();
+    reel.finger(on, None);
+    assert!(!reel.app.music.rolling());
+    assert_eq!(reel.app.music.rolled(), held);
+}
+
+#[test]
+fn a_call_is_there_at_once_and_gone_at_once() {
+    let mut reel = Reel::new();
+    reel.call(CallStatus::Incoming);
+    reel.rest_for(20);
+    reel.call(CallStatus::Active);
+    reel.step();
+    assert_eq!(reel.app.stack.current(), Screen::Phone);
+    let first = reel.find("End call").expect("the call");
+    assert_eq!(first.1, 1.0);
+    reel.rest_for(10);
+    assert_eq!(reel.find("End call"), Some(first));
+    reel.app.apply(UiAction::Home);
+    reel.step();
+    assert!(reel.find("End call").is_none());
+    assert_eq!(reel.find("Waze").expect("home").1, 1.0);
+}
+
+#[test]
+fn a_card_from_before_the_cover_does_not_come_back() {
+    let mut reel = Reel::new();
+    reel.arrival();
+    reel.comes("Not now");
+    let gone = ShellInput::Disconnected("eof".into());
+    reel.app.state.apply(gone, reel.now);
+    for _ in 0..5 {
+        reel.step();
+        assert!(reel.find("Not now").is_none());
+    }
+    reel.app.state.apply(ShellInput::Connected, reel.now);
+    reel.app.show_event(ShellEvent::Hello { version: 1 });
+    reel.app
+        .show_event(ShellEvent::Foreground { app: AppId::Home });
+    for _ in 0..5 {
+        reel.step();
+        assert!(reel.app.state.ready());
+        assert!(reel.find("Not now").is_none(), "it flashes");
+    }
+}
+
+#[test]
+fn on_another_size_the_pill_of_a_tab_is_simply_there() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::NowPlaying);
+    reel.app.open_music_page(MusicPage::LIBRARY);
+    reel.rest();
+    reel.grow();
+    reel.step();
+    assert_eq!(reel.app.motion.wait(), None);
+}
+
+#[test]
+fn the_way_to_close_the_assistant_is_seen_on_its_card_by_day_too() {
+    let mut reel = Reel::new();
+    let (key, value) = ("shell.theme".into(), "light".into());
+    reel.app.send(ShellCommand::SetSetting { key, value });
+    reel.rest();
+    reel.app.apply(UiAction::Assistant(true));
+    reel.rest_for(12);
+    fn discs(shapes: &[Shape], found: &mut Vec<Color32>) {
+        for shape in shapes {
+            match shape {
+                Shape::Vec(all) => discs(all, found),
+                Shape::Circle(c) if (c.radius - 30.0).abs() < 1.0 => found.push(c.fill),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    discs(&reel.shapes, &mut found);
+    assert!(found.contains(&Palette::LIGHT.surface_hi), "{found:?}");
+}
+
+#[test]
+fn undo_and_done_take_taps_over_the_whole_bar() {
+    let mut reel = Reel::new();
+    let at = reel.at("Waze") + vec2(10.0, -115.0);
+    reel.finger(at, Some(true));
+    for _ in 0..25 {
+        reel.finger(at, None);
+    }
+    reel.finger(at, Some(false));
+    assert!(reel.app.home.arranging.is_some());
+    take_targets();
+    reel.step();
+    let targets = take_targets();
+    let place = |name: &str| {
+        let found = targets.iter().find(|t| t.1.contains(name));
+        found.unwrap_or_else(|| panic!("no {name}")).0
+    };
+    let (bar, undo, done) = (place("arrange-bar"), place("Undo"), place("Done"));
+    assert_eq!((undo.height(), done.height()), (bar.height(), bar.height()));
+    assert_eq!(undo.size(), done.size());
+    assert!(done.height() >= 90.0);
+    // Nothing to take back: it does nothing.
+    reel.finger(undo.center(), Some(true));
+    reel.finger(undo.center(), Some(false));
+    assert!(reel.app.home.arranging.is_some());
+}
+
+impl Reel {
+    /// Arranging, with the finger on what is at `from` and then at `to`.
+    fn carry(&mut self, from: Pos2, to: Pos2) {
+        if self.app.home.arranging.is_none() {
+            let home = self.app.look().home;
+            self.app.home.arranging = Some(crate::arrange::Arranging::new(home, self.now));
+            self.step();
+            self.step();
+        }
+        self.finger(from, Some(true));
+        self.finger(from + (to - from) * 0.5, None);
+        self.finger(to, None);
+    }
+
+    /// The tiles in the side bar: how high, and how much one sees of them.
+    fn bar(&self) -> Vec<(f32, f32)> {
+        let side = bar::APP_ICON;
+        // The last tile is the one in the hand.
+        let tiles = self.shapes.iter().filter_map(|s| match s {
+            Shape::Mesh(m) => {
+                let r = m.calc_bounds();
+                let in_bar = (r.center().x - bar::CX).abs() < 1.0;
+                let tile = in_bar && r.width() > side && r.width() < side * 1.5;
+                let seen = f32::from(m.vertices[0].color.a()) / 255.0;
+                tile.then_some((r.center().y, seen))
+            }
+            _ => None,
+        });
+        let mut tiles: Vec<_> = tiles.collect();
+        if self.app.home.gestures.drag.is_some() {
+            tiles.pop();
+        }
+        tiles
+    }
+
+    /// Width of the icon in the hand, which is drawn last.
+    fn held(&self) -> f32 {
+        let all = self.shapes.iter().rev();
+        let mut meshes = all.filter_map(|s| match s {
+            Shape::Mesh(m) => Some(m.calc_bounds().width()),
+            _ => None,
+        });
+        meshes.next().expect("an icon")
+    }
+}
+
+fn place(slot: usize) -> Pos2 {
+    pos2(bar::CX, bar::APP_CY[slot])
+}
+
+#[test]
+fn apps_of_the_bar_make_room_like_those_of_the_launcher() {
+    for reduced in [false, true] {
+        let mut reel = Reel::new();
+        if reduced {
+            reel.reduce();
+        }
+        reel.carry(place(0), place(1));
+        // The app below goes up; the one in the hand is at once where it will land.
+        let bar = reel.bar();
+        let ((y, seen), landing) = (bar[0], bar[1]);
+        let from = if reduced { 0.0 } else { MOST };
+        assert!(y >= bar::APP_CY[0] - 1.0 && y <= bar::APP_CY[0] + from + 1.0);
+        assert_eq!(y > bar::APP_CY[0] + 2.0, !reduced, "{bar:?}");
+        assert!(seen > 0.0 && seen < 1.0, "{bar:?}");
+        assert!((landing.0 - bar::APP_CY[1]).abs() <= 1.0, "{bar:?}");
+        assert!(reel.wait <= STEP);
+        reel.rest_for(8);
+        assert_eq!(reel.bar()[0].1, 1.0);
+        assert!(reel.app.motion.wait().is_none(), "it never rests");
+        // Let go it is simply there, and nothing else moves.
+        reel.finger(place(1), Some(false));
+        for _ in 0..3 {
+            reel.step();
+            let bar = reel.bar();
+            assert_eq!(bar.len(), 4);
+            for ((y, seen), cy) in bar.into_iter().zip(bar::APP_CY) {
+                assert!((y - cy).abs() <= 1.0 && seen == 1.0, "{y} {seen}");
+            }
+        }
+        reel.rest();
+    }
+}
+
+#[test]
+fn an_icon_in_the_hand_gets_the_size_of_the_bar_on_its_way() {
+    let mut reel = Reel::new();
+    let icon = reel.app.layout(1334, 882).home().icon_rect(2).center();
+    reel.carry(icon, icon + vec2(0.0, 60.0));
+    let large = reel.held();
+    reel.finger(place(1), None);
+    let first = reel.held();
+    assert!(first < large, "{first} {large}");
+    let mut last = first;
+    for _ in 0..5 {
+        reel.finger(place(1), None);
+        assert!(reel.held() <= last);
+        last = reel.held();
+    }
+    assert!((last / large - bar::APP_ICON / 170.0).abs() < 0.03);
+    assert!(first > last * 1.1, "{first} {last}");
+    // The others in the bar make room meanwhile.
+    reel.rest_for(3);
+    assert!(reel.app.motion.wait().is_none(), "it never rests");
+}
+
+#[test]
+fn a_tapped_app_is_marked_at_once_and_the_bar_gets_dark_with_its_picture() {
+    let mut reel = Reel::new();
+    let (key, value) = ("shell.theme".into(), serde_json::json!("light"));
+    reel.app.send(ShellCommand::SetSetting { key, value });
+    reel.rest();
+    reel.app.apply(UiAction::OpenApp(AppId::Waze));
+    let mark = |reel: &Reel| {
+        reel.shapes.iter().find_map(|s| match s {
+            Shape::Rect(r) if (r.rect.size() - bar::FRONT).length() < 0.1 => Some(r.fill),
+            _ => None,
+        })
+    };
+    reel.step();
+    assert_eq!(mark(&reel), Some(Palette::LIGHT.text));
+    // The mark follows the ground from day to night.
+    reel.rest_for(12);
+    assert_eq!(mark(&reel), Some(Palette::DARK.text));
+    reel.app.apply(UiAction::Home);
+    reel.rest();
+    assert_eq!(mark(&reel), None);
+}

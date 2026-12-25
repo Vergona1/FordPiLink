@@ -1025,6 +1025,24 @@ mod tests {
     }
 
     #[test]
+    fn android_draws_at_a_size_that_is_still_sharp() {
+        let android = Config::default().apps.waydroid;
+        assert_eq!(
+            (android.render_scale_pct, android.render_scale_wide_pct),
+            (80, 70)
+        );
+        for name in ["render_scale_pct", "render_scale_wide_pct"] {
+            let with = |percent: &str| {
+                Config::from_toml_str(&format!("[apps.waydroid]\n{name} = {percent}\n"))
+            };
+            assert!(with("60").is_ok() && with("100").is_ok());
+            for bad in ["59", "101", "0", "-70", "\"70\""] {
+                assert!(with(bad).is_err(), "{name} {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn optional_iap2_keys_are_known() {
         let text = r#"
             [iap2]

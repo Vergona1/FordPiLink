@@ -448,29 +448,42 @@ fn pages_and_cards_are_not_where_a_drive_begins() {
         saved.see_front(&app);
         assert_eq!(saved.front, AppId::Waze);
     }
-    assert!(saved.recent.is_empty());
     saved.see_front(&AppId::NowPlaying);
-    saved.see_front(&AppId::Waze);
-    saved.see_front(&AppId::NowPlaying);
-    assert_eq!(saved.recent, [AppId::Spotify, AppId::Waze]);
+    assert_eq!(saved.front, AppId::NowPlaying);
     saved.see_front(&AppId::Settings);
     assert_eq!(saved.front, AppId::Home);
+}
+
+/// Files from before the side bar had fixed places also list its apps.
+#[tokio::test(start_paused = true)]
+async fn an_older_file_with_the_apps_of_the_side_bar_still_counts() {
+    let b = Bench::new();
+    let old = Saved {
+        music: song(Player::Spotify),
+        route: route(Some(NOON)),
+        ..last(AppId::Waze)
+    };
+    let mut file = serde_json::to_value(&old).unwrap();
+    file["recent"] = serde_json::json!([AppId::Waze, AppId::Spotify]);
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert!(Saved::read(&bytes).unwrap() == old);
+    std::fs::write(b.path(), bytes).unwrap();
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(40).await;
+    assert!(b.log().contains(&"front Waze".to_owned()));
+    let kept = std::fs::read(b.path()).unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    assert!(kept.get("recent").is_none(), "the next write drops them");
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_app_of_android_comes_back_and_nothing_covers_it() {
     let b = Bench::new();
-    b.save(&Saved {
-        recent: vec![AppId::Waze, AppId::Spotify],
-        ..last(AppId::Waze)
-    });
+    b.save(&last(AppId::Waze));
     let (_stop, _task) = b.start();
     pass(60).await;
     assert!(b.log().is_empty(), "nothing before the car shows a picture");
-    assert_eq!(
-        b.hub.read(|s| s.recent_apps.clone()),
-        [AppId::Waze, AppId::Spotify]
-    );
     b.streams(true);
     pass(9).await;
     assert!(
@@ -949,7 +962,6 @@ async fn a_drive_is_followed() {
     pass(65).await;
     let saved = b.saved();
     assert_eq!(saved.front, AppId::Waze);
-    assert_eq!(saved.recent, [AppId::Waze]);
     assert_eq!(saved.route.unwrap().destination.label, "Camp");
     let music = saved.music.unwrap();
     assert!(music.playing && music.player == Player::Spotify);

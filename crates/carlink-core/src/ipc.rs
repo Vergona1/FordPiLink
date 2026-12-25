@@ -585,10 +585,10 @@ pub enum ShellEvent {
         /// Seconds the card stays.
         timeout_s: u32,
     },
-    /// The apps of the last drive for the side bar, the one used last first.
-    RecentApps {
-        /// The apps.
-        apps: Vec<AppId>,
+    /// Android starts anew: the shell opens this app again, as if it was tapped.
+    OpenAgain {
+        /// The app that was in front.
+        app: AppId,
     },
     /// Now playing; `None` when nothing is loaded.
     NowPlaying {
@@ -929,9 +929,6 @@ mod tests {
                 destination: dest,
                 timeout_s: 60,
             },
-            ShellEvent::RecentApps {
-                apps: vec![AppId::Waze, AppId::Android("com.example".into())],
-            },
             ShellEvent::Turns { guidance: None },
             ShellEvent::Turns {
                 guidance: Some(Guidance {
@@ -945,6 +942,7 @@ mod tests {
                     ..Guidance::default()
                 }),
             },
+            ShellEvent::OpenAgain { app: AppId::Waze },
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),
             ShellEvent::Call(CallState {

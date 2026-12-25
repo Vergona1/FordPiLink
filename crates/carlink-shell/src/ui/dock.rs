@@ -1,6 +1,6 @@
 //! The side bar: the arrows for the other size of the picture, the clock (which is
-//! the assistant's button too), signal and Wi-Fi, the apps used last, the end of a
-//! call or Back, and Home.
+//! the assistant's button too), signal and Wi-Fi, the four fixed apps (see
+//! `bar_apps`), the end of a call or Back, and Home.
 //!
 //! Everything is placed from the usable area ([`Layout`]), so a safe area that does
 //! not start at the top left of the window moves the whole bar with it.
@@ -8,7 +8,7 @@
 use egui::{Color32, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
-use carlink_core::{AppId, CallStatus, HomeLayout, ShellCommand};
+use carlink_core::{AppId, CallStatus, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
 use crate::format;
@@ -18,7 +18,7 @@ use crate::screen::Screen;
 use crate::sizes::{self, bar};
 use crate::theme::Palette;
 use crate::tiles;
-use crate::ui::home::{paint_app, paint_badge};
+use crate::ui::home::paint_app;
 use crate::ui::overlay::assistant_active;
 use crate::ui::widgets;
 
@@ -110,14 +110,19 @@ impl ShellApp {
         let area = l.dock_rect();
         let painter = ui.painter().with_clip_rect(area);
         // The picture of home or of the song goes on behind the bar; elsewhere it
-        // stands on a strip.
-        let ours = self.centre_is_ours() && self.opening.is_none();
-        if self.launcher_visible() {
+        // stands on a strip, as beside the picture of an app that opens.
+        let (ours, screen) = (self.ours_drawn(), self.stack.current());
+        if screen == Screen::Home && ours {
             self.home.wallpaper.paint(&painter, l.screen(), p);
-        } else if self.stack.current() == Screen::NowPlaying && ours {
-            self.draw_backdrop(&painter, l, p, self.now_ms());
+        } else if screen == Screen::NowPlaying && ours {
+            self.draw_backdrop(&painter, l, p);
         } else {
             painter.rect_filled(area, 0.0, p.dock);
+        }
+        let covered = self.opening_share();
+        if ours && covered > 0.0 {
+            let strip = Palette::DARK.dock.gamma_multiply(covered);
+            painter.rect_filled(area, 0.0, strip);
         }
         let panel = bar::PANEL;
         let panel = Rect::from_min_max(
@@ -132,14 +137,9 @@ impl ShellApp {
         self.draw_resize(ui, l, p, a);
         self.draw_clock(ui, l, p, a);
         self.draw_signal(&painter, l, p);
-        self.draw_recents(ui, l, p, a);
+        self.draw_bar_apps(ui, l, p, a);
         self.draw_slot(ui, l, p, a);
         self.draw_home_button(ui, l, p, a);
-    }
-
-    /// The home screen is what one sees.
-    fn launcher_visible(&self) -> bool {
-        self.stack.current() == Screen::Home && self.centre_is_ours() && self.opening.is_none()
     }
 
     /// The arrows, only while the car offers another size.
@@ -171,20 +171,21 @@ impl ShellApp {
 
     /// The clock, or the microphone while the assistant is at work. A tap starts or
     /// ends it.
-    fn draw_clock(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
+    fn draw_clock(&mut self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
         let hit = l.bar_hit(bar::CLOCK_HIT.center().y, bar::CLOCK_HIT.height());
         let response = widgets::hit(ui, hit, "dock-clock");
         let painter = ui.painter();
         let pill = l.bar_place(bar::CLOCK_CY, bar::CLOCK);
         let radius = pill.height() / 2.0;
         let active = assistant_active(self.state.assistant.phase);
+        // Only its colour moves, also beside a map.
+        let share = self.motion.pill(active);
+        painter.rect_filled(pill, radius, p.raised.lerp_to_gamma(p.amber, share));
         if active {
-            painter.rect_filled(pill, radius, p.amber);
             let side = pill.height() * 0.9;
             let place = Rect::from_center_size(pill.center(), vec2(side, side));
             icons::paint(painter, IconKind::Mic, place, Color32::BLACK);
         } else {
-            painter.rect_filled(pill, radius, p.raised);
             let clock = format::dock_clock(crate::app::unix_ms(), self.imperial());
             let mut font = widgets::bold_font(painter, l.text(bar::CLOCK_TEXT));
             let wide = widgets::figures_width(painter, &clock, &font) / l.px(bar::CLOCK_ROOM);
@@ -245,58 +246,6 @@ impl ShellApp {
                 let across = Rect::from_center_size(places[1], vec2(half.y, half.y) * 1.2);
                 icons::paint_missing(painter, across, p.warning);
             }
-        }
-    }
-
-    /// The apps used last. While arranging, the pinned ones and their free places.
-    fn draw_recents(&mut self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
-        let arranging = self.home.arranging.is_some();
-        let apps = self.dock_apps();
-        self.home.pin_slots.clear();
-        for (i, cy) in bar::RECENT_CY.into_iter().enumerate() {
-            let hit = l.bar_hit(cy, bar::RECENT_HIT_HEIGHT);
-            let icon = l.bar_place(cy, vec2(bar::RECENT_ICON, bar::RECENT_ICON));
-            if arranging {
-                self.home.pin_slots.push(hit);
-            }
-            let Some(app) = apps.get(i) else {
-                if arranging {
-                    let line = Stroke::new(2.0, p.text_dim);
-                    let radius = l.px(bar::RECENT_RADIUS);
-                    ui.painter()
-                        .rect_stroke(icon, radius, line, StrokeKind::Inside);
-                }
-                continue;
-            };
-            let response = widgets::hit(ui, hit, ("dock-app", app));
-            let (painter, press) = (ui.painter(), widgets::press(&response));
-            let icon = press.shrink(icon);
-            paint_app(painter, app, tiles::icon_for(app), icon, 1.0, p);
-            press.paint_app(painter, app, icon, l.px(bar::RECENT_RADIUS));
-            if arranging {
-                paint_badge(painter, icon, IconKind::Minus, l, p);
-            } else if self.news(app) > 0 {
-                let size = l.px(bar::NEWS_DOT);
-                painter.circle_filled(icon.right_top(), size / 2.0, p.badge);
-            }
-            if response.clicked() {
-                a.push(if arranging {
-                    UiAction::Unpin(app.clone())
-                } else {
-                    UiAction::OpenApp(app.clone())
-                });
-            }
-        }
-    }
-
-    /// The apps in the bar, from top to bottom.
-    pub(crate) fn dock_apps(&self) -> Vec<AppId> {
-        match &self.home.arranging {
-            Some(arranging) => {
-                let pins = &arranging.layout.pins;
-                pins.iter().take(HomeLayout::MAX_PINS).cloned().collect()
-            }
-            None => self.recents.shown(&self.look().home.pins).to_vec(),
         }
     }
 
@@ -373,6 +322,11 @@ impl ShellApp {
         press.paint_sign(painter, sign.center(), l.px(sizes::press::SIGN), p);
         let line = Stroke::new(l.px(bar::HOME_LINE).max(2.0), p.text);
         painter.rect_stroke(sign, sign.width() * 0.24, line, StrokeKind::Inside);
+        if let Some(app) = self.front_elsewhere() {
+            // It was opened from here.
+            let icon = l.bar_place(bar::HOME_CY, vec2(bar::HOME_APP, bar::HOME_APP));
+            paint_app(painter, &app, tiles::icon_for(&app), icon, 1.0);
+        }
 
         let down = response.is_pointer_button_down_on();
         let types = self.state.external_foreground()
@@ -480,7 +434,7 @@ mod tests {
         for (what, cy) in [
             ("arrows", 45.0),
             ("clock", bar::CLOCK_CY),
-            ("app", bar::RECENT_CY[0]),
+            ("app", bar::APP_CY[0]),
             ("end", bar::SLOT_CY),
             ("home", bar::HOME_CY),
         ] {

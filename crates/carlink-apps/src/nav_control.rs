@@ -10,7 +10,7 @@ use crate::app_screen::{AppScreen, Screen};
 use crate::waze::{Waze, WazeOptions};
 
 /// Reads and presses the navigation apps.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NavControl {
     screen: Arc<dyn AppScreen>,
     /// One for everything: it does one task at a time and counts the minute
@@ -109,6 +109,18 @@ pub fn read_screen(screen: &Screen) -> Option<RouteProgress> {
     let trip = read_trip(&lines);
     let sure = trip.minutes_left.is_some() || trip.distance_left.is_some();
     (trip.arrival.is_some() && sure).then_some(trip)
+}
+
+/// The search box that Google Maps has on its map only while no route runs.
+/// UNCONFIRMED on the Pi. In another language it is not found, and the map counts as
+/// one with a route.
+const GMAPS_SEARCH: &str = "search here";
+
+/// Google Maps shows its map without a route.
+pub fn shows_gmaps_start(screen: &Screen) -> bool {
+    let mut texts = screen.nodes.iter().flat_map(|n| [&n.text, &n.desc]);
+    let search = texts.any(|t| plain(t).eq_ignore_ascii_case(GMAPS_SEARCH));
+    search && read_screen(screen).is_none()
 }
 
 pub(crate) fn read_trip(lines: &[String]) -> RouteProgress {

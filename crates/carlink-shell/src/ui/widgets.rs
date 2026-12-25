@@ -16,7 +16,9 @@ use carlink_core::AppId;
 use crate::icons::{self, IconKind};
 use crate::keyboard::{Key, KeyOutcome, KeyRepeat, Keyboard};
 use crate::layout::Layout;
-use crate::sizes::press as pressing;
+use crate::motion::{Motion, STEP};
+use crate::screen::grid::{Pen, area, around};
+use crate::sizes::{lists, press as pressing};
 use crate::theme::{self, ANSWER, Palette};
 
 /// Visual role of a button.
@@ -120,7 +122,7 @@ pub(crate) fn press_state(ctx: &egui::Context, id: egui::Id, down: bool, tapped:
                 let next = if now < until {
                     until - now
                 } else {
-                    left.min(STEP_S)
+                    left.min(STEP.as_secs_f64())
                 };
                 ctx.request_repaint_after(Duration::from_secs_f64(next.max(0.001)));
                 (touch, (left / pressing::FADE_S).min(1.0) as f32)
@@ -136,9 +138,6 @@ pub(crate) fn press_state(ctx: &egui::Context, id: egui::Id, down: bool, tapped:
     }
     Press(strength)
 }
-
-/// Between two pictures of something that moves, s.
-const STEP_S: f64 = 1.0 / 30.0;
 
 impl Press {
     /// No finger.
@@ -172,11 +171,12 @@ impl Press {
     }
 
     /// Over the icon of an app.
-    pub(crate) fn paint_app(self, painter: &Painter, app: &AppId, rect: Rect, radius: f32) {
+    pub(crate) fn paint_app(self, painter: &Painter, app: &AppId, rect: Rect) {
         if self.0 > 0.0 {
             let own = crate::app_icons::get(painter.ctx(), app);
             let ground = own.map_or(theme::app_colours(app).0, |own| own.edge);
-            self.paint(painter, rect, radius, theme::pressed_tile(app, ground));
+            let wash = theme::pressed_tile(app, ground).gamma_multiply(self.0);
+            icons::paint_wash(painter, rect, wash);
         }
     }
 
@@ -299,19 +299,37 @@ pub fn pill(
     p: &Palette,
     text_size: f32,
 ) -> bool {
-    let response = hit(ui, rect, ("pill", label));
+    pill_in(ui, rect, rect, label, icon, look, true, p, text_size)
+}
+
+/// A button with round ends that also takes the taps around it, inside `target`.
+#[allow(clippy::too_many_arguments)]
+pub fn pill_in(
+    ui: &Ui,
+    rect: Rect,
+    target: Rect,
+    label: &str,
+    icon: Option<IconKind>,
+    look: Look,
+    enabled: bool,
+    p: &Palette,
+    text_size: f32,
+) -> bool {
+    let response = hit(ui, target, ("pill", label));
     let painter = ui.painter();
     let (fill, fg) = colours(look, p);
-    let fill = if look == Look::Normal {
-        p.surface_hi
-    } else {
-        fill
+    let (fill, fg) = match look {
+        _ if !enabled => (p.surface_hi.gamma_multiply(0.4), p.text_dim),
+        Look::Normal => (p.surface_hi, fg),
+        _ => (fill, fg),
     };
     let round = CornerRadius::same((rect.height() / 2.0).min(255.0) as u8);
     painter.rect_filled(rect, round, fill);
     paint_label(painter, rect, label, icon, text_size, fg);
-    press(&response).paint(painter, rect, round, p.pressed_on(fill));
-    response.clicked()
+    if enabled {
+        press(&response).paint(painter, rect, round, p.pressed_on(fill));
+    }
+    enabled && response.clicked()
 }
 
 /// A tappable button. Returns `true` on the frame it is clicked.
@@ -357,6 +375,34 @@ pub fn button_in(
         press,
     );
     enabled && response.clicked()
+}
+
+/// The tabs of a screen. The pill of the chosen one comes from the side of the one
+/// before. `name` tells these tabs from others.
+pub(crate) fn tabs(
+    pen: &Pen<'_>,
+    motion: &mut Motion,
+    name: &str,
+    names: &[&str],
+    chosen: Option<usize>,
+    width: f32,
+) -> Option<usize> {
+    let min = lists::TABS_MIN;
+    pen.glass(
+        area(min.x, min.y, width, lists::TABS_HEIGHT),
+        lists::TABS_HEIGHT / 2.0,
+    );
+    if let Some(chosen) = chosen {
+        let each = width / names.len().max(1) as f32;
+        let place = area(min.x, min.y, each, lists::TABS_HEIGHT);
+        let c = place.center() + vec2(each * chosen as f32, 0.0);
+        let (off, share) = motion.tab(name, pen.g.at(c.x, c.y));
+        let pill = around(c.x, c.y, each - 12.0, lists::TAB.y);
+        let pill = pill.translate(off / pen.g.px(1.0));
+        let fill = pen.p.surface_hi.gamma_multiply(share);
+        pen.fill(pill, lists::TAB.y / 2.0, fill);
+    }
+    pen.tab_words(names, width)
 }
 
 /// Draws text at a position. A size worked out from too little room is raised to one

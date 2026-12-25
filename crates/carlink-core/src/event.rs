@@ -112,6 +112,9 @@ pub enum CoreEvent {
     Spotify(SpotifyStatus),
     /// The app that owns the screen changed.
     Foreground(AppId),
+    /// Android starts anew. The screen opens this app of it again, as if it was
+    /// tapped, so that the next tap or Home calls it off.
+    OpenAgain(AppId),
     /// Assistant overlay state changed.
     Assistant(Arc<AssistantUiState>),
     /// Dictation into a text field changed state.

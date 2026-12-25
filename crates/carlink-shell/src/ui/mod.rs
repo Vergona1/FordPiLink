@@ -2,6 +2,7 @@
 //! the pure decisions they make (what a tap means, which rows show) come from the
 //! crate's tested modules.
 
+pub(crate) mod bar_apps;
 pub mod dock;
 pub mod home;
 pub mod media;
@@ -10,9 +11,12 @@ pub mod overlay;
 pub mod phone;
 pub mod search;
 pub mod settings;
+mod settings_bar;
 pub(crate) mod setup;
 pub mod widgets;
 
+#[cfg(test)]
+mod motion_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
@@ -23,6 +27,7 @@ use egui::Ui;
 
 use crate::app::{ShellApp, UiAction};
 use crate::layout::Layout;
+use crate::motion;
 use crate::screen::Screen;
 use crate::theme::Palette;
 
@@ -53,20 +58,27 @@ impl ShellApp {
         actions: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
+        let page = motion::mark(ui);
         match self.stack.current() {
-            Screen::Home => self.draw_home(ui, layout, palette, actions, now_ms),
+            // These two keep their ground, and move what stands on it.
+            Screen::Home => return self.draw_home(ui, layout, palette, actions, now_ms),
             Screen::Search => self.draw_search(ui, layout, palette, actions, now_ms),
             Screen::Fuel => self.draw_fuel(ui, layout, palette, actions),
-            Screen::NowPlaying => self.draw_music(ui, layout, palette, actions, now_ms),
+            Screen::NowPlaying => return self.draw_music(ui, layout, palette, actions, now_ms),
             Screen::Video => self.draw_video(ui, layout, palette, actions, now_ms),
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
             Screen::Display => self.draw_display(ui, layout, palette, actions),
+            Screen::SideBar => self.draw_side_bar_settings(ui, layout, palette, actions),
             Screen::Bluetooth => self.draw_iphone(ui, layout, palette, actions),
             Screen::BluetoothSwitches => {
                 self.draw_bluetooth_switches(ui, layout, palette, actions);
             }
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
+        }
+        // What lies below the setup sheet stays, and the sheet comes in.
+        if self.setup.is_none() {
+            self.motion.enter(ui, page);
         }
     }
 }

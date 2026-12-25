@@ -28,6 +28,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub mod accounts;
+pub mod android_health;
+pub mod android_size;
+mod android_watch;
 pub mod app_link;
 pub mod app_screen;
 pub mod cdp;
@@ -102,6 +105,13 @@ const BOOT_START_AFTER: Duration = Duration::from_secs(40);
 
 /// First and longest pause before the boot start of the container is repeated.
 const BOOT_RETRY: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
+
+/// Day or night has to last this long before Android is told: under a bridge the
+/// car changes its mind. It is also how often Android and the route are asked for.
+const NIGHT_SETTLE: Duration = Duration::from_secs(5);
+
+/// Longest pause after Android refused, or while its apps show a route.
+const NIGHT_RETRY: Duration = Duration::from_secs(60);
 
 /// Timeout of the Spotify client (Web API and token calls).
 pub const SPOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -315,6 +325,7 @@ pub async fn start(
     // Android is not running yet: it is only remembered.
     let _ = waydroid.set_zoom(cfg.shell.app_size_pct).await;
     waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height), None);
+    waydroid.set_theme(cfg.shell.theme);
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
@@ -433,6 +444,7 @@ pub async fn start(
                 )
             },
         ));
+        android_watch::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         let right = TurnRight::new(host.clone(), turns.is_some());
         spawn_container_tasks(
@@ -857,6 +869,7 @@ fn follow_display(android: Arc<Waydroid>, events: EventBus, stop: Shutdown) {
                             new_size.send_replace(());
                         }
                     }
+                    Ok(CoreEvent::NightMode(night)) => sizes.set_car_night(night),
                     Err(RecvError::Closed) => return,
                     _ => {}
                 }
@@ -879,8 +892,51 @@ fn follow_display(android: Arc<Waydroid>, events: EventBus, stop: Shutdown) {
     });
 }
 
-/// Background work for the container: readiness heartbeat, the boot start and
-/// the mock GPS feed.
+/// Tells Android day or night when it has lasted [`NIGHT_SETTLE`], and once after
+/// each start of Android. Never while a route runs: apps may build their screen
+/// anew for it, and nobody has seen yet that Waze keeps its route then.
+///
+/// `needs` costs nothing. `on_route` looks into the apps, so it comes second. Until
+/// the colours of the car screen are known nothing is told.
+async fn follow_night<R, T>(
+    mut wanted: watch::Receiver<Option<bool>>,
+    needs: impl Fn(bool) -> bool,
+    on_route: impl Fn() -> R,
+    tell: impl Fn(bool) -> T,
+    mut stop: Shutdown,
+) where
+    R: Future<Output = bool>,
+    T: Future<Output = bool>,
+{
+    let mut pause = NIGHT_SETTLE;
+    loop {
+        tokio::select! {
+            () = stop.wait() => return,
+            changed = wanted.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                pause = NIGHT_SETTLE;
+                continue;
+            }
+            () = tokio::time::sleep(pause) => {}
+        }
+        let night = *wanted.borrow();
+        let Some(night) = night.filter(|night| needs(*night)) else {
+            pause = NIGHT_SETTLE;
+            continue;
+        };
+        let free = !on_route().await;
+        // The look takes a moment: a route or another change may have come.
+        let still = needs(night) && !wanted.has_changed().unwrap_or(true);
+        if !(free && still && tell(night).await) {
+            pause = (pause * 2).min(NIGHT_RETRY);
+        }
+    }
+}
+
+/// Background work for the container: readiness heartbeat, the boot start, day
+/// and night, and the mock GPS feed.
 #[allow(clippy::too_many_arguments)]
 fn spawn_container_tasks(
     cfg: &Arc<Config>,
@@ -937,6 +993,21 @@ fn spawn_container_tasks(
         },
     ));
     follow_display(waydroid.clone(), deps.events.clone(), shutdown.clone());
+    let (asked, told) = (waydroid.clone(), waydroid.clone());
+    let (nav, sending) = (nav.clone(), nav.clone());
+    tokio::spawn(follow_night(
+        waydroid.night(),
+        move |night| asked.needs_night(night) && !sending.is_under_way(),
+        move || {
+            let nav = nav.clone();
+            async move { nav.may_have_route().await }
+        },
+        move |night| {
+            let android = told.clone();
+            async move { android.tell_night(night).await }
+        },
+        shutdown.clone(),
+    ));
     if waydroid.start_at_boot() {
         let boot = waydroid.clone();
         let mut boot_stop = shutdown.clone();
@@ -1726,6 +1797,97 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(!android.set_screen((1334, 882), Some((1920, 882))));
         assert!(android.set_screen((1334, 882), None));
+    }
+
+    /// What `follow_night` told Android, which runs, while `route` is off.
+    struct Nights {
+        wanted: watch::Sender<Option<bool>>,
+        route: Arc<std::sync::atomic::AtomicBool>,
+        refuses: Arc<std::sync::atomic::AtomicBool>,
+        told: Arc<std::sync::Mutex<Vec<bool>>>,
+        _stop: ShutdownHandle,
+    }
+
+    impl Nights {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let wanted = watch::Sender::new(Some(true));
+            let (_stop, stop) = ShutdownHandle::new();
+            let route = Arc::new(AtomicBool::new(false));
+            let refuses = Arc::new(AtomicBool::new(false));
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (had, gets) = (told.clone(), told.clone());
+            let (on_route, no) = (route.clone(), refuses.clone());
+            tokio::spawn(follow_night(
+                wanted.subscribe(),
+                move |night| had.lock().unwrap().last() != Some(&night),
+                move || std::future::ready(on_route.load(Ordering::SeqCst)),
+                move |night| {
+                    let taken = !no.load(Ordering::SeqCst);
+                    if taken {
+                        gets.lock().unwrap().push(night);
+                    }
+                    std::future::ready(taken)
+                },
+                stop,
+            ));
+            Self {
+                wanted,
+                route,
+                refuses,
+                told,
+                _stop,
+            }
+        }
+
+        async fn after(&self, ms: u64) -> Vec<bool> {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            self.told.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flicker_between_day_and_night_is_one_command() {
+        let n = Nights::new();
+        assert_eq!(n.after(5_100).await, [true], "once at the start");
+        for night in [false, true, false, true, false] {
+            n.wanted.send_replace(Some(night));
+            assert_eq!(n.after(2_000).await, [true]);
+        }
+        assert_eq!(n.after(2_900).await, [true]);
+        assert_eq!(n.after(200).await, [true, false]);
+        // A shadow that is over again says nothing at all.
+        n.wanted.send_replace(Some(true));
+        n.after(1_000).await;
+        n.wanted.send_replace(Some(false));
+        assert_eq!(n.after(120_000).await, [true, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn day_and_night_wait_for_the_end_of_the_route() {
+        use std::sync::atomic::Ordering;
+        let n = Nights::new();
+        assert_eq!(n.after(5_100).await, [true]);
+        n.route.store(true, Ordering::SeqCst);
+        n.wanted.send_replace(Some(false));
+        assert_eq!(n.after(3_600_000).await, [true]);
+        n.route.store(false, Ordering::SeqCst);
+        assert_eq!(n.after(60_100).await, [true, false]);
+        // A refusal is tried again.
+        n.refuses.store(true, Ordering::SeqCst);
+        n.wanted.send_replace(Some(true));
+        assert_eq!(n.after(20_000).await, [true, false]);
+        n.refuses.store(false, Ordering::SeqCst);
+        assert_eq!(n.after(60_100).await, [true, false, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn android_is_told_nothing_before_the_car_has_spoken() {
+        let n = Nights::new();
+        n.wanted.send_replace(None);
+        assert!(n.after(600_000).await.is_empty());
+        n.wanted.send_replace(Some(false));
+        assert_eq!(n.after(5_100).await, [false]);
     }
 
     #[test]

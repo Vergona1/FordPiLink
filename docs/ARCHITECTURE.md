@@ -380,7 +380,8 @@ until the daemon restarts. Left or right is often only a picture in Waze and is 
 
 `carlinkd::resume`, switch `general.pick_up` ("Pick up where I left off"). The power goes without
 warning, so `<data_dir>/last_drive.json` (0600, replaced as a whole) follows the drive: app in
-front, apps of the side bar, music, active route. A change is written at most every 3 s, the
+front, music, active route. The apps of the side bar are not in it: their places are a setting
+(`shell.home`). A change is written at most every 3 s, the
 position in the song every 30 s, the time of the route every 60 s. A damaged file is a normal
 start. Its content is never logged.
 
@@ -821,6 +822,12 @@ home. A sign-in that is not finished within 5 minutes goes back to `SignedOut` w
 login URL is never logged or sent to the shell. The page opens in its own browser window; the YouTube
 host allow-list is not widened for it.
 
+**Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
+`shell.theme`, which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
+car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s without change and once after
+each start of Android, never before the car has said it, and never while a route may run
+(`NavigationService::may_have_route`): an app that has run counts as one until it is in front with its plain map.
+
 **YouTube open / bring back** is `ShellCommand::Launch { app: AppId::YouTube }`: the launcher starts
 Chromium when it is missing and otherwise only raises its window. There is no second command.
 
@@ -952,6 +959,12 @@ fuel), now playing, phone (calls of this drive, contacts, keypad, call), assista
 settings. When `ShellEvent::Foreground` names an external app the window shrinks to the side bar, 148 px
 wide at a height of 882, and Waydroid or Chromium shows beside it. An open assistant does not change that:
 its sign is in the side bar, and the app keeps its size and its touches.
+
+**Motion and pictures.** What moves by itself is worked out in `motion.rs` from the time that has passed: the
+screens draw at their final places, and `Motion` moves and fades the shapes afterwards. While something moves
+the window asks for a picture every 33.3 ms, and for none after that. An app that opens gets a picture of its
+own only when it is not in front within 150 ms. `icons.rs` draws icons and tiles once per size and keeps them
+as textures. The values are in `docs/design/STYLEGUIDE.md`.
 
 **Two sizes of the picture.** With `carplay.view_areas` on, a car can offer two view areas.
 `DisplayInfo::other_area` is then set and the side bar shows arrows, which send

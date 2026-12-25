@@ -6,10 +6,6 @@ use egui::{Painter, Pos2, Rect, Shape, Vec2, vec2};
 
 use crate::theme::Palette;
 
-/// Time between two pictures of something that moves slowly, ms. Every picture is
-/// also captured, encoded and sent to the car.
-pub const FRAME_MS: u64 = 125;
-
 /// Steps along one curve.
 const STEPS: usize = 72;
 

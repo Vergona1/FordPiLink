@@ -17,6 +17,8 @@ use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::ui::testing::{demo_sized, take_targets};
 
+mod bar;
+
 /// The car's two sizes, and others.
 const SIZES: [(u32, u32); 5] = [
     (1334, 882),
@@ -446,6 +448,7 @@ fn situations() -> Vec<Situation> {
         }),
         ("settings", |b| b.app.open(Screen::Settings)),
         ("display", |b| b.app.open(Screen::Display)),
+        ("side bar", |b| b.app.open(Screen::SideBar)),
         ("iphone", |b| b.app.open(Screen::Bluetooth)),
         ("bluetooth", |b| b.app.open(Screen::BluetoothSwitches)),
         ("pairing", |b| b.app.open(Screen::Pairing)),
@@ -770,8 +773,8 @@ fn hit_areas_of_the_bar_and_the_launcher_are_large_and_apart() {
             take_targets();
             b.draw();
             let mut hits: Vec<(Rect, String)> = take_targets();
-            // The arrows, the clock, three apps, Home, both halves of the dots.
-            assert_eq!(hits.len(), if call { 9 } else { 8 }, "{hits:?}");
+            // The arrows, the clock, four apps, Home, both halves of the dots.
+            assert_eq!(hits.len(), if call { 10 } else { 9 }, "{hits:?}");
             for (i, cell) in b.layout().home().cells.iter().enumerate() {
                 hits.push((*cell, format!("cell {i}")));
             }
@@ -1065,7 +1068,12 @@ fn an_icon_shows_even_the_shortest_tap_and_then_nothing_is_left() {
     // Black, which is seen on its white tile.
     let wash = pressed_tile(&app, app_colours(&app).0);
     let washed = |shapes: &[Shape]| {
-        let is = |s: &Shape| matches!(s, Shape::Rect(r) if r.fill == wash && r.rect == icon);
+        // It lies on whole pixels.
+        let near = |r: Rect| r.min.distance(icon.min).max(r.max.distance(icon.max)) <= 1.0;
+        let is = |s: &Shape| match s {
+            Shape::Mesh(m) => m.vertices.iter().all(|v| v.color == wash) && near(m.calc_bounds()),
+            _ => false,
+        };
         shapes.iter().any(is)
     };
     assert!(!washed(&b.shapes()));

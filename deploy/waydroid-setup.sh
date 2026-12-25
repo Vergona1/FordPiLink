@@ -166,12 +166,17 @@ EOF
             sleep 2
         done
         [ $ok = 1 ] || die "Android did not start within two minutes: journalctl -u carlink-waydroid-setup, waydroid log"
+        # Its window is as large as the largest part of the car's screen from its next
+        # start on; the daemon only changes what is drawn in it.
+        as_carlink waydroid prop set persist.waydroid.width 1920
+        as_carlink waydroid prop set persist.waydroid.height 882
         # An Android that sleeps shows a black window until it is woken.
         as_carlink waydroid prop set persist.waydroid.suspend false
         run waydroid shell -- settings put system screen_off_timeout 2147483647
         run waydroid shell -- settings put global stay_on_while_plugged_in 7
         # The thin line and the swipes of a phone instead of three buttons.
         run waydroid shell -- cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
+        # Dark to begin with; carlinkd changes it with day and night.
         run waydroid shell -- cmd uimode night yes
         # Apps come and go without a zoom. animator_duration_scale stays as it is:
         # the apps move their own content with it.
@@ -190,15 +195,12 @@ EOF
         trap 'rm -rf "$tmp"' EXIT
         chmod 0755 "$tmp"
         run install -m 0644 "$apk" "$tmp/fordpilink-location.apk"
+        before=
+        if ! pretend; then before=$(android_app_time org.fordpilink.location); fi
+        say "Look at the FordPiLink screen now: Google Play Protect may ask there first. Tap \"Install anyway\"."
         as_carlink waydroid app install "$tmp/fordpilink-location.apk"
-        # Ask Android itself whether the app is there.
         if ! pretend; then
-            ok=0
-            for _ in $(seq 15); do
-                if as_carlink waydroid app list 2>/dev/null | grep -F org.fordpilink.location >/dev/null; then ok=1; break; fi
-                sleep 2
-            done
-            [ $ok = 1 ] || die "Android does not list the app: see waydroid log"
+            wait_for_app org.fordpilink.location "$before" 60 || die "the app is not installed or updated yet, see above"
         fi
         say "Done. carlinkd gives it the right to set the position and starts it."
         ;;

@@ -54,6 +54,28 @@ check "cmdline twice = once" "$want" "$(cmdline_edit -console=serial0,115200 -sp
 check "cmdline with an empty first line" "$want" "$(cmdline_edit -console=serial0,115200 -splash +quiet +cfg80211.ieee80211_regdom=US <<<$'\n'"$line")"
 check "cmdline refuses an empty file" refused "$(cmdline_edit +quiet <<<'' >/dev/null && echo accepted || echo refused)"
 
+# What the location command says for these answers of Android.
+app_says() { # answer time time-before
+    (
+        # shellcheck source=../lib/common.sh
+        . lib/common.sh
+        answer=$1 time=$2
+        # shellcheck disable=SC2329
+        waydroid() {
+            case $* in
+                *"pm path"*) echo "$answer" ;;
+                *) printf '    versionCode=1\n    %s\n    %s\n' "$time" "$time" ;;
+            esac
+        }
+        if wait_for_app a.b "$3" 0; then echo there; fi
+    ) | grep -oE '^there$|does not answer|not have the app yet|as it was before' || true
+}
+check "a new app is seen" there "$(app_says package:x lastUpdateTime=2 '')"
+check "an updated app is seen" there "$(app_says package:x lastUpdateTime=2 lastUpdateTime=1)"
+check "an update that waits is told" "as it was before" "$(app_says package:x lastUpdateTime=1 lastUpdateTime=1)"
+check "an app that waits is told" "not have the app yet" "$(app_says package:x '' '')"
+check "no answer is not a missing app" "does not answer" "$(app_says '' '' '')"
+
 ini=$'[General]\n#Class = 0x000100\n# Class comment\nName=x\n\n[Policy]\n#AutoEnable=true'
 want=$'[General]\nClass=0x200408\n# Class comment\nName=x\n\n[Policy]\n#AutoEnable=true'
 got=$(ini_set General Class 0x200408 <<<"$ini")
@@ -303,8 +325,12 @@ check "PSI on" 1 "$(grep -cw 'psi=1' "$root/boot/firmware/cmdline.txt")"
 bash waydroid-setup.sh configure --density 200 >"$work/android" 2>&1 || { cat "$work/android"; fails=$((fails + 1)); }
 check "Android opens apps without a zoom" $'window_animation_scale 0\ntransition_animation_scale 0' \
     "$(sed -n 's/^would run: waydroid shell -- settings put global \(.*anim.*\)/\1/p' "$work/android")"
+check "Android's window is as wide as the wide part of the screen" $'width 1920\nheight 882' \
+    "$(sed -n 's/.*waydroid prop set persist.waydroid.\(width\|height\) /\1 /p' "$work/android")"
 check "movement inside the apps is left alone" "" "$(grep animator "$work/android" || true)"
 check "this comes before the session ends" 1 "$(sed -n '/ transition_animation_scale/,$p' "$work/android" | grep -c 'waydroid session stop')"
+check "Android begins dark, as the car screen does" 'cmd uimode night yes' \
+    "$(sed -n 's/^would run: waydroid shell -- \(cmd uimode .*\)/\1/p' "$work/android")"
 check "location app is installed as carlink" 1 "$(bash waydroid-setup.sh location x.apk | grep -c 'runuser -u carlink .*waydroid app install .*fordpilink-location.apk')"
 check "certify names the Google Play tile" 1 "$(bash waydroid-setup.sh certify | grep -c 'extra_apps = .*com.android.vending')"
 check "clock cap kept" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"

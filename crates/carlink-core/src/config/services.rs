@@ -263,6 +263,27 @@ pub struct WaydroidConfig {
     /// How old a position of the car is when it reaches us, ms, 0 to 3000.
     #[serde(deserialize_with = "car_position_delay_ms")]
     pub car_position_delay_ms: u32,
+    /// How large the picture is that Android draws, per cent of its place on the
+    /// screen, 60 to 100. Android enlarges it, and everything keeps its size. Less
+    /// makes maps smoother and a little softer.
+    #[serde(deserialize_with = "render_scale_pct")]
+    pub render_scale_pct: u16,
+    /// The same while the car shows the wide part of its screen.
+    #[serde(deserialize_with = "render_scale_pct")]
+    pub render_scale_wide_pct: u16,
+}
+
+/// What `render_scale_pct` may be.
+const RENDER_SCALE_PCT: std::ops::RangeInclusive<u16> = 60..=100;
+
+fn render_scale_pct<'de, D: Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
+    let percent = u16::deserialize(from)?;
+    if RENDER_SCALE_PCT.contains(&percent) {
+        return Ok(percent);
+    }
+    Err(serde::de::Error::custom(
+        "render_scale_pct and render_scale_wide_pct must be 60 to 100",
+    ))
 }
 
 fn app_size_pct<'de, D: Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
@@ -307,6 +328,8 @@ impl Default for WaydroidConfig {
             smooth_location: true,
             location_hz: 2,
             car_position_delay_ms: 800,
+            render_scale_pct: 80,
+            render_scale_wide_pct: 70,
         }
     }
 }

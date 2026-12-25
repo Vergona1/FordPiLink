@@ -247,6 +247,8 @@ companion_package = "org.fordpilink.location"
 smooth_location = true
 location_hz = 2
 car_position_delay_ms = 800
+render_scale_pct = 80
+render_scale_wide_pct = 70
 
 [apps.youtube]
 enabled = true

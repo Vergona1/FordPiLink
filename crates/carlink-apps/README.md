@@ -39,6 +39,8 @@ phone-facing destination API with its web page.
 | `store.rs` | Recent destinations (atomic, private file) |
 | `process.rs` | Argv-only subprocess runner with timeouts and a bounded output capture; no shell. `ChildEnv` carries `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR` from `[media]`, and the D-Bus session address when the daemon has none, to Chromium and `waydroid` (never to the root helper) |
 | `encode.rs` | Base64url, SHA-256, random tokens and codes |
+| `android_size.rs` | How large Android draws |
+| `android_health.rs`, `android_watch.rs`, `waydroid/heal.rs` | Whether Android works, and starting it again |
 | `bin/carlink-intent.rs` | Root helper for the Android container |
 
 ## Configuration
@@ -53,7 +55,8 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[nav.control]` `enabled`, `waze_labels`, `diagnostic`, `turns`
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
   `extra_apps`, `dock_px`, `mock_location`, `mock_location_method`, `companion_package`,
-  `smooth_location`, `location_hz`, `car_position_delay_ms`
+  `smooth_location`, `location_hz`, `car_position_delay_ms`, `render_scale_pct`,
+  `render_scale_wide_pct`
 - `[shell]` `app_size_pct` (how large Android draws)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
@@ -146,9 +149,39 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 - `fire` starts an app that is not running first, waits until it is in front, and sends
   the link exactly once. It answers `opened` or `opening` within 24 s. A helper whose
   daemon has given up does not send its link any more.
-- `area <width> <height> <percent>` sets what Android draws on and its density, and
-  fails when Android did not take it. Android is not ended for another size once an app
+- `navigation/confirm.rs` looks whether guidance began: a map app that has only just started can
+  take the link and forget it. When it then shows its plain map for 10 s the link is sent once
+  more, never while a route runs or after the driver did something in the app. Without the link
+  to the location helper nobody can look, and nothing is sent again.
+- `quiet-bar` empties Android's status bar (`cmd statusbar send-disable-flag`). The bar itself
+  stays, for the apps and dialogs that count on it. Android forgets it with each start.
+- `android-state` and `android-stop` are for `android_health.rs`: Android counts as ready when it
+  can open apps, not when its container runs. It is started again when the compositor was started
+  anew, or when it does not work for 30 s; `android-stop` ends a container whose session is over.
+  `waydroid status` says STOPPED too when only its service was started anew: an Android that works
+  is never ended for that (`waydroid/adopt.rs`).
+- When Android ends or starts anew, the route in it is over. `navigation/lost.rs` says so and offers
+  it again (`ContinueRoute`) when Android is back.
+- `area <width> <height> <percent> <scale>` sets what Android draws on and its density, and
+  fails when Android did not take it. Android draws only `scale` per cent of the width and
+  height, with a density to match, and enlarges the picture itself (`android_size.rs`): 948x706 at
+  216 dpi for a place of 1186x882. Touches come through the window and need no conversion, and the
+  location helper presses elements, not places. While an app is open the scale stays as it is,
+  because another density can end a route; the two parts of the car's screen have a scale each,
+  taken when Android starts, or after a switch when the map app in front surely has no route
+  (`android_watch.rs`). For an Android that ran before the daemon, `density` tells the scale it has.
+  Do not use Android's own scale for one app (`am compat enable
+  DOWNSCALED`): on this Android it is sometimes applied twice. Android is not ended for another size once an app
   is open. `keep` lets Waze and Spotify run on behind other apps.
+- `night <yes|no>` sends one of two fixed texts, `cmd uimode night yes` or `no`. The
+  daemon does that when day or night has lasted 5 s, once after each start of Android,
+  and never while a route may run, because the apps may build their screen anew for it.
+  Before the car has said day or night it sends nothing. An app has no route when it has
+  not run since Android started, or when it is in front with its plain map in four looks
+  in a row, a second apart. Everything else counts as a route: an app behind another one,
+  a page over the map, a link that does not answer. So a change can wait until Waze is
+  opened again. With the link switched off the daemon knows its own routes only.
+  UNCONFIRMED on the Pi: whether Waze keeps its route through the change.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
@@ -572,6 +605,8 @@ less than 5 s remain); the daemon waits 20 s for it.
 
 ## Known gaps
 
+- An Android session that ends by itself, with the same compositor, is started again by the next
+  app only: it looks the same as one that the owner has ended.
 - The in-process librespot Connect device and the tap in the Spotify app were never
   tested with a real account (see above).
 - Voice control of Waze has not been tried on the real Waze (see "First test of the voice control").

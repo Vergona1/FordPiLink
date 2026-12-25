@@ -129,7 +129,9 @@ impl ShellApp {
         let tabs = [PhoneTab::Recents, PhoneTab::Contacts, PhoneTab::Keypad];
         let names = ["Recents", "Contacts", "Keypad"];
         let chosen = tabs.iter().position(|tab| *tab == self.stack.phone);
-        if let Some(tapped) = pen.tabs(&names, chosen, TAB_WIDTH * tabs.len() as f32) {
+        let width = TAB_WIDTH * tabs.len() as f32;
+        let motion = &mut self.motion;
+        if let Some(tapped) = widgets::tabs(pen, motion, "phone", &names, chosen, width) {
             self.stack.phone = tabs[tapped];
             self.list_offset = 0;
         }

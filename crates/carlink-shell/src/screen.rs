@@ -26,6 +26,8 @@ pub enum Screen {
     Settings,
     /// Theme, movement and the launcher's layout.
     Display,
+    /// Which apps are in the side bar, a step behind the page of the display.
+    SideBar,
     /// The iPhone, and what works with it.
     Bluetooth,
     /// Bluetooth itself, a step behind the page of the iPhone.
@@ -46,6 +48,7 @@ impl Screen {
             Self::Phone => "Phone",
             Self::Settings => "Settings",
             Self::Display => "Display",
+            Self::SideBar => "Side bar",
             Self::Bluetooth => "iPhone",
             Self::BluetoothSwitches => "Bluetooth",
             Self::Pairing => "Pairing",
@@ -65,6 +68,7 @@ impl Screen {
             Self::Phone => AppId::Phone,
             Self::Settings
             | Self::Display
+            | Self::SideBar
             | Self::Bluetooth
             | Self::BluetoothSwitches
             | Self::Pairing => AppId::Settings,

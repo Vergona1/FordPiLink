@@ -21,11 +21,19 @@
 //!   app; prints `sent` or `absent`
 //! - `music-pause`: the pause key, under the same condition; prints `paused` when
 //!   that app was playing, `idle` when it was not, or `absent`
-//! - `area <width> <height> <percent>`: the size of Android's picture in its
-//!   window, and how large it draws; prints `session=<width>x<height>`, the size of
-//!   the window
+//! - `area <width> <height> <percent> <scale>`: the place of Android's picture in its
+//!   window, how large everything in it is, and how many per cent of its pixels
+//!   Android draws; prints `session=<width>x<height>`, the size of the window
+//! - `density`: the density that Android has now; prints `density=<n>`
+//! - `quiet-bar`: takes the clock and the icons out of Android's status bar; prints
+//!   `quiet`
+//! - `android-state`: the state of the container and of Android's main parts, one
+//!   `name=value` in a line
+//! - `android-stop`: ends the container when it is still there after its session;
+//!   prints `stopped`
 //! - `keep`: lets Waze and Spotify (and no other app) run on while another app is
 //!   in front; prints `kept`
+//! - `night <yes|no>`: dark or light colours for the apps that follow Android
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
 //!   publish positions, turns Android's location setting on, and starts the
@@ -71,6 +79,9 @@ use carlink_apps::uri::check_fire;
 use carlink_apps::waydroid::{COMPANION_PACKAGE, valid_package, valid_typed_text};
 use carlink_core::nav::NavApp;
 
+#[path = "carlink-intent/android.rs"]
+mod android;
+
 /// The Waydroid executable. Absolute, because this runs as root.
 const WAYDROID: &str = "/usr/bin/waydroid";
 /// The whole environment `waydroid` gets.
@@ -80,7 +91,7 @@ const WAYDROID_ENV: [(&str, &str); 3] = [
     ("LANG", "C.UTF-8"),
 ];
 /// Most arguments any subcommand has, its own name included.
-const MAX_ARGS: usize = 4;
+const MAX_ARGS: usize = 5;
 /// Longest argument: the limit of an intent URI.
 const MAX_ARG_BYTES: usize = 2048;
 /// Package of Waze.
@@ -171,8 +182,15 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["music"] => music().map(|m| Some(format!("{m}\n"))),
         ["music-play"] => music_play().map(Some),
         ["music-pause"] => music_pause().map(|m| Some(format!("{m}\n"))),
-        ["area", width, height, percent] => area(width, height, percent).map(Some),
+        ["density"] => android::density_now().map(Some),
+        ["quiet-bar"] => android::quiet_bar().map(Some),
+        ["android-state"] => android::state().map(Some),
+        ["android-stop"] => android::stop().map(Some),
+        ["area", width, height, percent, scale] => {
+            android::area([width, height, percent, scale]).map(Some)
+        }
         ["keep"] => keep().map(Some),
+        ["night", dark] => night(dark).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
         ["companion-off"] => companion_off().map(Some),
@@ -180,7 +198,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> | keep | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }
@@ -540,71 +558,6 @@ fn typing_script(text: &str) -> String {
     script + "exit\n"
 }
 
-/// Apps made for an upright phone stay inside the picture instead of turning
-/// it, and apps that refuse another size get it all the same.
-const ANY_SHAPE: &str = "wm set-ignore-orientation-request true\n\
-                         settings put global force_resizable_activities 1\n";
-
-fn area(width: &str, height: &str, percent: &str) -> Result<String> {
-    let out = shell(&area_script(width, height, percent)?, one_call())?;
-    area_answer(&out.stdout, width, height).with_context(|| {
-        format!(
-            "Android did not take the size: {}",
-            reply_detail(&out.stdout, &out.stderr)
-        )
-    })
-}
-
-/// `None` when Android has another size than it was told: while it starts it
-/// takes none, and the script ends well all the same.
-fn area_answer(stdout: &str, width: &str, height: &str) -> Option<String> {
-    let mut lines = stdout.lines().map(str::trim);
-    let session = lines.find(|l| l.starts_with("session="))?;
-    let now = lines.find_map(|l| l.strip_prefix("area="))?;
-    (now == format!("{width}x{height}")).then(|| format!("{session}\n"))
-}
-
-fn area_script(width: &str, height: &str, percent: &str) -> Result<String> {
-    let edge = |text: &str| -> Result<u32> {
-        let size = text.parse().context("not a size")?;
-        if !(200..=4096).contains(&size) {
-            bail!("not the size of a screen");
-        }
-        Ok(size)
-    };
-    let (width, height) = (edge(width)?, edge(height)?);
-    let density = density_lines(percent)?;
-    // The first line of `wm size` is "Physical size: 1920x882".
-    Ok(format!(
-        "{ANY_SHAPE}wm size {width}x{height}\n{density}\
-         echo \"session=$(wm size | head -n 1 | tr -dc '0-9x')\"\n\
-         echo \"area=$(wm size | tail -n 1 | tr -dc '0-9x')\"\nexit\n"
-    ))
-}
-
-/// Sets how large Android draws, in per cent of what suits its picture:
-/// 270 dpi on a picture 882 px high, less on a lower one, so that a prompt
-/// has room for its buttons; never below 140, where text gets too small. And no
-/// more than 1187 dp wide: above that Google Play squeezes the page of an app
-/// until its Install button is gone.
-fn density_lines(percent: &str) -> Result<String> {
-    let percent: u32 = percent.parse().context("not a number")?;
-    if !(50..=200).contains(&percent) {
-        bail!("not a useful zoom");
-    }
-    // The last line of `wm size` is "Override size: 1186x882", or "Physical size: ...".
-    Ok(format!(
-        "set -- $(wm size | tail -n 1 | tr x ' ')\n\
-         w=$3 h=$4\n\
-         d=$(( h * 270 / 882 ))\n\
-         [ $d -gt 270 ] && d=270\n\
-         [ $d -lt 140 ] && d=140\n\
-         m=$(( (w * 160 + 1186) / 1187 ))\n\
-         [ $d -lt $m ] && d=$m\n\
-         wm density $(( d * {percent} / 100 ))\n"
-    ))
-}
-
 /// The apps that go on behind another one. Fixed: a caller must not be able to
 /// lift Android's limits for other apps.
 fn keep() -> Result<String> {
@@ -629,6 +582,33 @@ fn keep_script() -> String {
          am set-standby-bucket $p active\n\
          done\necho kept\nexit\n"
     )
+}
+
+/// The two commands there are; the word of the caller is not used.
+fn night_script(dark: &str) -> Result<&'static str> {
+    match dark {
+        "yes" => Ok("cmd uimode night yes\nexit\n"),
+        "no" => Ok("cmd uimode night no\nexit\n"),
+        _ => bail!("night is yes or no"),
+    }
+}
+
+fn night(dark: &str) -> Result<()> {
+    let out = shell(night_script(dark)?, one_call())?;
+    if night_taken(&out.stdout, dark) {
+        return Ok(());
+    }
+    bail!(
+        "Android did not take the colours: {}",
+        reply_detail(&out.stdout, &out.stderr)
+    )
+}
+
+/// Android answers with what it has now: `Night mode: yes`. While it starts it
+/// says something else.
+fn night_taken(stdout: &str, dark: &str) -> bool {
+    let mut lines = stdout.lines();
+    lines.any(|l| l.trim().strip_prefix("Night mode: ") == Some(dark))
 }
 
 fn key(name: &str) -> Result<()> {
@@ -1308,15 +1288,21 @@ mod tests {
     }
 
     #[test]
-    fn a_size_that_android_did_not_take_is_a_failure() {
-        let answer = |text: &str| area_answer(text, "1186", "882");
-        assert_eq!(
-            answer("session=1920x882\narea=1186x882\n").as_deref(),
-            Some("session=1920x882\n")
-        );
-        // Android still starts, or kept the size it had.
-        for text in ["session=\narea=\n", "session=1920x882\narea=1920x882\n", ""] {
-            assert_eq!(answer(text), None, "{text}");
+    fn only_two_fixed_texts_change_the_colours() {
+        assert_eq!(night_script("yes").unwrap(), "cmd uimode night yes\nexit\n");
+        assert_eq!(night_script("no").unwrap(), "cmd uimode night no\nexit\n");
+        for bad in ["", "auto", "YES", "yes ", "no;reboot", "yes\nid"] {
+            assert!(night_script(bad).is_err(), "{bad}");
+            assert!(run(&["night".into(), bad.into()]).is_err(), "{bad}");
+        }
+        assert!(run(&["night".into()]).is_err());
+        assert!(night_taken("Night mode: yes\n", "yes"));
+        for (answer, dark) in [
+            ("Night mode: no\n", "yes"),
+            ("cmd: Can't find service: uimode\n", "no"),
+            ("", "no"),
+        ] {
+            assert!(!night_taken(answer, dark), "{answer}");
         }
     }
 
@@ -1327,15 +1313,6 @@ mod tests {
         assert!(is_read(&writer));
         drop(reader);
         assert!(!is_read(&writer));
-    }
-
-    #[test]
-    fn the_zoom_is_a_plain_percentage() {
-        assert!(density_lines("100").unwrap().contains("d * 100 / 100"));
-        assert!(density_lines("75").unwrap().contains("d * 75 / 100"));
-        for bad in ["", "10", "400", "75; reboot", "-1"] {
-            assert!(density_lines(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -1366,18 +1343,6 @@ mod tests {
     fn typed_text_rules() {
         // Rejections happen before any container is touched, so these are safe in tests.
         assert!(valid_typed_text("hello world"));
-        assert_eq!(
-            area_script("1804", "720", "100").unwrap(),
-            format!(
-                "{ANY_SHAPE}wm size 1804x720\n{}\
-                 echo \"session=$(wm size | head -n 1 | tr -dc '0-9x')\"\n\
-                 echo \"area=$(wm size | tail -n 1 | tr -dc '0-9x')\"\nexit\n",
-                density_lines("100").unwrap()
-            )
-        );
-        for (width, percent) in [("1;reboot", "100"), ("5", "100"), ("1804", "1;id")] {
-            assert!(area_script(width, "720", percent).is_err());
-        }
         assert_eq!(typing_script("a b"), "input text 'a%sb'\nexit\n");
         assert_eq!(
             typing_script("';reboot $(x)`"),
@@ -1399,27 +1364,6 @@ mod tests {
         assert!(location("30", "-97", "0").is_err());
         assert!(location("nan", "-97", "5").is_err());
         assert!(location("30", "-97", "5000").is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_density_follows_the_size_of_the_picture() {
-        let density = |size: &str, percent: &str| {
-            let script = density_lines(percent).unwrap() + "exit\n";
-            let wm = format!(
-                "wm() {{ if [ $1 = size ]; then echo 'Physical size: 9x9'; \
-                 echo 'Override size: {size}'; else echo $2; fi; }}\n"
-            );
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let out = run_script(Command::new("/bin/sh"), &(wm + &script), deadline).unwrap();
-            out.stdout.trim().to_owned()
-        };
-        assert_eq!(density("1186x882", "100"), "270");
-        assert_eq!(density("1772x882", "100"), "270");
-        assert_eq!(density("1186x882", "125"), "337");
-        assert_eq!(density("684x480", "100"), "146");
-        assert_eq!(density("600x300", "100"), "140");
-        assert_eq!(density("2100x882", "100"), "284");
     }
 
     #[cfg(target_os = "linux")]

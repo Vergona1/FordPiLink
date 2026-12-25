@@ -181,6 +181,21 @@ mod tests {
         assert!(!next.safety.allow_video_in_motion);
     }
 
+    #[test]
+    fn the_side_bar_of_an_older_version_becomes_the_usual_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        std::fs::write(
+            path_of(&cfg),
+            r#"{"shell.home":{"order":[{"app":"phone"},{"app":"later"}],
+                "pins":[{"app":"assistant"}],"hidden":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(overlay(&mut cfg).0.len(), 1);
+        assert_eq!(cfg.shell.home.order, [carlink_core::AppId::Phone]);
+        assert_eq!(cfg.shell.home.pins, HomeLayout::default().pins);
+    }
+
     #[tokio::test]
     async fn other_keys_and_wrong_values_are_refused() {
         let dir = tempfile::tempdir().unwrap();

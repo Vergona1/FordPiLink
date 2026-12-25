@@ -34,6 +34,8 @@ pub(crate) fn demo_sized(size: &str) -> ShellApp {
     let options = Options::parse_from(argv).expect("options");
     let mut app = demo_app(&options, Arc::new(Config::default()));
     app.pump(0);
+    // Most tests look at where things end. Those about the way there switch it on.
+    app.motion.set_instant(true);
     app
 }
 
@@ -189,6 +191,7 @@ mod screens {
             ("iphone", |app| app.open(Screen::Bluetooth)),
             ("bluetooth", |app| app.open(Screen::BluetoothSwitches)),
             ("display", |app| app.open(Screen::Display)),
+            ("side bar", |app| app.open(Screen::SideBar)),
             ("pairing", |app| app.open(Screen::Pairing)),
             ("pairing with codes", |app| {
                 app.open(Screen::Pairing);

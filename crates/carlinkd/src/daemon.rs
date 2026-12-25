@@ -576,6 +576,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         pairing: apps.pairing,
         bluetooth: phone.bluetooth,
         spotify: apps.spotify,
+        android: apps.android,
     });
     tasks.needed(
         "screen connection",

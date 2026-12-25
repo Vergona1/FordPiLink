@@ -10,6 +10,7 @@
 //! as well when they bring their app to the front.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -46,6 +47,24 @@ pub struct Launcher {
     nav: Arc<NavigationService>,
     events: EventBus,
     state: Mutex<State>,
+    /// The newest wish for the screen, and how many there were.
+    wish: watch::Sender<(u64, AppId)>,
+    /// Android apps that somebody waits for.
+    opening: AtomicUsize,
+}
+
+/// Counts one of [`Launcher::is_opening`] while it lives.
+struct Opening<'a>(&'a AtomicUsize);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The driver wanted something else before an app had opened.
+fn overtaken() -> ServiceError {
+    ServiceError::denied("another app was chosen meanwhile")
 }
 
 impl Launcher {
@@ -69,7 +88,43 @@ impl Launcher {
                 foreground: AppId::Home,
                 running: HashSet::new(),
             }),
+            wish: watch::Sender::new((0, AppId::Home)),
+            opening: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nav(&self) -> &Arc<NavigationService> {
+        &self.nav
+    }
+
+    /// Somebody wants this in front. The same again is no new wish.
+    fn wish(&self, app: &AppId) {
+        self.wish.send_if_modified(|(count, last)| {
+            let new = last != app;
+            if new {
+                *count += 1;
+                last.clone_from(app);
+            }
+            new
+        });
+    }
+
+    /// How many wishes there were: it tells whether a newer one came.
+    pub fn wishes(&self) -> u64 {
+        self.wish.borrow().0
+    }
+
+    /// An Android app is on its way to the front.
+    pub fn is_opening(&self) -> bool {
+        self.opening.load(Ordering::SeqCst) > 0
+    }
+
+    /// The app from Android that is in front.
+    pub fn android_in_front(&self) -> Option<AppId> {
+        let front = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let front = front.foreground.clone();
+        Self::package_of(&front).is_some().then_some(front)
     }
 
     fn set_foreground(&self, app: AppId) {
@@ -88,11 +143,23 @@ impl Launcher {
 
     /// Starts an Android app, or opens its page in Google Play when it is not
     /// installed. Returns the package that is in front then.
-    async fn launch_android(&self, package: &str) -> ServiceResult<String> {
+    /// It waits for Android as long as nobody wants anything else.
+    async fn launch_android(&self, app: &AppId, package: &str) -> ServiceResult<String> {
+        self.opening.fetch_add(1, Ordering::SeqCst);
+        let _mark = Opening(&self.opening);
+        let mut newer = self.wish.subscribe();
+        tokio::select! {
+            biased;
+            _ = newer.wait_for(|(_, last)| last != app) => Err(overtaken()),
+            opened = self.open_android(package) => opened,
+        }
+    }
+
+    async fn open_android(&self, package: &str) -> ServiceResult<String> {
         if self.cfg.apps.waydroid.enabled && !self.waydroid.is_ready().await {
             self.events.toast(
                 ToastLevel::Info,
-                "Android is starting. This can take a minute",
+                "Android is starting. The app opens by itself",
             );
         }
         match self.waydroid.launch(package).await {
@@ -119,6 +186,7 @@ impl Launcher {
 #[async_trait]
 impl AppLauncher for Launcher {
     async fn launch(&self, app: AppId) -> ServiceResult<()> {
+        self.wish(&app);
         match &app {
             AppId::YouTube => self.youtube.open().await?,
             // Only `open_sign_in_page` opens it; this brings it back.
@@ -129,7 +197,7 @@ impl AppLauncher for Launcher {
                 if !valid_package(pkg) {
                     return Err(ServiceError::invalid("bad Android package name"));
                 }
-                let front = self.launch_android(pkg).await?;
+                let front = self.launch_android(&app, pkg).await?;
                 if front != *pkg {
                     self.set_foreground(AppId::Android(front));
                     return Ok(());
@@ -137,7 +205,7 @@ impl AppLauncher for Launcher {
             }
             AppId::Waze | AppId::GoogleMaps => {
                 let pkg = Self::package_of(&app).unwrap_or_default();
-                let front = self.launch_android(&pkg).await?;
+                let front = self.launch_android(&app, &pkg).await?;
                 if front != pkg {
                     self.set_foreground(AppId::Android(front));
                     return Ok(());
@@ -203,6 +271,7 @@ impl AppLauncher for Launcher {
     }
 
     async fn go_home(&self) -> ServiceResult<()> {
+        self.wish(&AppId::Home);
         self.set_foreground(AppId::Home);
         Ok(())
     }
@@ -331,7 +400,7 @@ fn entry(id: AppId, title: &str, available: bool, running: &HashSet<AppId>) -> A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -347,11 +416,22 @@ mod tests {
         assert_eq!(Launcher::package_of(&AppId::Home), None);
     }
 
-    fn launcher(dir: &std::path::Path, events: &EventBus) -> Arc<Launcher> {
+    pub(crate) fn launcher(dir: &std::path::Path, events: &EventBus) -> Arc<Launcher> {
+        launcher_on(
+            dir,
+            events,
+            Arc::new(crate::testkit::RecordingHost::ready()),
+        )
+    }
+
+    pub(crate) fn launcher_on(
+        dir: &std::path::Path,
+        events: &EventBus,
+        host: Arc<dyn AndroidHost>,
+    ) -> Arc<Launcher> {
         let mut cfg = crate::testkit::config_in(dir);
         cfg.apps.youtube.chromium_command = "carlink-test-no-such-browser".into();
         let cfg = Arc::new(cfg);
-        let host: Arc<dyn AndroidHost> = Arc::new(crate::testkit::RecordingHost::ready());
         let nav = Arc::new(NavigationService::new(
             cfg.clone(),
             carlink_core::vehicle::VehicleBus::new(5_000),
@@ -403,6 +483,42 @@ mod tests {
                 .iter()
                 .any(|a| a.id == AppId::Browser)
         );
+    }
+
+    /// While Android starts, the newest wish is the one that is carried out.
+    #[tokio::test]
+    async fn a_newer_wish_or_home_ends_the_wait_for_android() {
+        use crate::testkit::RecordingHost;
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventBus::new(64);
+        let host = Arc::new(RecordingHost::ready());
+        host.hold_launches(true);
+        let l = launcher_on(dir.path(), &events, host.clone());
+        let start = |app: AppId| {
+            let l = l.clone();
+            tokio::spawn(async move { l.launch(app).await })
+        };
+        let waze = start(AppId::Waze);
+        while l.wishes() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let maps = start(AppId::GoogleMaps);
+        assert!(matches!(waze.await.unwrap(), Err(ServiceError::Denied(_))));
+        // The same app again, from somewhere else, ends nothing.
+        let again = start(AppId::GoogleMaps);
+        host.hold_launches(false);
+        maps.await.unwrap().unwrap();
+        again.await.unwrap().unwrap();
+        assert_eq!(l.foreground().await.unwrap(), AppId::GoogleMaps);
+        host.hold_launches(true);
+        let waze = start(AppId::Waze);
+        while l.wishes() < 3 {
+            tokio::task::yield_now().await;
+        }
+        l.go_home().await.unwrap();
+        assert!(waze.await.unwrap().is_err());
+        host.hold_launches(false);
+        assert_eq!(l.foreground().await.unwrap(), AppId::Home);
     }
 
     /// Finds a window only at the given try, and records every call.

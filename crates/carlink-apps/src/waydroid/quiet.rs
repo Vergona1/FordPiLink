@@ -2,6 +2,8 @@
 //! another app, and Google Maps and Waze leave no small floating map there. The
 //! notifications themselves still arrive, for the next turn (`turns.rs`) as well.
 
+use carlink_core::nav::NavApp;
+
 use super::Waydroid;
 use super::heal::{PREPARE_TRIES, told};
 
@@ -25,10 +27,16 @@ impl Waydroid {
         self.lock().quieted = told(&answer, "banners and floating maps");
     }
 
-    /// An app was installed or removed: a new map app has not been told.
-    pub(super) fn quiet_again(&self) {
+    /// Android is told again when a map app is new in the list: it was perhaps not there
+    /// the last time. So it is after the first list of this daemon, too.
+    pub(super) fn look_for_map_apps(&self, packages: &[String]) {
+        let mut maps = vec![NavApp::Waze, NavApp::GoogleMaps];
+        maps.retain(|app| packages.iter().any(|p| p == app.package()));
         let mut st = self.lock();
-        (st.quieted, st.quiet_tries) = (false, 0);
+        if maps.iter().any(|app| !st.map_apps.contains(app)) {
+            (st.quieted, st.quiet_tries) = (false, 0);
+        }
+        st.map_apps = maps;
     }
 }
 
@@ -46,14 +54,47 @@ mod tests {
         f.android.quiet_apps().await;
         f.android.quiet_apps().await;
         assert_eq!(f.calls("quiet-apps"), ["quiet-apps on"]);
-        // A new app, or a new Android.
-        f.android.quiet_again();
-        f.android.quiet_apps().await;
-        assert_eq!(f.calls("quiet-apps").len(), 2);
+        // A new Android.
         f.android.end_session().await;
         f.android.ensure_ready().await.unwrap();
         f.android.quiet_apps().await;
-        assert_eq!(f.calls("quiet-apps").len(), 3);
+        assert_eq!(f.calls("quiet-apps").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_map_app_that_was_installed_later_is_told() {
+        let f = Fakes::new();
+        // Waze is always in the list of this Android.
+        let has = |more: &[&str]| {
+            let lines = more.iter().map(|p| format!("packageName: {p}\n"));
+            let list = lines.collect::<String>();
+            std::fs::write(f.dir.path().join("apps"), list).unwrap();
+        };
+        let beat = async || {
+            f.android.quiet_apps().await;
+            f.android.look_for_apps().await;
+            f.android.quiet_apps().await;
+            f.calls("quiet-apps").len()
+        };
+        let (store, maps) = ("com.android.vending", "com.google.android.apps.maps");
+        f.android.ensure_ready().await.unwrap();
+        has(&[store]);
+        assert_eq!(beat().await, 2, "the first list");
+        assert_eq!(beat().await, 2);
+        // Another app has nothing to be told, and changes the tiles.
+        has(&[store, "org.example.zoo"]);
+        assert_eq!(beat().await, 2);
+        // The list of installed apps is read elsewhere, too.
+        has(&[store, "org.example.zoo", maps]);
+        f.android.lock().apps = None;
+        f.android.installed().await.unwrap();
+        assert_eq!(beat().await, 3);
+        assert_eq!(beat().await, 3);
+        // Android forgets the right of an app that is removed.
+        has(&[store]);
+        assert_eq!(beat().await, 3);
+        has(&[store, maps]);
+        assert_eq!(beat().await, 4);
     }
 
     #[tokio::test]

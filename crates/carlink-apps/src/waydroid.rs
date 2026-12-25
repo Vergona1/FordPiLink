@@ -430,7 +430,8 @@ struct State {
     waze_pid: Option<u32>,
     /// `None` until it is known.
     screen: Option<Screen>,
-    /// The session size that is stored for the next start.
+    /// The session size that is stored for the next start, or a smaller one that it was
+    /// found to do for.
     stored: Option<(u32, u32)>,
     /// The size to store when this session ends, see [`Waydroid::end_session`].
     store_at_end: Option<(u32, u32)>,
@@ -448,6 +449,8 @@ struct State {
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,
+    /// The map apps in the list of installed apps when it was last looked at.
+    map_apps: Vec<NavApp>,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
     /// The colours the owner chose; `None` counts as [`ThemeMode::Auto`].
@@ -656,7 +659,11 @@ impl Waydroid {
             let ours = ours.is_some_and(|s| matches!(s.try_wait(), Ok(None)));
             let may_restart = ours && !st.opened;
             let screen = st.screen.filter(|_| !st.fitted);
-            screen.map(|s| (s, st.stored == Some(s.session), may_restart))
+            let known = |s: Screen| {
+                let suits = |stored| self.suits(stored, s.session, s.guess);
+                st.stored.is_some_and(suits)
+            };
+            screen.map(|s| (s, known(s), may_restart))
         };
         let Some((screen, mut known, may_restart)) = wanted else {
             self.prepare().await;
@@ -815,13 +822,18 @@ impl Waydroid {
     /// The window that Android has got will do. A session of our own has the size that
     /// was stored when it started, so nobody has to ask what is stored: that takes four
     /// more processes while an app waits. Not when another size was stored since.
+    /// Remembered like an answer of [`Self::store_size`], or the end of a lost Android
+    /// would wait for one.
     fn window_suits(&self, screen: Screen) -> bool {
-        let (stored, window) = {
-            let st = self.lock();
-            (st.stored, st.physical)
-        };
-        let suits = |window| self.suits(window, screen.session, screen.guess);
-        stored.is_none() && window.is_some_and(suits)
+        let mut st = self.lock();
+        let suits = |window: &_| self.suits(*window, screen.session, screen.guess);
+        let window = st.physical.filter(suits);
+        if st.stored.is_some() || window.is_none() {
+            return false;
+        }
+        // The window itself: the size of the last drive may be a smaller one.
+        st.stored = window;
+        true
     }
 
     /// Gives Android's picture the size of the screen beside the dock, and does
@@ -1198,6 +1210,8 @@ impl Waydroid {
         if !out.success || !packages.iter().any(|p| p == STORE_PACKAGE) {
             return;
         }
+        // Before the tiles are compared: the map apps have none.
+        self.look_for_map_apps(&packages);
         let tiles = parse_app_tiles(&out.stdout);
         let file = {
             let mut st = self.lock();
@@ -1209,7 +1223,6 @@ impl Waydroid {
             st.tiles_file.clone()
         };
         tracing::info!(apps = tiles.len(), "the installed Android apps changed");
-        self.quiet_again();
         if let (Some(file), Ok(text)) = (file, serde_json::to_vec(&tiles))
             && let Err(e) = carlink_core::fsutil::write_atomic(&file, &text)
         {
@@ -2081,6 +2094,7 @@ pub(crate) mod tests {
                      if \"%2\"==\"set\" >\"%~dp0%3\" echo %4\r\n\
                      if \"%2\"==\"get\" if exist \"%~dp0%3\" type \"%~dp0%3\"\r\n\
                      if \"%2\"==\"list\" echo packageName: com.waze\r\n\
+                     if \"%2\"==\"list\" if exist \"%~dp0apps\" type \"%~dp0apps\"\r\n\
                      if not \"%1 %2\"==\"session start\" exit /b 0\r\n\
                      if exist \"%~dp0foreign\" exit /b 0\r\n\
                      for /l %%i in (1,1,20) do (if exist \"%~dp0calls\" \
@@ -2128,7 +2142,8 @@ pub(crate) mod tests {
                      'session stop') : >\"$d/down\";;\n\
                      'prop set') echo \"$4\" >\"$d/$3\";;\n\
                      'prop get') if [ -e \"$d/$3\" ]; then cat \"$d/$3\"; fi;;\n\
-                     'app list') echo 'packageName: com.waze';;\n\
+                     'app list') echo 'packageName: com.waze'\n\
+                     if [ -e \"$d/apps\" ]; then cat \"$d/apps\"; fi;;\n\
                      'status ') [ ! -e \"$d/broken\" ] || exit 1\n\
                      [ -e \"$d/down\" ] || printf 'Session: RUNNING\\nContainer: RUNNING\\n';;\n\
                      esac\nexit 0\n",
@@ -2286,6 +2301,22 @@ pub(crate) mod tests {
         // The owner changes the size himself, and the next start has its own scale.
         f.android.set_zoom(125).await.unwrap();
         assert_eq!(f.calls("area").last().unwrap(), "area 1772 882 125 70");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_was_right_leaves_nothing_to_store_at_the_end() {
+        let f = Fakes::new();
+        f.flag("down");
+        f.android.set_screen((1920, 882), LARGEST);
+        f.android.launch("com.waze").await.unwrap();
+        // The car shows the small part, with an app open.
+        f.android.set_screen((1334, 882), LARGEST);
+        f.android.ensure_ready().await.unwrap();
+        assert_eq!(f.android.lock().store_at_end, None);
+        // An Android that is lost would let a question wait.
+        f.android.end_session().await;
+        assert!(f.calls("prop").is_empty());
+        assert_eq!(f.calls("session stop").len(), 1);
     }
 
     #[tokio::test]

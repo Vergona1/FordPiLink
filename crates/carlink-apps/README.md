@@ -158,9 +158,11 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 - `quiet-apps <on|off>` switches off the banners of notifications (`heads_up_notifications_enabled`)
   and picture in picture of Google Maps and Waze, and of no other app: the names are constants in
   the helper. The notifications still arrive, which `turns.rs` needs. Android keeps both over its
-  starts, so this is told once for each start and no app waits for it (`waydroid/quiet.rs`). A note
-  in Android's settings, `fordpilink_quiet_apps`, tells that they are ours: with
-  `quiet_apps = false` they go back to Android's defaults, and without the note nothing is touched.
+  starts, so this is told once for each start, and again when Google Maps or Waze is new in the list
+  of installed apps; no app waits for it (`waydroid/quiet.rs`). A note in Android's settings,
+  `fordpilink_quiet_apps`, tells that they are ours and keeps what was set before the first time
+  (`1:<banners>:<Google Maps>:<Waze>`): `quiet_apps = false` brings that back, and without the note
+  nothing is touched.
 - `android-state [wait]` and `android-stop` are for `android_health.rs`: Android counts as ready when it
   can open apps, not when its container runs: its start is over, its user is unlocked (before that
   most apps cannot be found), and what draws is there. While Android starts, `wait` looks inside

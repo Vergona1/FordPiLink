@@ -121,43 +121,79 @@ fn is_quiet(stdout: &str, stderr: &str) -> bool {
 }
 
 /// Our own note in Android's settings: we have made the apps quiet, so we may undo it.
+/// It keeps what was there before, `1:<banners>:<Google Maps>:<Waze>`: 0 or 1, and
+/// `ignore`, `deny` or `default`. A plain `1` is an older one, without that.
 const QUIET_MARK: &str = "fordpilink_quiet_apps";
+
+/// `mode` tells what a map app may do with picture in picture, and nothing when Android
+/// does not say it. Allowed is Android's default. `let_be` changes it, and clears `ok`
+/// when Android did not take it.
+const QUIET_PARTS: &str = "mode() {\n\
+    case \"$(cmd appops get $1 PICTURE_IN_PICTURE | grep -v '^Uid mode')\" in\n\
+    '') ;;\n\
+    *'PICTURE_IN_PICTURE: ignore'*) echo ignore;;\n\
+    *'PICTURE_IN_PICTURE: deny'*) echo deny;;\n\
+    *) echo default;;\n\
+    esac\n\
+    }\n\
+    let_be() {\n\
+    pm path $1 >/dev/null || return 0\n\
+    cmd appops set $1 PICTURE_IN_PICTURE $2\n\
+    [ \"$(mode $1)\" = $2 ] || ok=\n\
+    }\n";
 
 /// No banner of any app comes over another one, and the map apps leave no small map
 /// of theirs over other apps. The notifications themselves still arrive. Android
 /// keeps both settings over its starts. Fixed: a caller must not be able to change
 /// the rights of other apps.
 fn quiet_apps_script(on: bool) -> String {
-    let start = "pm path android >/dev/null || exit 0\n";
-    let set = |banners: u8, mode: &str, wrong: &str| {
-        format!(
-            "ok=1\n\
-             settings put global heads_up_notifications_enabled {banners}\n\
-             [ \"$(settings get global heads_up_notifications_enabled)\" = {banners} ] || ok=\n\
-             for p in {GMAPS_PACKAGE} {WAZE_PACKAGE}; do\n\
-             pm path $p >/dev/null || continue\n\
-             cmd appops set $p PICTURE_IN_PICTURE {mode}\n\
-             now=$(cmd appops get $p PICTURE_IN_PICTURE)\n\
-             case \"$now\" in {wrong} ok=;; esac\n\
-             done\n\
-             [ -n \"$ok\" ] || exit 0\n"
-        )
-    };
+    const BANNERS: &str = "heads_up_notifications_enabled";
+    let start = format!(
+        "pm path android >/dev/null || exit 0\n\
+         {QUIET_PARTS}ok=1\n\
+         note=$(settings get global {QUIET_MARK})\n"
+    );
+    let set = format!(
+        "settings put global {BANNERS} $banners\n\
+         [ \"$(settings get global {BANNERS})\" = $banners ] || ok=\n\
+         let_be {GMAPS_PACKAGE} $gmaps\n\
+         let_be {WAZE_PACKAGE} $waze\n\
+         [ -n \"$ok\" ] || exit 0\n"
+    );
     if on {
-        let set = set(0, "ignore", "*ignore*) ;; *)");
+        // What was there is written down first, and only once: later it is our own.
         return format!(
-            "{start}settings put global {QUIET_MARK} 1\n\
+            "{start}case \"$note\" in\n\
+             1|1:*) ;;\n\
+             null)\n\
+             old=$(settings get global {BANNERS})\n\
+             case \"$old\" in '') exit 0;; 0) ;; *) old=1;; esac\n\
+             note=1:$old\n\
+             for p in {GMAPS_PACKAGE} {WAZE_PACKAGE}; do\n\
+             old=default\n\
+             if pm path $p >/dev/null; then old=$(mode $p); fi\n\
+             [ -n \"$old\" ] || exit 0\n\
+             note=$note:$old\n\
+             done\n\
+             settings put global {QUIET_MARK} $note\n\
+             [ \"$(settings get global {QUIET_MARK})\" = $note ] || exit 0;;\n\
+             *) exit 0;;\n\
+             esac\n\
+             banners=0 gmaps=ignore waze=ignore\n\
              {set}echo quiet=on\nexit\n"
         );
     }
-    // What the owner has set himself is left alone.
-    let set = set(1, "default", "*ignore*)");
+    // Only known words are taken from the note; else it is Android's default.
     format!(
-        "{start}case \"$(settings get global {QUIET_MARK})\" in\n\
-         1) ;;\n\
+        "{start}case \"$note\" in\n\
+         1|1:*) ;;\n\
          null) echo quiet=own; exit 0;;\n\
          *) exit 0;;\n\
          esac\n\
+         banners=1 gmaps=default waze=default\n\
+         case \"$note\" in 1:0:*) banners=0;; esac\n\
+         case \"$note\" in 1:?:ignore:*) gmaps=ignore;; 1:?:deny:*) gmaps=deny;; esac\n\
+         case \"$note\" in 1:?:*:ignore) waze=ignore;; 1:?:*:deny) waze=deny;; esac\n\
          {set}settings delete global {QUIET_MARK} >/dev/null\n\
          echo quiet=off\nexit\n"
     )
@@ -550,10 +586,12 @@ mod tests {
     fn only_the_map_apps_lose_a_right_and_android_has_to_say_so() {
         for on in [true, false] {
             let script = quiet_apps_script(on);
-            assert!(script.contains("for p in com.google.android.apps.maps com.waze; do\n"));
+            assert_eq!(script.matches("appops set").count(), 1);
+            let changed = script.lines().filter_map(|l| l.strip_prefix("let_be "));
+            let changed: Vec<&str> = changed.collect();
             assert_eq!(
-                script.matches("appops set $p PICTURE_IN_PICTURE").count(),
-                1
+                changed,
+                ["com.google.android.apps.maps $gmaps", "com.waze $waze"]
             );
         }
         assert_eq!(quiet_apps_answer("quiet=on\n", true), Some("quiet=on\n"));
@@ -563,60 +601,145 @@ mod tests {
         }
     }
 
-    /// Runs the script in an Android whose settings and rights are files in `dir`.
+    /// An Android whose settings and rights are files. Waze is installed with the file
+    /// `waze`; it still starts with `down`, and changes no right with `deaf`.
     #[cfg(unix)]
-    fn quiet_apps_in(dir: &Path, on: bool) -> Option<&'static str> {
-        let fakes = format!(
-            "cd '{}' || exit 1\n\
-             pm() {{ [ ! -e down ] && [ \"$2\" != com.waze ]; }}\n\
-             settings() {{ case $1 in\n\
-             get) if [ -e \"$3\" ]; then cat \"$3\"; else echo null; fi;;\n\
-             put) echo \"$4\" >\"$3\";;\n\
-             delete) rm -f \"$3\"; echo 'Deleted 1 rows';;\n\
-             esac; }}\n\
-             cmd() {{ case $2 in\n\
-             set) [ -e deaf ] || echo \"$5\" >\"$3\";;\n\
-             get) echo \"$4: $(cat \"$3\")\";;\n\
-             esac; }}\n",
-            dir.display()
-        );
-        let script = fakes + &quiet_apps_script(on);
-        let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
-        quiet_apps_answer(&out.stdout, on)
+    struct FakeAndroid(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl FakeAndroid {
+        fn new(name: &str) -> Self {
+            let name = format!("carlink-quiet-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.0.join(name), format!("{text}\n")).unwrap();
+        }
+
+        fn remove(&self, name: &str) {
+            std::fs::remove_file(self.0.join(name)).unwrap();
+        }
+
+        fn read(&self, name: &str) -> Option<String> {
+            let text = std::fs::read_to_string(self.0.join(name));
+            text.ok().map(|t| t.trim().to_owned())
+        }
+
+        /// The banners, and the rights of Google Maps and Waze.
+        fn now(&self) -> [Option<String>; 3] {
+            [BANNERS, GMAPS_PACKAGE, WAZE_PACKAGE].map(|name| self.read(name))
+        }
+
+        fn quiet_apps(&self, on: bool) -> Option<&'static str> {
+            let fakes = format!(
+                "cd '{}' || exit 1\n\
+                 pm() {{ [ ! -e down ] && {{ [ \"$2\" != com.waze ] || [ -e waze ]; }}; }}\n\
+                 settings() {{ case $1 in\n\
+                 get) if [ -e \"$3\" ]; then cat \"$3\"; else echo null; fi;;\n\
+                 put) echo \"$4\" >\"$3\";;\n\
+                 delete) rm -f \"$3\"; echo 'Deleted 1 rows';;\n\
+                 esac; }}\n\
+                 cmd() {{ case $2 in\n\
+                 set) [ -e deaf ] || echo \"$5\" >\"$3\";;\n\
+                 get) if [ -e \"$3\" ]; then echo \"$4: $(cat \"$3\"); time=+1m0s ago\"\n\
+                 else echo 'No operations.'; echo 'Default mode: allow'; fi;;\n\
+                 esac; }}\n",
+                self.0.display()
+            );
+            let script = fakes + &quiet_apps_script(on);
+            let out = run_script(Command::new("/bin/sh"), &script, one_call()).unwrap();
+            quiet_apps_answer(&out.stdout, on)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeAndroid {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    const BANNERS: &str = "heads_up_notifications_enabled";
+
+    #[cfg(unix)]
+    fn some(words: [&str; 3]) -> [Option<String>; 3] {
+        words.map(|w| Some(w.to_owned()))
     }
 
     #[cfg(unix)]
     #[test]
-    fn quiet_apps_can_be_undone_and_the_choice_of_the_owner_stays() {
-        let dir = std::env::temp_dir().join(format!("carlink-quiet-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let read = |name: &str| {
-            let text = std::fs::read_to_string(dir.join(name));
-            text.ok().map(|t| t.trim().to_owned())
-        };
-        let banners = "heads_up_notifications_enabled";
+    fn quiet_apps_can_be_undone() {
+        let a = FakeAndroid::new("undone");
         // Android still starts: nothing is written.
-        std::fs::write(dir.join("down"), "").unwrap();
-        assert_eq!(quiet_apps_in(&dir, true), None);
-        assert_eq!(read(QUIET_MARK), None);
-        std::fs::remove_file(dir.join("down")).unwrap();
-        // The owner's own setting is not touched.
-        std::fs::write(dir.join(banners), "0\n").unwrap();
-        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=own\n"));
-        assert_eq!(read(banners).as_deref(), Some("0"));
-        assert_eq!(quiet_apps_in(&dir, true), Some("quiet=on\n"));
-        assert_eq!(read(banners).as_deref(), Some("0"));
-        assert_eq!(read(GMAPS_PACKAGE).as_deref(), Some("ignore"));
-        assert_eq!(read(WAZE_PACKAGE), None, "it is not installed");
+        a.write("down", "");
+        assert_eq!(a.quiet_apps(true), None);
+        assert_eq!(a.read(QUIET_MARK), None);
+        a.remove("down");
+        assert_eq!(a.quiet_apps(false), Some("quiet=own\n"));
+        assert_eq!(a.now(), [None, None, None]);
+        // An app that does not take it is told again, and the note stays the first one.
+        a.write("deaf", "");
+        assert_eq!(a.quiet_apps(true), None);
+        a.remove("deaf");
+        assert_eq!(a.quiet_apps(true), Some("quiet=on\n"));
+        let without_waze = [Some("0".into()), Some("ignore".into()), None];
+        assert_eq!(a.now(), without_waze);
+        // Waze comes later.
+        a.write("waze", "");
+        assert_eq!(a.quiet_apps(true), Some("quiet=on\n"));
+        assert_eq!(a.now(), some(["0", "ignore", "ignore"]));
+        assert_eq!(a.read(QUIET_MARK).as_deref(), Some("1:1:default:default"));
         // One that was not taken back is tried again.
-        std::fs::write(dir.join("deaf"), "").unwrap();
-        assert_eq!(quiet_apps_in(&dir, false), None);
-        std::fs::remove_file(dir.join("deaf")).unwrap();
-        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=off\n"));
-        assert_eq!(read(banners).as_deref(), Some("1"));
-        assert_eq!(read(GMAPS_PACKAGE).as_deref(), Some("default"));
-        assert_eq!(quiet_apps_in(&dir, false), Some("quiet=own\n"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        a.write("deaf", "");
+        assert_eq!(a.quiet_apps(false), None);
+        a.remove("deaf");
+        assert_eq!(a.quiet_apps(false), Some("quiet=off\n"));
+        assert_eq!(a.now(), some(["1", "default", "default"]));
+        assert_eq!(a.quiet_apps(false), Some("quiet=own\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_way_back_leads_to_what_the_owner_had_set() {
+        let a = FakeAndroid::new("owner");
+        a.write("waze", "");
+        for before in [
+            ["0", "ignore", "default"],
+            ["0", "default", "ignore"],
+            ["1", "deny", "ignore"],
+            ["0", "ignore", "deny"],
+        ] {
+            for (name, value) in [BANNERS, GMAPS_PACKAGE, WAZE_PACKAGE].iter().zip(before) {
+                a.write(name, value);
+            }
+            // Each start of Android says it again.
+            for _ in 0..2 {
+                assert_eq!(a.quiet_apps(true), Some("quiet=on\n"));
+                assert_eq!(a.now(), some(["0", "ignore", "ignore"]));
+            }
+            assert_eq!(a.quiet_apps(false), Some("quiet=off\n"));
+            assert_eq!(a.now(), some(before));
+            assert_eq!(a.read(QUIET_MARK), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_without_known_words_leads_to_the_defaults() {
+        let a = FakeAndroid::new("note");
+        a.write("waze", "");
+        for note in ["1", "1:", "1:7:allow; id:$(id)", "1:x:*:?"] {
+            a.write(QUIET_MARK, note);
+            assert_eq!(a.quiet_apps(true), Some("quiet=on\n"), "{note}");
+            assert_eq!(a.quiet_apps(false), Some("quiet=off\n"), "{note}");
+            assert_eq!(a.now(), some(["1", "default", "default"]), "{note}");
+        }
+        a.write(QUIET_MARK, "of somebody else");
+        assert_eq!(a.quiet_apps(false), None);
     }
 }

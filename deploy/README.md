@@ -189,8 +189,9 @@ runs again, with the same `--density` as before. With `--boot-film` it comes bac
 
 At each start of Android `carlinkd` switches off the banners of notifications and the small floating maps
 (picture in picture) of Google Maps and Waze. The notifications still arrive, and other apps keep their
-picture in picture. To get both back, set `quiet_apps = false` under `[apps.waydroid]` and restart
-`carlinkd`; what you have set in Android yourself is not touched then.
+picture in picture. With `quiet_apps = false` under `[apps.waydroid]` and a restart of `carlinkd` both
+are again as they were before `carlinkd` first changed them, also when you had switched them off
+yourself. What you change in Android while `quiet_apps` is on is not kept.
 
 Android starts dark and then follows the colours of the car screen: `carlinkd` tells it day or night
 once that has lasted 5 s, and never while a route may run: when Waze or Google Maps has been open, it

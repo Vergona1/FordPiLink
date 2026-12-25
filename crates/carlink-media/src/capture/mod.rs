@@ -293,6 +293,26 @@ pub fn make_source(
     }
 }
 
+/// Gives the compositor output the mode `output` without capturing it, unless `wanted` has
+/// ended before that. Nothing happens when it has that mode, or with the test pattern.
+pub(crate) fn fit_output(
+    media: &MediaConfig,
+    output: OutputMode,
+    wanted: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let output = output.at_least(media.output_hz);
+    if media.capture == CaptureBackend::TestPattern || !wanted() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    return wayland::fit_output(media, output, wanted);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = output;
+        Err(MediaError::Unsupported("wayland output size"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn wayland_source(
     media: &MediaConfig,

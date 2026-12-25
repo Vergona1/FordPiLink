@@ -126,13 +126,13 @@ pub mod bar {
     /// How long a signal that drops out is still shown, ms.
     pub const SIGNAL_KEPT_MS: u64 = 30_000;
 
-    /// The four places for apps. The last one ends at 608, so that a block of
-    /// 110 px has room in the slot below.
-    pub const APP_CY: [f32; 4] = [244.0, 348.0, 452.0, 556.0];
+    /// The four places for apps. They end at 560, so that the next turn, End or Back,
+    /// and Home each have a place of their own below them.
+    pub const APP_CY: [f32; 4] = [238.0, 330.0, 422.0, 514.0];
     /// Edge of their icons.
-    pub const APP_ICON: f32 = 87.0;
+    pub const APP_ICON: f32 = 80.0;
     /// Height of their hit areas, around the centre.
-    pub const APP_HIT_HEIGHT: f32 = 104.0;
+    pub const APP_HIT_HEIGHT: f32 = 92.0;
     /// The mark beside the app in front.
     pub const FRONT: Vec2 = vec2(6.0, 40.0);
     /// Centre of the mark, across.
@@ -145,42 +145,43 @@ pub mod bar {
     pub const NEWS_DOT: f32 = 24.0;
 
     /// End of a call, or Back in an Android app.
-    pub const SLOT_CY: f32 = 660.0;
+    pub const SLOT_CY: f32 = 733.0;
     /// Its button and hit area.
     pub const SLOT: Vec2 = vec2(115.0, 90.0);
+    /// The circle that shows a press on Back or Home, clear of what is beside them.
+    pub const PRESSED: f32 = 90.0;
 
-    /// The next turn, while neither End nor Back is there: all the room between the
-    /// apps and Home.
-    pub const TURN_HIT: Rect = rect(0.0, 608.0, WIDTH, 142.0);
+    /// The next turn: all the room between the apps and End or Back.
+    pub const TURN_HIT: Rect = rect(0.0, 560.0, WIDTH, 128.0);
     /// Centre of its ground.
-    pub const TURN_CY: f32 = 679.0;
+    pub const TURN_CY: f32 = 624.0;
     /// Its ground.
-    pub const TURN: Vec2 = vec2(132.0, 130.0);
+    pub const TURN: Vec2 = vec2(132.0, 118.0);
     /// The corners of the ground.
     pub const TURN_RADIUS: f32 = 30.0;
     /// Edge of the arrow.
-    pub const TURN_ARROW: f32 = 74.0;
+    pub const TURN_ARROW: f32 = 66.0;
     /// Centre of the arrow.
-    pub const TURN_ARROW_CY: f32 = 657.0;
+    pub const TURN_ARROW_CY: f32 = 603.0;
     /// Text size of the distance. Bold; its unit has [`MIN_TEXT`].
     pub const TURN_TEXT: f32 = 42.0;
     /// Centre of the distance.
-    pub const TURN_TEXT_CY: f32 = 714.0;
+    pub const TURN_TEXT_CY: f32 = 656.0;
     /// Centre of the word above a distance without an arrow.
-    pub const TURN_WORD_CY: f32 = 651.0;
+    pub const TURN_WORD_CY: f32 = 599.0;
     /// Centre of that distance.
-    pub const TURN_ALONE_CY: f32 = 699.0;
+    pub const TURN_ALONE_CY: f32 = 643.0;
     /// Edge of the icon of the map while no turn is known.
     pub const TURN_APP: f32 = 62.0;
 
     /// Home.
-    pub const HOME_CY: f32 = 813.0;
+    pub const HOME_CY: f32 = 826.0;
     /// Edge of its rounded square.
     pub const HOME_ICON: f32 = 46.0;
     /// Its line.
     pub const HOME_LINE: f32 = 6.0;
-    /// Its hit area.
-    pub const HOME_HIT: Rect = rect(0.0, 750.0, WIDTH, 132.0);
+    /// Its hit area, one of a main control ([`MAIN_TOUCH`]).
+    pub const HOME_HIT: Rect = rect(0.0, 778.0, WIDTH, 104.0);
 }
 
 /// The home screen.
@@ -559,6 +560,7 @@ mod tests {
             (bar::CLOCK_HIT.top(), bar::CLOCK_HIT.bottom()),
         ];
         hits.extend(bar::APP_CY.map(|cy| around(cy, bar::APP_HIT_HEIGHT)));
+        hits.push((bar::TURN_HIT.top(), bar::TURN_HIT.bottom()));
         hits.push(around(bar::SLOT_CY, bar::SLOT.y));
         hits.push((bar::HOME_HIT.top(), bar::HOME_HIT.bottom()));
         for pair in hits.windows(2) {
@@ -567,18 +569,17 @@ mod tests {
         for (top, bottom) in hits {
             assert!(bottom - top >= MIN_TOUCH);
         }
-        // The turn has the room of the slot, up to its neighbours.
+        const { assert!(bar::HOME_HIT.max.y - bar::HOME_HIT.min.y >= MAIN_TOUCH) };
         let turn = bar::TURN_HIT;
-        assert!(around(bar::APP_CY[3], bar::APP_HIT_HEIGHT).1 <= turn.top());
-        assert!(turn.bottom() <= bar::HOME_HIT.top());
         let ground = Rect::from_center_size(pos2(bar::CX, bar::TURN_CY), bar::TURN);
         assert!(turn.contains_rect(ground) && bar::PANEL.contains_rect(ground));
-        // Signal and Wi-Fi end above the apps, and an arrow of 72 with a line of
-        // text fits between the apps and Home.
+        // The circle under a finger covers neither the turn nor the sign of Home.
+        let circle = around(bar::SLOT_CY, bar::PRESSED);
+        assert!(ground.bottom() <= circle.0);
+        assert!(circle.1 <= bar::HOME_CY - bar::HOME_ICON / 2.0);
+        assert!(bar::HOME_CY + bar::PRESSED / 2.0 <= bar::PANEL.bottom());
+        // Signal and Wi-Fi end above the apps.
         let apps = around(bar::APP_CY[0], bar::APP_HIT_HEIGHT).0;
         assert!(bar::SIGNAL_CY + 17.0 <= apps);
-        let below = around(bar::APP_CY[3], bar::APP_HIT_HEIGHT).1;
-        assert!(bar::HOME_HIT.top() - below >= 72.0 + 38.0);
-        assert!(bar::SLOT_CY - 72.0 / 2.0 >= below);
     }
 }

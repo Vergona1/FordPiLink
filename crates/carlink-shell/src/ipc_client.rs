@@ -612,13 +612,69 @@ mod tests {
         assert!(news(turn(1_600)));
         assert!(!news(turn(1_590)), "1.0 mi and 1.6 km");
         assert!(news(turn(1_500)));
-        // Over an app nothing of it is on the screen.
+        // Nothing of it is on the screen over the map it comes from.
         let front = |app| ShellEvent::Foreground { app };
         assert!(news(front(carlink_core::AppId::Waze)));
         assert!(!news(turn(150)));
         assert!(news(front(carlink_core::AppId::Home)));
         assert!(news(turn(60)));
         assert!(news(ShellEvent::Turns { guidance: None }));
+    }
+
+    #[test]
+    fn beside_an_app_a_turn_wakes_the_bar_only_for_what_the_bar_shows() {
+        use carlink_core::AppId;
+        use carlink_core::nav::NavApp;
+        let mut inbox = inbox::Inbox::default();
+        let mut news = |event| inbox.is_news(&ShellInput::Event(Box::new(event)));
+        let turn = |metres, edit: fn(&mut carlink_core::nav::Guidance)| {
+            let mut now = crate::demo::turn("turn").expect("a turn");
+            now.metres_to_turn = Some(metres);
+            edit(&mut now);
+            ShellEvent::Turns {
+                guidance: Some(now),
+            }
+        };
+        let same = |_: &mut carlink_core::nav::Guidance| {};
+        let front = |app| ShellEvent::Foreground { app };
+        assert!(news(front(AppId::Android("com.spotify.music".into()))));
+        assert!(news(turn(1_600, same)));
+        // The daemon says it again each second.
+        for _ in 0..60 {
+            assert!(!news(turn(1_600, same)));
+        }
+        // Neither the road nor the rest of the drive is in the bar.
+        assert!(!news(turn(1_600, |now| {
+            now.turns[0].road = Some("Other Street".into());
+            now.seconds_left = Some(60);
+        })));
+        assert!(news(turn(1_500, same)));
+        // Only the unit on the screen counts, once it is known.
+        let settings = |imperial_units| {
+            ShellEvent::Settings(carlink_core::ipc::SettingsSnapshot {
+                imperial_units,
+                ..Default::default()
+            })
+        };
+        assert!(news(settings(true)));
+        news(turn(1_590, same));
+        assert!(!news(turn(1_540, same)), "1.0 mi, 1.6 and 1.5 km");
+        assert!(news(settings(false)));
+        assert!(news(turn(1_600, same)));
+        // A gap takes the number away, once.
+        assert!(news(ShellEvent::Turns { guidance: None }));
+        assert!(!news(ShellEvent::Turns { guidance: None }));
+        // The other map has the bar beside it, the one of the turn has not.
+        news(turn(1_600, same));
+        assert!(news(front(AppId::GoogleMaps)));
+        assert!(news(turn(300, same)));
+        assert!(news(front(AppId::Waze)));
+        assert!(!news(turn(150, same)));
+        assert!(!news(ShellEvent::Turns { guidance: None }));
+        // It comes and goes there with the app that leads the way.
+        assert!(news(turn(150, |now| now.app = Some(NavApp::GoogleMaps))));
+        assert!(news(turn(150, same)));
+        assert!(!news(turn(60, same)));
     }
 
     #[test]

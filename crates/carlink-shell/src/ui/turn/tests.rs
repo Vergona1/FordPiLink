@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use carlink_core::CallStatus;
 use carlink_core::nav::Turn;
+use carlink_core::{CallStatus, ShellCommand};
 use eframe::App as _;
 use egui::{Event, PointerButton, Pos2, RawInput, Shape};
 
@@ -242,13 +242,24 @@ fn the_turn_gives_way_to_all_that_has_its_place_already() {
         assert_eq!(r.places(33), (false, false), "no route");
         r.say("turn");
         assert_eq!(r.places(33), (true, true));
-        // Back is there over every app, the map among them.
-        for app in [AppId::Waze, AppId::GoogleMaps, AppId::YouTube] {
+        // Its own map shows it already. Beside every other app it stays.
+        for (app, wanted) in [
+            (AppId::Waze, false),
+            (AppId::GoogleMaps, true),
+            (AppId::YouTube, true),
+            (spotify(), true),
+        ] {
             r.app.state.foreground = Some(app);
             // What was there stays until the window of the app is.
             r.draw(33, vec![]);
-            assert_eq!(r.places(1_000), (false, false));
+            assert_eq!(r.places(1_000), (wanted, false));
         }
+        // Whose it is nobody knows: it may be the one of this map.
+        r.app.state.turns.as_mut().unwrap().app = None;
+        r.app.turn = TurnWatch::default();
+        r.app.state.foreground = Some(AppId::GoogleMaps);
+        assert_eq!(r.places(33), (false, false));
+        r.say("turn");
         r.app.state.foreground = None;
         assert_eq!(r.places(1_000), (true, true));
         // End of a call; the screen of the phone has its own.
@@ -273,6 +284,102 @@ fn the_turn_gives_way_to_all_that_has_its_place_already() {
         r.app.home.arranging = Some(crate::arrange::Arranging::new(layout, r.now));
         assert_eq!(r.places(100), (false, false));
     }
+}
+
+fn spotify() -> AppId {
+    AppId::Android("com.spotify.music".into())
+}
+
+/// The hit areas of the bar in a picture `ms` later, from top to bottom.
+fn bar_hits(r: &mut Reel, ms: u64) -> Vec<(Rect, String)> {
+    r.draw(ms, vec![]);
+    let mut all = take_targets();
+    all.retain(|(_, name)| name.contains("dock-"));
+    all.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+    all
+}
+
+#[test]
+fn beside_an_app_nothing_in_the_bar_moves_for_a_turn() {
+    for size in ["1334x882", "1920x882"] {
+        let mut r = Reel::new(size);
+        let home = bar_hits(&mut r, 33);
+        r.app.state.foreground = Some(spotify());
+        r.draw(33, vec![]);
+        let still = bar_hits(&mut r, 1_000);
+        let names: Vec<_> = still.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names.iter().filter(|n| n.contains("dock-app")).count(), 4);
+        assert!(names.iter().any(|n| n.contains("dock-back")));
+        let same = |all: &[(Rect, String)]| {
+            for (rect, name) in &still {
+                let now = all.iter().find(|(_, n)| n == name);
+                assert_eq!(now.map(|n| n.0), Some(*rect), "{size} {name}");
+            }
+        };
+        // Our own screens have no Back; all else is where it is beside an app.
+        for (rect, name) in &home {
+            assert!(still.contains(&(*rect, name.clone())), "{size} {name}");
+        }
+        let others = |shapes: Vec<Shape>, block: Rect| -> Vec<Rect> {
+            let all = shapes.iter().map(Shape::visual_bounding_rect);
+            all.filter(|r| !block.contains(r.center())).collect()
+        };
+        let l = r.app.layout(r.size.0 as u32, r.size.1 as u32);
+        let block = l.bar_place(bar::TURN_CY, bar::TURN);
+        let before = others(r.draw(33, vec![]), block);
+        for (say, there) in [(Some("turn"), true), (None, true), (Some("maps"), true)] {
+            match say {
+                Some(name) => r.say(name),
+                None => r.app.state.turns = None,
+            }
+            // It is there in the first picture: no fade beside an app.
+            let all = bar_hits(&mut r, 33);
+            assert_eq!(all.len(), still.len() + usize::from(there));
+            same(&all);
+            for pair in all.windows(2) {
+                assert!(pair[0].0.bottom() <= pair[1].0.top() + 0.5, "{pair:?}");
+            }
+            for (rect, name) in &all {
+                assert!(rect.height() >= sizes::MIN_TOUCH, "{name}");
+            }
+            assert_eq!(others(r.draw(33, vec![]), block), before);
+            assert_eq!(r.app.motion.wait(), None, "one picture was enough");
+        }
+        r.app.state.turns = None;
+        same(&bar_hits(&mut r, 33));
+        let gone = bar_hits(&mut r, GAP_MS);
+        assert_eq!(gone, still, "{size}: the gap is over");
+        // End takes the place of Back, and the turn waits for it.
+        r.say("turn");
+        r.app.state.call.status = CallStatus::Active;
+        let call = bar_hits(&mut r, 33);
+        assert!(!call.iter().any(|(_, n)| n.contains("dock-turn")));
+        let place = |all: &[(Rect, String)], name: &str| {
+            all.iter().find(|(_, n)| n.contains(name)).map(|n| n.0)
+        };
+        assert_eq!(place(&call, "dock-end"), place(&still, "dock-back"));
+    }
+}
+
+#[test]
+fn beside_an_app_a_tap_goes_back_or_opens_the_map() {
+    let mut r = Reel::new("1334x882");
+    r.say("maps");
+    r.app.state.foreground = Some(spotify());
+    r.draw(33, vec![]);
+    r.draw(1_000, vec![]);
+    r.tap(pos2(bar::CX, bar::TURN_CY));
+    let app = AppId::GoogleMaps;
+    assert!(r.app.sent.contains(&ShellCommand::Launch { app }));
+
+    let mut r = Reel::new("1334x882");
+    r.say("maps");
+    r.app.state.foreground = Some(spotify());
+    r.draw(33, vec![]);
+    r.draw(1_000, vec![]);
+    r.app.sent.clear();
+    r.tap(pos2(bar::CX, bar::SLOT_CY));
+    assert!(r.app.opening.is_none() && !r.app.sent.is_empty());
 }
 
 #[test]

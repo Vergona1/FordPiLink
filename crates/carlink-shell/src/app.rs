@@ -2038,6 +2038,24 @@ mod tests {
     }
 
     #[test]
+    fn a_new_daemon_without_a_car_brings_its_own_size() {
+        let mut app = demo();
+        let mut wide = DisplayInfo::new(1920, 882, 30);
+        wide.other_area = Some(0);
+        inject(&mut app, ShellEvent::Display { display: wide });
+        assert_eq!(app.display_change(), Some((1920, 882)));
+        app.state.apply(ShellInput::Disconnected("eof".into()), 1);
+        app.state.apply(ShellInput::Connected, 2);
+        let display = DisplayInfo::new(1334, 882, 30);
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), Some((1334, 882)));
+        assert_eq!(app.full_size(), (1334, 882));
+        // The car of that size changes nothing.
+        inject(&mut app, ShellEvent::Display { display });
+        assert_eq!(app.display_change(), None);
+    }
+
+    #[test]
     fn the_bench_size_comes_from_the_flag_then_the_config() {
         let mut config = Config::default();
         config.shell.dev_width = 1000;

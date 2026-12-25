@@ -118,6 +118,15 @@ async fn resync(src: &Sources) {
     src.hub.show(ShellEvent::Call(call));
 }
 
+/// Without a car the screen has its standby size, the one of the last car. The shell is
+/// told too: it may have run since a session with another size, and the compositor output
+/// (`carlink_media::run_video`) and Android have this one.
+pub fn standby(hub: &Hub, cfg: &Config) -> DisplayInfo {
+    let display = DisplayInfo::new(cfg.shell.dev_width, cfg.shell.dev_height, 30);
+    hub.show(ShellEvent::Display { display });
+    display
+}
+
 /// Hands the car's display to the touch layer.
 pub async fn display(
     mut rx: Receiver<CoreEvent>,
@@ -392,6 +401,22 @@ pub fn gate(hub: &Hub, pick: fn((bool, bool)) -> bool, what: &str) -> ServiceRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_that_outlived_the_daemon_hears_the_standby_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.general.data_dir = dir.path().into();
+        cfg.remember_screen(1334, 882).unwrap();
+        cfg.use_last_screen();
+        let hub = Hub::new(20);
+        let display = standby(&hub, &cfg);
+        assert_eq!((display.width_px, display.height_px), (1334, 882));
+        assert_eq!(display.other_area, None, "no car, no other size");
+        let told =
+            |e: &ShellEvent| matches!(e, ShellEvent::Display { display: d } if *d == display);
+        assert!(hub.attach().0.iter().any(told));
+    }
 
     #[tokio::test]
     async fn too_little_power_is_told_once() {

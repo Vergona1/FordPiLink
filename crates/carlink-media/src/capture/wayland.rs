@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use carlink_core::config::{CaptureBackend, MediaConfig};
 use carlink_core::media::PixelFormat;
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -421,12 +421,24 @@ pub struct WaylandCapture {
     failures: FailureRun,
 }
 
-impl WaylandCapture {
+/// A connection to the compositor whose output has the wanted mode.
+struct Fitted {
+    conn: Connection,
+    globals: GlobalList,
+    queue: EventQueue<Events>,
+    events: Events,
+    output: WlOutput,
+}
+
+impl Fitted {
     /// Connects to the compositor at `media.wayland_display` in `media.xdg_runtime_dir`
-    /// (default `$XDG_RUNTIME_DIR`), sets the output to `output`'s size and rate when it
-    /// differs, and picks the capture protocol.
-    pub fn connect(media: &MediaConfig, output_mode: OutputMode) -> Result<Self, MediaError> {
-        let backend = media.capture;
+    /// (default `$XDG_RUNTIME_DIR`) and sets the output to `output_mode` when it differs
+    /// and `wanted` still holds.
+    fn connect(
+        media: &MediaConfig,
+        output_mode: OutputMode,
+        wanted: impl Fn() -> bool,
+    ) -> Result<Self, MediaError> {
         let dir: PathBuf = match &media.xdg_runtime_dir {
             Some(d) => d.clone(),
             None => std::env::var_os("XDG_RUNTIME_DIR")
@@ -445,19 +457,6 @@ impl WaylandCapture {
         let qh = queue.handle();
         let mut events = Events::default();
 
-        globals.contents().with_list(|list| {
-            for g in list {
-                tracing::info!(interface = %g.interface, version = g.version, "wayland global");
-            }
-        });
-
-        let shm: WlShm = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|e| MediaError::Capture(format!("wl_shm: {e}")))?;
-        let wlr_manager: Option<ZwlrScreencopyManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
-        let ext_manager: Option<ExtImageCopyCaptureManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-        let ext_source_manager: Option<ExtOutputImageCaptureSourceManagerV1> =
-            globals.bind(&qh, 1..=1, ()).ok();
         let output_manager: Option<ZwlrOutputManagerV1> = globals.bind(&qh, 1..=4, ()).ok();
 
         // Every wl_output is bound and recorded at once. Version 4 sends `name`, which
@@ -494,6 +493,7 @@ impl WaylandCapture {
 
         if let Some(manager) = output_manager.as_ref() {
             match wait_until(&mut queue, &mut events, CONFIGURE_WAIT, |e| e.manager_done) {
+                Ok(()) if !wanted() => {}
                 Ok(()) => {
                     configure_output(&mut queue, &mut events, &qh, manager, output_mode, &picked)?
                 }
@@ -511,7 +511,52 @@ impl WaylandCapture {
                 "compositor has no wlr-output-management; the output size is not set"
             );
         }
+        Ok(Self {
+            conn,
+            globals,
+            queue,
+            events,
+            output,
+        })
+    }
+}
 
+/// Gives the output the mode `output_mode` without capturing it, unless `wanted` has
+/// ended before that.
+pub fn fit_output(
+    media: &MediaConfig,
+    output_mode: OutputMode,
+    wanted: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    Fitted::connect(media, output_mode, wanted).map(drop)
+}
+
+impl WaylandCapture {
+    /// Connects to the compositor, sets the output to `output_mode` when it differs, and
+    /// picks the capture protocol.
+    pub fn connect(media: &MediaConfig, output_mode: OutputMode) -> Result<Self, MediaError> {
+        let backend = media.capture;
+        let Fitted {
+            conn,
+            globals,
+            queue,
+            events,
+            output,
+        } = Fitted::connect(media, output_mode, || true)?;
+        let qh = queue.handle();
+        globals.contents().with_list(|list| {
+            for g in list {
+                tracing::info!(interface = %g.interface, version = g.version, "wayland global");
+            }
+        });
+
+        let shm: WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| MediaError::Capture(format!("wl_shm: {e}")))?;
+        let wlr_manager: Option<ZwlrScreencopyManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let ext_manager: Option<ExtImageCopyCaptureManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+        let ext_source_manager: Option<ExtOutputImageCaptureSourceManagerV1> =
+            globals.bind(&qh, 1..=1, ()).ok();
         let ext_ready = ext_manager.is_some() && ext_source_manager.is_some();
         let protocol = match backend {
             CaptureBackend::ExtImageCopyCapture if ext_ready => Protocol::ExtImageCopy,

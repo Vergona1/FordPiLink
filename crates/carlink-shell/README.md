@@ -244,8 +244,8 @@ From top to bottom:
 - Signal and Wi-Fi, crossed out when missing, and a green dot while the picture goes to the car.
 - Four fixed apps (Waze, Spotify, Phone and Assistant at first), chosen by dragging or in Settings, Display,
   Side bar. A mark shows the one in front; one without a place shows inside Home. A red dot marks news.
+- The next turn (see below).
 - End during a call. Otherwise Back, only over an external app: our own deeper pages have a Back of their own.
-- The next turn in the same place while neither is there (see below).
 - Home. Held for 0.9 s over an app it opens the type-into-app sheet. That types into the focused field with
   `TypeText`. Go sends the text; it is never logged. The sheet closes, and its text is dropped, as soon as
   another app or a shell screen comes to the front.
@@ -253,15 +253,19 @@ From top to bottom:
 ### Next turn
 
 `ShellEvent::Turns` comes only when `nav.control.turns` is on (off by default, see the README of the
-repository). `ui/turn.rs` shows it in the side bar and in a line above the icons of the home screen, never
-beside an app. A tap opens the app that said the turn (`Guidance::app`), which may be another
+repository). `ui/turn.rs` shows it in the side bar and in a line above the icons of the home screen. In the
+bar it is also there beside an external app, above Back, but never beside the map it comes from. A tap opens the app that said the turn (`Guidance::app`), which may be another
 than the one of the last route in `NavStatus`.
 
 - The daemon counts the distance down and drops what is too old. The shell reckons nothing: when the daemon
   has no turn, the numbers are gone in the next picture and only their ground stays for 3 s.
 - A turn of unknown direction has no arrow, and neither has a roundabout.
-- The window is woken only when another number or word is to be shown, and not while an app is in front.
-- To look at it: `turn-home-`, `turn-spotify-`, `turn-call-` or `turn-gap-` with a word of `demo::turn`, such as
+- The window is woken only when another number or word is to be shown (`Inbox::is_news`): beside an app only for
+  what the bar shows, beside the map of the turn for nothing. The daemon says the turn once a second at most, so
+  that is one picture a second at most, near a turn, and far fewer on a long road. In strip mode the window is only
+  as wide as the bar, so one costs 148 x 882 px: 11 % of the small picture, 8 % of the wide one. The app beside it
+  is not drawn again. There is no fade, which would be several pictures.
+- To look at it: `turn-home-`, `turn-spotify-`, `turn-call-`, `turn-gap-`, `turn-app-`, `turn-appgap-` or `turn-appcall-` with a word of `demo::turn`, such as
   `turn-spotify-long`, as the screen of the example `snapshot`. In the demo, start a route to a destination.
 
 Settings:

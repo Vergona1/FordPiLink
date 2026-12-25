@@ -1,5 +1,5 @@
-//! The next turn while the map is not in front: a block in the side bar above Home,
-//! and a line above the icons of the home screen.
+//! The next turn while its map is not in front: a block in the side bar, also beside
+//! another app, and a line above the icons of the home screen.
 //!
 //! The daemon counts the distance down and takes back what is too old. So nothing
 //! is reckoned here: without a turn from the daemon no value is drawn, only the
@@ -58,6 +58,12 @@ pub(crate) struct TurnView {
 }
 
 impl TurnView {
+    /// What the side bar shows of it. The road and the rest of the drive are not there.
+    pub(crate) fn in_bar(&self) -> (Sign, Option<&RoadDistance>, Option<&'static str>) {
+        let distance = self.brief.as_ref().or(self.distance.as_ref());
+        (self.sign, distance, self.word)
+    }
+
     /// `None` when nothing in it can be shown.
     pub(crate) fn new(now: &Guidance, imperial: bool) -> Option<Self> {
         let state = |icon, word, words: &str| Self {
@@ -206,17 +212,27 @@ pub(crate) struct TurnWatch {
     gone: Option<u64>,
     /// The app that said the turn, also while there is none for a moment.
     app: Option<NavApp>,
-    /// An app was in front in the last picture: no turn was on the screen.
-    covered: bool,
+    /// The map of the turn is in front: it shows the turn itself.
+    beside_map: bool,
 }
 
 impl TurnWatch {
-    /// `app` is the one of the turn, and `covered` while an app is in front.
-    fn see(&mut self, view: Option<TurnView>, app: Option<NavApp>, covered: bool, now: u64) {
-        let unseen = std::mem::replace(&mut self.covered, covered) || covered;
+    /// `app` is the one of the turn, and `front` the map in front.
+    fn see(
+        &mut self,
+        view: Option<TurnView>,
+        app: Option<NavApp>,
+        front: Option<NavApp>,
+        now: u64,
+    ) {
         if view.is_some() {
             // A new route may be one of the other app.
             self.app = app.or(self.app.filter(|_| self.held));
+        }
+        // While nobody knows whose turn it is, it may be the one of this map.
+        let beside_map = front.is_some_and(|front| self.app.is_none_or(|app| app == front));
+        let unseen = std::mem::replace(&mut self.beside_map, beside_map) || beside_map;
+        if view.is_some() {
             (self.held, self.gone) = (true, None);
         } else if unseen {
             // Nothing was there that could flicker, and the route may be long over.
@@ -386,8 +402,8 @@ impl ShellApp {
         let nav = &self.state.nav;
         let route = nav.app.filter(|_| nav.navigating);
         let app = now.and_then(|now| now.app).or(route);
-        let covered = self.state.external_foreground();
-        self.turn.see(view, app, covered, now_ms);
+        let front = self.state.foreground.as_ref().and_then(AppId::nav_app);
+        self.turn.see(view, app, front, now_ms);
     }
 
     /// The app that leads the way.
@@ -400,8 +416,7 @@ impl ShellApp {
         }
     }
 
-    /// The turn above Home, while neither End nor Back is there. Back is there over
-    /// every app, so also over the map.
+    /// The turn below the apps, while there is no End and no map that shows it itself.
     pub(super) fn draw_dock_turn(
         &mut self,
         ui: &Ui,
@@ -409,9 +424,11 @@ impl ShellApp {
         p: &Palette,
         a: &mut Vec<UiAction>,
     ) {
-        let free = self.dock_slot().is_none() && self.home.arranging.is_none();
+        let free = !self.call_in_dock() && self.home.arranging.is_none() && !self.turn.beside_map;
         let on = free && self.turn.held;
-        let share = self.motion.turn(TurnPlace::Bar, on, !free);
+        // Beside an app a fade would cost several pictures of a map that moves.
+        let at_once = !free || self.state.external_foreground();
+        let share = self.motion.turn(TurnPlace::Bar, on, at_once);
         if share <= 0.0 {
             return;
         }

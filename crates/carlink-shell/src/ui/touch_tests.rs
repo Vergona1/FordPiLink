@@ -782,9 +782,9 @@ fn hit_areas_of_the_bar_and_the_launcher_are_large_and_apart() {
             take_targets();
             b.draw();
             let mut hits: Vec<(Rect, String)> = take_targets();
-            // The arrows, the clock, four apps, End or the turn, Home, the line of the
-            // turn, both halves of the dots.
-            assert_eq!(hits.len(), 11, "{hits:?}");
+            // The arrows, the clock, four apps, the turn, Home, the line of the turn, both
+            // halves of the dots. In a call End too.
+            assert_eq!(hits.len(), 11 + usize::from(call), "{hits:?}");
             for (i, cell) in b.layout().home().cells.iter().enumerate() {
                 hits.push((*cell, format!("cell {i}")));
             }

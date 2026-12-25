@@ -5,6 +5,7 @@
 //! Back ends: `wlr-screencopy-unstable-v1` and `ext-image-copy-capture-v1` (Linux, the
 //! `wayland` module) and a generated test pattern for the bench.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -276,6 +277,26 @@ fn has_mode((width, height, refresh): (i32, i32, i32), wanted: OutputMode) -> bo
         && (i64::from(refresh) - i64::from(wanted.fps) * 1_000).abs() < 1_000
 }
 
+/// Lets `apply` set the output, and once more when it says so because someone else changed
+/// the output meanwhile. That may have been for the car, so `wanted` is asked before each try.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_twice(
+    wanted: impl Fn() -> bool,
+    mut apply: impl FnMut() -> Result<ControlFlow<()>, MediaError>,
+) -> Result<(), MediaError> {
+    for _ in 0..2 {
+        if !wanted() {
+            tracing::info!("this size of the output is no longer wanted; it is left as it is");
+            return Ok(());
+        }
+        if apply()?.is_break() {
+            return Ok(());
+        }
+    }
+    tracing::error!("the output changed twice while its mode was set; it is left as it is");
+    Ok(())
+}
+
 /// Opens the capture back end selected by `media.capture`, on the compositor output
 /// `media.output_name`.
 pub fn make_source(
@@ -290,6 +311,26 @@ pub fn make_source(
         CaptureBackend::Auto
         | CaptureBackend::ExtImageCopyCapture
         | CaptureBackend::WlrScreencopy => wayland_source(media, output),
+    }
+}
+
+/// Gives the compositor output the mode `output` without capturing it, unless `wanted` has
+/// ended before that. Nothing happens when it has that mode, or with the test pattern.
+pub(crate) fn fit_output(
+    media: &MediaConfig,
+    output: OutputMode,
+    wanted: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let output = output.at_least(media.output_hz);
+    if media.capture == CaptureBackend::TestPattern || !wanted() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    return wayland::fit_output(media, output, wanted);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = output;
+        Err(MediaError::Unsupported("wayland output size"))
     }
 }
 
@@ -389,6 +430,28 @@ impl FrameSource for TestPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_that_is_no_longer_wanted_is_not_set_again() {
+        // `after`: whether the car has asked for nothing while the first try went on.
+        for (before, after, tries) in [(true, true, 2), (true, false, 1), (false, false, 0)] {
+            let (wanted, count) = (std::cell::Cell::new(before), std::cell::Cell::new(0));
+            let cancelled = || {
+                count.set(count.get() + 1);
+                wanted.set(after);
+                Ok(ControlFlow::Continue(()))
+            };
+            apply_twice(|| wanted.get(), cancelled).unwrap();
+            assert_eq!(count.get(), tries);
+        }
+        let mut count = 0;
+        let done = || {
+            count += 1;
+            Ok(ControlFlow::Break(()))
+        };
+        apply_twice(|| true, done).unwrap();
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn test_pattern_delivers_valid_frames() {

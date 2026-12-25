@@ -21,6 +21,6 @@ A Raspberry Pi 5 device, written in Rust, that presents itself to a Ford SYNC 4 
 
 Install `carlinkd`, `carlink-shell` and `/usr/libexec/carlink-intent` together, from the same version.
 
-**Reading Waze's next turn is off by default** (`nav.control.turns = false`). When switched on, a helper app inside Android reads the notifications of Waze and Google Maps, and Waze's turn panel while Waze is in front, to show the next turn in the side bar and on the home screen, while the map is not in front. This probably conflicts with Waze's terms, which forbid automated access to its content. Whoever switches it on decides that for themselves.
+**Reading Waze's next turn is off by default** (`nav.control.turns = false`). When switched on, a helper app inside Android reads the notifications of Waze and Google Maps, and Waze's turn panel while Waze is in front, to show the next turn in the side bar, also beside other apps, and on the home screen, while the map is not in front. This probably conflicts with Waze's terms, which forbid automated access to its content. Whoever switches it on decides that for themselves.
 
 This is an unofficial hobby project, not affiliated with or endorsed by Apple or Ford.

@@ -26,7 +26,7 @@ carlink-shell --tap-slop-px 36 --tap-max-s 3
 | --- | --- |
 | `--ipc ADDR` | Daemon address. Overrides `shell.ipc_addr`. Must be loopback, from the flag or the config; anything else is refused at start-up. |
 | `--config PATH` | Config file. Defaults to `CARLINK_CONFIG`, then the standard path. A missing file means built-in defaults. |
-| `--size WxH` | Window size, 320 to 4096 per side, until the daemon reports the car's display. After that the window follows the display. |
+| `--size WxH` | Window size, 320 to 4096 per side, until a daemon is connected. Without a car the daemon reports its standby size (the one of the last car, else its `dev_width` and `dev_height`); the window follows that, and then the car's display. |
 | `--demo` | Use the built-in fake daemon. No network, no Pi. |
 | `--screen NAME` | First screen of the demo (`home`, `search`, `fuel`, `now-playing`, `video`, `phone`, `settings`, `pairing`), to look at one screen on the bench. Needs `--demo`. |
 | `--fullscreen` | Start fullscreen. Not for the Pi: there the shell sets its own size, because it shrinks to the dock in `strip` mode. |
@@ -46,7 +46,7 @@ Keys read from the shared TOML file (see `carlink_core::config`):
   - `title`: the window title and the name on the "connecting" cover (default `FordPiLink`). The app id stays `carlink-shell`, because the labwc rules match it.
   - `ipc_addr`: daemon address (default `127.0.0.1:8790`), read here and by `carlinkd`. Must be loopback.
   - `spawn`, `command`: read by `carlinkd`, which starts this shell. The shell does not read them.
-  - `dev_width`, `dev_height`: window size when there is no car display and no `--size` (default 1280x720; each side is kept within 320 to 4096).
+  - `dev_width`, `dev_height`: window size without `--size` until a daemon is connected. The daemon has its standby size from the same keys until a car was there (default 1280x720; each side is kept within 320 to 4096).
   - `theme`: `auto`, `light` or `dark`. `auto` follows the car's night signal.
   - `scale`: optional UI scale factor.
   - `min_touch_target_mm`: smallest touch target in millimetres (default 12).
@@ -244,8 +244,8 @@ From top to bottom:
 - Signal and Wi-Fi, crossed out when missing, and a green dot while the picture goes to the car.
 - Four fixed apps (Waze, Spotify, Phone and Assistant at first), chosen by dragging or in Settings, Display,
   Side bar. A mark shows the one in front; one without a place shows inside Home. A red dot marks news.
-- End during a call. Otherwise Back, only over an external app: our own deeper pages have a Back of their own.
-- The next turn in the same place while neither is there (see below).
+- The next turn (see below).
+- End during a call, with 12 px above Home where a tap does nothing. Otherwise Back, only over an external app: our own deeper pages have a Back of their own.
 - Home. Held for 0.9 s over an app it opens the type-into-app sheet. That types into the focused field with
   `TypeText`. Go sends the text; it is never logged. The sheet closes, and its text is dropped, as soon as
   another app or a shell screen comes to the front.
@@ -253,15 +253,19 @@ From top to bottom:
 ### Next turn
 
 `ShellEvent::Turns` comes only when `nav.control.turns` is on (off by default, see the README of the
-repository). `ui/turn.rs` shows it in the side bar and in a line above the icons of the home screen, never
-beside an app. A tap opens the app that said the turn (`Guidance::app`), which may be another
+repository). `ui/turn.rs` shows it in the side bar and in a line above the icons of the home screen. In the
+bar it is also there beside an external app, above Back, but never beside the map it comes from. A tap opens the app that said the turn (`Guidance::app`), which may be another
 than the one of the last route in `NavStatus`.
 
 - The daemon counts the distance down and drops what is too old. The shell reckons nothing: when the daemon
   has no turn, the numbers are gone in the next picture and only their ground stays for 3 s.
 - A turn of unknown direction has no arrow, and neither has a roundabout.
-- The window is woken only when another number or word is to be shown, and not while an app is in front.
-- To look at it: `turn-home-`, `turn-spotify-`, `turn-call-` or `turn-gap-` with a word of `demo::turn`, such as
+- The window is woken only when another number or word is to be shown (`Inbox::is_news`): beside an app only for
+  what the bar shows, beside the map of the turn or a video that fills the screen for nothing. The daemon says the turn once a second at most, so
+  that is one picture a second at most, near a turn, and far fewer on a long road. In strip mode the window is only
+  as wide as the bar, so one costs 148 x 882 px: 11 % of the small picture, 8 % of the wide one. The app beside it
+  is not drawn again. There is no fade, which would be several pictures.
+- To look at it: `turn-home-`, `turn-spotify-`, `turn-call-`, `turn-gap-`, `turn-app-`, `turn-appgap-` or `turn-appcall-` with a word of `demo::turn`, such as
   `turn-spotify-long`, as the screen of the example `snapshot`. In the demo, start a route to a destination.
 
 Settings:

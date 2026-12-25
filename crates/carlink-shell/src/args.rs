@@ -45,7 +45,7 @@ pub struct Cli {
     /// Configuration file (defaults to $CARLINK_CONFIG or /etc/carlink/carlink.toml).
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Window size bench-style, e.g. 1280x720. Ignored once the daemon reports a display.
+    /// Window size bench-style, e.g. 1280x720. Ignored once a daemon is connected.
     #[arg(long, value_name = "WxH")]
     pub size: Option<String>,
     /// Run with a built-in fake daemon (no Pi needed).

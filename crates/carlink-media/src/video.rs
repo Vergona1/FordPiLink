@@ -76,17 +76,40 @@ const ENCODE_NICE: i32 = -5;
 /// attempt that finds none costs next to nothing.
 const COMPOSITOR_POLL: Duration = Duration::from_millis(200);
 const COMPOSITOR_WAIT: Duration = Duration::from_secs(60);
+/// Pictures a second without a car, as in deploy/bin/wait-wayland.
+const STANDBY_FPS: u32 = 30;
+/// Longest wait for the compositor before the first request of the car is taken.
+const FIT_WAIT: Duration = Duration::from_secs(3);
 /// Interval of the "captured frame does not fit" warning, in microseconds.
 const MISMATCH_LOG_EVERY_US: u64 = 10_000_000;
 
 /// Runs the video pipeline until shutdown or until the request channel closes.
 pub async fn run_video(
     cfg: Arc<Config>,
+    requests: tokio::sync::mpsc::Receiver<VideoRequest>,
+    out: Sender<EncodedVideo>,
+    shutdown: Shutdown,
+) -> Result<(), MediaError> {
+    let media = cfg.media.clone();
+    let fit = move |mode, wanted: &dyn Fn() -> bool| capture::fit_output(&media, mode, wanted);
+    run_video_with(cfg, requests, out, shutdown, fit).await
+}
+
+/// [`run_video`], with what sets the size of the output.
+async fn run_video_with(
+    cfg: Arc<Config>,
     mut requests: tokio::sync::mpsc::Receiver<VideoRequest>,
     out: Sender<EncodedVideo>,
     mut shutdown: Shutdown,
+    fit: impl FnOnce(OutputMode, &dyn Fn() -> bool) -> Result<(), MediaError> + Send + 'static,
 ) -> Result<(), MediaError> {
     let (ends_tx, mut ends_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerEnd>();
+    // Before the first request is taken: the size the car wants has to come last.
+    let standby = standby_mode(&cfg);
+    tokio::select! {
+        () = shutdown.wait() => return Ok(()),
+        () = fit_first(move |wanted| fit(standby, wanted), FIT_WAIT) => {}
+    }
     let mut sup = Supervisor::new(cfg, out, ends_tx);
     let mut control = VideoControl::new();
     let retry = tokio::time::sleep(Duration::from_secs(3600));
@@ -115,6 +138,44 @@ pub async fn run_video(
     }
     sup.shutdown().await;
     Ok(())
+}
+
+/// The compositor output without a car: what a car with the standby size will want, so that
+/// its first picture changes nothing.
+fn standby_mode(cfg: &Config) -> OutputMode {
+    let standby = DisplayInfo::new(cfg.shell.dev_width, cfg.shell.dev_height, STANDBY_FPS);
+    output_mode(&EncoderSettings::for_display(cfg, standby), standby)
+}
+
+/// The compositor outlives this daemon, so its output may still have the size of another
+/// session, while the shell and Android are laid out for the standby size. `fit` sets it, on
+/// a thread of its own. After `wait` it is left behind, and must not set it any more.
+async fn fit_first(
+    fit: impl FnOnce(&dyn Fn() -> bool) -> Result<(), MediaError> + Send + 'static,
+    wait: Duration,
+) {
+    let wanted = Arc::new(AtomicBool::new(true));
+    let (done, end) = tokio::sync::oneshot::channel();
+    let still = wanted.clone();
+    let thread = std::thread::Builder::new()
+        .name("carlink-output".into())
+        .spawn(move || {
+            let _ = done.send(fit(&|| still.load(Ordering::Acquire)));
+        });
+    if let Err(e) = thread {
+        tracing::warn!(error = %e, "no thread for the size of the output");
+        return;
+    }
+    match tokio::time::timeout(wait, end).await {
+        Ok(Ok(Ok(()))) => {}
+        // It gets the size of the last car when it starts (deploy/bin/wait-wayland).
+        Ok(Ok(Err(e))) => tracing::info!(error = %e, "the output keeps its size for now"),
+        Ok(Err(_)) => tracing::error!("setting the size of the output ended early"),
+        Err(_) => {
+            wanted.store(false, Ordering::Release);
+            tracing::warn!("the compositor is slow; the output keeps its size for now");
+        }
+    }
 }
 
 /// How a worker thread ended, sent to the supervisor.
@@ -2413,6 +2474,84 @@ mod tests {
         assert_ne!(sup.worker.as_ref().map(|w| w.id), Some(41));
         assert_eq!(sup.bitrate_kbps, None);
         sup.shutdown().await;
+    }
+
+    #[test]
+    fn a_car_of_the_standby_size_finds_the_output_as_it_wants_it() {
+        let mut cfg = Config::default();
+        for (w, h) in [(1334, 882), (1920, 882), (1280, 721)] {
+            (cfg.shell.dev_width, cfg.shell.dev_height) = (w, h);
+            let standby = standby_mode(&cfg);
+            assert_eq!((standby.width, standby.height), (w, h & !1));
+            // Alone in its stream, or as a part of a wider one.
+            let alone = DisplayInfo::new(w, h, 30);
+            let part = DisplayInfo {
+                stream: Some(carlink_core::media::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: h,
+                }),
+                ..alone
+            };
+            for car in [alone, part] {
+                let wanted = output_mode(&EncoderSettings::for_display(&cfg, car), car);
+                assert_eq!(wanted, standby, "{car:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_standby_size_is_set_before_the_car_is_heard_or_not_at_all() {
+        let set = Arc::new(AtomicBool::new(false));
+        let was = set.clone();
+        fit_first(
+            move |wanted| {
+                was.store(wanted(), Ordering::Release);
+                Ok(())
+            },
+            FIT_WAIT,
+        )
+        .await;
+        assert!(set.load(Ordering::Acquire), "it is over when this returns");
+
+        // A compositor that hangs is left behind, and then its answer is too late.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        fit_first(
+            move |wanted| {
+                let _ = gate.recv();
+                let _ = tell.send(wanted());
+                Ok(())
+            },
+            Duration::from_millis(20),
+        )
+        .await;
+        go.send(()).unwrap();
+        assert_eq!(told.recv(), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn the_pipeline_sets_the_standby_size_before_it_takes_a_request() {
+        let cfg = Config::default();
+        let standby = standby_mode(&cfg);
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(1);
+        req_tx.send(VideoRequest::Stop).await.unwrap();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
+        let (_handle, shutdown) = carlink_core::shutdown::ShutdownHandle::new();
+        let (tell, told) = std::sync::mpsc::channel();
+        // The queue has one place: it stays taken until the request is.
+        let queue = req_tx.clone();
+        let fit = move |mode, wanted: &dyn Fn() -> bool| {
+            std::thread::sleep(Duration::from_millis(100));
+            tell.send((mode, wanted(), queue.capacity())).unwrap();
+            Ok(())
+        };
+        let task = tokio::spawn(run_video_with(Arc::new(cfg), req_rx, out_tx, shutdown, fit));
+        drop(req_tx);
+        let end = tokio::time::timeout(Duration::from_secs(10), task).await;
+        end.expect("it ends with its requests").unwrap().unwrap();
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [(standby, true, 0)]);
     }
 
     #[tokio::test]

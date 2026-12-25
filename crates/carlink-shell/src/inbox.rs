@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use carlink_core::nav::NavApp;
 use carlink_core::{AppId, ShellEvent};
 
 use crate::state::ShellInput;
@@ -102,13 +103,27 @@ fn is_toast(input: &ShellInput) -> bool {
 #[derive(Debug, Default)]
 pub struct Inbox {
     items: VecDeque<ShellInput>,
-    /// What the screen shows of the last turn, in both units.
+    /// What the screen shows of the last turn, in miles and in kilometres.
     turn: [Option<TurnView>; 2],
-    /// An app is in front: the turn is not on the screen.
-    app_in_front: bool,
+    /// The app of the last turn, also after its end.
+    turn_app: Option<NavApp>,
+    /// Miles or kilometres, when the settings have told it.
+    imperial: Option<bool>,
+    /// The app in front, if it is none of our screens: only the side bar is ours then.
+    in_front: Option<AppId>,
+    /// The side bar is not drawn either: a video fills the screen.
+    bar_hidden: bool,
 }
 
 impl Inbox {
+    /// The UI tells whether its picture has no side bar. `true` when the bar is back and
+    /// something came meanwhile that may have woken nobody.
+    #[must_use]
+    pub fn hide_bar(&mut self, hidden: bool) -> bool {
+        let was = std::mem::replace(&mut self.bar_hidden, hidden);
+        was && !hidden && !self.is_empty()
+    }
+
     /// Queues one input, merging it into a queued snapshot of the same kind when
     /// there is one after the last link transition.
     pub fn push(&mut self, input: ShellInput) {
@@ -132,25 +147,50 @@ impl Inbox {
 
     /// Whether an input that is about to be queued changes the picture. What the car
     /// reports every second does not: beside a map nothing of it is on the screen,
-    /// and the page that shows it looks by itself. The distance to a turn counts only
-    /// when another number is shown, and not at all over an app.
+    /// and the page that shows it looks by itself. A turn counts only when something
+    /// else of it is shown: beside an app that is what the side bar has room for, and
+    /// beside the map it comes from, or without the side bar, nothing.
     pub fn is_news(&mut self, input: &ShellInput) -> bool {
         let ShellInput::Event(event) = input else {
-            self.turn = [None, None];
-            self.app_in_front = false;
+            (self.turn, self.turn_app) = ([None, None], None);
+            (self.imperial, self.in_front) = (None, None);
             return true;
         };
         match event.as_ref() {
             ShellEvent::Vehicle { .. } => false,
             ShellEvent::Turns { guidance } => {
                 let seen = |imperial| guidance.as_ref().and_then(|g| TurnView::new(g, imperial));
-                let turn = [seen(true), seen(false)];
-                let changed = turn != self.turn;
-                self.turn = turn;
-                changed && !self.app_in_front
+                let was = std::mem::replace(&mut self.turn, [seen(true), seen(false)]);
+                let was_app = self.turn_app;
+                if let Some(guidance) = guidance {
+                    self.turn_app = guidance.app;
+                }
+                let map = self.in_front.as_ref().and_then(AppId::nav_app);
+                let hidden = |app: Option<NavApp>| map.is_some() && app == map;
+                if self.bar_hidden || (hidden(was_app) && hidden(self.turn_app)) {
+                    return false;
+                }
+                let bar_only = self.in_front.is_some();
+                let changed = |unit: usize| {
+                    let (was, now) = (was[unit].as_ref(), self.turn[unit].as_ref());
+                    if bar_only {
+                        was.map(TurnView::in_bar) != now.map(TurnView::in_bar)
+                    } else {
+                        was != now
+                    }
+                };
+                was_app != self.turn_app
+                    || match self.imperial {
+                        Some(imperial) => changed(usize::from(!imperial)),
+                        None => changed(0) || changed(1),
+                    }
             }
             ShellEvent::Foreground { app } => {
-                self.app_in_front = *app != AppId::Home && !app.is_shell_screen();
+                self.in_front = (!app.is_shell_screen()).then(|| app.clone());
+                true
+            }
+            ShellEvent::Settings(settings) => {
+                self.imperial = Some(settings.imperial_units);
                 true
             }
             _ => true,

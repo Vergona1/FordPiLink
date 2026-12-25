@@ -6,6 +6,8 @@
 //! `arrange-bar` (an app carried to the side bar), `arrange-order` (one moved inside it), `arrange-off` (one taken off it), `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
 //! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `turn-home-`, `turn-spotify-` or `turn-call-` with a word of `demo::turn` (the next turn),
+//! `turn-app-`, `turn-appgap-` or `turn-appcall-` with one (the same beside the Android app of
+//! Spotify; `app-spotify` is that app without a turn),
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
@@ -60,6 +62,7 @@ fn main() -> anyhow::Result<()> {
         screen.as_str(),
         "app"
             | "app-maps"
+            | "app-spotify"
             | "arrange-bar"
             | "arrange-order"
             | "arrange-off"
@@ -161,6 +164,10 @@ fn main() -> anyhow::Result<()> {
             let app_id = AppId::GoogleMaps;
             app.show_event(ShellEvent::Foreground { app: app_id });
         }
+        if (screen == "app-spotify" || screen.starts_with("turn-app")) && i == 2 {
+            let app_id = AppId::Android("com.spotify.music".into());
+            app.show_event(ShellEvent::Foreground { app: app_id });
+        }
         if i == 2 {
             app.show_page(screen);
             if let Some(event) = over_home(screen)? {
@@ -211,7 +218,7 @@ fn main() -> anyhow::Result<()> {
             if i == 2 {
                 match place {
                     "spotify" => app.open(Screen::NowPlaying),
-                    "call" => app.show_event(ShellEvent::Call(CallState {
+                    "call" | "appcall" => app.show_event(ShellEvent::Call(CallState {
                         phone_connected: true,
                         status: CallStatus::Active,
                         name: Some("Alex Demo".into()),
@@ -228,7 +235,7 @@ fn main() -> anyhow::Result<()> {
                 app.apply(UiAction::Home);
             }
             // The daemon has none for a moment.
-            if i + 3 == rest && place == "gap" {
+            if i + 3 == rest && place.ends_with("gap") {
                 app.show_event(ShellEvent::Turns { guidance: None });
             }
         }

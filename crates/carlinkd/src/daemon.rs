@@ -14,8 +14,8 @@ use carlink_assistant::{Assistant, AssistantDeps};
 use carlink_core::config::CurrentConfig;
 use carlink_core::task::keep_running;
 use carlink_core::{
-    Config, CoreEvent, DisplayInfo, EventBus, LocalAudio, MusicPlayer, Shutdown, ShutdownHandle,
-    ToastLevel, VehicleBus, VoiceTrigger,
+    Config, CoreEvent, EventBus, LocalAudio, MusicPlayer, Shutdown, ShutdownHandle, ToastLevel,
+    VehicleBus, VoiceTrigger,
 };
 use carlink_media::AudioGraph;
 use carlink_phone::PhoneDeps;
@@ -245,8 +245,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let (alert_tx, alert_audio) = mpsc::channel(16);
     let (input_tx, input_rx) = mpsc::channel(64);
     let (passthrough_tx, passthrough) = mpsc::channel(16);
-    // Without a car the screen has its standby size, for the setup page's fingers.
-    let standby = DisplayInfo::new(cfg.shell.dev_width, cfg.shell.dev_height, 30);
+    let standby = watch::standby(&hub, &cfg);
     let (display_tx, display) = watch_channel::channel(Some(standby));
     tasks.needed(
         "display",

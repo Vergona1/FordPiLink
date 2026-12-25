@@ -112,6 +112,10 @@ power on ─► systemd ─► carlinkd
   shell   ShellEvent::Display ► lays out for the car's pixels and millimetres
 ```
 
+Without a car all of them have the standby size, the one of the last car (`last_screen`). The compositor
+and the shell outlive the daemon, so at its start the daemon sets the output (`run_video`) and tells the
+shell; Android gets the same size. A car of that size then changes nothing.
+
 `usb.power.defer_heavy_work` keeps capture, encoder, Chromium and Waydroid stopped until `HOST`,
 so the Pi draws as little as possible while the car may dip VBUS (section 10, test 1).
 

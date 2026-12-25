@@ -77,7 +77,7 @@ Apple's icons, fonts and wallpapers are not used.
 | The assistant's icon | black 35 % |
 | Dark grounds | white 18 % |
 | Rows, keys and chosen things by day | black 18 % |
-| A sign without a tile | a circle of 112 px, white 18 % at night, black 18 % by day |
+| A sign without a tile | a circle of 112 px, in the side bar 90, white 18 % at night, black 18 % by day |
 
 - Pressed against normal is at least 1.35:1. Where the table would give less, as on the red button and
   on a very dark app icon, the other of black 28 % and white 18 % is used.
@@ -102,7 +102,7 @@ Apple's icons, fonts and wallpapers are not used.
 - App colours are the same day and night.
 - Icon source, in order: a PNG the owner put in the icon folder; the icon of the app installed in
   Waydroid; our own drawn glyph on the app's colour. Never download icons.
-- 170 px on the home screen, 87 px in the side bar. The form is a superellipse with exponent 5, and what
+- 170 px on the home screen, 80 px in the side bar. The form is a superellipse with exponent 5, and what
   lies on it under the finger or around it has the same form.
 - The tile is 8 % lighter at the top and 8 % darker at the bottom, with a light of 1 px along the top (white
   22 %) and a soft shadow. The glyph has 54 % of its width. An app with its own picture gets a plain tile
@@ -117,32 +117,38 @@ Apple's icons, fonts and wallpapers are not used.
 
 148 px wide, a glass panel with everything centred at x 74. From top to bottom: the arrows for the
 other size of the picture (only when the car offers one), the clock, signal and Wi-Fi, four fixed apps,
-End or Back, Home.
+the next turn, End or Back, Home. Each has a place of its own on every screen and beside every app: when a
+turn, End or Back comes or goes, nothing else moves.
 
 - The clock is the assistant's button. While the assistant works it is an amber pill with a microphone.
 - Only what is known is shown. A signal that is not told has no bars, and Wi-Fi moves to the middle; one
   that drops out stays for 30 s. Without a phone there is a small crossed-out phone. Without internet
   Wi-Fi is crossed out.
 - The four apps are Waze, Spotify, Phone and Assistant until the owner chooses others. They never move by
-  themselves. Icons of 87 px, centres at y 244, 348, 452 and 556, hit areas of 148 x 104.
+  themselves. Icons of 80 px, centres at y 238, 330, 422 and 514, hit areas of 148 x 92.
 - The app in front has a mark of 6 x 40 px in the colour of `text` at its left. One without a place in the
   bar shows small (28 px) inside the sign of Home, because it was opened from there; nothing else changes.
 - Spotify is the built-in player, as on the home screen. The Android app is an entry of its own and can have
   a place too.
 - An app that is not installed leaves its place empty. It is back there when it returns.
-- The slot for End or Back is at y 660. While neither is there, the next turn has the room from y 608 to 750
-  (see "Next turn").
+- The next turn has the room from y 560 to 676 (see "Next turn"), End or Back the 90 px from 676 to 766, and
+  Home, a main control, the 104 px from 778 on. The 12 px between them take no tap, because one tap ends a call.
+  The red button of End is drawn 80 px high, clear of the turn. Where one of them is not there its room stays empty.
 - Back is there only over an external app. Our own deeper pages have a round Back at the top left.
 - Holding Home over an app opens the sheet to type into it.
 - The bar stands on the picture of the home screen or of the song, else on the plain ground.
 
 ### Next turn
 
-It shows only what the navigation app tells, while that app is not in front.
+It shows only what the navigation app tells, while that app is not in front. Beside every other app it is
+there, together with Back, and beside the other map app too.
 
-- **In the side bar**: a ground of 132 x 130 px at y 679, an arrow of 74, the distance in 42 bold with its unit
-  in 31. No name of a road: there is no room to read one. The whole room of 148 x 142 takes the tap, which
-  opens the map of the route. End and Back go first, and Back is there over every app: no block beside a map.
+- **In the side bar**: a ground of 132 x 112 px at y 618, an arrow of 66, the distance in 42 bold with its unit
+  in 31. No name of a road: there is no room to read one. The whole room of 148 x 116 takes the tap, which
+  opens the map of the route. Not there: beside the map that gives the turn, beside any map while nobody knows
+  whose turn it is, and while apps are arranged. During a call it stays, above End.
+- **Beside an app** it is there and gone at once, without a fade, and the bar is drawn again only when its arrow,
+  number or word changes.
 - **On the home screen**: one line above the icons, y 8 to 82, from x 168 to the right margin: the arrow (64),
   the distance (52 bold), the road (38), and at the right what is left of the drive (34). It covers no icon and
   no badge. A card at the top (a call, a destination) takes its place, and so does arranging apps.
@@ -159,7 +165,7 @@ It shows only what the navigation app tells, while that app is not in front.
   ellipsis. "then" and the road after it only where both are whole.
 - **Without a turn for a moment** the ground stays for 3 s with the icon of the map and no number, because an
   old one is worse than none. Then it fades. After the arrival it goes at once, and a
-  route that ended behind an app leaves nothing.
+  route that ended behind its map leaves nothing.
 - A new turn or number is simply there; only the ground fades.
 
 ## 6. Home
@@ -299,11 +305,11 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | One level deeper / back | The new content comes 40 px and fades in; the old one is cut. The bar and the ground stay | 200 / 133 ms |
 | Tab | The content is cut; the pill of the chosen tab comes from 48 px away at most | 167 ms |
 | Card in / out | 32 px from its edge, and a fade | 233 / 133 ms |
-| Next turn, comes / goes | A fade; the line on the home screen also comes 32 px from the top. Its numbers never move | 233 / 133 ms |
+| Next turn, comes / goes | A fade, beside an app none; the line on the home screen also comes 32 px from the top. Its numbers never move | 233 / 133 ms |
 | Page swipe | 1:1 with the finger, then a spring (response 0.30 s, no bounce) that takes over its speed | about 280 ms |
 | Page turned by its dot | A fade | 167 ms |
 | Icons that make room, on the home screen and in the side bar | 48 px at most, and a fade. One that lands is at once at its place | 167 ms |
-| Icon in the hand that comes over the side bar, or leaves it | Its size, 170 to 87 px | 133 ms |
+| Icon in the hand that comes over the side bar, or leaves it | Its size, 170 to 80 px | 133 ms |
 | List let go | One decay for all, 3.2 per second | to rest |
 | New song | The words change at once; cover and ground cross over | 233 ms |
 | Clock's pill, when the assistant begins or ends | Colour only | 167 ms |

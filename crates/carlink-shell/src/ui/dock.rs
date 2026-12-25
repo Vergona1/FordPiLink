@@ -1,6 +1,7 @@
 //! The side bar: the arrows for the other size of the picture, the clock (which is
 //! the assistant's button too), signal and Wi-Fi, the four fixed apps (see
-//! `bar_apps`), the end of a call, Back or the next turn (see `turn`), and Home.
+//! `bar_apps`), the next turn (see `turn`), the end of a call or Back, and Home.
+//! Each has a place of its own, so nothing moves when another comes or goes.
 //!
 //! Everything is placed from the usable area ([`Layout`]), so a safe area that does
 //! not start at the top left of the window moves the whole bar with it.
@@ -15,7 +16,7 @@ use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::screen::Screen;
-use crate::sizes::{self, bar};
+use crate::sizes::bar;
 use crate::theme::Palette;
 use crate::tiles;
 use crate::ui::home::paint_app;
@@ -278,7 +279,7 @@ impl ShellApp {
     fn draw_slot(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
         let Some(slot) = self.dock_slot() else { return };
         let hit = l.bar_hit(bar::SLOT_CY, bar::SLOT.y);
-        let place = l.bar_place(bar::SLOT_CY, bar::SLOT);
+        let place = l.bar_place(bar::SLOT_CY, bar::END);
         let (salt, icon, fill, ink, action) = match slot {
             Slot::End => (
                 "dock-end",
@@ -296,6 +297,14 @@ impl ShellApp {
             ),
         };
         let response = widgets::hit(ui, hit, salt);
+        // A tap beside a button counts for the nearest one. This room takes it instead,
+        // so that one for Home that lands too high does not end a call.
+        let clear = Rect::from_min_max(
+            pos2(hit.left(), hit.bottom()),
+            pos2(hit.right(), l.y(bar::HOME_HIT.top())),
+        );
+        let id = ui.scope_id().with("dock-clear");
+        ui.interact(clear, id, egui::Sense::click_and_drag());
         let painter = ui.painter();
         let radius = place.height() * 0.3;
         painter.rect_filled(place, radius, fill);
@@ -303,9 +312,9 @@ impl ShellApp {
         if slot == Slot::End {
             press.paint(painter, place, radius, p.pressed_on(fill));
         } else {
-            press.paint_sign(painter, place.center(), l.px(sizes::press::SIGN), p);
+            press.paint_sign(painter, place.center(), l.px(bar::PRESSED), p);
         }
-        let side = place.height() * if slot == Slot::End { 0.8 } else { 0.62 };
+        let side = place.height() * if slot == Slot::End { 0.86 } else { 0.7 };
         let sign = Rect::from_center_size(place.center(), vec2(side, side));
         icons::paint(painter, icon, sign, ink);
         if response.clicked() {
@@ -320,7 +329,7 @@ impl ShellApp {
         let sign = l.bar_place(bar::HOME_CY, vec2(bar::HOME_ICON, bar::HOME_ICON));
         let painter = ui.painter();
         let press = widgets::press(&response);
-        press.paint_sign(painter, sign.center(), l.px(sizes::press::SIGN), p);
+        press.paint_sign(painter, sign.center(), l.px(bar::PRESSED), p);
         let line = Stroke::new(l.px(bar::HOME_LINE).max(2.0), p.text);
         painter.rect_stroke(sign, sign.width() * 0.24, line, StrokeKind::Inside);
         if let Some(app) = self.front_elsewhere() {

@@ -551,7 +551,7 @@ mod tests {
                 }
                 assert_eq!(
                     l.bar_place(bar::HOME_CY, vec2(46.0, 46.0)).center().y,
-                    813.0
+                    bar::HOME_CY
                 );
             }
         }
@@ -572,6 +572,7 @@ mod tests {
                 l.bar_hit(bar::CLOCK_HIT.center().y, bar::CLOCK_HIT.height()),
             ];
             hits.extend(bar::APP_CY.map(|cy| l.bar_hit(cy, bar::APP_HIT_HEIGHT)));
+            hits.push(l.bar_hit(bar::TURN_HIT.center().y, bar::TURN_HIT.height()));
             hits.push(l.bar_hit(bar::SLOT_CY, bar::SLOT.y));
             hits.push(l.bar_hit(bar::HOME_HIT.center().y, bar::HOME_HIT.height()));
             for pair in hits.windows(2) {
@@ -678,7 +679,10 @@ mod tests {
         assert_eq!((dock.left(), dock.top()), (40.0, 60.0));
         let clock = l.bar_place(bar::CLOCK_CY, bar::CLOCK);
         assert!(inside(dock, clock) && clock.top() > 60.0 + l.px(50.0));
-        assert!(inside(dock, l.bar_hit(bar::HOME_CY, 132.0)));
+        assert!(inside(
+            dock,
+            l.bar_hit(bar::HOME_CY, bar::HOME_HIT.height())
+        ));
         assert!(inside(l.screen(), l.content_rect()));
         assert!(inside(l.screen(), l.search(l.content_rect()).keyboard));
     }

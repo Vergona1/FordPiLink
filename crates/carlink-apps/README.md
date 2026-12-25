@@ -7,7 +7,7 @@ phone-facing destination API with its web page.
 
 | Module | Role |
 | --- | --- |
-| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music, video and the Spotify app in Android during `MediaInterrupted`, a call and `CarSound`); phone API supervisor (binds again when the server stops) |
+| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music, video and the Spotify app in Android during `MediaInterrupted`, a call and `CarSound`, and while the link to the car is gone; what our own players played goes on when it is back within 2 minutes); phone API supervisor (binds again when the server stops) |
 | `uri.rs` | Strict intent-URI builders and input parsing; charset gate and per-app host allow-lists |
 | `navigation.rs` | `Navigator`: destinations, places, fuel along route, cancel, recents |
 | `router.rs` | `DestinationRouter`: one entry point for phone and keyboard destinations; arrival policy |
@@ -439,7 +439,15 @@ is surely a turn becomes one:
 - "12 mi left", "Arrive in 18 min" and the like speak of the whole drive. A distance in another field
   after the instruction may do so too, so it is not taken as that of the turn.
 - Only the app with the route that the daemon started or saw counts. When it knows of none and both
-  apps have a route, there is no turn. After a route by hand in the other app there may be none either.
+  apps begin to show one at once, there is no turn.
+- A route that the driver starts by hand is taken over from here into `NavStatus`, without its
+  destination. It lasts for as long as its app shows a notification or Waze its panel, and ends 20 s
+  after that is gone, or when the last news of it is 10 minutes old. An old notification alone begins
+  nothing. When the driver goes on in the other app, the one with fresh news counts. A route that was
+  started here keeps its app and destination.
+- The assistant answers from the last turn when that has what was asked, and only looks at the app
+  otherwise. For the next turn alone (`only_turn`) the turn is enough; the time of arrival of a route
+  in Waze still needs the screen of Waze.
 - Without words and without a known icon, a distance and a road count only if the app itself calls
   the notification `navigation`.
 - A reading is shown for 3 s, then counted down by the car's speed for 5 s more, then dropped.

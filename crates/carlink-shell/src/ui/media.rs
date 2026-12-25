@@ -4,7 +4,7 @@
 //! rows get smaller first, then the title and the player controls give way (see
 //! [`video_geometry`]).
 
-use egui::{Align2, Pos2, Rect, Ui, pos2, vec2};
+use egui::{Align2, Rect, Ui, pos2, vec2};
 
 use carlink_core::ipc::VideoCommand;
 use carlink_core::{AppId, SeekTo, ShellCommand, VideoItem};
@@ -13,9 +13,10 @@ use crate::app::{ShellApp, UiAction};
 use crate::format;
 use crate::icons::IconKind;
 use crate::layout::{Layout, MIN_TOUCH_PX};
-use crate::screen::grid::{EDGE, Grid, Pen, letters};
-use crate::sizes::{BODY, CONTROL, lists};
+use crate::screen::grid::{Pen, letters};
+use crate::sizes::{BODY, CONTROL};
 use crate::theme::Palette;
+use crate::ui::roll::{Frame, List};
 use crate::ui::search::rows::{self, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
@@ -33,33 +34,6 @@ pub struct ResultArea {
     pub row_h: f32,
     /// How many rows fit.
     pub rows: usize,
-}
-
-impl ResultArea {
-    /// Where the rows go and, when there are more than [`Self::rows`] of `count`
-    /// results, the places of the arrows (see [`Pen::arrows_at`]). They stand at the
-    /// right edge of the screen as in every list, beside each other when there is
-    /// only one row.
-    fn split(&self, l: &Layout, count: usize) -> (Rect, Option<[Pos2; 2]>) {
-        if count <= self.rows || self.rows == 0 {
-            return (self.area, None);
-        }
-        let g = Grid::new(l);
-        let area = g.back(self.area);
-        let height = g.back(Rect::from_min_size(l.origin, vec2(1.0, self.row_h)));
-        let height = height.height() * self.rows as f32;
-        let hit = lists::ARROW_HIT.max(MIN_TOUCH_PX / g.px(1.0));
-        let (left, cy) = (g.width - hit, area.top() + height / 2.0);
-        let places = if self.rows == 1 {
-            [pos2(left - hit, cy), pos2(left, cy)]
-        } else {
-            let apart = ((height - hit) / 2.0).max(hit / 2.0);
-            [pos2(left, cy - apart), pos2(left, cy + apart)]
-        };
-        let mut rows = self.area;
-        rows.max.x = g.at(places[0].x - EDGE, 0.0).x;
-        (rows, Some(places))
-    }
 }
 
 /// The result rows between a field that ends at `field_bottom` and `keyboard`. When
@@ -288,22 +262,27 @@ impl ShellApp {
         let hint = "Search YouTube";
         widgets::text_field(&pen.painter, g.field, query, hint, p, size, true);
         let items = self.state.video_results.clone();
-        let (rows, arrows) = g.results.split(l, items.len());
-        let range = widgets::window(self.list_offset, items.len(), g.results.rows);
-        let shown = &items[range.clone()];
-        let first = pen.g.back(rows.with_max_y(rows.top() + g.results.row_h));
-        let (row_h, count) = (first.height(), shown.len());
+        let whole = pen.g.back(g.results.area);
+        let first = g.results.area.top() + g.results.row_h;
+        let first = pen.g.back(g.results.area.with_max_y(first));
+        // Without room for one row there is no list.
+        let count = if g.results.rows > 0 { items.len() } else { 0 };
+        let row_h = first.height();
+        let (room, arrows) = rows::beside_arrows(pen, whole, row_h, count);
+        let list = self.roll_list(pen, Frame::within(room).of(row_h, count), arrows);
+        let ink = &pen.clipped(list.seen);
         let card = rows::card(
-            pen,
-            first.left(),
-            first.top(),
-            first.width(),
+            ink,
+            room.left(),
+            list.first(),
+            room.width(),
             row_h * count as f32,
         );
-        for (slot, item) in shown.iter().enumerate() {
-            let row = Row::of(card, row_h, slot, count);
+        for slot in list.shown() {
+            let item = &items[slot];
+            let row = Row::of(card, row_h, slot, count).lying(&list);
             let (below, salt) = (video_detail(item), ("row", slot, &item.title));
-            if row.draw(pen, &item.title, below.as_deref(), p.text, None, salt) {
+            if row.draw(ink, &item.title, below.as_deref(), p.text, None, salt) {
                 a.push(UiAction::Send(ShellCommand::Video(VideoCommand::Play {
                     target: carlink_core::VideoTarget::Id {
                         id: item.id.clone(),
@@ -326,13 +305,6 @@ impl ShellApp {
             let (align, room) = (Align2::LEFT_CENTER, first.width());
             pen.text(x, cy, align, words, BODY, p.text_dim, room);
         }
-        if let Some(places) = arrows {
-            match pen.arrows_at(places, range.start > 0, range.end < items.len()) {
-                0 => {}
-                1 => self.list_offset = range.end,
-                _ => self.list_offset = range.start.saturating_sub(g.results.rows),
-            }
-        }
 
         let mut text = self.video_query.clone();
         self.keyboard.confirm = "Search";
@@ -353,7 +325,7 @@ impl ShellApp {
         if out.submit && !self.video_query.trim().is_empty() {
             let request_id = self.request_id();
             let query = self.video_query.trim().to_owned();
-            self.list_offset = 0;
+            self.list = List::default();
             a.push(UiAction::Send(ShellCommand::Video(VideoCommand::Search {
                 request_id,
                 query,
@@ -393,7 +365,7 @@ pub(crate) fn draw_video_hidden(painter: &egui::Painter, l: &Layout, p: &Palette
 mod tests {
     use super::*;
     use crate::screen::Screen;
-    use crate::ui::testing::{demo, tap};
+    use crate::ui::testing::{demo, take_targets, tap};
     use carlink_core::VideoTarget;
 
     /// The row at `slot`.
@@ -479,16 +451,28 @@ mod tests {
             "{count} results, {} rows",
             g.results.rows
         );
-        let (rows, arrows) = g.results.split(&l, count);
-        let [up, down] = arrows.expect("arrows");
-        let grid = Grid::new(&l);
-        assert!(rows.right() < grid.at(up.x, up.y).x);
-        let next = grid.at(down.x + 50.0, down.y);
-        assert!(tap_video(&mut app, &l, next).is_empty());
-        assert_eq!(app.list_offset, g.results.rows);
-        // The last page is a full one, so its last row is the last result.
-        let last = row(&g.results, rows, g.results.rows - 1);
-        let actions = tap_video(&mut app, &l, last.center());
+        let palette = app.palette();
+        take_targets();
+        tap(&l, pos2(-9.0, -9.0), |ui, a| {
+            app.draw_video(ui, &l, &palette, a, 0)
+        });
+        let all = take_targets();
+        let find = |name: &str| all.iter().find(|(_, n)| n.contains(name)).expect("it").0;
+        let (first, down) = (find("(\"row\", 0"), find("list-down"));
+        assert!(first.right() < find("list-up").left());
+        while app.list.y() < 1.0 || {
+            let before = app.list.y();
+            assert!(tap_video(&mut app, &l, down.center()).is_empty());
+            app.list.y() > before
+        } {
+            assert!(tap_video(&mut app, &l, down.center()).is_empty());
+        }
+        // The last result stands at the lower end of the room.
+        let last = pos2(
+            first.center().x,
+            g.results.area.bottom() - g.results.row_h / 2.0,
+        );
+        let actions = tap_video(&mut app, &l, last);
         let id = app.state.video_results[count - 1].id.clone();
         assert_eq!(
             actions,

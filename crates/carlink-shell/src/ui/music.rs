@@ -24,13 +24,14 @@ use crate::dictation::Target;
 use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::{Layout, TAP_SLOP_FACTOR};
-use crate::motion::{self, Cross, Roll, Trail};
+use crate::motion::{self, Cross};
 use crate::screen::grid::{EDGE, Grid, Pen, area, around, letters};
 use crate::sizes::search::FIELD_HEIGHT;
 use crate::sizes::{
     BODY, CONTROL, HEADING, HERO, MAIN_TOUCH, MIN_TOUCH, SMALL_TEXT, frame, lists, playing,
 };
 use crate::theme::Palette;
+use crate::ui::roll::{Ground, Lists, Rolling, TOP_BAR};
 use crate::ui::search::rows::{self, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
@@ -44,8 +45,6 @@ const EMPTY_MS: u64 = 4_000;
 const RECENTS: &str = "Recently played";
 /// Stands before the name of a section in a URI of our own, and after it.
 const PART: char = '\u{1}';
-/// Lower edge of the tabs and the small player.
-const TOP_BAR: f32 = frame::TITLE_CY + lists::MINI_HEIGHT / 2.0 + 3.0;
 /// Where the lists begin.
 const LIST_TOP: f32 = frame::TOP;
 /// Height of a section heading.
@@ -108,30 +107,22 @@ impl Scroll {
         }
         &mut self.x[section]
     }
+}
 
+impl Lists for Scroll {
     /// `None` is the page itself, else one of its shelves.
-    fn of(&mut self, shelf: Option<usize>) -> &mut f32 {
+    type Key = Option<usize>;
+
+    fn place(&mut self, shelf: Option<usize>) -> &mut f32 {
         match shelf {
             Some(section) => self.shelf(section),
             None => &mut self.y,
         }
     }
-}
 
-/// A list that moves.
-#[derive(Debug, Clone, PartialEq)]
-struct Moving {
-    shelf: Option<usize>,
-    by: By,
-}
-
-/// What moves it, in design pixels.
-#[derive(Debug, Clone, PartialEq)]
-enum By {
-    /// The finger, and where it was last.
-    Finger(Pos2, Trail),
-    /// The roll after it.
-    Itself(Roll),
+    fn sideways(shelf: Option<usize>) -> bool {
+        shelf.is_some()
+    }
 }
 
 /// What stands for a song: its cover and the ground behind the player.
@@ -183,9 +174,8 @@ struct Starting {
 #[derive(Debug, Default)]
 pub(crate) struct MusicView {
     spots: Vec<Spot>,
-    moving: Option<Moving>,
-    /// The finger that is down stopped a roll: it taps nothing.
-    caught: bool,
+    /// The page (`None`) or the shelf that the finger moves.
+    lists: Rolling<Option<usize>>,
     /// The cover of the player and its ground. The ground stays until the cover of
     /// the next song is there, so that the screen does not go black in between.
     face: Cross<Face>,
@@ -214,9 +204,9 @@ impl MusicView {
     }
 
     /// Something rolls on by itself.
+    #[cfg(test)]
     pub(crate) fn rolling(&self) -> bool {
-        let moving = self.moving.as_ref();
-        moving.is_some_and(|m| matches!(m.by, By::Itself(_)))
+        self.lists.rolls()
     }
 
     /// How deep the page is that is shown, which one it is, and whether it has tabs.
@@ -231,7 +221,7 @@ impl MusicView {
 
     /// Goes one step back; `false` at the first one.
     pub(crate) fn back(&mut self) -> bool {
-        self.moving = None;
+        self.lists.stop();
         if self.spots.len() > 1 {
             self.spots.pop();
             return true;
@@ -240,7 +230,7 @@ impl MusicView {
     }
 
     fn push(&mut self, spot: Spot) {
-        self.moving = None;
+        self.lists.stop();
         if self.spots.len() >= DEPTH {
             self.spots.remove(1);
         }
@@ -250,7 +240,7 @@ impl MusicView {
     /// How far the page is moved down.
     #[cfg(test)]
     pub(crate) fn rolled(&mut self) -> f32 {
-        self.scroll().map_or(0.0, |scroll| *scroll.of(None))
+        self.scroll().map_or(0.0, |scroll| *scroll.place(None))
     }
 
     fn scroll(&mut self) -> Option<&mut Scroll> {
@@ -1209,99 +1199,24 @@ impl ShellApp {
         shelves: &[(usize, Rect, f32)],
         most_y: f32,
     ) {
-        let now = self.motion.now();
-        let covered = self.assistant_open || self.type_sheet.is_some() || self.setup.is_some();
-        let (pressed, down, origin, at) = pen.ui.input(|i| {
-            let p = &i.pointer;
-            let pressed = p.primary_pressed();
-            (pressed, p.primary_down(), p.press_origin(), p.latest_pos())
-        });
-        let list = pen.g.rect(list);
-        // A finger beside the list does not stop it.
-        let on_list = origin.is_some_and(|origin| list.contains(origin));
-        if pressed {
-            self.music.caught = on_list && self.music.rolling();
-        } else if self.music.caught && !down {
-            // The targets are back in the picture after the one it is lifted in.
-            self.music.caught = pen.ui.input(|i| i.pointer.primary_released());
-            pen.ui.ctx().request_repaint();
-        }
-        let slop = self.tap_slop(l);
-        let held = down && !covered && (on_list || !self.music.rolling());
-        let mut moving = self.music.moving.take();
-        if let (true, Some(origin), Some(at)) = (held, origin, at) {
-            let moved = at - origin;
-            match &mut moving {
-                Some(Moving {
-                    shelf,
-                    by: By::Finger(last, trail),
-                }) => {
-                    let by = (*last - at) / pen.g.px(1.0);
-                    let along = if shelf.is_some() { by.x } else { by.y };
-                    if let Some(scroll) = self.music.scroll() {
-                        let place = scroll.of(*shelf);
-                        *place += along;
-                        trail.add(now, *place);
-                    }
-                    *last = at;
-                }
-                _ if on_list => {
-                    // A finger that comes down stops the roll.
-                    moving = None;
-                    let shelf = shelves
-                        .iter()
-                        .find(|s| pen.g.rect(s.1).contains(origin))
-                        .map(|s| s.0);
-                    let sideways = shelf.is_some() && moved.x.abs() > moved.y.abs();
-                    if moved.length() > slop {
-                        let shelf = shelf.filter(|_| sideways);
-                        let place = self.music.scroll().map(|scroll| *scroll.of(shelf));
-                        let mut trail = Trail::default();
-                        trail.add(now, place.unwrap_or_default());
-                        moving = Some(Moving {
-                            shelf,
-                            by: By::Finger(at, trail),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        } else if let Some(Moving { shelf, by }) = &mut moving {
-            if let By::Finger(_, trail) = by {
-                let place = self.music.scroll().map(|scroll| *scroll.of(*shelf));
-                let since = trail.last().unwrap_or(now);
-                let speed = trail.speed(now);
-                *by = By::Itself(Roll::new(place.unwrap_or_default(), speed, since));
-            }
-            if let By::Itself(roll) = by {
-                if let Some(scroll) = self.music.scroll() {
-                    *scroll.of(*shelf) = roll.at(now);
-                }
-                if roll.rests(now) {
-                    moving = None;
-                } else {
-                    self.motion.moves();
-                }
-            }
-        }
+        let ground = Ground {
+            list,
+            slop: self.tap_slop(l),
+            covered: self.lists_are_covered(),
+        };
+        let mut lists = std::mem::take(&mut self.music.lists);
         if let Some(scroll) = self.music.scroll() {
-            let mut most = |place: Option<usize>, most: f32| {
-                let at = scroll.of(place);
-                let end = at.clamp(0.0, most.max(0.0));
-                let ended = *at != end;
-                *at = end;
-                // At its end a list stands still.
-                let rolls = |m: &Moving| m.shelf == place && matches!(m.by, By::Itself(_));
-                if ended && moving.as_ref().is_some_and(rolls) {
-                    moving = None;
-                }
-            };
-            most(None, most_y);
+            lists.follow(pen, &mut self.motion, ground, scroll, |origin, moved| {
+                let at = |s: &&(usize, Rect, f32)| pen.g.rect(s.1).contains(origin);
+                let shelf = shelves.iter().find(at).map(|s| s.0);
+                shelf.filter(|_| moved.x.abs() > moved.y.abs())
+            });
+            lists.hold(None, scroll.place(None), most_y);
             for (section, _, most_x) in shelves {
-                most(Some(*section), *most_x);
+                lists.hold(Some(*section), scroll.place(Some(*section)), *most_x);
             }
         }
-        self.music.moving = moving;
+        self.music.lists = lists;
     }
 
     /// The songs and shelves of a page.
@@ -1379,7 +1294,7 @@ impl ShellApp {
         match pen.arrows(y > 0.5, y < most_y - 0.5) {
             0 => {}
             by => {
-                self.music.moving = None;
+                self.music.lists.stop();
                 if let Some(scroll) = self.music.scroll() {
                     let step = lists::TILE_PITCH * 4.0 * by as f32;
                     scroll.y = (scroll.y + step).clamp(0.0, most_y.max(0.0));
@@ -1397,7 +1312,7 @@ impl ShellApp {
         let titled = !page.title.is_empty() && !whole;
         let heading = if titled { CONTROL } else { HEADING };
         let playing = song_of(self);
-        let caught = self.music.caught;
+        let caught = self.music.lists.caught();
         // Targets that are cut too short are left out: move the page to reach them.
         let reach = |r: Rect| {
             let seen = r.intersect(clip);
@@ -1729,7 +1644,7 @@ impl ShellApp {
 
     fn set_typing(&mut self, on: bool) {
         self.repeat.release();
-        self.music.moving = None;
+        self.music.lists.stop();
         if let Some(Spot::Search { typing, at }) = self.music.spots.last_mut() {
             *typing = on;
             *at = Scroll::default();

@@ -91,6 +91,11 @@ pub trait Navigator: Send + Sync {
     async fn progress(&self) -> ServiceResult<RouteProgress> {
         Err(no_app_control())
     }
+    /// The next turn, and the rest of the drive as far as it is known without a look
+    /// at the app. Only when the turn is not known the app is looked at.
+    async fn next_turn(&self) -> ServiceResult<RouteProgress> {
+        self.progress().await
+    }
     /// Current status.
     async fn status(&self) -> ServiceResult<NavStatus>;
     /// Most recent destinations, newest first.

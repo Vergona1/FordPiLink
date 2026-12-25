@@ -5,7 +5,7 @@ pub(crate) mod rows;
 use egui::{Align2, Ui};
 
 use carlink_core::ipc::DestinationInput;
-use carlink_core::{Destination, Place, ShellCommand, ToastLevel};
+use carlink_core::{Place, ShellCommand, ToastLevel};
 
 use crate::app::{ShellApp, UiAction};
 use crate::dictation::Target;
@@ -17,6 +17,7 @@ use crate::screen::grid::{EDGE, Pen, area, letters};
 use crate::sizes::phone::ROW as PLACE_ROW;
 use crate::sizes::{BODY, CONTROL, SMALL_TEXT, frame};
 use crate::theme::Palette;
+use crate::ui::roll::{Frame, List, TOP_BAR};
 use crate::ui::widgets::{self, Look};
 
 use rows::{Columns, Row, Wait};
@@ -205,6 +206,7 @@ impl ShellApp {
             let clear = area(field.right() - side, field.top(), side, side);
             if pen.button(clear, "", Some(IconKind::Close), Look::Ghost, true) {
                 self.search.clear(now_ms);
+                self.list = List::default();
             }
         }
 
@@ -267,69 +269,71 @@ impl ShellApp {
                 place.min.y += notice_h;
             }
         }
-        let rows_fit = geometry.rows_in(place);
         let words = pen.g.back(place);
         let row_h = pen
             .g
             .back(place.with_max_y(place.top() + geometry.row_h))
             .height();
         let sign = (shows == ResultRows::Recents).then_some(IconKind::Clock);
-        let card = |count: usize| {
-            let height = row_h * count as f32;
-            let r = rows::card(pen, words.left(), words.top(), words.width(), height);
-            move |i: usize, title: &str, detail: Option<&str>| {
-                let row = Row::of(r, row_h, i, count);
-                row.draw(pen, title, detail, p.text, sign, ("row", i, title))
-            }
+        let count = match shows {
+            ResultRows::Choices => self.nav_choices.len(),
+            ResultRows::Recents => self.state.recents.len(),
+            ResultRows::Suggestions => self.search.rows().len(),
+            ResultRows::OfflineOnly | ResultRows::Hint => 0,
+        };
+        let (room, arrows) = rows::beside_arrows(pen, words, row_h, count);
+        let list = self.roll_list(pen, Frame::within(room).of(row_h, count), arrows);
+        let ink = &pen.clipped(list.seen);
+        let height = row_h * count as f32;
+        let card = rows::card(ink, room.left(), list.first(), room.width(), height);
+        let row = |i: usize, title: &str, detail: Option<&str>| {
+            let row = Row::of(card, row_h, i, count).lying(&list);
+            row.draw(ink, title, detail, p.text, sign, ("row", i, title))
         };
         if shows == ResultRows::Choices {
-            let choices: Vec<Place> = self.nav_choices.iter().take(rows_fit).cloned().collect();
-            let row = card(choices.len());
-            for (i, place) in choices.iter().enumerate() {
+            let mut chosen = None;
+            for i in list.shown() {
+                let place = &self.nav_choices[i];
                 if row(i, &place.name, place.address.as_deref()) {
-                    self.nav_choices.clear();
-                    self.go(DestinationInput::Place {
-                        place: place.clone(),
-                    });
-                    break;
+                    chosen = Some(place.clone());
                 }
             }
+            if let Some(place) = chosen {
+                self.nav_choices.clear();
+                self.go(DestinationInput::Place { place });
+            }
         } else if shows == ResultRows::Recents {
-            if self.state.recents.is_empty() && !offline && rows_fit > 0 {
+            if count == 0 && !offline && words.height() >= row_h {
                 let text = "Type a place, or pick a recent one. Go uses the text as typed.";
                 pen.paragraph(words, text, BODY, p.text_dim);
             }
-            let recent_rows: Vec<Destination> =
-                self.state.recents.iter().take(rows_fit).cloned().collect();
-            let row = card(recent_rows.len());
-            for (i, dest) in recent_rows.iter().enumerate() {
-                if row(i, &dest.label, None) {
-                    self.go(DestinationInput::Known {
-                        destination: dest.clone(),
-                    });
+            let mut chosen = None;
+            for i in list.shown() {
+                let destination = &self.state.recents[i];
+                if row(i, &destination.label, None) {
+                    chosen = Some(destination.clone());
                 }
             }
+            if let Some(destination) = chosen {
+                self.go(DestinationInput::Known { destination });
+            }
         } else if shows == ResultRows::Hint {
-            if rows_fit > 0 {
+            if words.height() >= row_h {
                 let text = "Keep typing, or press Go to use the text as typed.";
                 pen.paragraph(words, text, BODY, p.text_dim);
             }
         } else if shows == ResultRows::Suggestions {
-            let rows: Vec<(String, Option<String>, Option<f64>)> = self
-                .search
-                .rows()
-                .iter()
-                .take(rows_fit)
-                .map(|r| (r.title.clone(), r.subtitle.clone(), r.distance_m))
-                .collect();
-            let row = card(rows.len());
-            for (i, (title, subtitle, distance)) in rows.iter().enumerate() {
-                let detail = place_detail(subtitle.as_deref(), *distance, self.imperial());
-                if row(i, title, detail.as_deref())
-                    && let Some(input) = self.search.pick(i)
-                {
-                    self.go(input);
+            let imperial = self.imperial();
+            let mut chosen = None;
+            for i in list.shown() {
+                let found = &self.search.rows()[i];
+                let detail = place_detail(found.subtitle.as_deref(), found.distance_m, imperial);
+                if row(i, &found.title, detail.as_deref()) {
+                    chosen = self.search.pick(i);
                 }
+            }
+            if let Some(input) = chosen {
+                self.go(input);
             }
         }
 
@@ -348,6 +352,7 @@ impl ShellApp {
             now_ms,
         );
         if out.edited {
+            self.list = List::default();
             self.search.set_text(value, now_ms);
         }
         if out.submit
@@ -401,18 +406,21 @@ impl ShellApp {
         if page.places.is_empty() {
             self.draw_no_fuel(pen, &mut page, offline, now_ms);
         }
-        let capacity = rows::page_rows(&pen.g, frame::TOP);
         let count = page.places.len();
-        let range = rows::page(pen, &mut self.list_offset, count, capacity);
-        let columns = Columns::new(pen, frame::TOP, PLACE_ROW, range.len(), count);
+        let frame = Frame::down(pen, frame::LEFT, TOP_BAR, frame::TOP);
+        let frame = frame.of(PLACE_ROW, count.div_ceil(2));
+        let list = self.roll_list(pen, frame, None);
+        let ink = &pen.clipped(list.seen);
+        let columns = Columns::new(ink, list.first(), PLACE_ROW, count, frame.is_long());
         let imperial = self.imperial();
         let mut chosen = None;
-        for (slot, index) in range.enumerate() {
+        for index in list.shown_pairs(count) {
             let place = &page.places[index];
             let detail = fuel_detail(place, imperial);
             let salt = ("row", index, &place.name);
-            let row = columns.row(slot).warning(place.open_now == Some(false));
-            if row.draw(pen, &place.name, detail.as_deref(), p.text, None, salt) {
+            let row = columns.row(index).lying(&list);
+            let row = row.warning(place.open_now == Some(false));
+            if row.draw(ink, &place.name, detail.as_deref(), p.text, None, salt) {
                 chosen = Some(place.clone());
             }
         }

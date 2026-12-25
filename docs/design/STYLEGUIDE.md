@@ -223,9 +223,13 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   is left out when it only repeats the shelf or the kind. A missing cover is a grey tile with a note. Lists follow the finger and roll on; a touch
   that stops a list does nothing else. The accent colour marks what plays, with a sign beside
   it. By day and by night like every other screen.
+- **Every list** follows the finger and rolls on like those of the music: calls, contacts, the numbers of a
+  contact, places, fuel stops, videos and the apps for the side bar. The arrows stay, and bring the row that was cut
+  to the top. A finger that moved a list or stopped one taps nothing, and neither does a row of which less
+  than 90 px are seen. Back from the numbers the contacts are where they were left.
 - **Phone**: opens on Calls, the first of the tabs Calls, Contacts and Keypad. Calls has up to six favorites
   in rows of three, 170 high and 24 apart: name, which phone rings, and from 420 wide the initials in a circle.
-  One tap calls. Below them the last calls, the missed ones red with their sign; later pages have calls only.
+  One tap calls. Below them the last calls, the missed ones red with their sign. The tiles move away with the calls.
   Grey shapes keep the places while the iPhone is asked, 30 s at most. For half a second after the page
   moved by itself, or shows somebody else in the same place, a tap calls nobody. After "Ask again" it says
   "Asking your iPhone" until the answer is there, 45 s at most. A list that the iPhone does not share says so in one calm sentence with
@@ -324,6 +328,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | Page turned by its dot | A fade | 167 ms |
 | Icons that make room, on the home screen and in the side bar | 48 px at most, and a fade. One that lands is at once at its place | 167 ms |
 | Icon in the hand that comes over the side bar, or leaves it | Its size, 170 to 80 px | 133 ms |
+| List under the finger | 1:1 with it, from where it is no tap any more. It stands still at its ends | |
 | List let go | One decay for all, 3.2 per second | to rest |
 | New song | The words change at once; cover and ground cross over | 233 ms |
 | Clock's pill, when the assistant begins or ends | Colour only | 167 ms |

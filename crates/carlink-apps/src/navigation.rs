@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::geocode::{GeocoderChain, NominatimGeocoder, PlaceSearch};
 use crate::nav_control::{NavControl, read_notification, read_screen, shows_gmaps_start};
 use crate::store::RecentStore;
-use crate::turns;
+use crate::turns::{self, Sign, Signs};
 use crate::uri;
 use crate::waydroid::{AndroidHost, Fired};
 use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
@@ -131,6 +131,10 @@ const OPENS_SOON: Duration = Duration::from_secs(4);
 /// It counts for this long after it was last seen.
 pub const SEEN_FOR: Duration = Duration::from_secs(10 * 60);
 
+/// A route that the driver started by hand is over when its app has shown no sign of
+/// it for this long. A notification can be gone for a moment.
+const GONE_FOR: Duration = Duration::from_secs(20);
+
 /// A stop this near was reached. The position is looked at every 5 s, so this
 /// is more than a car drives in that time.
 const STOP_REACHED_M: f64 = 250.0;
@@ -144,8 +148,12 @@ struct Trip {
     avoid: RoutePreferences,
     /// The last destination was reached or left.
     ended: bool,
-    /// When Waze was last seen guiding.
+    /// When a route without a known destination was last seen.
     seen_at: Option<Instant>,
+    /// The same, for a route that is known from the live guidance.
+    by_hand: Option<Instant>,
+    /// The route of this app has ended here, and the app still shows it.
+    over: Option<NavApp>,
 }
 
 /// A destination waiting for a tap on screen.
@@ -272,6 +280,8 @@ pub struct NavigationService {
     control: Option<NavControl>,
     /// The next turn, when it is read all the time.
     turns: Option<watch::Receiver<Option<Guidance>>>,
+    /// Which apps have a route, from the same source.
+    signs: Option<watch::Receiver<Signs>>,
     /// Held while an app is operated.
     turn: Arc<AsyncMutex<()>>,
     /// Changes when a new destination or a cancel ends what is going on.
@@ -365,6 +375,7 @@ impl NavigationService {
             trip: Mutex::new(Trip::default()),
             control: None,
             turns: None,
+            signs: None,
             turn: Arc::default(),
             overtaken: watch::Sender::new(0),
             under_way: AtomicUsize::new(0),
@@ -386,6 +397,13 @@ impl NavigationService {
     /// The next turn as it is now goes before what a screen showed.
     pub fn with_turns(mut self, turns: watch::Receiver<Option<Guidance>>) -> Self {
         self.turns = Some(turns);
+        self
+    }
+
+    /// A route that the driver starts by hand is known from these, see
+    /// [`spawn_arrival_watch`].
+    pub fn with_signs(mut self, signs: watch::Receiver<Signs>) -> Self {
+        self.signs = Some(signs);
         self
     }
 
@@ -610,7 +628,7 @@ impl NavigationService {
             let mut s = lock(&self.status);
             if s.app == Some(app) && s.navigating {
                 s.navigating = false;
-                self.end_trip();
+                self.end_trip(Some(app));
                 true
             } else {
                 false
@@ -652,8 +670,12 @@ impl NavigationService {
         };
         let arrived = lock(&self.arrival).update(near, now);
         if arrived {
-            lock(&self.status).navigating = false;
-            self.end_trip();
+            let app = {
+                let mut s = lock(&self.status);
+                s.navigating = false;
+                s.app
+            };
+            self.end_trip(app);
             self.publish_status();
         }
         arrived
@@ -664,6 +686,51 @@ impl NavigationService {
         lock(&self.recents)
             .push(destination.clone())
             .map_err(|e| ServiceError::backend(e.to_string()))
+    }
+
+    /// Takes over what the live guidance shows: a route that the driver started by
+    /// hand, and its end. A route that was started here keeps its destination and
+    /// ends as before.
+    fn follow_signs(&self, now: Instant) {
+        let Some(signs) = self.signs.as_ref().map(|signs| *signs.borrow()) else {
+            return;
+        };
+        {
+            let mut s = lock(&self.status);
+            let mut trip = lock(&self.trip);
+            trip.over = trip.over.filter(|app| signs.of(*app) != Sign::None);
+            let known = s.app.filter(|_| s.navigating);
+            if known.is_some() && s.destination.is_some() {
+                return;
+            }
+            let leader = signs.leader(known);
+            if let Some(app) = leader.filter(|app| trip.over != Some(*app)) {
+                (trip.seen_at, trip.by_hand) = (Some(now), Some(now));
+                if known == Some(app) {
+                    return;
+                }
+                trip.stops.clear();
+                (s.app, s.navigating, s.destination) = (Some(app), true, None);
+                tracing::info!(app = app.display_name(), "a route was started by hand");
+            } else {
+                let gone = |at: Instant| now.saturating_duration_since(at) >= GONE_FOR;
+                if known.is_none() || !trip.by_hand.is_some_and(gone) {
+                    return;
+                }
+                trip.by_hand = None;
+                s.navigating = false;
+                tracing::info!("the route that was started by hand is over");
+            }
+        }
+        self.publish_status();
+    }
+
+    /// The turn as it is now, of the app with the route.
+    fn live_turn(&self) -> Option<Guidance> {
+        let route = self.guiding_app()?;
+        let now = self.turns.as_ref()?.borrow().clone()?;
+        // Another app may still guide as well.
+        now.app.is_none_or(|app| app == route).then_some(now)
     }
 
     fn set_status(&self, f: impl FnOnce(&mut NavStatus)) -> NavStatus {
@@ -969,7 +1036,11 @@ impl NavigationService {
     /// Waze was seen guiding. The route may have been started by hand, and
     /// then its destination is not known.
     fn saw_waze_guide(&self) {
-        lock(&self.trip).seen_at = Some(Instant::now());
+        {
+            let mut trip = lock(&self.trip);
+            // The screen has it now, and tells its end as well.
+            (trip.seen_at, trip.by_hand) = (Some(Instant::now()), None);
+        }
         {
             let mut s = lock(&self.status);
             if s.navigating {
@@ -1092,10 +1163,15 @@ impl NavigationService {
         Ok(control.waze())
     }
 
-    fn end_trip(&self) {
+    /// The route in `app` is over. Its notification may stay for a while.
+    fn end_trip(&self, app: Option<NavApp>) {
+        let signs = self.signs.as_ref().map(|signs| *signs.borrow());
+        let shows = |app: &NavApp| signs.is_some_and(|signs| signs.of(*app) != Sign::None);
         let mut trip = lock(&self.trip);
         trip.stops.clear();
         trip.ended = true;
+        trip.by_hand = None;
+        trip.over = app.filter(shows);
     }
 
     /// Fires the route of Google Maps again with other stops or roads.
@@ -1104,10 +1180,12 @@ impl NavigationService {
         stops: &[Destination],
         avoid: RoutePreferences,
     ) -> ServiceResult<()> {
-        let mut dest = lock(&self.status)
-            .destination
-            .clone()
-            .ok_or_else(|| ServiceError::not_found("no route is active in Google Maps"))?;
+        let mut dest = lock(&self.status).destination.clone().ok_or_else(|| {
+            ServiceError::not_found(
+                "the driver started this route by hand in Google Maps, so its destination is \
+                     not known here; with the destination it can be started again",
+            )
+        })?;
         if dest.coords.is_none() {
             self.locate_into(&mut dest).await;
         }
@@ -1313,7 +1391,8 @@ impl NavigationService {
     }
 
     fn forget_route(&self) {
-        self.end_trip();
+        let app = lock(&self.status).app;
+        self.end_trip(app);
         self.set_status(|s| {
             s.navigating = false;
             s.destination = None;
@@ -1499,14 +1578,27 @@ fn with_distance(mut places: Vec<Place>, from: GeoPoint) -> Vec<Place> {
     places
 }
 
-/// Runs the arrival check every five seconds until shutdown.
+/// Runs the arrival check every five seconds until shutdown, and follows the routes
+/// that the driver starts by hand.
 pub fn spawn_arrival_watch(nav: Arc<NavigationService>, vehicle: VehicleBus, mut stop: Shutdown) {
+    let mut signs = nav.signs.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
+            let news = async {
+                let told = match &mut signs {
+                    Some(signs) => signs.changed().await.is_ok(),
+                    None => false,
+                };
+                if !told {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 _ = stop.wait() => break,
+                () = news => nav.follow_signs(Instant::now()),
                 _ = tick.tick() => {
+                    nav.follow_signs(Instant::now());
                     let now = Stamp::now();
                     let car = vehicle.read(|s| s.fresh_position(now, nav.config().vehicle.max_age_ms));
                     if nav.check_arrival(car, Instant::now()) {
@@ -1625,6 +1717,7 @@ impl Navigator for NavigationService {
             let mut trip = lock(&self.trip);
             trip.stops.clear();
             trip.ended = false;
+            (trip.by_hand, trip.over) = (None, None);
         }
         let opening = sent.fired == Fired::Opening;
         let slow = opening.then(|| sent.clone());
@@ -1902,7 +1995,26 @@ impl Navigator for NavigationService {
             .unwrap_or_else(|_| Err(ServiceError::backend("the report broke off; look at Waze")))
     }
 
+    async fn next_turn(&self) -> ServiceResult<RouteProgress> {
+        let units = self.cfg.general.units;
+        let known = self
+            .live_turn()
+            .and_then(|now| turns::from_memory(&now, units));
+        match known {
+            Some(known) => Ok(known),
+            None => self.progress().await,
+        }
+    }
+
     async fn progress(&self) -> ServiceResult<RouteProgress> {
+        // With all of the drive in memory no app has to come to the front.
+        let known = self
+            .live_turn()
+            .filter(|now| now.seconds_left.is_some() && now.metres_left.is_some())
+            .and_then(|now| turns::from_memory(&now, self.cfg.general.units));
+        if let Some(known) = known {
+            return Ok(known);
+        }
         let app = self.app_in_use();
         self.control()?;
         let read = self.operate(async {
@@ -1917,8 +2029,7 @@ impl Navigator for NavigationService {
         });
         let read = read.await;
         // Without a known route it may be the turn of another app.
-        let turn = self.turns.as_ref().and_then(|t| t.borrow().clone());
-        match turn.filter(|_| self.guiding_app().is_some()) {
+        match self.live_turn() {
             Some(turn) => turns::answer(read, &turn, self.cfg.general.units),
             None => read,
         }

@@ -9,13 +9,13 @@ use crate::app::{ShellApp, UiAction};
 use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::pins;
-use crate::screen::grid::{EDGE, Pen, area, around};
+use crate::screen::grid::{Pen, area, around};
 use crate::sizes::settings::{GROUP_RADIUS, LEFT, RIGHT, ROW};
 use crate::sizes::{CONTROL, frame, lists};
 use crate::theme::Palette;
 use crate::tiles;
 use crate::ui::home::paint_app;
-use crate::ui::search::rows;
+use crate::ui::roll::{Frame, TOP_BAR};
 
 /// Width of the four places.
 const PLACES: f32 = 330.0;
@@ -116,10 +116,11 @@ impl ShellApp {
         let none = std::iter::once(None);
         let choices: Vec<Option<AppId>> = shown.into_iter().chain(hidden).map(Some).collect();
         let choices: Vec<Option<AppId>> = choices.into_iter().chain(none).collect();
-        let high = ((pen.g.height - EDGE - top) / ROW).floor().max(1.0) as usize;
-        let range = rows::page(pen, &mut self.list_offset, choices.len(), high * 2);
         let first = LEFT + PLACES + frame::TILE_GAP;
-        let end = if choices.len() > high * 2 {
+        let frame = Frame::down(pen, first, TOP_BAR, top).of(ROW, choices.len().div_ceil(2));
+        let list = self.roll_list(pen, frame, None);
+        let ink = &pen.clipped(list.seen);
+        let end = if frame.is_long() {
             pen.g.width - lists::ARROW_HIT
         } else {
             end
@@ -127,27 +128,30 @@ impl ShellApp {
         let width = (end - first - frame::TILE_GAP) / 2.0;
         let column = |side: usize| first + (width + frame::TILE_GAP) * side as f32;
         for side in 0..2 {
-            let rows = (range.len() + 1 - side) / 2;
+            let rows = (choices.len() + 1 - side) / 2;
             if rows > 0 {
-                let ground = area(column(side), top, width, ROW * rows as f32);
-                pen.fill(ground, GROUP_RADIUS, p.raised);
+                let ground = area(column(side), list.first(), width, ROW * rows as f32);
+                ink.fill(ground, GROUP_RADIUS, p.raised);
             }
         }
         let mut chosen = None;
-        for (slot, choice) in choices[range].iter().enumerate() {
-            let y = top + ROW * (slot / 2) as f32;
+        for slot in list.shown_pairs(choices.len()) {
+            let choice = &choices[slot];
+            let y = list.first() + ROW * (slot / 2) as f32;
             let r = area(column(slot % 2), y, width, ROW);
             let holds = choice.as_ref() == now;
-            let response = if holds {
-                pen.hit(r, ("choice", "holds"))
-            } else {
-                pen.hit(r, ("bar-choice", choice))
-            };
+            let response = list.reach(r).map(|part| {
+                if holds {
+                    ink.hit(part, ("choice", "holds"))
+                } else {
+                    ink.hit(part, ("bar-choice", choice))
+                }
+            });
             let words = choice.as_ref().map_or("Empty", name);
-            line_above(pen, r, slot / 2);
-            row(pen, r, choice.as_ref(), words, holds, true);
-            if !holds {
-                pen.press(r, GROUP_RADIUS, &response);
+            line_above(ink, r, slot / 2);
+            row(ink, r, choice.as_ref(), words, holds, true);
+            if let Some(response) = response.filter(|_| !holds) {
+                ink.press(r, GROUP_RADIUS, &response);
                 if response.clicked() {
                     chosen = Some(choice.clone());
                 }

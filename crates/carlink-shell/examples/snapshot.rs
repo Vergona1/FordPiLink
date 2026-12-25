@@ -13,6 +13,8 @@
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
 //! folder with `Inter-Regular.otf` and `Inter-SemiBold.otf`.
 //!
+//! With `SNAPSHOT_DRAG=-150` a finger moves the list of the screen up by that many pixels.
+//!
 //! With `SNAPSHOT_FILM=8` it writes the first 8 pictures of the way to that screen,
 //! 33 ms apart, as `out-00.ppm` and so on. A name that `--screen` knows is there from
 //! the start and has no way.
@@ -116,6 +118,10 @@ fn main() -> anyhow::Result<()> {
         Ok(pictures) => Some(pictures.parse().context("SNAPSHOT_FILM")?),
         Err(_) => None,
     };
+    let drag: Option<f32> = match std::env::var("SNAPSHOT_DRAG") {
+        Ok(way) => Some(way.parse().context("SNAPSHOT_DRAG")?),
+        Err(_) => None,
+    };
     // The screen is asked for in picture 2, and an icon is carried away in picture 18.
     // The clock is ours: a slow PC draws the same pictures.
     let start = if carried.is_some() { 18 } else { 2 };
@@ -139,6 +145,25 @@ fn main() -> anyhow::Result<()> {
                 16 if from != at => vec![Event::PointerMoved(from), button(from, true)],
                 18.. => vec![Event::PointerMoved(to)],
                 _ => vec![],
+            });
+        }
+        if let Some(way) = drag.filter(|_| (7..=11).contains(&i)) {
+            // First it goes far enough to be no tap. It rests before it is lifted, so
+            // that the list does not roll on.
+            let from = pos2(w as f32 * 0.4, h as f32 * 0.5);
+            let begun = from + vec2(0.0, 40.0 * way.signum());
+            let to = begun + vec2(0.0, way);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events.extend(match i {
+                7 => vec![Event::PointerMoved(from), button(from, true)],
+                8 => vec![Event::PointerMoved(begun)],
+                9 | 10 => vec![Event::PointerMoved(to)],
+                _ => vec![button(to, false), Event::PointerGone],
             });
         }
         if holding && i >= 1 {
@@ -416,7 +441,7 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 22] = [
+const PAGES: [&str; 24] = [
     "cover",
     "layout-reset",
     "forget-asks",
@@ -426,6 +451,8 @@ const PAGES: [&str; 22] = [
     "side-bar",
     "iphone",
     "iphone-no-contacts",
+    "videos",
+    "phone-numbers",
     "bluetooth-switches",
     "driving",
     "spotify",

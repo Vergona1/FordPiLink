@@ -146,6 +146,9 @@ pub struct ShellConfig {
     pub app_size_pct: u16,
     /// Plain cuts in place of movement.
     pub reduce_motion: bool,
+    /// A card over an app takes only the touches on itself; the map beside it stays
+    /// usable. Not tried in the car yet.
+    pub touch_beside_cards: bool,
     /// The arranged launcher. Not a key of the file: the daemon keeps it with the
     /// other choices made on the car screen.
     #[serde(skip)]
@@ -199,6 +202,7 @@ impl Default for ShellConfig {
             arrival_banner_s: 20,
             app_size_pct: 100,
             reduce_motion: false,
+            touch_beside_cards: false,
             home: crate::apps::HomeLayout::default(),
         }
     }

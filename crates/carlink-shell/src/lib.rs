@@ -30,6 +30,7 @@ pub mod sizes;
 pub mod state;
 pub mod theme;
 pub mod tiles;
+pub mod touch_area;
 pub mod ui;
 mod wish;
 pub mod words;

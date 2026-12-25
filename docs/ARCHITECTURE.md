@@ -326,7 +326,8 @@ the table without a new build. It presses nothing when two elements fit equally 
   link.
 * **Waze comes to the front only when it has to**: not for the state of the drive when its notification
   has it. Google Maps comes to the front for that when the notification does not have it.
-* **`NavStatus`**: a route started by hand becomes known when an operation sees it (without its
+* **`NavStatus`**: a route started by hand becomes known at once from the live guidance
+  (`nav.control.turns`), else when an operation sees it (without its
   destination). It ends when an operation finds no route, when a look before the next destination finds
   none, or 10 minutes after it was last seen. If no app is known to guide, a cancel says so.
 * **Cancel** brings Waze to the front and presses its own Stop. When that does not work, the driver is told
@@ -863,7 +864,11 @@ Chromium when it is missing and otherwise only raises its window. There is no se
 HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, else the IPv4
 address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
 and `CarSound` (pause / resume the active player; the Spotify app in Android through
-`carlink-intent music-pause` and `music-play`) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
+`carlink-intent music-pause` and `music-play`). A link that drops (`CoreEvent::Link` leaves
+`Streaming`) counts the same way: our Spotify player and YouTube pause, and go on when the car shows
+our picture again within 2 minutes, never over a call, the assistant or the car's own sound, and never
+when the driver had paused them or chose something else. Later they stay paused, and the Spotify app in
+Android always does. The apps publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
 `DestinationArrived`. Cargo feature `librespot` (off by default: its audio back ends need C) adds
 the in-process Connect device and its announcement through avahi; without it Spotify is controlled
 through the Web API on whatever Connect device carries `apps.spotify.device_name`.

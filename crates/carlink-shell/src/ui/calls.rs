@@ -22,6 +22,7 @@ use crate::sizes::settings::GROUP_RADIUS;
 use crate::sizes::{CONTROL, SMALL_TEXT, frame};
 use crate::state::RecentCall;
 use crate::ui::phone::{contact_of, first_large, numbers_of, who};
+use crate::ui::roll::{Frame, TOP_BAR};
 use crate::ui::search::rows::{self, Columns, Row, Wait};
 
 /// The favourites on the page, in rows of three.
@@ -131,18 +132,6 @@ pub(super) fn initials(name: &str) -> String {
         .collect()
 }
 
-/// The part of the calls that shows: `first` of them on the first page, where the
-/// favourites are, and `more` on each page after it.
-fn window(offset: usize, count: usize, first: usize, more: usize) -> std::ops::Range<usize> {
-    if offset == 0 || count <= first {
-        return 0..count.min(first);
-    }
-    let (first, more) = (first.max(1), more.max(1));
-    let page = offset.min(count - 1).saturating_sub(first) / more;
-    let start = first + page * more;
-    start..(start + more).min(count)
-}
-
 impl ShellApp {
     /// Favourites and last calls.
     pub(super) fn draw_calls(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, now_ms: u64) {
@@ -189,12 +178,11 @@ impl ShellApp {
         } else {
             0.0
         };
-        let below = frame::TOP
-            + if upper > 0.0 {
-                upper + frame::GROUP_GAP
-            } else {
-                0.0
-            };
+        let head = if upper > 0.0 {
+            upper + frame::GROUP_GAP
+        } else {
+            0.0
+        };
 
         // A call that comes in, or a list that arrives, moves what is there, or puts
         // somebody else in the same place.
@@ -206,29 +194,27 @@ impl ShellApp {
         let moved = |at| now_ms.saturating_sub(at) < MOVED_MS;
         let ready = !memory.moved_ms.is_some_and(moved);
 
-        let first = rows::page_rows(&pen.g, below);
-        let more = rows::page_rows(&pen.g, frame::TOP);
-        let range = window(self.list_offset, calls.len(), first, more);
-        match pen.arrows(range.start > 0, range.end < calls.len()) {
-            0 => {}
-            1 => self.list_offset = range.end,
-            _ if range.start <= first => self.list_offset = 0,
-            _ => self.list_offset = range.start - more,
-        }
-        let top = if range.start == 0 { below } else { frame::TOP };
-        if range.start == 0 && upper > 0.0 {
+        // The tiles move with the calls.
+        let frame = Frame {
+            head,
+            ..Frame::down(pen, LEFT, TOP_BAR, frame::TOP)
+        };
+        let frame = frame.of(ROW, calls.len().div_ceil(2));
+        let list = self.roll_list(pen, frame, None);
+        let (ink, long) = (&pen.clipped(list.seen), frame.is_long());
+        if upper > 0.0 && list.first() > list.seen.top() {
             // The tiles end where the rows do: before the arrows, if there are
-            // any. Most phones have calls for more than one page.
+            // any. Most phones have calls for more than one screen.
             let s = pen.g.sizes;
-            let right = if waits || calls.len() > range.len() {
+            let right = if waits || long {
                 s.tile_x[1] + s.tile_width
             } else {
                 rows::right(&pen.g)
             };
             let width = right - LEFT;
             if hint {
-                let card = rows::card(pen, LEFT, frame::TOP, width, ROW);
-                let row = Row::of(card, ROW, 0, 1);
+                let card = rows::card(ink, LEFT, list.top, width, ROW);
+                let row = Row::of(card, ROW, 0, 1).lying(&list);
                 let asked = self.state.phone_lists.favourites_asked;
                 let (title, below) = match self.state.awaits_list(asked, now_ms) {
                     Some(left) => {
@@ -239,22 +225,23 @@ impl ShellApp {
                 };
                 let below = Some(below);
                 let sign = Some(IconKind::Smartphone);
-                if row.draw(pen, title, below, pen.p.text, sign, "favourites-off") && ready {
+                if row.draw(ink, title, below, pen.p.text, sign, "favourites-off") && ready {
                     a.push(UiAction::Open(Screen::Bluetooth));
                 }
             } else {
                 let wide = (width - frame::TILE_GAP * (IN_ROW - 1) as f32) / IN_ROW as f32;
                 let place = |i: usize| {
                     let x = LEFT + (wide + frame::TILE_GAP) * (i % IN_ROW) as f32;
-                    area(x, frame::TOP + pitch * (i / IN_ROW) as f32, wide, FAVOURITE)
+                    area(x, list.top + pitch * (i / IN_ROW) as f32, wide, FAVOURITE)
                 };
                 for (i, (name, number)) in people.iter().enumerate() {
-                    if draw_favourite(pen, place(i), i, name, number) && ready {
+                    let (r, part) = (place(i), list.reach(place(i)));
+                    if draw_favourite(ink, r, part, i, name, number) && ready {
                         self.dial(number.number.clone(), a);
                     }
                 }
                 if free && Wait::follow(ctx, waited) != Wait::Nothing {
-                    rows::shapes(pen, (0..MOST).map(place), GROUP_RADIUS);
+                    rows::shapes(ink, (0..MOST).map(place), GROUP_RADIUS);
                 }
             }
         }
@@ -274,7 +261,7 @@ impl ShellApp {
                 waits,
                 asking: asking.is_some(),
             };
-            match words.draw(pen, below, waited) {
+            match words.draw(pen, frame::TOP + head, waited) {
                 None => {}
                 Some(Help::Connect) => a.push(UiAction::Open(Screen::Bluetooth)),
                 Some(Help::Ask) => {
@@ -285,10 +272,11 @@ impl ShellApp {
         }
         ctx.data_mut(|d| d.insert_temp(id, memory));
 
-        let columns = Columns::new(pen, top, ROW, range.len(), calls.len());
+        let columns = Columns::new(ink, list.first(), ROW, calls.len(), long);
         let now = crate::app::unix_ms();
-        for (slot, index) in range.enumerate() {
-            let tapped = self.draw_recent(pen, columns.row(slot), &calls[index], index, now);
+        for index in list.shown_pairs(calls.len()) {
+            let row = columns.row(index).lying(&list);
+            let tapped = self.draw_recent(ink, row, &calls[index], index, now);
             if tapped && ready {
                 let number = calls[index].number.clone().unwrap_or_default();
                 self.dial(number, a);
@@ -409,12 +397,23 @@ impl NoCalls {
 }
 
 /// A favourite: the name in up to two lines, and which phone rings.
-fn draw_favourite(pen: &Pen<'_>, r: Rect, index: usize, name: &str, number: &PhoneNumber) -> bool {
+///
+/// `part` of it takes the tap, if any.
+fn draw_favourite(
+    pen: &Pen<'_>,
+    r: Rect,
+    part: Option<Rect>,
+    index: usize,
+    name: &str,
+    number: &PhoneNumber,
+) -> bool {
     let p = &pen.p;
     // A press that began on somebody else must not end as a call to this one.
-    let response = pen.hit(r, ("favourite", index, &number.number));
+    let response = part.map(|part| pen.hit(part, ("favourite", index, &number.number)));
     pen.fill(r, GROUP_RADIUS, p.raised);
-    pen.press(r, GROUP_RADIUS, &response);
+    if let Some(response) = &response {
+        pen.press(r, GROUP_RADIUS, response);
+    }
     let mut x = r.left() + 28.0;
     if r.width() >= WITH_CIRCLE {
         let (cx, cy) = (x + 50.0, r.center().y);
@@ -448,7 +447,7 @@ fn draw_favourite(pen: &Pen<'_>, r: Rect, index: usize, name: &str, number: &Pho
         }
         y += pitch;
     }
-    response.clicked()
+    response.is_some_and(|r| r.clicked())
 }
 
 #[cfg(test)]
@@ -564,25 +563,6 @@ mod tests {
         ] {
             assert_eq!(initials(name), letters);
         }
-    }
-
-    #[test]
-    fn the_pages_hold_every_call_once() {
-        for (count, first, more) in [(0, 6, 12), (5, 6, 12), (6, 6, 12), (50, 6, 12), (13, 2, 4)] {
-            let mut seen = Vec::new();
-            let mut offset = 0;
-            loop {
-                let page = window(offset, count, first, more);
-                offset = page.end;
-                seen.extend(page);
-                if offset >= count {
-                    break;
-                }
-            }
-            assert_eq!(seen, (0..count).collect::<Vec<_>>());
-        }
-        // A list that got shorter shows its last page.
-        assert_eq!(window(40, 10, 6, 12), 6..10);
     }
 
     #[test]

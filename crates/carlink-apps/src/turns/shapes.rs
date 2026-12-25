@@ -1,5 +1,6 @@
-//! What the notifications are made of, for correcting [`super::read`]: names of
-//! fields, shapes of values, hashes of icons and the pace. No text itself.
+//! What the notifications and Waze's turn panel are made of, for correcting
+//! [`super::read`] and [`super::panel`]: names of fields, shapes of values, hashes
+//! and shapes of icons, and the pace. No text itself.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -9,13 +10,21 @@ use carlink_core::nav::{Guidance, GuidanceState, NavApp, TurnKind};
 use tokio::time::Instant;
 
 use super::Notice;
-use super::read::Nothing;
+use super::grid::Grid;
+use super::panel::Piece;
+use super::read::{IconTable, Nothing};
 
 /// Most entries of each list.
 const MAX_ENTRIES: usize = 200;
 
 /// Most changes of an icon.
 const MAX_CHANGES: usize = 1_000;
+
+/// Most different arrows, panels and screens; each takes some lines.
+const MAX_DRAWN: usize = 60;
+
+/// Shapes this near are one arrow in the list.
+const ONE_ARROW: f32 = 0.06;
 
 /// Limits of the counted pauses, ms; a turn is fresh for 3 s and shown for 8.
 const PAUSES: [u128; 4] = [500, 1_500, 3_000, 8_000];
@@ -40,6 +49,18 @@ struct Seen {
     times: u32,
 }
 
+/// The shape of an icon.
+#[derive(Debug)]
+struct Arrow {
+    grid: Grid,
+    seen: Seen,
+    places: BTreeSet<String>,
+    /// The directions the parser told beside it.
+    words: BTreeSet<String>,
+    /// What the table of icons says of it.
+    known: Option<TurnKind>,
+}
+
 /// Collects what the diagnostic shows.
 #[derive(Debug)]
 pub struct Shapes {
@@ -51,6 +72,10 @@ pub struct Shapes {
     kinds: Vec<(String, Seen)>,
     /// Icons, with the directions the words told beside them.
     icons: BTreeMap<(String, String), (Seen, BTreeSet<String>)>,
+    arrows: Vec<Arrow>,
+    /// Descriptions of Waze's panel, and of its screen when the panel was searched.
+    panels: Vec<(String, Seen)>,
+    screens: Vec<(String, Seen)>,
     /// The icon in each place now.
     shown: HashMap<(NavApp, String, String), String>,
     changes: Vec<String>,
@@ -65,6 +90,9 @@ impl Shapes {
             by_key: HashMap::new(),
             kinds: Vec::new(),
             icons: BTreeMap::new(),
+            arrows: Vec::new(),
+            panels: Vec::new(),
+            screens: Vec::new(),
             shown: HashMap::new(),
             changes: Vec::new(),
             changed: false,
@@ -72,24 +100,26 @@ impl Shapes {
     }
 
     /// Notes one report and what the parser made of it.
-    pub fn note(&mut self, key: &str, notice: &Notice, read: &Result<Guidance, Nothing>) {
+    pub fn note(
+        &mut self,
+        key: &str,
+        notice: &Notice,
+        read: &Result<Guidance, Nothing>,
+        icons: &IconTable,
+    ) {
         let now = Instant::now();
         let since = now.duration_since(self.began);
         self.changed = true;
         self.count(key, notice.app, now);
 
         let text = describe(notice, read);
-        if let Some((_, seen)) = self.kinds.iter_mut().find(|(t, _)| *t == text) {
-            seen.times += 1;
-        } else if self.kinds.len() < MAX_ENTRIES {
-            let first = Seen {
-                first: since,
-                times: 1,
-            };
-            self.kinds.push((text, first));
-        }
+        add(&mut self.kinds, MAX_ENTRIES, text, since);
 
         let told = read.as_ref().ok().and_then(|g| g.turns.first());
+        for (place, grid) in &notice.shapes {
+            let words = told.map(|turn| direction(turn.kind));
+            self.draw(name(place), grid, words, icons, since);
+        }
         for (place, hash) in &notice.icons {
             let (place, hash) = (name(place), name(hash));
             let known = self.icons.len();
@@ -113,6 +143,74 @@ impl Shapes {
                 self.changes.push(format!("+{at} s  {place} {hash}"));
             }
         }
+    }
+
+    fn draw(
+        &mut self,
+        place: String,
+        grid: &Grid,
+        words: Option<String>,
+        icons: &IconTable,
+        since: Duration,
+    ) {
+        let same = |arrow: &Arrow| arrow.grid.apart(grid) <= ONE_ARROW;
+        let at = self.arrows.iter().position(same);
+        let at = at.unwrap_or(self.arrows.len());
+        if at == MAX_DRAWN {
+            return;
+        }
+        if at == self.arrows.len() {
+            self.arrows.push(Arrow {
+                grid: grid.clone(),
+                seen: Seen {
+                    first: since,
+                    times: 0,
+                },
+                places: BTreeSet::new(),
+                words: BTreeSet::new(),
+                known: icons.kind_of(grid),
+            });
+        }
+        let arrow = &mut self.arrows[at];
+        arrow.seen.times += 1;
+        arrow.places.insert(place);
+        arrow.words.extend(words);
+    }
+
+    /// Notes one report about Waze's turn panel. `how` it was found is a word of
+    /// this program.
+    pub fn note_panel(
+        &mut self,
+        how: &str,
+        pieces: &[Piece],
+        read: Option<&Result<Guidance, Nothing>>,
+    ) {
+        let mut text = format!("   {how}\n");
+        if let Some(read) = read {
+            let _ = writeln!(text, "   read: {}", result(read));
+            if pieces
+                .iter()
+                .all(|p| p.text.is_empty() && p.desc.is_empty())
+            {
+                text.push_str("   the panel exposes no text\n");
+            }
+        }
+        elements(&mut text, pieces);
+        let since = self.began.elapsed();
+        self.changed = true;
+        add(&mut self.panels, MAX_DRAWN, text, since);
+    }
+
+    /// Notes what the whole screen of Waze is made of.
+    pub fn note_screen(&mut self, pieces: &[Piece], visited: u32, with_text: u32) {
+        let mut text = format!("   {visited} elements looked at, {with_text} with text\n");
+        if with_text == 0 {
+            text.push_str("   Waze exposes no text here: its panel cannot be read this way\n");
+        }
+        elements(&mut text, pieces);
+        let since = self.began.elapsed();
+        self.changed = true;
+        add(&mut self.screens, MAX_DRAWN, text, since);
     }
 
     fn count(&mut self, key: &str, app: NavApp, now: Instant) {
@@ -155,8 +253,9 @@ impl Shapes {
 
     fn text(&self) -> String {
         let mut out = String::from(
-            "Notifications of Waze and Google Maps. In values every letter is x and every\n\
-             digit 9: there are no names and no places in this file.\n\nUPDATES\n",
+            "Notifications of Waze and Google Maps, and the turn panel of Waze. In values\n\
+             every letter is x and every digit 9: there are no names and no places in this\n\
+             file.\n\nUPDATES\n",
         );
         // Writing into a string cannot fail.
         for (i, life) in self.lives.iter().enumerate() {
@@ -177,11 +276,44 @@ impl Shapes {
             let longest = life.longest.as_secs_f64();
             let _ = writeln!(out, " more: {more}; longest {longest:.1} s");
         }
-        out.push_str("\nCONTENTS\n");
-        for (i, (text, seen)) in self.kinds.iter().enumerate() {
-            let at = seen.first.as_secs();
-            let _ = writeln!(out, "{}. {} times, first at +{at} s", i + 1, seen.times);
-            out.push_str(text);
+        let mut list = |title: &str, entries: &[(String, Seen)]| {
+            let _ = writeln!(out, "\n{title}");
+            for (i, (text, seen)) in entries.iter().enumerate() {
+                let at = seen.first.as_secs();
+                let _ = writeln!(out, "{}. {} times, first at +{at} s", i + 1, seen.times);
+                out.push_str(text);
+            }
+        };
+        list("CONTENTS", &self.kinds);
+        list("WAZE PANEL", &self.panels);
+        list("WAZE SCREEN, where the panel was searched", &self.screens);
+        out.push_str(
+            "\nSHAPES OF ICONS\nTo name an arrow, put its last line into \"shapes\": [] of\n\
+             turn-icons.json with the direction instead of the question mark. The guess is\n\
+             never used.\n",
+        );
+        for (i, arrow) in self.arrows.iter().enumerate() {
+            let list = |words: &BTreeSet<String>| {
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                words.join(", ")
+            };
+            let or_not = |kind: Option<TurnKind>| kind.map_or_else(|| "nothing".into(), direction);
+            let _ = writeln!(
+                out,
+                "{}. {}: {} times, first at +{} s; read: {}; table: {}; guess: {}",
+                i + 1,
+                list(&arrow.places),
+                arrow.seen.times,
+                arrow.seen.first.as_secs(),
+                list(&arrow.words),
+                or_not(arrow.known),
+                or_not(arrow.grid.guess()),
+            );
+            for row in arrow.grid.rows() {
+                let _ = writeln!(out, "   |{row}|");
+            }
+            let cells = arrow.grid.digits();
+            let _ = writeln!(out, "   {{\"kind\": \"?\", \"cells\": \"{cells}\"}}");
         }
         out.push_str("\nICONS, with the directions read beside them\n");
         for ((hash, place), (seen, words)) in &self.icons {
@@ -198,6 +330,37 @@ impl Shapes {
             let _ = writeln!(out, "{change}");
         }
         out
+    }
+}
+
+/// Counts a description, or adds it while there is room.
+fn add(to: &mut Vec<(String, Seen)>, most: usize, text: String, since: Duration) {
+    if let Some((_, seen)) = to.iter_mut().find(|(t, _)| *t == text) {
+        seen.times += 1;
+    } else if to.len() < most {
+        let first = Seen {
+            first: since,
+            times: 1,
+        };
+        to.push((text, first));
+    }
+}
+
+/// Elements of Waze: their names, and what their texts look like.
+fn elements(out: &mut String, pieces: &[Piece]) {
+    for piece in pieces {
+        let res = if piece.res.is_empty() {
+            "-".to_owned()
+        } else {
+            name(&piece.res)
+        };
+        let _ = write!(out, "   {res} {}", name(&piece.class));
+        for (what, text) in [("text", &piece.text), ("description", &piece.desc)] {
+            if !text.is_empty() {
+                let _ = write!(out, " {what}=\"{}\"", shape(text));
+            }
+        }
+        out.push('\n');
     }
 }
 
@@ -260,6 +423,8 @@ fn result(read: &Result<Guidance, Nothing>) -> String {
         (guidance.metres_to_turn.is_some(), "distance"),
         (guidance.metres_left.is_some(), "distance left"),
         (guidance.seconds_left.is_some(), "time left"),
+        (guidance.arrival.is_some(), "arrival"),
+        (guidance.turns.len() > 1, "next road"),
     ] {
         if there {
             parts.push(name.into());
@@ -299,8 +464,11 @@ fn name(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::read::{IconTable, read};
+    use super::super::grid::drawn;
+    use super::super::panel::read_panel;
+    use super::super::read::read;
     use super::*;
+    use crate::waze::TurnLabels;
 
     fn notice() -> Notice {
         let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
@@ -319,6 +487,7 @@ mod tests {
             ],
             kinds: vec![pair("user", "Person")],
             icons: vec![pair("large", "0123456789abcdef")],
+            shapes: vec![("large".into(), drawn::arrow(90.0, 0.12, 96))],
         }
     }
 
@@ -337,14 +506,14 @@ mod tests {
         let mut notice = notice();
         let table = IconTable::default();
         for pause in [1_000, 1_000, 2_000, 20_000] {
-            shapes.note("k1", &notice, &read(&notice, &table));
+            shapes.note("k1", &notice, &read(&notice, &table), &table);
             tokio::time::advance(Duration::from_millis(pause)).await;
         }
         notice.icons[0].1 = "00000000000000aa".into();
-        shapes.note("k1", &notice, &read(&notice, &table));
+        shapes.note("k1", &notice, &read(&notice, &table), &table);
         shapes.end(NavApp::Waze, "k1");
         shapes.end(NavApp::Waze, "unknown");
-        shapes.note("k1", &notice, &read(&notice, &table));
+        shapes.note("k1", &notice, &read(&notice, &table), &table);
         let text = shapes.take().unwrap();
         assert_eq!(shapes.take(), None);
         for part in [
@@ -368,6 +537,61 @@ mod tests {
     }
 
     #[test]
+    fn arrows_are_drawn_and_can_be_named() {
+        let mut shapes = Shapes::new();
+        let mut notice = notice();
+        let table = IconTable::default();
+        for angle in [90.0, 90.0, -45.0] {
+            notice.shapes[0].1 = drawn::arrow(angle, 0.12, 96);
+            shapes.note("k", &notice, &Err(Nothing::NoTurn), &table);
+        }
+        let text = shapes.text();
+        assert!(text.contains("1. large: 2 times") && text.contains("guess: \"right\""));
+        assert!(text.contains("2. large: 1 times"), "{text}");
+        assert!(text.contains("guess: \"slight_left\"") && text.contains("####"));
+        // The line can be used as it is.
+        let line = text.lines().find(|l| l.contains("cells")).unwrap();
+        let entry = line.replace('?', "right");
+        let table = format!("{{\"shapes\": [{entry}]}}");
+        let table = IconTable::from_entries(serde_json::from_str(&table).unwrap());
+        let right = drawn::arrow(90.0, 0.12, 81);
+        assert_eq!(table.kind_of(&right), Some(TurnKind::Right));
+        assert_eq!(table.kind_of(&notice.shapes[0].1), None);
+    }
+
+    #[test]
+    fn the_panel_is_told_without_its_text() {
+        let piece = |res: &str, text: &str, desc: &str| Piece {
+            res: res.into(),
+            class: "TextView".into(),
+            text: text.into(),
+            desc: desc.into(),
+        };
+        let mut shapes = Shapes::new();
+        let pieces = [
+            piece("navBarDistance", "0.2 miles", ""),
+            piece("", "Secret St", "Secret Lane"),
+        ];
+        let read = read_panel(&pieces, &TurnLabels::default());
+        shapes.note_panel("found by names", &pieces, Some(&read));
+        let empty = [piece("panel", "", "")];
+        shapes.note_panel("found by names", &empty, Some(&Err(Nothing::NoTurn)));
+        shapes.note_screen(&empty, 90, 0);
+        let text = shapes.take().unwrap();
+        for part in [
+            "read: \"unknown\", road, distance",
+            "navBarDistance TextView text=\"9.9 xxxxx\"",
+            "- TextView text=\"xxxxxx xx\" description=\"xxxxxx xxxx\"",
+            "the panel exposes no text",
+            "90 elements looked at, 0 with text",
+            "Waze exposes no text here",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!text.to_lowercase().contains("secret") && !text.contains("0.2"));
+    }
+
+    #[test]
     fn the_file_is_bounded() {
         let mut shapes = Shapes::new();
         let mut notice = notice();
@@ -375,11 +599,22 @@ mod tests {
             notice.icons[0].1 = format!("{i:016x}");
             notice.texts[0].1 = "x ".repeat(i % 600) + "y";
             let read = Err(Nothing::NoTurn);
-            shapes.note(&i.to_string(), &notice, &read);
+            shapes.note(&i.to_string(), &notice, &read, &IconTable::default());
+            let piece = Piece {
+                res: format!("r{i}"),
+                class: "View".into(),
+                text: String::new(),
+                desc: String::new(),
+            };
+            shapes.note_screen(std::slice::from_ref(&piece), 1, 0);
+            shapes.note_panel("found", &[piece], None);
         }
         assert_eq!(shapes.lives.len(), MAX_ENTRIES);
         assert_eq!(shapes.kinds.len(), MAX_ENTRIES);
         assert_eq!(shapes.icons.len(), MAX_ENTRIES);
         assert_eq!(shapes.changes.len(), MAX_CHANGES);
+        assert_eq!(shapes.arrows.len(), 1);
+        assert_eq!(shapes.panels.len(), MAX_DRAWN);
+        assert_eq!(shapes.screens.len(), MAX_DRAWN);
     }
 }

@@ -29,7 +29,9 @@ use crate::config::ShellLook;
 use crate::error::{CoreError, ServiceError};
 use crate::event::{LinkStatus, ToastLevel};
 use crate::media::DisplayInfo;
-use crate::nav::{Destination, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion};
+use crate::nav::{
+    Destination, Guidance, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion,
+};
 use crate::vehicle::{MotionState, VehicleState};
 
 /// Protocol version. Bump the major part on incompatible changes.
@@ -556,6 +558,13 @@ pub enum ShellEvent {
     },
     /// Navigation status.
     Nav(NavStatus),
+    /// The next turn of the navigation app, on every change: about once a second
+    /// while the car drives with a route. It is only there with
+    /// `nav.control.turns`.
+    Turns {
+        /// `None` without a route, and when the last reading is too old.
+        guidance: Option<Guidance>,
+    },
     /// Recent destinations, newest first.
     Recents {
         /// The list.
@@ -762,7 +771,7 @@ impl LineBuffer {
 mod tests {
     use super::*;
     use crate::apps::{SignInState, WaitingCall};
-    use crate::nav::{DestinationSource, GeoPoint, NavDelivery};
+    use crate::nav::{DestinationSource, GeoPoint, NavDelivery, Turn, TurnKind};
 
     #[test]
     fn commands_have_a_stable_wire_form() {
@@ -922,6 +931,19 @@ mod tests {
             },
             ShellEvent::RecentApps {
                 apps: vec![AppId::Waze, AppId::Android("com.example".into())],
+            },
+            ShellEvent::Turns { guidance: None },
+            ShellEvent::Turns {
+                guidance: Some(Guidance {
+                    turns: vec![Turn {
+                        kind: TurnKind::Roundabout { exit: 2 },
+                        road: Some("Main St".into()),
+                        metres: None,
+                    }],
+                    metres_to_turn: Some(300),
+                    arrival: Some(1_800_000_000),
+                    ..Guidance::default()
+                }),
             },
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),

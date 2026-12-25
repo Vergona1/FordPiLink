@@ -508,6 +508,12 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             stop_rx.clone(),
         )
     });
+    if let Some(turns) = apps.turns.clone() {
+        let (screen, stop_rx) = (hub.clone(), shutdown.clone());
+        restarting("next turn", &shutdown, move || {
+            watch::turns(screen.clone(), turns.clone(), stop_rx.clone())
+        });
+    }
     let hints = Arc::new(setup::Hints::default());
     apps.setup.attach(Arc::new(setup::Host {
         hub: hub.clone(),
@@ -603,6 +609,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             vehicle_bus,
             calls: calls_tx,
             media,
+            turns: apps.turns.clone(),
             fixed_hint: car.as_ref().map(simulate::Car::hint),
             milestones: milestones.clone(),
             notes: Notes::start(&cfg),

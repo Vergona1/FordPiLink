@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
+use carlink_core::nav::Guidance;
 use carlink_core::{
     AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination, DisplayInfo, EventBus,
     LinkStatus, MotionState, NavStatus, NowPlaying, ShellEvent, SpotifyStatus, TextField,
@@ -42,6 +43,8 @@ pub struct Snapshot {
     pub gates: Option<(bool, bool)>,
     pub foreground: Option<AppId>,
     pub nav: NavStatus,
+    /// The next turn.
+    pub turns: Option<Guidance>,
     /// What the screen and the car show: the phone while it plays, else `local`.
     pub now: Option<NowPlaying>,
     /// The music player here.
@@ -106,6 +109,10 @@ impl Snapshot {
             });
         }
         out.push(ShellEvent::Nav(self.nav.clone()));
+        // Also when there is none: the shell may still show an old one.
+        out.push(ShellEvent::Turns {
+            guidance: self.turns.clone(),
+        });
         out.push(ShellEvent::NowPlaying {
             now: self.now.clone(),
         });
@@ -284,6 +291,7 @@ impl Hub {
                 }
                 put(&mut now.nav, v.clone())
             }
+            ShellEvent::Turns { guidance } => put(&mut now.turns, guidance.clone()),
             ShellEvent::RecentApps { apps } => put(&mut now.recent_apps, apps.clone()),
             ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
             ShellEvent::Video(v) => put(&mut now.video, v.clone()),

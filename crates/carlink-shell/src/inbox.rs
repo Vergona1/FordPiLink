@@ -46,6 +46,7 @@ enum Snapshot {
     Apps,
     Foreground,
     Nav,
+    Turns,
     Recents,
     RecentApps,
     NowPlaying,
@@ -70,6 +71,7 @@ fn snapshot_of(input: &ShellInput) -> Option<Snapshot> {
         ShellEvent::Apps { .. } => Snapshot::Apps,
         ShellEvent::Foreground { .. } => Snapshot::Foreground,
         ShellEvent::Nav(_) => Snapshot::Nav,
+        ShellEvent::Turns { .. } => Snapshot::Turns,
         ShellEvent::Recents { .. } => Snapshot::Recents,
         ShellEvent::RecentApps { .. } => Snapshot::RecentApps,
         ShellEvent::NowPlaying { .. } => Snapshot::NowPlaying,
@@ -189,6 +191,11 @@ mod tests {
             ))));
         }
         assert_eq!(inbox.len(), 1, "the sign-in status is a snapshot too");
+        for _ in 0..3 {
+            let turns = ShellEvent::Turns { guidance: None };
+            inbox.push(ShellInput::Event(Box::new(turns)));
+        }
+        assert_eq!(inbox.len(), 2, "only the newest turn counts");
     }
 
     #[test]

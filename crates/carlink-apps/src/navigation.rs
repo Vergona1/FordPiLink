@@ -24,7 +24,7 @@ use carlink_core::apps::AppId;
 use carlink_core::config::{Config, VehicleConfig};
 use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::nav::{
-    Destination, DestinationSource, FuelQuery, GeoPoint, NavAction, NavApp, NavDelivery,
+    Destination, DestinationSource, FuelQuery, GeoPoint, Guidance, NavAction, NavApp, NavDelivery,
     NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind, RouteOption,
     RoutePreferences, RouteProgress,
 };
@@ -41,6 +41,7 @@ use uuid::Uuid;
 use crate::geocode::{GeocoderChain, NominatimGeocoder, PlaceSearch};
 use crate::nav_control::{NavControl, read_notification, read_screen};
 use crate::store::RecentStore;
+use crate::turns;
 use crate::uri;
 use crate::waydroid::{AndroidHost, Fired};
 use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
@@ -266,6 +267,8 @@ pub struct NavigationService {
     arrival: Mutex<ArrivalTimer>,
     trip: Mutex<Trip>,
     control: Option<NavControl>,
+    /// The next turn, when it is read all the time.
+    turns: Option<watch::Receiver<Option<Guidance>>>,
     /// Held while an app is operated.
     turn: Arc<AsyncMutex<()>>,
     /// Changes when a new destination or a cancel ends what is going on.
@@ -358,6 +361,7 @@ impl NavigationService {
             arrival: Mutex::new(ArrivalTimer::default()),
             trip: Mutex::new(Trip::default()),
             control: None,
+            turns: None,
             turn: Arc::default(),
             overtaken: watch::Sender::new(0),
             under_way: AtomicUsize::new(0),
@@ -373,6 +377,12 @@ impl NavigationService {
     /// Lets the service read and press the navigation apps.
     pub fn with_control(mut self, control: NavControl) -> Self {
         self.control = Some(control);
+        self
+    }
+
+    /// The next turn as it is now goes before what a screen showed.
+    pub fn with_turns(mut self, turns: watch::Receiver<Option<Guidance>>) -> Self {
+        self.turns = Some(turns);
         self
     }
 
@@ -1830,7 +1840,7 @@ impl Navigator for NavigationService {
     async fn progress(&self) -> ServiceResult<RouteProgress> {
         let app = self.app_in_use();
         self.control()?;
-        self.operate(async {
+        let read = self.operate(async {
             let control = self.control()?;
             match app {
                 NavApp::Waze => self.waze_progress(control).await,
@@ -1839,8 +1849,14 @@ impl Navigator for NavigationService {
                 }
                 NavApp::GoogleMaps => self.gmaps_progress(control).await,
             }
-        })
-        .await
+        });
+        let read = read.await;
+        // Without a known route it may be the turn of another app.
+        let turn = self.turns.as_ref().and_then(|t| t.borrow().clone());
+        match turn.filter(|_| self.guiding_app().is_some()) {
+            Some(turn) => turns::answer(read, &turn, self.cfg.general.units),
+            None => read,
+        }
     }
 
     async fn status(&self) -> ServiceResult<NavStatus> {

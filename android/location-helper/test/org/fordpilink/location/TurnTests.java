@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 final class TurnTests {
     /** The connection of the tests that have no real one. */
     private static final Object LINK = new Object();
+    private static final List<String> NO_PANEL = Collections.emptyList();
 
     private TurnTests() {}
 
@@ -105,7 +106,7 @@ final class TurnTests {
         TurnFeed feed = new TurnFeed();
         feed.begin(LINK);
         feed.setSource(new CountingSource());
-        feed.follow(true);
+        feed.follow(true, NO_PANEL, false);
         equal("{\"turns\":{\"listening\":true}}", feed.next(LINK));
         return feed;
     }
@@ -171,14 +172,14 @@ final class TurnTests {
             }
         };
         // A late request of a connection that has ended.
-        feed.follow(true);
+        feed.follow(true, NO_PANEL, false);
         feed.posted(unread);
         feed.begin(LINK);
         feed.posted(unread);
         equal(0, source.asked);
         silent(feed);
         // What is already there is read then.
-        feed.follow(true);
+        feed.follow(true, NO_PANEL, false);
         equal(1, source.asked);
         equal(true, next(feed).get("listening"));
         // A new connection starts without a wish.
@@ -186,7 +187,7 @@ final class TurnTests {
         feed.posted(unread);
         silent(feed);
         // The end of an older one leaves the wish of the newest alone.
-        feed.follow(true);
+        feed.follow(true, NO_PANEL, false);
         feed.end(new Object());
         equal(true, next(feed).get("listening"));
         feed.posted(waze("a", "0.4 mi"));
@@ -244,7 +245,7 @@ final class TurnTests {
         feed.setSource(back);
         equal(1, back.asked);
         equal(true, next(feed).get("listening"));
-        feed.follow(false);
+        feed.follow(false, NO_PANEL, false);
         feed.setSource(null);
         silent(feed);
     }
@@ -350,7 +351,7 @@ final class TurnTests {
             @Override
             public String handle(String line) {
                 if (line.equals("follow")) {
-                    feed.follow(true);
+                    feed.follow(true, NO_PANEL, false);
                     return "asked";
                 }
                 looking.countDown();
@@ -395,7 +396,7 @@ final class TurnTests {
             check(!reads(feed));
             // A newer client keeps its wish when the old one is done.
             feed.begin(LINK);
-            feed.follow(true);
+            feed.follow(true, NO_PANEL, false);
             release.countDown();
             thread.join(5000);
             check(!thread.isAlive());
@@ -412,7 +413,7 @@ final class TurnTests {
             @Override
             public String handle(String line) {
                 if (line.equals("follow")) {
-                    feed.follow(true);
+                    feed.follow(true, NO_PANEL, false);
                     return "asked";
                 }
                 try {

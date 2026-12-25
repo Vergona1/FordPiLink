@@ -1,16 +1,29 @@
-//! The next turn, out of the notifications of Waze and Google Maps.
+//! The next turn, out of the notifications of Waze and Google Maps, and out of
+//! Waze's own turn panel while Waze is in front.
 //!
 //! Our app inside Android sends what these two show over [`crate::app_link`],
 //! without being asked for each one:
 //!
 //! ```text
-//! daemon: {"id":7,"op":"turns","on":true}
+//! daemon: {"id":7,"op":"turns","on":true,"panel":["navBarDistance"],"screen":false}
 //! app:    {"id":7,"ok":{}}
 //! app:    {"turns":{"listening":true}}
 //! app:    {"turns":{"app":"com.waze","key":"<hash>","ongoing":true,"texts":[["title","..."]],
-//!          "kinds":[],"icons":[["large","<hash>"]],"age_ms":3}}
+//!          "kinds":[],"icons":[["large","<hash>"]],
+//!          "shapes":[["large","<256 digits>"]],"age_ms":3}}
 //! app:    {"turns":{"app":"com.waze","key":"<hash>","gone":true,"age_ms":0}}
+//! app:    {"turns":{"app":"com.waze","panel":"names","found":1,"nodes":[["<name>",
+//!          "<class>","<text>","<description>"]],"age_ms":0}}
+//! app:    {"turns":{"app":"com.waze","panel":"away","age_ms":0}}
+//! app:    {"turns":{"app":"com.waze","screen":[["<name>","<class>","xxx","xxx"]],
+//!          "visited":90,"with_text":12,"age_ms":0}}
 //! ```
+//!
+//! `panel` is how the panel was found: by `names`, or by a `search` for its look.
+//! `found` is another number for each find. `none` is no panel any more, `away`
+//! another app in front of it. The last reading then counts on by the wheels for a
+//! short way, see [`panel::Away`]. `screen` is for the diagnostic only and comes
+//! only when it was asked for.
 //!
 //! [`Turns`] keeps the newest reading and hands it out as a [`Guidance`] with
 //! the distance that is left now. An old reading goes, see
@@ -32,12 +45,20 @@ use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::VehicleBus;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep};
 
+mod answer;
+mod grid;
+mod panel;
 mod read;
 mod shapes;
 
+use crate::waze::TurnLabels;
+pub(crate) use answer::answer;
+use grid::Grid;
+use panel::{Away, Piece, Trust, read_panel};
 pub use read::{IconTable, Nothing, read};
 use shapes::Shapes;
 
@@ -46,6 +67,18 @@ const PACE: Duration = Duration::from_secs(1);
 
 /// A speed older than this says nothing about the way since then, ms.
 const SPEED_AGE_MS: u64 = 3_000;
+
+/// Slower than this a heading says little, m/s.
+const HEADING_MPS: f64 = 3.0;
+
+/// The key of the panel of Waze among the notifications; theirs are hashes.
+const PANEL: &str = "panel";
+
+/// Most elements of the panel, and of a screen for the diagnostic.
+const MAX_PIECES: usize = 150;
+
+/// Most names of the panel that the app takes.
+const MAX_NAMES: usize = 100;
 
 /// Pause between two writes of the diagnostic.
 const WRITE_EVERY: Duration = Duration::from_secs(10);
@@ -81,6 +114,8 @@ pub struct Notice {
     pub kinds: Vec<(String, String)>,
     /// Places with the hash of the icon there.
     pub icons: Vec<(String, String)>,
+    /// Places with the shape of the icon there.
+    pub shapes: Vec<(String, Grid)>,
 }
 
 /// A notification holds places, so only its size reaches a log.
@@ -95,8 +130,24 @@ impl fmt::Debug for Notice {
     }
 }
 
+/// What is known of Waze's turn panel. Its texts are places, so there is no
+/// debug output.
+enum PanelNews {
+    /// Another app is in front.
+    Away,
+    /// Waze is in front and shows no panel.
+    Missing,
+    Shown {
+        /// Found by its names and not only by its look.
+        named: bool,
+        /// The number of the find.
+        found: u64,
+        pieces: Vec<Piece>,
+        age: Duration,
+    },
+}
+
 /// One line of the app.
-#[derive(Debug)]
 enum News {
     /// Whether Android lets the app read notifications.
     Listening(bool),
@@ -110,6 +161,10 @@ enum News {
         key: String,
         app: NavApp,
     },
+    Panel(PanelNews),
+    /// What the screen of Waze is made of: its elements, how many were looked at
+    /// and how many of these have text.
+    Screen(Vec<Piece>, u32, u32),
 }
 
 /// `None` when the line is not one of these.
@@ -128,6 +183,13 @@ fn news(line: &[u8]) -> Option<News> {
         texts: Vec<(String, String)>,
         kinds: Vec<(String, String)>,
         icons: Vec<(String, String)>,
+        shapes: Vec<(String, String)>,
+        panel: Option<String>,
+        found: u64,
+        nodes: Vec<(String, String, String, String)>,
+        screen: Option<Vec<(String, String, String, String)>>,
+        visited: u32,
+        with_text: u32,
     }
     #[derive(Deserialize)]
     struct Line {
@@ -140,11 +202,39 @@ fn news(line: &[u8]) -> Option<News> {
     let app = [NavApp::Waze, NavApp::GoogleMaps]
         .into_iter()
         .find(|a| a.package() == wire.app)?;
+    let short = |t: String| t.chars().take(MAX_TEXT).collect::<String>();
+    let pieces = |nodes: Vec<(String, String, String, String)>| {
+        let nodes = nodes.into_iter().take(MAX_PIECES);
+        let piece = |(res, class, text, desc)| Piece {
+            res: short(res),
+            class: short(class),
+            text: short(text),
+            desc: short(desc),
+        };
+        nodes.map(piece).collect::<Vec<_>>()
+    };
+    if app == NavApp::Waze {
+        if let Some(screen) = wire.screen {
+            return Some(News::Screen(pieces(screen), wire.visited, wire.with_text));
+        }
+        if let Some(panel) = wire.panel {
+            return Some(News::Panel(match panel.as_str() {
+                "away" => PanelNews::Away,
+                "none" => PanelNews::Missing,
+                how @ ("names" | "search") => PanelNews::Shown {
+                    named: how == "names",
+                    found: wire.found,
+                    pieces: pieces(wire.nodes),
+                    age: Duration::from_millis(wire.age_ms?),
+                },
+                _ => return None,
+            }));
+        }
+    }
     let key = Some(wire.key).filter(|k| !k.is_empty() && k.len() <= 64)?;
     if wire.gone {
         return Some(News::Gone { key, app });
     }
-    let short = |t: String| t.chars().take(MAX_TEXT).collect::<String>();
     let few = |pairs: Vec<(String, String)>| {
         let pairs = pairs.into_iter().take(MAX_FIELDS);
         pairs.map(|(n, t)| (short(n), short(t))).collect()
@@ -160,11 +250,17 @@ fn news(line: &[u8]) -> Option<News> {
             texts: few(wire.texts),
             kinds: few(wire.kinds),
             icons: few(wire.icons),
+            shapes: wire
+                .shapes
+                .into_iter()
+                .take(MAX_FIELDS)
+                .filter_map(|(place, cells)| Some((short(place), Grid::parse(&cells)?)))
+                .collect(),
         },
     })
 }
 
-/// The guidance of one notification.
+/// The guidance of one notification or of the panel.
 struct Reading {
     guidance: Guidance,
     /// When the app posted it.
@@ -172,12 +268,43 @@ struct Reading {
     /// The way since then, up to `counted_to`; `None` once it is not known.
     driven_m: Option<f64>,
     counted_to: Instant,
+    /// Where the car pointed first, degrees, and how far it has turned from there
+    /// at most.
+    heading: Option<f32>,
+    turned: Option<f32>,
+}
+
+impl Reading {
+    fn new(guidance: Guidance, at: Instant) -> Self {
+        Self {
+            guidance,
+            at,
+            driven_m: Some(0.0),
+            counted_to: at,
+            heading: None,
+            turned: None,
+        }
+    }
+
+    /// Counts the way up to `now`.
+    fn count(&mut self, now: Instant, speed: Option<f64>, heading: Option<f32>) {
+        let passed = now.duration_since(self.counted_to).as_secs_f64();
+        self.counted_to = now;
+        let way = speed.map(|s| s * passed);
+        self.driven_m = self.driven_m.zip(way).map(|(a, b)| a + b);
+        if let Some(heading) = heading.filter(|_| speed.is_some_and(|s| s >= HEADING_MPS)) {
+            let first = *self.heading.get_or_insert(heading);
+            let off = ((heading - first + 540.0).rem_euclid(360.0) - 180.0).abs();
+            self.turned = Some(self.turned.unwrap_or(0.0).max(off));
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
     readings: HashMap<(NavApp, String), Reading>,
     listening: Option<bool>,
+    trust: Trust,
     shapes: Option<Shapes>,
 }
 
@@ -189,6 +316,7 @@ pub struct Turns {
     vehicle: VehicleBus,
     route: OnceLock<RouteApp>,
     icons: IconTable,
+    labels: TurnLabels,
     state: Mutex<State>,
     news: Notify,
     out: watch::Sender<Option<Guidance>>,
@@ -201,11 +329,20 @@ impl fmt::Debug for Turns {
 }
 
 impl Turns {
-    /// Reads turns until shutdown, with the icon table in `dir`. `diagnostic`
-    /// also writes there what the notifications are made of, without their text.
-    pub fn spawn(dir: &Path, diagnostic: bool, vehicle: VehicleBus, stop: Shutdown) -> Arc<Self> {
+    /// Reads turns until shutdown, with the icon table in `dir` and the names of
+    /// Waze's panel corrected by `labels`. `diagnostic` also writes to `dir` what
+    /// the notifications and the panel are made of, without their text.
+    pub fn spawn(
+        dir: &Path,
+        labels: Option<&Path>,
+        diagnostic: bool,
+        vehicle: VehicleBus,
+        stop: Shutdown,
+    ) -> Arc<Self> {
         let icons = IconTable::load(&dir.join(ICONS_FILE));
-        let turns = Arc::new(Self::new(icons, diagnostic, vehicle));
+        let mut turns = Self::new(icons, diagnostic, vehicle);
+        turns.labels = TurnLabels::load(labels);
+        let turns = Arc::new(turns);
         tokio::spawn(turns.clone().keep_pace(stop.clone()));
         if diagnostic {
             tokio::spawn(turns.clone().write_shapes(dir.join(SHAPES_FILE), stop));
@@ -218,6 +355,7 @@ impl Turns {
             vehicle,
             route: OnceLock::new(),
             icons,
+            labels: TurnLabels::default(),
             state: Mutex::new(State {
                 shapes: diagnostic.then(Shapes::new),
                 ..State::default()
@@ -225,6 +363,18 @@ impl Turns {
             news: Notify::new(),
             out: watch::Sender::new(None),
         }
+    }
+
+    /// What the app is asked for, without the number of the request.
+    pub(crate) fn wish(&self) -> Value {
+        // One name the app refuses would cost all of it.
+        let good = |name: &&String| {
+            let sign = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            (1..=80).contains(&name.len()) && name.chars().all(sign)
+        };
+        let names: Vec<&String> = self.labels.all().filter(good).take(MAX_NAMES).collect();
+        let screen = self.state().shapes.is_some();
+        json!({"op": "turns", "on": true, "panel": names, "screen": screen})
     }
 
     /// The guidance now; `None` without a route or with a reading that is too
@@ -263,31 +413,34 @@ impl Turns {
                         tracing::info!("the helper app may not read notifications (yet)");
                     }
                 }
-                state.readings.clear();
+                // The panel does not come from the notifications.
+                state.readings.retain(|(_, key), _| key == PANEL);
             }
             News::Gone { key, app } => {
                 if let Some(shapes) = &mut state.shapes {
                     shapes.end(app, &key);
                 }
                 state.readings.remove(&(app, key));
+                // It may have been the one of the route.
+                state.readings.remove(&(app, PANEL.to_owned()));
+            }
+            News::Panel(panel) => self.hear_panel(&mut state, panel, now),
+            News::Screen(pieces, visited, with_text) => {
+                if let Some(shapes) = &mut state.shapes {
+                    shapes.note_screen(&pieces, visited, with_text);
+                }
             }
             News::Shown { key, age, notice } => {
                 let read = read(&notice, &self.icons);
                 if let Some(shapes) = &mut state.shapes {
-                    shapes.note(&key, &notice, &read);
+                    shapes.note(&key, &notice, &read, &self.icons);
                 }
                 let slot = (notice.app, key);
                 let has_room =
                     state.readings.len() < MAX_NOTICES || state.readings.contains_key(&slot);
                 match (read, now.checked_sub(age)) {
                     (Ok(guidance), Some(at)) if has_room => {
-                        let reading = Reading {
-                            guidance,
-                            at,
-                            driven_m: Some(0.0),
-                            counted_to: at,
-                        };
-                        state.readings.insert(slot, reading);
+                        state.readings.insert(slot, Reading::new(guidance, at));
                     }
                     // It has no turn any more, or nobody knows since when.
                     _ => {
@@ -302,9 +455,56 @@ impl Turns {
         true
     }
 
+    fn hear_panel(&self, state: &mut State, panel: PanelNews, now: Instant) {
+        let slot = (NavApp::Waze, PANEL.to_owned());
+        let mut keep = None;
+        match panel {
+            PanelNews::Away => {
+                if let Some(shapes) = &mut state.shapes {
+                    shapes.note_panel("another app in front", &[], None);
+                }
+                // The last reading counts on.
+                return;
+            }
+            PanelNews::Missing => {
+                state.trust = Trust::default();
+                if let Some(shapes) = &mut state.shapes {
+                    shapes.note_panel("Waze in front, no panel found", &[], None);
+                }
+            }
+            PanelNews::Shown {
+                named,
+                found,
+                pieces,
+                age,
+            } => {
+                let read = read_panel(&pieces, &self.labels);
+                if let Some(shapes) = &mut state.shapes {
+                    let how = if named {
+                        "found by names"
+                    } else {
+                        "found by its look"
+                    };
+                    shapes.note_panel(how, &pieces, Some(&read));
+                }
+                if let Ok(guidance) = read
+                    && (named || state.trust.earns(found, &guidance))
+                {
+                    let at = now.checked_sub(age);
+                    keep = at.map(|at| Reading::new(guidance, at));
+                }
+            }
+        }
+        match keep {
+            Some(reading) => state.readings.insert(slot, reading),
+            None => state.readings.remove(&slot),
+        };
+    }
+
     /// The link to the app began or ended: nobody told what went meanwhile.
     pub(crate) fn forget(&self) {
         let mut state = self.state();
+        state.trust = Trust::default();
         state.readings.clear();
         self.tell(&mut state);
     }
@@ -314,11 +514,11 @@ impl Turns {
     /// route.
     fn tell(&self, state: &mut State) {
         let now = Instant::now();
-        let speed = self.vehicle.read(|v| {
-            let fresh = v
-                .speed_mps
-                .filter(|s| s.is_fresh(Stamp::now(), SPEED_AGE_MS));
-            fresh.map(|s| f64::from(s.value))
+        let (speed, heading) = self.vehicle.read(|v| {
+            let stamp = Stamp::now();
+            let speed = v.speed_mps.filter(|s| s.is_fresh(stamp, SPEED_AGE_MS));
+            let heading = v.heading_deg.filter(|h| h.is_fresh(stamp, SPEED_AGE_MS));
+            (speed.map(|s| f64::from(s.value)), heading.map(|h| h.value))
         });
         let route = self.route.get().and_then(|app| app());
         let mut apps = state.readings.keys().map(|(app, _)| *app);
@@ -326,13 +526,14 @@ impl Turns {
         let two = apps.any(|app| Some(app) != first);
         let counts = |app: NavApp| route.map_or(!two, |route| route == app);
         let mut newest: Option<(Instant, Guidance)> = None;
-        for ((app, _), reading) in &mut state.readings {
-            let passed = now.duration_since(reading.counted_to).as_secs_f64();
-            reading.counted_to = now;
-            let way = speed.map(|s| s * passed);
-            reading.driven_m = reading.driven_m.zip(way).map(|(a, b)| a + b);
+        for ((app, key), reading) in &mut state.readings {
+            reading.count(now, speed, heading);
             let age = now.duration_since(reading.at);
-            let left = reading.guidance.counted_down(age, reading.driven_m);
+            let left = if key == PANEL {
+                Away::left(&reading.guidance, age, reading.driven_m, reading.turned)
+            } else {
+                reading.guidance.counted_down(age, reading.driven_m)
+            };
             if let Some(left) = left
                 && counts(*app)
                 && newest.as_ref().is_none_or(|(at, _)| reading.at > *at)
@@ -393,7 +594,6 @@ mod tests {
     use carlink_core::ShutdownHandle;
     use carlink_core::nav::TurnKind;
     use carlink_core::vehicle::{DataSource, VehicleReading, VehicleSample};
-    use serde_json::json;
 
     fn shown(app: &str, key: &str, title: &str, age_ms: u64) -> Vec<u8> {
         let texts = json!([["title", title], ["text", "Turn right onto Main St"]]);
@@ -414,6 +614,128 @@ mod tests {
             vehicle.apply(&VehicleReading::now(DataSource::Mock, sample));
         }
         Arc::new(Turns::new(IconTable::default(), false, vehicle))
+    }
+
+    fn panel(how: &str, texts: &[&str]) -> Vec<u8> {
+        found(1, how, texts)
+    }
+
+    fn found(number: u64, how: &str, texts: &[&str]) -> Vec<u8> {
+        let nodes: Vec<_> = texts.iter().map(|t| ["", "TextView", t, ""]).collect();
+        let turns = json!({"app": "com.waze", "panel": how, "found": number,
+            "nodes": nodes, "age_ms": 0});
+        json!({"turns": turns}).to_string().into_bytes()
+    }
+
+    fn set(turns: &Turns, sample: VehicleSample) {
+        let reading = VehicleReading::now(DataSource::Mock, sample);
+        turns.vehicle.apply(&reading);
+    }
+
+    const HALF_A_MILE: [&str; 3] = ["0.5 miles", "Coventry St", "Haymarket"];
+
+    #[tokio::test(start_paused = true)]
+    async fn the_panel_of_waze_counts_on_while_another_app_is_in_front() {
+        let turns = turns(Some(10.0));
+        let (_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(turns.clone().keep_pace(stop));
+        assert!(turns.hear(&panel("names", &HALF_A_MILE)));
+        assert_eq!(metres(&turns), Some(805));
+        let roads = turns.out.borrow().as_ref().unwrap().turns.len();
+        assert_eq!(roads, 2);
+        // The notifications say nothing about it.
+        assert!(turns.hear(br#"{"turns":{"listening":true}}"#));
+        assert!(turns.hear(&panel("away", &[])));
+        assert_eq!(metres(&turns), Some(805));
+        sleep(Duration::from_millis(30_500)).await;
+        let left = metres(&turns).unwrap();
+        assert!((495..=515).contains(&left), "{left}");
+        // Up to the last 80 m of a reading in tenths of a mile, and not longer.
+        sleep(Duration::from_secs(41)).await;
+        assert!(metres(&turns).is_some());
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(metres(&turns), None);
+        // Waze is back.
+        turns.hear(&panel("names", &["400 ft", "Haymarket"]));
+        assert_eq!(metres(&turns), Some(122));
+        turns.hear(&panel("none", &[]));
+        assert_eq!(metres(&turns), None, "a route that has ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_panel_does_not_count_on_after_another_turn_or_two_minutes() {
+        let turns = turns(Some(5.0));
+        let (_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(turns.clone().keep_pace(stop));
+        for (heading, there) in [(40.0, true), (355.0, true), (301.0, false)] {
+            set(&turns, VehicleSample::HeadingDeg(355.0));
+            turns.hear(&panel("names", &HALF_A_MILE));
+            sleep(PACE * 6).await;
+            set(&turns, VehicleSample::HeadingDeg(heading));
+            sleep(PACE * 2).await;
+            assert_eq!(metres(&turns).is_some(), there, "{heading}");
+        }
+        // Standing: the time alone ends it.
+        set(&turns, VehicleSample::SpeedMps(0.0));
+        turns.hear(&panel("names", &HALF_A_MILE));
+        sleep(PACE * 118).await;
+        assert_eq!(metres(&turns), Some(805));
+        sleep(PACE * 4).await;
+        assert_eq!(metres(&turns), None);
+        // The notification of the route goes.
+        turns.hear(&panel("names", &HALF_A_MILE));
+        turns.hear(&gone("a"));
+        assert_eq!(metres(&turns), None);
+        turns.hear(&panel("names", &HALF_A_MILE));
+        turns.forget();
+        assert_eq!(metres(&turns), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panel_found_by_its_look_counts_once_it_counted_down() {
+        let turns = turns(None);
+        let near = ["0.4 miles", "Coventry St"];
+        for _ in 0..3 {
+            turns.hear(&panel("search", &HALF_A_MILE[..2]));
+            assert_eq!(metres(&turns), None);
+        }
+        turns.hear(&panel("search", &near));
+        assert_eq!(metres(&turns), Some(644));
+        turns.hear(&panel("search", &["Proceed"]));
+        assert_eq!(metres(&turns), None);
+        turns.hear(&panel("search", &near));
+        assert_eq!(metres(&turns), Some(644));
+        // A place on the screen, found in the same way or shown in the same part.
+        let place = ["0.3 mi", "Some Burger"];
+        turns.hear(&found(2, "search", &place));
+        assert_eq!(metres(&turns), None);
+        for (left, there) in [("0.4 miles", false), ("0.3 miles", true)] {
+            turns.hear(&found(3, "search", &[left, "Coventry St"]));
+            assert_eq!(metres(&turns).is_some(), there, "{left}");
+        }
+        turns.hear(&found(3, "search", &place));
+        assert_eq!(metres(&turns), None);
+        turns.hear(&panel("none", &[]));
+        turns.hear(&panel("search", &near));
+        assert_eq!(metres(&turns), None);
+        // Another form of the message is a mistake.
+        assert!(!turns.hear(&panel("guess", &near)));
+        let screen = br#"{"turns":{"app":"com.waze","screen":[["a","B","x","9"]],"age_ms":0}}"#;
+        assert!(turns.hear(screen));
+    }
+
+    #[test]
+    fn the_wish_holds_only_names_the_app_takes() {
+        let vehicle = VehicleBus::new(5_000);
+        let mut turns = Turns::new(IconTable::default(), false, vehicle);
+        assert_eq!(turns.wish()["panel"][0], "navBarDistance");
+        assert_eq!(turns.wish()["screen"], false);
+        turns.labels.distance = vec!["not good".into(), String::new(), "good_1".into()];
+        turns.labels.street = vec!["s".into(); 2 * MAX_NAMES];
+        let wish = turns.wish();
+        assert_eq!((&wish["op"], &wish["on"]), (&json!("turns"), &json!(true)));
+        assert_eq!(wish["panel"][0], "good_1");
+        assert_eq!(wish["panel"].as_array().unwrap().len(), MAX_NAMES);
     }
 
     fn metres(turns: &Turns) -> Option<u32> {
@@ -578,6 +900,7 @@ mod tests {
         let (handle, stop) = ShutdownHandle::new();
         let table = IconTable::default();
         let turns = Arc::new(Turns::new(table, true, VehicleBus::new(5_000)));
+        assert_eq!(turns.wish()["screen"], true);
         turns.hear(&shown("com.waze", "a", "500 m", 0));
         let writing = tokio::spawn(turns.write_shapes(path.clone(), stop));
         handle.trigger();

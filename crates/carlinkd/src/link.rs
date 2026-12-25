@@ -9,6 +9,7 @@ use std::time::Duration;
 use carlink_airplay::hid::CarHidDecoder;
 use carlink_airplay::{CarPlayHandle, LinkStuck, LinkUp};
 use carlink_core::config::{Iap2Config, Iap2StartStrategy};
+use carlink_core::nav::Guidance;
 use carlink_core::time::mono_ms;
 use carlink_core::{
     BytePipe, CarPlayStartHint, Config, CoreEvent, DataSource, DisplayInfo, EventBus, InputEvent,
@@ -54,6 +55,8 @@ pub struct Link {
     pub vehicle_bus: VehicleBus,
     pub calls: mpsc::Sender<Request>,
     pub media: Media,
+    /// The next turn of the navigation app, when it is read.
+    pub turns: Option<watch::Receiver<Option<Guidance>>>,
     /// Replaces the car's own hint once iAP2 is ready (`--simulate`).
     pub fixed_hint: Option<CarPlayStartHint>,
     pub milestones: Arc<Milestones>,
@@ -358,13 +361,23 @@ async fn listen(
                         let bus = link.vehicle_bus.clone();
                         report::demo(bus, turns_wanted.subscribe(), commands.clone())
                     });
+                    // Only one of the two may tell a route.
+                    let real = link.cfg.iap2.guidance && demo.is_none();
+                    let turns = link.turns.clone().filter(|_| real).map(|turns| {
+                        report::turns(turns, turns_wanted.subscribe(), commands.clone())
+                    });
                     reports = Some(tokio::spawn(async move {
-                        match demo {
-                            Some(demo) => {
-                                tokio::join!(report, demo);
+                        let demo = async {
+                            if let Some(demo) = demo {
+                                demo.await;
                             }
-                            None => report.await,
-                        }
+                        };
+                        let turns = async {
+                            if let Some(turns) = turns {
+                                turns.await;
+                            }
+                        };
+                        tokio::join!(report, demo, turns);
                     }));
                 }
                 Some(Iap2Event::CarPlayStart(told)) => {
@@ -646,6 +659,7 @@ mod tests {
                 music: apps.music,
                 video: apps.video,
             },
+            turns: None,
             fixed_hint: Some(CarPlayStartHint::default()),
             milestones: Arc::default(),
             notes: Notes::start(&cfg),
@@ -749,11 +763,20 @@ mod tests {
     }
 
     /// The first state the car's displays are told in a whole link, with the
-    /// demo route on and a car that stands still.
-    async fn first_turns(guidance_demo: bool) -> Option<carlink_iap2::csm::Message> {
+    /// demo route on or a real one, and a car that stands still.
+    async fn first_turns(
+        guidance_demo: bool,
+        real: Option<Guidance>,
+    ) -> Option<carlink_iap2::csm::Message> {
         let mut rig = rig().await;
         let link = Arc::get_mut(&mut rig.link).unwrap();
-        Arc::make_mut(&mut link.cfg).iap2.guidance_demo = guidance_demo;
+        let iap2 = &mut Arc::make_mut(&mut link.cfg).iap2;
+        iap2.guidance_demo = guidance_demo;
+        iap2.guidance = real.is_some();
+        let named = real.is_some();
+        // Kept: the end of the source would be the end of the route.
+        let (_source, turns) = watch::channel(real);
+        link.turns = Some(turns);
         rig.link
             .vehicle_bus
             .apply(&carlink_core::VehicleReading::now(
@@ -790,7 +813,11 @@ mod tests {
                         far.tx.send(block).await.ok()?;
                     }
                 }
-                let update = car.received.iter().find(|m| m.id == 0x5201);
+                // With real turns the car is told first that there is no route yet.
+                let shows = |m: &&carlink_iap2::csm::Message| {
+                    m.id == 0x5201 && (!named || m.text_value(3).is_some())
+                };
+                let update = car.received.iter().find(shows);
                 if update.is_some() {
                     return update.cloned();
                 }
@@ -804,10 +831,27 @@ mod tests {
 
     #[tokio::test]
     async fn the_demo_route_reaches_the_car_only_when_it_is_on() {
-        let told = first_turns(true).await.expect("the demo route");
+        let told = first_turns(true, None).await.expect("the demo route");
         assert_eq!(told.u8_value(1), Some(1));
         assert_eq!(told.text_value(3).as_deref(), Some("TEST Start"));
-        assert_eq!(first_turns(false).await, None);
+        assert_eq!(first_turns(false, None).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_turn_of_the_navigation_app_reaches_the_car_unless_the_demo_runs() {
+        let route = Guidance {
+            road: Some("Main St".into()),
+            turns: vec![carlink_core::nav::Turn {
+                road: Some("Elm Ave".into()),
+                ..carlink_core::nav::Turn::default()
+            }],
+            metres_to_turn: Some(300),
+            ..Guidance::default()
+        };
+        let told = first_turns(false, Some(route.clone())).await.unwrap();
+        assert_eq!(told.text_value(3).as_deref(), Some("Main St"));
+        let told = first_turns(true, Some(route)).await.unwrap();
+        assert_eq!(told.text_value(3).as_deref(), Some("TEST Start"));
     }
 
     #[tokio::test]

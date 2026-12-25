@@ -1,18 +1,23 @@
 //! The next turn out of a notification of Waze or Google Maps.
 //!
-//! What these notifications contain is not proven. So a turn needs a sign that
-//! it is one, and everything else is no guidance: a missing arrow is better
-//! than a wrong one. A direction comes from words or from the table of known
-//! icons and is never guessed. Words are read in English only.
+//! Google Maps has been seen with a route: the distance as title, the road as text,
+//! "15 min · 2.4 mi · 9:14 AM GMT+0 ETA" as third text and the direction only as
+//! an arrow, see [`maps`]. Waze shows no turn there. For every other form a turn
+//! needs a sign that it is one, and everything else is no guidance: a missing arrow
+//! is better than a wrong one. A direction comes from words or from the table of
+//! known icons and is never guessed. Words are read in English only.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use carlink_core::fsutil;
-use carlink_core::nav::{Guidance, GuidanceState, Turn, TurnKind};
+use carlink_core::nav::{Guidance, GuidanceState, NavApp, RouteProgress, Turn, TurnKind};
+use carlink_core::time::unix_ms;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::Notice;
+use super::grid::{CLEAR, Grid, SAME};
 use crate::nav_control::{is_trip, plain, read_trip};
 
 /// Longest name of a road, characters.
@@ -54,14 +59,18 @@ enum Icon {
     Logo,
 }
 
-/// Known icons, by the hash our app in Android makes. A logo may also be named
-/// by its place.
+/// Known icons, by the hash or the shape our app in Android makes. A logo may also
+/// be named by its place.
 #[derive(Debug, Default)]
-pub struct IconTable(HashMap<String, Icon>);
+pub struct IconTable {
+    exact: HashMap<String, Icon>,
+    shapes: Vec<(Grid, Icon)>,
+}
 
 impl IconTable {
     /// Reads the table,
-    /// `{"<hash>": "left", "<hash>": {"roundabout": {"exit": 2}}, "small": "logo"}`.
+    /// `{"<hash>": "left", "<hash>": {"roundabout": {"exit": 2}}, "small": "logo",
+    /// "shapes": [{"kind": "left", "cells": "<256 digits>"}]}`.
     /// Without the file it is empty; an entry with a mistake is left out.
     pub fn load(path: &Path) -> Self {
         let text = match fsutil::read_optional(path) {
@@ -81,29 +90,91 @@ impl IconTable {
         }
     }
 
-    fn from_entries(entries: serde_json::Map<String, Value>) -> Self {
-        let all = entries.len();
-        let good = entries.into_iter().filter_map(|(hash, kind)| {
-            let icon = if kind == "logo" {
-                Icon::Logo
-            } else {
-                Icon::Shows(serde_json::from_value(kind).ok()?)
-            };
-            Some((hash.trim().to_ascii_lowercase(), icon))
-        });
-        let table: HashMap<_, _> = good.collect();
-        if table.len() < all {
-            tracing::warn!(bad = all - table.len(), "turn icons with a mistake");
+    pub(super) fn from_entries(mut entries: serde_json::Map<String, Value>) -> Self {
+        #[derive(Deserialize)]
+        struct Shape {
+            kind: Value,
+            cells: String,
         }
-        tracing::info!(icons = table.len(), "turn icons known");
-        Self(table)
+        let icon = |kind: Value| {
+            if kind == "logo" {
+                Some(Icon::Logo)
+            } else {
+                Some(Icon::Shows(serde_json::from_value(kind).ok()?))
+            }
+        };
+        let listed = match entries.remove("shapes") {
+            None => Vec::new(),
+            Some(Value::Array(shapes)) => shapes,
+            Some(other) => vec![other],
+        };
+        let all = entries.len() + listed.len();
+        let shapes = listed.into_iter().filter_map(|entry| {
+            let shape: Shape = serde_json::from_value(entry).ok()?;
+            Some((Grid::parse(&shape.cells)?, icon(shape.kind)?))
+        });
+        let exact = entries
+            .into_iter()
+            .filter_map(|(hash, kind)| Some((hash.trim().to_ascii_lowercase(), icon(kind)?)));
+        let table = Self {
+            shapes: shapes.collect(),
+            exact: exact.collect(),
+        };
+        let icons = table.exact.len() + table.shapes.len();
+        if icons < all {
+            tracing::warn!(bad = all - icons, "turn icons with a mistake");
+        }
+        tracing::info!(icons, "turn icons known");
+        table
+    }
+
+    /// The icon with this shape. Only a near one counts, and only when none of
+    /// another meaning is nearly as near.
+    fn by_shape(&self, shape: &Grid) -> Option<Icon> {
+        let mut all: Vec<(f32, Icon)> = self
+            .shapes
+            .iter()
+            .map(|(known, icon)| (known.apart(shape), *icon))
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (near, icon) = *all.first()?;
+        let other = all.iter().find(|(_, other)| *other != icon);
+        let clear = other.is_none_or(|(far, _)| far - near >= CLEAR);
+        (near <= SAME && clear).then_some(icon)
+    }
+
+    fn icon(&self, notice: &Notice, place: &str, hash: &str) -> Option<Icon> {
+        self.exact.get(hash).copied().or_else(|| {
+            let mut shapes = notice.shapes.iter().filter(|(p, _)| p == place);
+            let (_, shape) = shapes.next()?;
+            // Two in one place: which one the hash belongs to is not known.
+            shapes.next().is_none().then(|| self.by_shape(shape))?
+        })
+    }
+
+    /// The direction of the arrow in one place.
+    fn arrow(&self, notice: &Notice, place: &str) -> TurnKind {
+        let mut icons = notice.icons.iter().filter(|(p, _)| p == place);
+        let one = icons.next().filter(|_| icons.next().is_none());
+        match one.and_then(|(_, hash)| self.icon(notice, place, hash)) {
+            Some(Icon::Shows(kind)) => kind,
+            _ => TurnKind::Unknown,
+        }
+    }
+
+    /// What the table says of a shape, for the diagnostic.
+    pub(super) fn kind_of(&self, shape: &Grid) -> Option<TurnKind> {
+        match self.by_shape(shape)? {
+            Icon::Shows(kind) => Some(kind),
+            Icon::Logo => None,
+        }
     }
 
     /// The one direction the icons show. Two that differ are no answer, and
     /// neither is one beside an icon that is not known: that may be the next
     /// turn, and the known one the turn after it.
     fn direction(&self, notice: &Notice) -> Option<TurnKind> {
-        let logo = |name: &str| self.0.get(&name.to_ascii_lowercase()) == Some(&Icon::Logo);
+        let logo = |name: &str| self.exact.get(&name.to_ascii_lowercase()) == Some(&Icon::Logo);
         // An icon that could not be drawn has no hash.
         let mut blank = notice.kinds.iter().filter(|(_, kind)| kind == "icon");
         if blank.any(|(place, _)| !logo(place)) {
@@ -112,9 +183,11 @@ impl IconTable {
         let arrows = notice
             .icons
             .iter()
-            .filter(|(place, hash)| !logo(place) && !logo(hash));
-        let mut kinds = arrows.map(|(_, hash)| match self.0.get(hash) {
-            Some(Icon::Shows(kind)) => *kind,
+            .filter(|(place, _)| !logo(place))
+            .map(|(place, hash)| self.icon(notice, place, hash))
+            .filter(|icon| *icon != Some(Icon::Logo));
+        let mut kinds = arrows.map(|icon| match icon {
+            Some(Icon::Shows(kind)) => kind,
             _ => TurnKind::Unknown,
         });
         let first = kinds.next()?;
@@ -173,6 +246,108 @@ impl<'a> Part<'a> {
 
 /// Reads one notification.
 pub fn read(notice: &Notice, icons: &IconTable) -> Result<Guidance, Nothing> {
+    read_at(notice, icons, unix_ms() / 1_000)
+}
+
+/// Google Maps with a route, as it has been seen; `None` for any other form.
+///
+/// ```text
+/// title    "0.5 mi", "20 yd"; empty at the start
+/// text     "Haymarket / A4", "toward Little Argyll St"
+/// subText  "15 min · 2.4 mi · 9:14 AM GMT+0 ETA"
+/// large    the arrow, small the sign of the app
+/// ```
+///
+/// The third text is the sign that a route runs. There are no words for the
+/// direction, so it is unknown until the table of icons has the arrow.
+fn maps(notice: &Notice, icons: &IconTable, trip: &RouteProgress) -> Option<Read> {
+    let field = |name: &str| {
+        let mut texts = notice.texts.iter().filter(|(n, _)| n == name);
+        plain(texts.next().map_or("", |(_, t)| t))
+    };
+    let drive = field("subText");
+    let runs = trip.arrival.is_some() && trip.minutes_left.is_some();
+    if notice.app != NavApp::GoogleMaps || !runs || !is_trip(&drive) {
+        return None;
+    }
+    let (title, text) = (field("title"), field("text"));
+    let metres = whole_distance(&title);
+    if (metres.is_none() && !title.is_empty()) || instruction(&text).is_some() {
+        // Words that are read below.
+        return None;
+    }
+    let mut guidance = Guidance::default();
+    if let Some(state) = state(&text, true) {
+        guidance.state = state;
+        return Some(Ok(guidance));
+    }
+    if is_alert(&text) || has_price(&text) {
+        return Some(Err(Nothing::Alert));
+    }
+    let road = road(&text).filter(|_| !holds_distance(&text) && !has_time(&text));
+    let kind = icons.arrow(notice, "large");
+    let toward = strip_word(&text, "toward").is_some();
+    let sure = metres.is_some() || kind != TurnKind::Unknown || toward || is_road(&text);
+    if let Some(road) = road.filter(|_| sure) {
+        guidance.metres_to_turn = metres;
+        guidance.turns.push(Turn {
+            kind,
+            road: Some(road),
+            metres: None,
+        });
+    }
+    // Without a turn the rest of the drive is still known.
+    Some(Ok(guidance))
+}
+
+/// The time of arrival, seconds since 1970, out of the clock in `lines` and the time
+/// left. The clock counts whole minutes and does not jump about like the time left.
+fn arrival(lines: &[String], trip: &RouteProgress, now_s: u64) -> Option<u64> {
+    let clock = trip.arrival.as_deref()?;
+    let about = i64::try_from(now_s).ok()? + i64::from(trip.minutes_left?) * 60;
+    let (time, half) = clock.split_once(' ').unwrap_or((clock, ""));
+    let (hour, minute) = time.split_once(':')?;
+    let (hour, minute): (i64, i64) = (hour.parse().ok()?, minute.parse().ok()?);
+    let hour = match half {
+        "AM" => hour % 12,
+        "PM" => hour % 12 + 12,
+        _ => hour,
+    };
+    let zone = lines.iter().find_map(|l| zone(l));
+    // Without a zone only this much of the clock is sure: zones differ by quarters
+    // of an hour.
+    let (at, every) = match zone {
+        Some(zone) => ((hour * 60 + minute) * 60 - zone, 24 * 3_600),
+        None => (minute % 15 * 60, 15 * 60),
+    };
+    let off = (at - about).rem_euclid(every);
+    let off = if off * 2 > every { off - every } else { off };
+    // Else the clock of the Pi is wrong, or this was misread.
+    (off.abs() <= 150).then(|| u64::try_from(about + off).ok())?
+}
+
+/// Seconds east of Greenwich out of "9:14 AM GMT+5:30 ETA".
+fn zone(line: &str) -> Option<i64> {
+    let words = line.split(' ');
+    let rest = words
+        .filter_map(|w| w.strip_prefix("GMT").or_else(|| w.strip_prefix("UTC")))
+        .next()?;
+    let (sign, rest) = match rest.chars().next() {
+        None => return Some(0),
+        Some('+') => (1, &rest[1..]),
+        Some('-') => (-1, &rest[1..]),
+        Some('\u{2212}') => (-1, &rest['\u{2212}'.len_utf8()..]),
+        Some(_) => return None,
+    };
+    let (hours, minutes) = rest.split_once(':').unwrap_or((rest, "0"));
+    let (hours, minutes): (u8, u8) = (hours.parse().ok()?, minutes.parse().ok()?);
+    let good = hours <= 14 && minutes < 60;
+    good.then(|| sign * (i64::from(hours) * 60 + i64::from(minutes)) * 60)
+}
+
+type Read = Result<Guidance, Nothing>;
+
+fn read_at(notice: &Notice, icons: &IconTable, now_s: u64) -> Read {
     if !notice.ongoing {
         return Err(Nothing::NotOngoing);
     }
@@ -198,6 +373,16 @@ pub fn read(notice: &Notice, icons: &IconTable) -> Result<Guidance, Nothing> {
     let lines = lines(notice);
     let texts: Vec<String> = lines.iter().map(|(_, line)| line.clone()).collect();
     let trip = read_trip(&texts);
+    let arrival = arrival(&texts, &trip, now_s);
+    let seconds_left = trip.minutes_left.map(|m| u64::from(m) * 60);
+    if let Some(read) = maps(notice, icons, &trip) {
+        return read.map(|guidance| Guidance {
+            metres_left: trip.distance_left.as_deref().and_then(whole_distance),
+            seconds_left,
+            arrival,
+            ..guidance
+        });
+    }
     // What speaks of the whole drive says nothing about the next turn.
     let mut parts: Vec<Part<'_>> = lines
         .iter()
@@ -225,7 +410,8 @@ pub fn read(notice: &Notice, icons: &IconTable) -> Result<Guidance, Nothing> {
             .and_then(distance)
             .map(|(m, _)| m)
             .or_else(|| parts.iter().find_map(|p| distance_left(p.text))),
-        seconds_left: trip.minutes_left.map(|m| u64::from(m) * 60),
+        seconds_left,
+        arrival,
         ..Guidance::default()
     };
     if let Some(state) = parts.iter().find_map(|p| state(p.text, navigation)) {
@@ -383,6 +569,12 @@ pub(super) fn distance(text: &str) -> Option<(u32, &str)> {
     (metres <= MAX_METRES).then_some((metres as u32, rest))
 }
 
+/// The metres of a text that is a distance and nothing else.
+pub(super) fn whole_distance(text: &str) -> Option<u32> {
+    let (metres, rest) = distance(text)?;
+    rest.is_empty().then_some(metres)
+}
+
 /// A number with a decimal point or comma, thousands, or a fraction.
 fn amount(text: &str) -> Option<f64> {
     let mut words = text.split(' ').filter(|w| !w.is_empty());
@@ -463,7 +655,7 @@ fn begins_road_type(text: &str) -> bool {
 }
 
 /// It has a duration in it, like "18 min" or "1h 5min".
-fn has_time(text: &str) -> bool {
+pub(super) fn has_time(text: &str) -> bool {
     const UNITS: [&str; 9] = [
         "h", "hr", "hrs", "hour", "hours", "min", "mins", "minute", "minutes",
     ];
@@ -512,15 +704,15 @@ fn cut_distance(line: &str) -> (String, Option<u32>) {
 
 /// What a line tells the driver to do.
 #[derive(Debug, PartialEq)]
-struct Told {
-    kind: TurnKind,
+pub(super) struct Told {
+    pub(super) kind: TurnKind,
     road: Option<String>,
     /// The line up to the name of the road.
     before_road: String,
 }
 
 /// Reads "Turn right onto Main St". `None` for a line that is no instruction.
-fn instruction(line: &str) -> Option<Told> {
+pub(super) fn instruction(line: &str) -> Option<Told> {
     let line = first_step(line);
     let mut words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
     let mut low: Vec<String> = words.iter().map(|w| bare(w)).collect();
@@ -764,7 +956,7 @@ fn way(head: &[String], i: usize) -> Option<TurnKind> {
 }
 
 /// The name of a road, if the text can be one.
-fn road(text: &str) -> Option<String> {
+pub(super) fn road(text: &str) -> Option<String> {
     let text = text.trim_matches(|c: char| c.is_whitespace() || ",;:.-".contains(c));
     let whole = matches!(distance(text), Some((_, "")));
     let good = !whole && text.chars().any(char::is_alphanumeric);
@@ -772,7 +964,7 @@ fn road(text: &str) -> Option<String> {
 }
 
 /// It may be a name, not a word of the app's own.
-fn is_name(part: &str) -> bool {
+pub(super) fn is_name(part: &str) -> bool {
     const OWN: [&str; 24] = [
         "app",
         "arrival",
@@ -847,7 +1039,7 @@ const ROAD_TYPES: [&str; 40] = [
 ];
 
 /// It looks like a road by itself: "Main St", "I-35", "FM 973".
-fn is_road(part: &str) -> bool {
+pub(super) fn is_road(part: &str) -> bool {
     let words: Vec<String> = part.split(' ').map(bare).collect();
     let compass = |w: &String| {
         matches!(
@@ -875,7 +1067,7 @@ fn is_road(part: &str) -> bool {
 }
 
 /// It has a word of a report, a traffic alert or an ad.
-fn is_alert(part: &str) -> bool {
+pub(super) fn is_alert(part: &str) -> bool {
     const WORDS: [&str; 37] = [
         "accident",
         "ad",
@@ -931,8 +1123,8 @@ fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::grid::drawn;
     use super::*;
-    use carlink_core::nav::NavApp;
 
     fn notice(texts: &[(&str, &str)]) -> Notice {
         let pairs = texts.iter().map(|(n, t)| ((*n).into(), (*t).into()));
@@ -944,6 +1136,7 @@ mod tests {
             texts: pairs.collect(),
             kinds: Vec::new(),
             icons: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -1291,7 +1484,7 @@ mod tests {
             r#"{"aa": "sharp_left", "BB": {"roundabout": {"exit": 2}}, "cc": "unknown",
                 "FF": "logo", "small": "logo", "dd": "sideways", "ee": 4}"#,
         );
-        assert_eq!(icons.0.len(), 5);
+        assert_eq!(icons.exact.len(), 5);
         let with = |texts: &[(&str, &str)], hashes: &[&str]| {
             let icons = hashes.iter().map(|h| ("large".into(), (*h).into()));
             Notice {
@@ -1438,12 +1631,152 @@ mod tests {
     fn a_missing_or_damaged_table_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("turn-icons.json");
-        assert!(IconTable::load(&path).0.is_empty());
+        assert!(IconTable::load(&path).exact.is_empty());
         for bad in ["", "[]", "{\"a\": "] {
             std::fs::write(&path, bad).unwrap();
-            assert!(IconTable::load(&path).0.is_empty());
+            assert!(IconTable::load(&path).exact.is_empty());
         }
         std::fs::write(&path, r#"{"0a": "left"}"#).unwrap();
-        assert_eq!(IconTable::load(&path).0["0a"], Icon::Shows(TurnKind::Left));
+        let left = Icon::Shows(TurnKind::Left);
+        assert_eq!(IconTable::load(&path).exact["0a"], left);
+    }
+
+    /// Noon of 25 Dec 2026, UTC.
+    const NOON: u64 = 1_798_200_000;
+
+    fn maps_notice(title: &str, text: &str, sub: &str) -> Notice {
+        let texts = [("title", title), ("text", text), ("subText", sub)];
+        let there = texts.into_iter().filter(|(_, t)| !t.is_empty());
+        Notice {
+            app: NavApp::GoogleMaps,
+            channel: Some("1_foreground_1".into()),
+            icons: vec![("large".into(), "aa".into()), ("small".into(), "bb".into())],
+            ..notice(&there.collect::<Vec<_>>())
+        }
+    }
+
+    const DRIVE: &str = "15 min \u{b7} 2.4 mi \u{b7} 12:15\u{202f}PM GMT+0 ETA";
+
+    fn read_maps(title: &str, text: &str, sub: &str) -> Read {
+        read_at(&maps_notice(title, text, sub), &IconTable::default(), NOON)
+    }
+
+    #[test]
+    fn google_maps_is_read_as_it_was_seen() {
+        for (title, text, metres) in [
+            ("0.5 mi", "Haymarket / A4", Some(805)),
+            ("20 yd", "Regent St. / A4201", Some(18)),
+            ("350 m", "Riverside Drive", Some(350)),
+            ("1.2 km", "Haymarket", Some(1_200)),
+            ("", "toward Little Argyll St", None),
+            ("500 ft", "toward Little Argyll St", Some(152)),
+        ] {
+            let read = read_maps(title, text, DRIVE).unwrap();
+            assert_eq!(read.metres_to_turn, metres, "{text}");
+            assert_eq!(read.turns.len(), 1, "{text}");
+            assert_eq!(read.turns[0].road.as_deref(), Some(text));
+            assert_eq!(read.turns[0].kind, TurnKind::Unknown);
+            assert_eq!(read.seconds_left, Some(900));
+            assert_eq!(read.metres_left, Some(3_862));
+            assert_eq!(read.arrival, Some(NOON + 900));
+        }
+        let long = "1 hr 5 min \u{b7} 104 km \u{b7} 13:05 ETA";
+        let read = read_maps("0.5 mi", "Haymarket", long).unwrap();
+        assert_eq!(read.seconds_left, Some(3_900));
+        assert_eq!(read.metres_left, Some(104_000));
+        assert_eq!(read.arrival, Some(NOON + 3_900));
+        // No distance yet, and a text that need not be a road.
+        let start = read_maps("", "Haymarket", DRIVE).unwrap();
+        assert!(start.turns.is_empty() && start.metres_left.is_some());
+        let state = read_maps("", "Rerouting\u{2026}", DRIVE).unwrap().state;
+        assert_eq!(state, GuidanceState::Rerouting);
+    }
+
+    #[test]
+    fn google_maps_without_the_signs_of_a_route_gives_no_turn() {
+        for (title, text, sub) in [
+            ("0.5 mi", "Haymarket", ""),
+            ("0.5 mi", "Haymarket", "15 min"),
+            ("0.5 mi", "Haymarket", "Google Maps"),
+            ("0.5 mi", "Crash ahead", DRIVE),
+            ("Haymarket", "Open now", DRIVE),
+        ] {
+            let read = read_maps(title, text, sub);
+            assert!(read.is_err(), "{title} {text} {sub}: {read:?}");
+        }
+        // Words count where there are some.
+        let told = read_maps("0.5 mi", "Turn left onto Haymarket", DRIVE).unwrap();
+        assert_eq!(told.turns[0].kind, TurnKind::Left);
+        // The same form in Waze is not known.
+        let mut other = maps_notice("0.5 mi", "Haymarket", DRIVE);
+        other.app = NavApp::Waze;
+        assert_eq!(nothing(&other), Nothing::NoTurn);
+    }
+
+    #[test]
+    fn the_arrow_of_google_maps_comes_from_its_shape() {
+        let entry =
+            |kind: &str, shape: &Grid| serde_json::json!({"kind": kind, "cells": shape.digits()});
+        let (left, slight) = (drawn::arrow(-90.0, 0.12, 96), drawn::arrow(-45.0, 0.12, 96));
+        let shapes = [
+            entry("left", &left),
+            entry("slight_left", &slight),
+            serde_json::json!({"kind": "right", "cells": "012"}),
+        ];
+        let icons = table(&serde_json::json!({ "shapes": shapes }).to_string());
+        assert_eq!(icons.shapes.len(), 2);
+        let kind = |icons: &IconTable, shape: &Grid| {
+            let mut to = maps_notice("0.5 mi", "Haymarket", DRIVE);
+            // The sign of the app is not known and does not matter.
+            to.shapes = vec![
+                ("small".into(), drawn::fork(81)),
+                ("large".into(), shape.clone()),
+            ];
+            read_at(&to, icons, NOON).unwrap().turns[0].kind
+        };
+        assert_eq!(kind(&icons, &drawn::arrow(-90.0, 0.12, 81)), TurnKind::Left);
+        assert_eq!(
+            kind(&icons, &drawn::arrow(-45.0, 0.12, 54)),
+            TurnKind::SlightLeft
+        );
+        for other in [
+            drawn::arrow(90.0, 0.12, 81),
+            drawn::arrow(0.0, 0.12, 81),
+            // Between the two.
+            drawn::arrow(-67.0, 0.12, 81),
+            drawn::roundabout(-90.0, 81),
+        ] {
+            assert_eq!(kind(&icons, &other), TurnKind::Unknown);
+        }
+        // One shape with two meanings has none.
+        let twice = [entry("left", &left), entry("exit_left", &left)];
+        let twice = table(&serde_json::json!({ "shapes": twice }).to_string());
+        assert_eq!(kind(&twice, &left), TurnKind::Unknown);
+        // The hash of the very picture goes first.
+        let exact = table(r#"{"aa": "u_turn"}"#);
+        assert_eq!(kind(&exact, &left), TurnKind::UTurn);
+    }
+
+    #[test]
+    fn the_arrival_is_taken_from_the_clock_and_checked() {
+        let at = |line: &str, minutes: u32| {
+            let line = format!("{minutes} min \u{b7} {line}");
+            let lines = [line];
+            arrival(&lines, &read_trip(&lines), NOON).map(|s| s as i64 - NOON as i64)
+        };
+        assert_eq!(at("12:15 PM GMT+0 ETA", 14), Some(900));
+        assert_eq!(at("5:45 PM GMT+5:30 ETA", 15), Some(900));
+        assert_eq!(at("7:15 AM GMT-5 ETA", 15), Some(900));
+        assert_eq!(at("12:15 PM UTC", 15), Some(900));
+        // After midnight there.
+        assert_eq!(at("1:15 AM GMT+13", 15), Some(900));
+        // The clock does not fit: that of the Pi may be wrong.
+        assert_eq!(at("9:14 AM GMT+0 ETA", 15), None);
+        // The zone is not told: any whole quarter of an hour can be right.
+        assert_eq!(at("6:15 AM", 15), Some(900));
+        assert_eq!(at("06:16", 15), Some(960));
+        assert_eq!(at("6:15 AM CST", 15), Some(900));
+        assert_eq!(at("6:20 AM", 15), None);
+        assert_eq!(at("12:15 PM GMT+99", 15), Some(900));
     }
 }

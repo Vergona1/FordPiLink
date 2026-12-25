@@ -1,6 +1,8 @@
 package org.fordpilink.location;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -17,7 +19,8 @@ import java.util.Set;
  * came on.
  *
  * <p>Of each notification only the newest state waits to be sent, so a slow
- * link gets fewer reports, not older ones.
+ * link gets fewer reports, not older ones. The same goes for the turn panel of
+ * Waze, which {@link PanelWatch} reads.
  */
 final class TurnFeed implements ControlClient.News {
     /** One notification. */
@@ -43,6 +46,10 @@ final class TurnFeed implements ControlClient.News {
     /** Said for an age that is not known: too old for any use. */
     static final long UNKNOWN_AGE_MS = 3600000;
 
+    // No key of Android looks like these.
+    private static final String PANEL = "panel";
+    private static final String SCREEN = "screen";
+
     private static final class Pending {
         final String start;
         final long ageMs;
@@ -63,6 +70,11 @@ final class TurnFeed implements ControlClient.News {
     private Object connection;
     private boolean wanted;
     private boolean tellSource;
+    private List<String> panelNames = Collections.emptyList();
+    private boolean screenWanted;
+    /** Counts the wishes of the daemon. */
+    private long asks;
+    private Runnable panelWake;
 
     /** The listener came, or went (null). */
     void setSource(Source now) {
@@ -82,15 +94,66 @@ final class TurnFeed implements ControlClient.News {
         }
     }
 
-    /** The daemon wants reports, or no more. Without a connection nobody wants any. */
-    void follow(boolean on) {
+    /** Called when the wish for the panel of Waze is new or has ended. */
+    synchronized void setPanelWake(Runnable wake) {
+        panelWake = wake;
+    }
+
+    /** 0 while nobody wants the panel; another number each time it is asked for. */
+    synchronized long panelAsked() {
+        return wanted && !panelNames.isEmpty() ? asks : 0;
+    }
+
+    /** The resource names in the panel, the best first. */
+    synchronized List<String> panelNames() {
+        return panelNames;
+    }
+
+    /** Whether the daemon wants to know what a searched screen is made of. */
+    synchronized boolean screenAsked() {
+        return screenWanted;
+    }
+
+    /** What the panel of Waze shows, or that there is none: members of a JSON object. */
+    void panel(String members) {
+        tellOfWaze(PANEL, members);
+    }
+
+    /** What the screen of Waze is made of. */
+    void screen(String members) {
+        tellOfWaze(SCREEN, members);
+    }
+
+    private synchronized void tellOfWaze(String key, String members) {
+        if (panelAsked() != 0) {
+            pending.put(key, new Pending(
+                    "\"app\":\"" + ScreenControl.WAZE + "\"," + members, 0));
+            notifyAll();
+        }
+    }
+
+    /**
+     * The daemon wants reports, or no more. Without a connection nobody wants any.
+     * With {@code names} it wants the panel of Waze too, and with {@code screen} also
+     * what a screen is made of that was searched for it.
+     */
+    void follow(boolean on, List<String> names, boolean screen) {
         Source ask;
+        Runnable wake;
         synchronized (this) {
             wanted = on && connection != null;
+            panelNames = names;
+            screenWanted = screen;
+            asks++;
+            wake = panelWake;
+            pending.clear();
             forget();
             tellSource = wanted;
             ask = wanted ? source : null;
             notifyAll();
+        }
+        if (wake != null) {
+            wake.run();
         }
         if (ask != null) {
             ask.readAll();
@@ -159,7 +222,8 @@ final class TurnFeed implements ControlClient.News {
 
     /** Call with the lock held. */
     private void forget() {
-        pending.clear();
+        // The panel does not come from the listener.
+        pending.keySet().retainAll(Arrays.asList(PANEL, SCREEN));
         known.clear();
     }
 
@@ -171,7 +235,7 @@ final class TurnFeed implements ControlClient.News {
     @Override
     public synchronized void begin(Object now) {
         connection = now;
-        follow(false);
+        follow(false, Collections.<String>emptyList(), false);
     }
 
     /** Nothing is read any more, and what waits is dropped. */
@@ -179,7 +243,7 @@ final class TurnFeed implements ControlClient.News {
     public synchronized void end(Object old) {
         if (connection == old) {
             connection = null;
-            follow(false);
+            follow(false, Collections.<String>emptyList(), false);
         }
     }
 

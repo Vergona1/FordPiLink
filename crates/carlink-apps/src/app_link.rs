@@ -269,7 +269,8 @@ impl AppLink {
                 until: Instant::now() + self.limits.answer,
                 reply: None,
             });
-            let ask = json!({"id": id, "op": "turns", "on": true});
+            let mut ask = turns.wish();
+            ask["id"] = json!(id);
             if !put(&mut output, &format!("{ask}\n")).await {
                 return;
             }
@@ -924,13 +925,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_handle, stop) = ShutdownHandle::new();
         let vehicle = carlink_core::vehicle::VehicleBus::new(5_000);
-        let turns = Turns::spawn(dir.path(), false, vehicle, stop.clone());
+        let turns = Turns::spawn(dir.path(), None, false, vehicle, stop.clone());
         let guidance = turns.watch();
         let there = || guidance.borrow().is_some();
         let (link, addr) = listening(PATIENT, Some(turns), stop).await;
         let mut old = FakeApp::linked(&link, addr).await;
         let wish = old.request().await;
         assert_eq!((&wish["op"], &wish["on"]), (&json!("turns"), &json!(true)));
+        assert_eq!(wish["panel"][0], "navBarDistance");
         old.send(&json!({"id": wish["id"], "ok": {}}).to_string())
             .await;
         old.send(r#"{"turns":{"listening":true}}"#).await;

@@ -354,6 +354,22 @@ fn a_route_that_is_not_told_again_is_cleared() {
 }
 
 #[test]
+fn a_route_that_is_told_again_unchanged_stays_without_more_messages() {
+    let mut rig = Rig::new(true, false);
+    rig.ask(&[]);
+    rig.route(Some(two_turns()));
+    rig.wait(1_500);
+    assert!(!rig.told().is_empty());
+    for _ in 0..3 * LIFE.as_secs() {
+        rig.wait(1_000);
+        rig.route(Some(two_turns()));
+    }
+    assert!(rig.told().is_empty());
+    rig.wait(LIFE.as_millis() as u64);
+    assert_eq!(states(&rig.told()).first(), Some(&Some(0)));
+}
+
+#[test]
 fn a_lost_route_is_cleared_at_once() {
     let mut rig = Rig::new(true, false);
     rig.ask(&[1]);

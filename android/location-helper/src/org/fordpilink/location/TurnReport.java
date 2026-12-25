@@ -5,7 +5,8 @@ import java.util.List;
 
 /**
  * What one notification shows, as the daemon is told: its texts by field name,
- * the types of what is not text, and icons as a hash. No picture leaves the app.
+ * the types of what is not text, and icons as a hash and a rough shape. No
+ * picture leaves the app.
  */
 final class TurnReport {
     static final int MAX_FIELDS = 60;
@@ -20,6 +21,7 @@ final class TurnReport {
     private final List<String[]> texts = new ArrayList<String[]>();
     private final List<String[]> kinds = new ArrayList<String[]>();
     private final List<String[]> icons = new ArrayList<String[]>();
+    private final List<String[]> shapes = new ArrayList<String[]>();
 
     /** The category and the channel may be null. */
     TurnReport(boolean ongoing, String category, String channel) {
@@ -53,6 +55,13 @@ final class TurnReport {
         }
     }
 
+    /** The shape of an icon, see {@link IconShape}; null for none. */
+    void shape(String name, String cells) {
+        if (cells != null) {
+            add(shapes, name, cells);
+        }
+    }
+
     private static void add(List<String[]> to, String name, String value) {
         if (to.size() < MAX_FIELDS) {
             to.add(new String[] {cut(name, MAX_NAME), value});
@@ -75,6 +84,7 @@ final class TurnReport {
         pairs(out, "texts", texts);
         pairs(out, "kinds", kinds);
         pairs(out, "icons", icons);
+        pairs(out, "shapes", shapes);
         return out.toString();
     }
 

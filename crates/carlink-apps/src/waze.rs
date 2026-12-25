@@ -38,6 +38,41 @@ mod view;
 
 use run::Run;
 
+/// The resource names in Waze's turn panel, for [`crate::turns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnLabels {
+    pub distance: Vec<String>,
+    pub street: Vec<String>,
+    pub toward: Vec<String>,
+    pub direction: Vec<String>,
+}
+
+impl TurnLabels {
+    /// With the corrections of the label file.
+    pub fn load(file: Option<&std::path::Path>) -> Self {
+        let labels = labels::Labels::load(file);
+        let names = |el| labels.get(el).res.clone();
+        Self {
+            distance: names(labels::El::TurnDistance),
+            street: names(labels::El::TurnStreet),
+            toward: names(labels::El::TurnToward),
+            direction: names(labels::El::TurnDirection),
+        }
+    }
+
+    /// All of them, the surest first.
+    pub fn all(&self) -> impl Iterator<Item = &String> {
+        let lists = [&self.distance, &self.street, &self.toward, &self.direction];
+        lists.into_iter().flatten()
+    }
+}
+
+impl Default for TurnLabels {
+    fn default() -> Self {
+        Self::load(None)
+    }
+}
+
 /// Time for a task, without closing afterwards (2.5 s for each screen it opened).
 const LIMIT: Duration = Duration::from_secs(12);
 

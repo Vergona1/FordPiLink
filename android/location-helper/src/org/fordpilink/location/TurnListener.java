@@ -185,7 +185,7 @@ public final class TurnListener extends NotificationListenerService {
         if (view instanceof TextView) {
             out.field(name, ((TextView) view).getText());
         } else if (view instanceof ImageView && ((ImageView) view).getDrawable() != null) {
-            out.icon(name, hash(((ImageView) view).getDrawable()));
+            icon(out, name, ((ImageView) view).getDrawable());
         }
         out.field(name, view.getContentDescription());
         if (view instanceof ViewGroup) {
@@ -210,14 +210,21 @@ public final class TurnListener extends NotificationListenerService {
 
     private void icon(TurnReport out, String name, Icon icon) {
         if (icon != null) {
-            Drawable drawable = icon.loadDrawable(this);
-            out.icon(name, drawable == null ? null : hash(drawable));
+            icon(out, name, icon.loadDrawable(this));
         }
     }
 
-    /** Null for a picture that cannot be drawn or is empty. */
-    private static String hash(Drawable icon) {
-        int px = TurnReport.ICON_PX;
+    /** The hash of an icon, null for one that cannot be drawn or is empty, and its shape. */
+    private static void icon(TurnReport out, String name, Drawable icon) {
+        int[] small = icon == null ? null : pixels(icon, TurnReport.ICON_PX);
+        String hash = small == null ? null : TurnReport.iconHash(small);
+        out.icon(name, hash);
+        int[] large = hash == null ? null : pixels(icon, IconShape.DRAWN_PX);
+        out.shape(name, large == null ? null : IconShape.of(large, IconShape.DRAWN_PX));
+    }
+
+    /** Null for a picture that cannot be drawn. */
+    private static int[] pixels(Drawable icon, int px) {
         try {
             Drawable drawn = icon;
             if (icon instanceof BitmapDrawable) {
@@ -230,7 +237,7 @@ public final class TurnListener extends NotificationListenerService {
             drawn.draw(new Canvas(small));
             int[] argb = new int[px * px];
             small.getPixels(argb, 0, px, 0, 0, px, px);
-            return TurnReport.iconHash(argb);
+            return argb;
         } catch (RuntimeException e) {
             return null;
         }

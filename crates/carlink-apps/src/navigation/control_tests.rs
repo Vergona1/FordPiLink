@@ -975,6 +975,41 @@ async fn google_maps_tells_the_drive_by_notification_then_screen() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_turn_that_is_read_all_the_time_goes_before_old_lines() {
+    use carlink_core::nav::{Turn, TurnKind};
+    let mut b = bench(None);
+    let (source, turns) = watch::channel(None);
+    let nav = Arc::into_inner(b.nav).unwrap();
+    b.nav = Arc::new(nav.with_turns(turns));
+    b.car.state().maps = vec!["18 min", "12 mi \u{b7} 5:42 PM"];
+    b.car.state().lines = vec!["0.4 mi".into(), "Turn right onto Main St".into()];
+    source.send_replace(Some(Guidance {
+        turns: vec![Turn {
+            kind: TurnKind::Left,
+            road: Some("Elm Ave".into()),
+            metres: None,
+        }],
+        metres_to_turn: Some(152),
+        seconds_left: Some(1_000),
+        ..Guidance::default()
+    }));
+    b.drive(NavApp::GoogleMaps, at("Lake", 31.0, -97.0)).await;
+    let drive = b.nav.progress().await.unwrap();
+    assert_eq!(drive.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+    assert_eq!(drive.next_turn_distance.as_deref(), Some("500 ft"));
+    assert_eq!(drive.arrival.as_deref(), Some("5:42 PM"));
+    assert_eq!(drive.minutes_left, Some(18));
+    // The app shows nothing now, but the turn is known.
+    b.car.state().maps.clear();
+    b.car.state().lines.clear();
+    let drive = b.nav.progress().await.unwrap();
+    assert_eq!(drive.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+    assert_eq!(drive.minutes_left, Some(17));
+    source.send_replace(None);
+    assert!(b.nav.progress().await.is_err());
+}
+
 #[test]
 fn a_stop_goes_where_it_costs_least() {
     let car = Some(GeoPoint::new(30.0, -97.0));

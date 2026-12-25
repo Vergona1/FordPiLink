@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
+use carlink_core::nav::Guidance;
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
     AppId, AppInfo, AssistantUiState, CallState, CallStatus, Contact, Destination, DictationPhase,
@@ -153,6 +154,8 @@ pub struct ShellState {
     pub nav_answer: Option<(u64, Result<NavOutcome, ServiceError>)>,
     /// Navigation status.
     pub nav: NavStatus,
+    /// The next turn, already counted down by the daemon; `None` when it is not known.
+    pub turns: Option<Guidance>,
     /// Recent destinations, newest first.
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
@@ -229,6 +232,7 @@ impl Default for ShellState {
             places: None,
             nav_answer: None,
             nav: NavStatus::default(),
+            turns: None,
             recents: Vec::new(),
             arrival: None,
             recent_apps: Vec::new(),
@@ -286,6 +290,8 @@ impl ShellState {
                 // Events and answers are not replayed: a new daemon does not know
                 // this arrival, nor the requests the old one was working on.
                 self.arrival = None;
+                // Nobody counts it down any more.
+                self.turns = None;
                 self.suggestions = None;
                 self.nav_answer = None;
                 self.dictation = DictationState::default();
@@ -344,6 +350,7 @@ impl ShellState {
                 }
                 self.nav = status;
             }
+            ShellEvent::Turns { guidance } => self.turns = guidance,
             ShellEvent::RecentApps { apps } => self.recent_apps = apps,
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {
@@ -668,7 +675,11 @@ mod tests {
             0,
         );
         assert!(s.arrival.is_some() && s.suggestions.is_some() && s.nav_answer.is_some());
+        let guidance = Some(Guidance::default());
+        s.apply(event(ShellEvent::Turns { guidance }), 0);
+        assert!(s.turns.is_some());
         s.apply(ShellInput::Disconnected("eof".into()), 0);
+        assert!(s.turns.is_none(), "a turn that nobody counts down");
         assert!(!s.connected && !s.hello);
         assert!(s.arrival.is_none(), "a new daemon does not know this id");
         assert!(s.suggestions.is_none() && s.nav_answer.is_none());

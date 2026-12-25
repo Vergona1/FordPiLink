@@ -341,11 +341,12 @@ pub async fn start(
     if let Some(link) = &link {
         nav = nav.with_control(NavControl::new(link.clone(), waze_options(&cfg)));
     }
-    let nav = Arc::new(nav);
-    let turns = turns.map(|turns| {
+    if let Some(turns) = &turns {
         turns.follow_route(nav.route_app());
-        turns.watch()
-    });
+        nav = nav.with_turns(turns.watch());
+    }
+    let nav = Arc::new(nav);
+    let turns = turns.map(|turns| turns.watch());
     let router = DestinationRouter::new(
         cfg.clone(),
         nav.clone(),
@@ -607,7 +608,13 @@ fn link_to_android(
     let control = &cfg.nav.control;
     let turns = control.turns.then(|| {
         let dir = &cfg.general.data_dir;
-        Turns::spawn(dir, control.diagnostic, vehicle.clone(), shutdown.clone())
+        Turns::spawn(
+            dir,
+            Some(&control.waze_labels),
+            control.diagnostic,
+            vehicle.clone(),
+            shutdown.clone(),
+        )
     });
     let link = AppLink::spawn(
         location_feed::bridge_address,

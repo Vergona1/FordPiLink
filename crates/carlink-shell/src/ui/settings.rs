@@ -621,7 +621,10 @@ impl ShellApp {
         if group.row(pen, "Reduce motion", None, End::Switch(reduced), true) {
             a.push(set("shell.reduce_motion", json!(!reduced)));
         }
-        let mut apps = Group::new(pen, FIRST + ROW * 3.0 + frame::GROUP_GAP, 1);
+        let mut apps = Group::new(pen, FIRST + ROW * 3.0 + frame::GROUP_GAP, 2);
+        if apps.row(pen, "Side bar", None, End::Leads("Choose the apps"), true) {
+            a.push(UiAction::Open(Screen::SideBar));
+        }
         let end = End::Value("Back to the original order");
         if apps.row(pen, "Reset app layout", None, end, true) {
             a.push(set("shell.home", json!(HomeLayout::default())));
@@ -841,6 +844,7 @@ mod tests {
             take_targets();
             tap(&l, at, |ui, a| match app.stack.current() {
                 Screen::Display => app.draw_display(ui, &l, &palette, a),
+                Screen::SideBar => app.draw_side_bar_settings(ui, &l, &palette, a),
                 Screen::Bluetooth => app.draw_iphone(ui, &l, &palette, a),
                 Screen::BluetoothSwitches => app.draw_bluetooth_switches(ui, &l, &palette, a),
                 Screen::Pairing => app.draw_pairing(ui, &l, &palette, a),
@@ -981,6 +985,10 @@ mod tests {
             app.open(Screen::Display);
             let night = set_to("shell.theme", json!("dark"));
             assert_eq!(tap_row(&mut app, size, "Night"), night);
+            let side_bar = [UiAction::Open(Screen::SideBar)];
+            assert_eq!(tap_row(&mut app, size, "Side bar"), side_bar);
+            tap_row(&mut app, size, "back-circle");
+            assert_eq!(app.stack.current(), Screen::Display);
             let reset = set_to("shell.home", json!(HomeLayout::default()));
             assert_eq!(tap_row(&mut app, size, "Reset"), reset);
         }

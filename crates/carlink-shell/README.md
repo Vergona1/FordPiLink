@@ -66,9 +66,9 @@ The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
 
 - **Background** (`background.rs`): a still picture of our own, drawn once for each size.
 - **Icons:** 5 x 2 on a picture 1700 px wide or wider, else 4 x 2. The order is one list for both.
-- **Open:** tap an app. When it comes to the front its opening picture stays for 250 ms, so
+- **Open:** tap an app. When it comes to the front, what is shown stays for 250 ms, so
   that no other window flashes. **Arrange:** hold an app, then drag it; the minus badge hides
-  it, the side bar takes up to three pinned apps, and Undo and Done are at the top.
+  it, the side bar takes up to four apps, and Undo and Done are at the top.
 - **Side bar:** see [below](#side-bar). It is always on the left; a right-hand-drive layout is
   not made.
 - **Settings, Display:** day, night or automatic colours, the size of the Android apps (100, 125 or
@@ -81,7 +81,7 @@ To look at a screen without a window (a software-drawn PPM picture):
 cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
-Screens: `home`, `arrange`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
+Screens: `home`, `arrange`, `arrange-bar`, `arrange-order`, `arrange-off`, `side-bar`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
 pages `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
 (`call-active`, `call-map` and more, see the example) and the names of `--screen`.
 
@@ -242,7 +242,8 @@ From top to bottom:
   (`DisplayInfo::other_area`). They ignore more taps for 2 s or until the new size is there.
 - The clock. A tap starts the assistant; while it works the clock is an amber microphone, and a tap ends it.
 - Signal and Wi-Fi, crossed out when missing, and a green dot while the picture goes to the car.
-- The three apps used last, or the pinned ones. A red dot marks news.
+- Four fixed apps (Waze, Spotify, Phone and Assistant at first), chosen by dragging or in Settings, Display,
+  Side bar. A mark shows the one in front; one without a place shows inside Home. A red dot marks news.
 - End during a call. Otherwise Back, only over an external app: our own deeper pages have a Back of their own.
 - Home. Held for 0.9 s over an app it opens the type-into-app sheet. That types into the focused field with
   `TypeText`. Go sends the text; it is never logged. The sheet closes, and its text is dropped, as soon as

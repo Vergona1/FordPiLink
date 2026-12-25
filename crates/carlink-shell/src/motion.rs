@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use carlink_core::AppId;
+use egui::emath::TSTransform;
 use egui::layers::ShapeIdx;
-use egui::{Color32, Rect, Shape, Ui, Vec2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Ui, Vec2, vec2};
 
 use crate::screen::{Screen, SettingsPage};
 
@@ -38,6 +39,8 @@ pub const TAB_MS: f32 = 167.0;
 pub const TURN_MS: f32 = 167.0;
 /// Icons that make room.
 pub const ROOM_MS: f32 = 167.0;
+/// An icon in the hand that gets the size of the side bar, or of the launcher.
+pub const HELD_MS: f32 = 133.0;
 /// A card that comes.
 pub const CARD_IN_MS: f32 = 233.0;
 /// A card that goes.
@@ -361,6 +364,8 @@ pub struct Motion {
     /// Where the screen comes from: 1 is the right, -1 the left.
     from: f32,
     pill: Option<Glide>,
+    /// How small the icon in the hand is: 1 is the size of the side bar.
+    held: Glide,
     cards: Vec<Card>,
     /// The picture the cards were drawn in last.
     cards_seen: u64,
@@ -383,6 +388,7 @@ impl Default for Motion {
             screen: Glide::rest(1.0),
             from: 1.0,
             pill: None,
+            held: Glide::rest(0.0),
             cards: Vec::new(),
             cards_seen: 0,
             settling: HashMap::new(),
@@ -503,6 +509,17 @@ impl Motion {
         self.watch(pill)
     }
 
+    /// How far the icon in the hand is from its size in the launcher (0) to the one
+    /// of the side bar (1).
+    pub(crate) fn held(&mut self, small: bool, at_once: bool) -> f32 {
+        let to = f32::from(u8::from(small));
+        if at_once || self.instant || self.reduced {
+            self.held = Glide::rest(to);
+        }
+        self.held.aim(to, HELD_MS, self.now);
+        self.watch(self.held)
+    }
+
     /// Where the pill of the chosen tab is, from its place, and how much one sees.
     pub(crate) fn tab(&mut self, tabs: &str, place: egui::Pos2) -> (Vec2, f32) {
         let key = Settled(egui::Id::unique(("tab", tabs)));
@@ -512,6 +529,13 @@ impl Motion {
     /// The same for an icon of the launcher. It moves only while apps are arranged.
     pub(crate) fn icon(&mut self, app: &AppId, place: egui::Pos2, moves: bool) -> (Vec2, f32) {
         let key = Settled(egui::Id::unique(("icon", app)));
+        self.settle(key, place, ROOM_MS, moves)
+    }
+
+    /// The same for an app of the side bar. One that was not in the picture before is
+    /// at once at its place, and so is one that does not move (`moves`).
+    pub(crate) fn bar_icon(&mut self, app: &AppId, place: egui::Pos2, moves: bool) -> (Vec2, f32) {
+        let key = Settled(egui::Id::unique(("bar-icon", app)));
         self.settle(key, place, ROOM_MS, moves)
     }
 
@@ -635,8 +659,27 @@ impl Motion {
 
 /// The end of what has been drawn so far.
 pub(crate) fn mark(ui: &Ui) -> ShapeIdx {
-    let layer = ui.layer_id();
-    ui.ctx().graphics_mut(|g| g.entry(layer).next_idx())
+    mark_on(ui.painter())
+}
+
+/// The same for what `painter` draws on.
+pub(crate) fn mark_on(painter: &Painter) -> ShapeIdx {
+    let layer = painter.layer_id();
+    painter.ctx().graphics_mut(|g| g.entry(layer).next_idx())
+}
+
+/// Stretches what was drawn since `mark` around `middle`.
+pub(crate) fn scale(painter: &Painter, mark: ShapeIdx, middle: Pos2, by: f32) {
+    if by == 1.0 {
+        return;
+    }
+    let all = TSTransform::new(middle.to_vec2() * (1.0 - by), by);
+    painter.ctx().graphics_mut(|g| {
+        let list = g.entry(painter.layer_id());
+        for i in mark.0..list.next_idx().0 {
+            list.mutate_shape(ShapeIdx(i), |clipped| clipped.shape.transform(all));
+        }
+    });
 }
 
 /// What was drawn since `mark`.
@@ -692,11 +735,13 @@ fn fade(shape: &mut Shape, share: f32) {
 mod tests {
     use super::*;
 
-    const EVERY: [f32; 9] = [
+    const EVERY: [f32; 11] = [
         DEEPER_MS,
         BACK_MS,
         TAB_MS,
         TURN_MS,
+        ROOM_MS,
+        HELD_MS,
         CARD_IN_MS,
         CARD_OUT_MS,
         COVER_MS,

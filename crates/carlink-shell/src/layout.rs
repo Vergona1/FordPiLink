@@ -571,7 +571,7 @@ mod tests {
                 l.bar_hit(bar::RESIZE_HIT.center().y, bar::RESIZE_HIT.height()),
                 l.bar_hit(bar::CLOCK_HIT.center().y, bar::CLOCK_HIT.height()),
             ];
-            hits.extend(bar::RECENT_CY.map(|cy| l.bar_hit(cy, bar::RECENT_HIT_HEIGHT)));
+            hits.extend(bar::APP_CY.map(|cy| l.bar_hit(cy, bar::APP_HIT_HEIGHT)));
             hits.push(l.bar_hit(bar::SLOT_CY, bar::SLOT.y));
             hits.push(l.bar_hit(bar::HOME_HIT.center().y, bar::HOME_HIT.height()));
             for pair in hits.windows(2) {

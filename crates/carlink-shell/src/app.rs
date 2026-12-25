@@ -34,7 +34,7 @@ use crate::screen::{PhoneTab, Screen, ScreenStack, SettingsPage};
 use crate::search::SearchModel;
 use crate::state::{Gates, ShellInput, ShellState, TOAST_TTL_MS};
 use crate::theme::{self, Palette};
-use crate::tiles::{self, Recents, TileAction};
+use crate::tiles::{self, TileAction};
 use crate::ui::dock::HomePress;
 use crate::ui::home::{HomeView, Opening};
 use crate::ui::overlay::assistant_active;
@@ -153,8 +153,6 @@ pub enum UiAction {
     OpenApp(AppId),
     /// Open (`true`) or close "Set up with your phone". Open again: a new code.
     PhoneSetup(bool),
-    /// Take an app out of the dock.
-    Unpin(AppId),
 }
 
 /// What the pump remembers about the assistant to open and close its panel.
@@ -228,10 +226,8 @@ pub struct ShellApp {
     seen_gate: bool,
     /// The window is marked as see-through. It is made that way.
     see_through: bool,
-    /// The apps in the side bar.
-    pub(crate) recents: Recents,
-    /// The app that was noted there last.
-    seen_app: Option<AppId>,
+    /// The place of the side bar that is chosen in the settings.
+    pub(crate) bar_place: usize,
     /// The finger on Home.
     pub(crate) home_press: HomePress,
     /// The colours a fade started from, the ones it goes to, and since when.
@@ -321,8 +317,7 @@ impl ShellApp {
             seen_uncovered: false,
             seen_gate: false,
             see_through: true,
-            recents: Recents::default(),
-            seen_app: None,
+            bar_place: 0,
             home_press: HomePress::Up,
             fade: (Palette::DARK, Palette::DARK, 0),
             fade_player: false,
@@ -641,37 +636,12 @@ impl ShellApp {
         }
     }
 
-    /// Keeps the side bar's list of the apps used last.
-    fn watch_recents(&mut self) {
-        let app = if self.state.external_foreground() {
-            self.state.foreground.clone()
-        } else {
-            self.stack.current().app_id()
-        };
-        if app == Some(AppId::Phone) && std::mem::take(&mut self.state.missed_calls) > 0 {
+    /// Whoever opens the phone sees the calls that were missed.
+    fn watch_missed_calls(&mut self) {
+        let phone = self.stack.current() == Screen::Phone && !self.state.external_foreground();
+        if phone && std::mem::take(&mut self.state.missed_calls) > 0 {
             self.stack.phone = PhoneTab::Recents;
         }
-        if !self.state.recent_apps.is_empty() {
-            let last = std::mem::take(&mut self.state.recent_apps);
-            let pins = self.look().home.pins;
-            self.recents.bring_back(&last, &pins);
-        }
-        if app != self.seen_app {
-            self.seen_app.clone_from(&app);
-            if let Some(app) = app {
-                self.note_app(&app);
-            }
-        }
-    }
-
-    /// `app` was used just now.
-    fn note_app(&mut self, app: &AppId) {
-        let app = match app {
-            AppId::NowPlaying => &AppId::Spotify,
-            app => app,
-        };
-        let pins = self.look().home.pins;
-        self.recents.opened(app, &pins);
     }
 
     /// Ends arranging when it was left alone or something else needs the screen.
@@ -712,17 +682,18 @@ impl ShellApp {
         };
         self.home.let_go();
         if let Some(home) = arranging.finish() {
-            if home.pins != self.look().home.pins {
-                // The new choice is what the side bar shows now.
-                self.recents.forget();
-            }
-            if let Some(settings) = &mut self.state.settings {
-                settings.look.home = home.clone();
-            }
-            self.send(ShellCommand::SetSetting {
-                key: "shell.home".to_owned(),
-                value: serde_json::json!(home),
-            });
+            self.save_home(home);
+        }
+    }
+
+    /// Shows another arrangement at once and has the daemon save it.
+    pub(crate) fn save_home(&mut self, home: carlink_core::HomeLayout) {
+        self.send(ShellCommand::SetSetting {
+            key: "shell.home".to_owned(),
+            value: serde_json::json!(home),
+        });
+        if let Some(settings) = &mut self.state.settings {
+            settings.look.home = home;
         }
     }
 
@@ -825,6 +796,7 @@ impl ShellApp {
             | Screen::NowPlaying
             | Screen::Video
             | Screen::Display
+            | Screen::SideBar
             | Screen::BluetoothSwitches
             | Screen::Pairing => {}
         }
@@ -944,11 +916,6 @@ impl ShellApp {
                 self.open_setup(now_ms);
             }
             UiAction::PhoneSetup(false) => self.close_setup(),
-            UiAction::Unpin(app) => {
-                if let Some(arranging) = &mut self.home.arranging {
-                    arranging.change(|l| l.pins.retain(|p| *p != app));
-                }
-            }
         }
     }
 
@@ -1116,7 +1083,7 @@ impl ShellApp {
             self.open_app(app);
         }
         self.watch_opening(now_ms);
-        self.watch_recents();
+        self.watch_missed_calls();
         self.watch_arranging(now_ms);
         self.watch_page_field();
         self.watch_dictation(now_ms);
@@ -1212,10 +1179,6 @@ impl ShellApp {
         if status != self.seen_call {
             let was = self.seen_call;
             self.seen_call = status;
-            if was == CallStatus::Idle || status == CallStatus::Active {
-                // One tap away, also beside a map.
-                self.note_app(&AppId::Phone);
-            }
             if matches!(was, CallStatus::Idle | CallStatus::Incoming)
                 && matches!(
                     status,
@@ -1478,6 +1441,10 @@ impl ShellApp {
             (None, "bluetooth-switches") => {
                 self.open(Screen::Bluetooth);
                 self.open(Screen::BluetoothSwitches);
+            }
+            (None, "side-bar") => {
+                self.open(Screen::Display);
+                self.open(Screen::SideBar);
             }
             (None, "phone-keypad") => {
                 self.open(Screen::Phone);
@@ -2248,12 +2215,9 @@ mod tests {
     }
 
     #[test]
-    fn the_last_drive_fills_the_side_bar_and_its_route_waits_for_a_tap() {
+    fn the_route_of_the_last_drive_waits_for_a_tap() {
         let mut app = demo();
         app.pump(0);
-        app.recents.forget();
-        let last = vec![AppId::YouTube, AppId::Android("com.example".into())];
-        inject(&mut app, ShellEvent::RecentApps { apps: last.clone() });
         let destination = Destination::from_query("Camp", DestinationSource::Shortcut);
         inject(
             &mut app,
@@ -2263,7 +2227,6 @@ mod tests {
             },
         );
         app.pump(0);
-        assert_eq!(app.recents.shown(&[])[..2], last);
         assert!(app.state.arrival.as_ref().is_some_and(|a| a.again));
         let running = app.state.nav.navigating;
         app.apply(UiAction::ResolveArrival { accept: false });
@@ -2596,35 +2559,39 @@ mod tests {
     }
 
     #[test]
-    fn the_side_bar_follows_the_apps_that_are_used() {
+    fn the_side_bar_never_moves_by_itself_and_knows_the_app_in_front() {
         let mut app = demo();
         app.pump(0);
-        let pins = app.look().home.pins;
-        assert_eq!(app.dock_apps(), pins);
-        launch(&mut app, AppId::Waze);
-        assert_eq!(app.dock_apps()[0], AppId::Waze);
-        app.open(Screen::NowPlaying);
-        app.pump(0);
-        launch(&mut app, AppId::YouTube);
-        let all = [AppId::YouTube, AppId::Spotify, AppId::Waze];
-        assert_eq!(app.dock_apps(), all);
-        launch(&mut app, AppId::Waze);
-        app.apply(UiAction::Home);
-        app.pump(0);
-        assert_eq!(app.dock_apps(), all, "every app keeps its place");
-        // Other pins are a new choice.
-        let mut arranging = arrange::Arranging::new(app.look().home, 0);
-        arranging.change(|l| l.pins = vec![AppId::Settings]);
-        app.home.arranging = Some(arranging);
-        assert_eq!(app.dock_apps(), [AppId::Settings]);
-        app.finish_arranging();
-        assert_eq!(app.dock_apps(), [AppId::Settings]);
-        // A call can be reached beside the map.
-        launch(&mut app, AppId::Waze);
+        let bar = |app: &ShellApp| app.places(&app.look().home);
+        let four = [AppId::Waze, AppId::Spotify, AppId::Phone, AppId::Assistant].map(Some);
+        assert_eq!((bar(&app), app.front_app()), (four.clone(), None));
+        for front in [
+            AppId::Waze,
+            AppId::YouTube,
+            AppId::Android("com.spotify.music".into()),
+            AppId::GoogleMaps,
+        ] {
+            launch(&mut app, front.clone());
+            assert_eq!(app.front_app(), Some(front));
+            assert_eq!(bar(&app), four);
+        }
+        // A call beside the map moves nothing either.
         inject(&mut app, call_event(CallStatus::Dialing, "1", None));
         app.pump(0);
-        assert_eq!(app.dock_apps()[0], AppId::Phone);
         assert!(!app.centre_is_ours());
+        assert_eq!(bar(&app), four);
+        app.apply(UiAction::Home);
+        app.pump(0);
+        assert_eq!((bar(&app), app.front_app()), (four.clone(), None));
+        for (screen, front) in [
+            (Screen::NowPlaying, AppId::Spotify),
+            (Screen::Fuel, AppId::Search),
+            (Screen::Pairing, AppId::Settings),
+        ] {
+            app.open(screen);
+            app.pump(0);
+            assert_eq!((bar(&app), app.front_app()), (four.clone(), Some(front)));
+        }
     }
 
     #[test]

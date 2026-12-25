@@ -1,6 +1,6 @@
 //! The side bar: the arrows for the other size of the picture, the clock (which is
-//! the assistant's button too), signal and Wi-Fi, the apps used last, the end of a
-//! call or Back, and Home.
+//! the assistant's button too), signal and Wi-Fi, the four fixed apps (see
+//! `bar_apps`), the end of a call or Back, and Home.
 //!
 //! Everything is placed from the usable area ([`Layout`]), so a safe area that does
 //! not start at the top left of the window moves the whole bar with it.
@@ -8,7 +8,7 @@
 use egui::{Color32, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
-use carlink_core::{AppId, CallStatus, HomeLayout, ShellCommand};
+use carlink_core::{AppId, CallStatus, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
 use crate::format;
@@ -18,7 +18,7 @@ use crate::screen::Screen;
 use crate::sizes::{self, bar};
 use crate::theme::Palette;
 use crate::tiles;
-use crate::ui::home::{paint_app, paint_badge};
+use crate::ui::home::paint_app;
 use crate::ui::overlay::assistant_active;
 use crate::ui::widgets;
 
@@ -137,7 +137,7 @@ impl ShellApp {
         self.draw_resize(ui, l, p, a);
         self.draw_clock(ui, l, p, a);
         self.draw_signal(&painter, l, p);
-        self.draw_recents(ui, l, p, a);
+        self.draw_bar_apps(ui, l, p, a);
         self.draw_slot(ui, l, p, a);
         self.draw_home_button(ui, l, p, a);
     }
@@ -249,56 +249,6 @@ impl ShellApp {
         }
     }
 
-    /// The apps used last. While arranging, the pinned ones and their free places.
-    fn draw_recents(&mut self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
-        let arranging = self.home.arranging.is_some();
-        let apps = self.dock_apps();
-        self.home.pin_slots.clear();
-        for (i, cy) in bar::RECENT_CY.into_iter().enumerate() {
-            let hit = l.bar_hit(cy, bar::RECENT_HIT_HEIGHT);
-            let icon = l.bar_place(cy, vec2(bar::RECENT_ICON, bar::RECENT_ICON));
-            if arranging {
-                self.home.pin_slots.push(hit);
-            }
-            let Some(app) = apps.get(i) else {
-                if arranging {
-                    let line = Stroke::new(2.0, p.text_dim);
-                    icons::paint_tile_line(ui.painter(), icon.shrink(1.0), line);
-                }
-                continue;
-            };
-            let response = widgets::hit(ui, hit, ("dock-app", app));
-            let (painter, press) = (ui.painter(), widgets::press(&response));
-            let icon = press.shrink(icon);
-            paint_app(painter, app, tiles::icon_for(app), icon, 1.0);
-            press.paint_app(painter, app, icon);
-            if arranging {
-                paint_badge(painter, icon, IconKind::Minus, l, p);
-            } else if self.news(app) > 0 {
-                let size = l.px(bar::NEWS_DOT);
-                painter.circle_filled(icon.right_top(), size / 2.0, p.badge);
-            }
-            if response.clicked() {
-                a.push(if arranging {
-                    UiAction::Unpin(app.clone())
-                } else {
-                    UiAction::OpenApp(app.clone())
-                });
-            }
-        }
-    }
-
-    /// The apps in the bar, from top to bottom.
-    pub(crate) fn dock_apps(&self) -> Vec<AppId> {
-        match &self.home.arranging {
-            Some(arranging) => {
-                let pins = &arranging.layout.pins;
-                pins.iter().take(HomeLayout::MAX_PINS).cloned().collect()
-            }
-            None => self.recents.shown(&self.look().home.pins).to_vec(),
-        }
-    }
-
     /// How much is new in an app.
     pub(crate) fn news(&self, app: &AppId) -> u32 {
         if *app == AppId::Phone {
@@ -372,6 +322,11 @@ impl ShellApp {
         press.paint_sign(painter, sign.center(), l.px(sizes::press::SIGN), p);
         let line = Stroke::new(l.px(bar::HOME_LINE).max(2.0), p.text);
         painter.rect_stroke(sign, sign.width() * 0.24, line, StrokeKind::Inside);
+        if let Some(app) = self.front_elsewhere() {
+            // It was opened from here.
+            let icon = l.bar_place(bar::HOME_CY, vec2(bar::HOME_APP, bar::HOME_APP));
+            paint_app(painter, &app, tiles::icon_for(&app), icon, 1.0);
+        }
 
         let down = response.is_pointer_button_down_on();
         let types = self.state.external_foreground()
@@ -479,7 +434,7 @@ mod tests {
         for (what, cy) in [
             ("arrows", 45.0),
             ("clock", bar::CLOCK_CY),
-            ("app", bar::RECENT_CY[0]),
+            ("app", bar::APP_CY[0]),
             ("end", bar::SLOT_CY),
             ("home", bar::HOME_CY),
         ] {

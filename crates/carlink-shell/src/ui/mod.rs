@@ -2,6 +2,7 @@
 //! the pure decisions they make (what a tap means, which rows show) come from the
 //! crate's tested modules.
 
+pub(crate) mod bar_apps;
 pub mod dock;
 pub mod home;
 pub mod media;
@@ -10,6 +11,7 @@ pub mod overlay;
 pub mod phone;
 pub mod search;
 pub mod settings;
+mod settings_bar;
 pub(crate) mod setup;
 pub mod widgets;
 
@@ -67,6 +69,7 @@ impl ShellApp {
             Screen::Phone => self.draw_phone(ui, layout, palette, actions, now_ms),
             Screen::Settings => self.draw_settings(ui, layout, palette, actions),
             Screen::Display => self.draw_display(ui, layout, palette, actions),
+            Screen::SideBar => self.draw_side_bar_settings(ui, layout, palette, actions),
             Screen::Bluetooth => self.draw_iphone(ui, layout, palette, actions),
             Screen::BluetoothSwitches => {
                 self.draw_bluetooth_switches(ui, layout, palette, actions);

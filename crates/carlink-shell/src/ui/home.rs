@@ -10,10 +10,12 @@ use crate::background::Wallpaper;
 use crate::icons::{self, IconKind};
 use crate::layout::{HomeGeometry, Layout};
 use crate::motion::{self, Motion, Spring, Trail};
+use crate::pins;
 use crate::screen::Screen;
 use crate::sizes::{self, home as size};
 use crate::theme::{self, Palette};
 use crate::tiles::{self, Tile};
+use crate::ui::bar_apps::BarView;
 use crate::ui::widgets::{self, Look, Press, hit};
 
 /// A swipe that ends this fast turns the page, however short it was, px/s in a
@@ -32,7 +34,7 @@ const OPENING_DARK: f32 = 0.85;
 /// What the launcher remembers between frames.
 #[derive(Debug, Default)]
 pub struct HomeView {
-    gestures: Gestures,
+    pub(super) gestures: Gestures,
     /// Set while apps are being arranged.
     pub(crate) arranging: Option<Arranging>,
     pub(super) page: usize,
@@ -48,8 +50,8 @@ pub struct HomeView {
     /// Icons on a page, as drawn last.
     per_page: usize,
     pub(super) wallpaper: Wallpaper,
-    /// The side bar's places for pinned apps, as drawn last while arranging.
-    pub(crate) pin_slots: Vec<Rect>,
+    /// The side bar while arranging.
+    pub(super) bar: BarView,
 }
 
 impl HomeView {
@@ -299,7 +301,8 @@ impl ShellApp {
         let assistant = self.assistant_card(ui.painter(), l, p);
         let assistant = assistant.map(|card| card.rect);
 
-        // The finger.
+        // The finger, here or on the side bar.
+        let bar_apps = self.places(&layout);
         let response = ui.interact(
             g.grid,
             ui.scope_id().with("home-grid"),
@@ -311,9 +314,17 @@ impl ShellApp {
         });
         // egui lets go of a finger that rests too long for a click; here it still
         // holds the icon.
-        let down = response.is_pointer_button_down_on() || (home.gestures.active() && touching);
+        let down = response.is_pointer_button_down_on()
+            || home.bar.down
+            || (home.gestures.active() && touching);
+        if !home.gestures.active() {
+            home.bar.finger_down(ui.input(|i| i.time));
+        }
+        let grabbed = home.bar.grabbed;
         let margin = l.touch_px * 0.5;
-        let edge = if at.x >= g.grid.left() && at.x < g.grid.left() + margin {
+        let edge = if grabbed {
+            0
+        } else if at.x >= g.grid.left() && at.x < g.grid.left() + margin {
             -1
         } else {
             i32::from(at.x > g.grid.right() - margin)
@@ -328,6 +339,9 @@ impl ShellApp {
         // What is seen under the finger, also while a page still slides in.
         let scrolled = home.scroll * g.grid.width();
         let under = |at: Pos2| {
+            if grabbed {
+                return home.bar.under(at, &bar_apps);
+            }
             let along = at.x - g.grid.left() + scrolled;
             let page = (along / g.grid.width().max(1.0)).floor();
             let shift = vec2(page * g.grid.width() - scrolled, 0.0);
@@ -345,7 +359,7 @@ impl ShellApp {
                 centre: icon.center(),
             })
         };
-        if !down && !home.gestures.active() && response.clicked() {
+        if !down && !home.gestures.active() && (response.clicked() || home.bar.tapped) {
             // The whole tap fell between two frames.
             let touch = Finger {
                 down: true,
@@ -367,7 +381,21 @@ impl ShellApp {
         {
             arranging.touched_ms = now_ms;
         }
+        let badge = matches!(outcome, Some(Outcome::Badge(_)));
+        if outcome.is_some() {
+            // The side bar of this frame is drawn already.
+            ui.ctx().request_repaint();
+        }
         match outcome {
+            // Its badge is small, so the whole icon takes it off.
+            Some(Outcome::Tap(app)) if grabbed => {
+                if let Some(arranging) = &mut home.arranging
+                    && !home.bar.again
+                {
+                    arranging.change(|l| pins::take_off(l, &app));
+                    home.bar.tap_changed(ui.input(|i| i.time));
+                }
+            }
             Some(Outcome::Tap(app)) if !editing => {
                 if let Some(tile) = tiles.iter().find(|t| t.id == app) {
                     if tile.available {
@@ -378,15 +406,16 @@ impl ShellApp {
                     }
                 }
             }
-            // A hidden app comes back wherever it is tapped.
-            Some(Outcome::Tap(app)) if layout.hidden.contains(&app) => {
-                if let Some(arranging) = &mut home.arranging {
+            // A tap on a badge hides an app or brings it back. A hidden one comes
+            // back wherever it is tapped.
+            Some(Outcome::Tap(app) | Outcome::Badge(app))
+                if badge || layout.hidden.contains(&app) =>
+            {
+                if let Some(arranging) = &mut home.arranging
+                    && !home.bar.again
+                {
                     arranging.change(|l| arrange::toggle(l, &ids, &app));
-                }
-            }
-            Some(Outcome::Badge(app)) => {
-                if let Some(arranging) = &mut home.arranging {
-                    arranging.change(|l| arrange::toggle(l, &ids, &app));
+                    home.bar.tap_changed(ui.input(|i| i.time));
                 }
             }
             Some(Outcome::Pick(_)) if !editing => {
@@ -397,11 +426,13 @@ impl ShellApp {
                 home.page = to.clamp(0, pages as i32 - 1) as usize;
             }
             Some(Outcome::Drop(app, centre)) => {
-                let slot = home.pin_slots.iter().position(|s| s.contains(centre));
+                let slot = home.bar.slot(at).filter(|_| grabbed || ids.contains(&app));
+                let there = |app: &AppId| pins::is_there(&self.state.apps, app);
                 let index = home.page * per_page + g.nearest(centre);
                 if let Some(arranging) = &mut home.arranging {
                     arranging.change(|l| match slot {
-                        Some(slot) => arrange::pin(l, &app, slot),
+                        Some(slot) => pins::drop_on(l, &app, slot, there),
+                        None if grabbed => pins::take_off(l, &app),
                         None if beside(centre, &g) => {
                             l.hidden.retain(|h| *h != app);
                             l.move_to(&ids, &app, index);
@@ -416,8 +447,11 @@ impl ShellApp {
             layout = arranging.layout.clone();
         }
         // While an icon is in the hand, the others make room where it would go.
+        // One that is over the side bar, or comes from there, leaves the grid alone.
         let held = home.gestures.drag.clone();
-        if let Some(drag) = &held
+        let on_bar = held.is_some() && home.bar.slot(at).is_some();
+        let from_grid = held.as_ref().filter(|_| !grabbed && !on_bar);
+        if let Some(drag) = from_grid
             && beside(drag.centre, &g)
         {
             layout.hidden.retain(|h| *h != drag.app);
@@ -446,7 +480,7 @@ impl ShellApp {
             let id = ui.scope_id().with(("home-icon", app));
             let (off, share) = self.motion.icon(app, place, editing);
             let centre = place - vec2(scrolled, 0.0);
-            if held.as_ref().is_some_and(|d| d.app == *app)
+            if from_grid.is_some_and(|d| d.app == *app)
                 || (centre.x - g.grid.center().x).abs() > g.grid.width()
             {
                 continue;
@@ -454,7 +488,8 @@ impl ShellApp {
             if covered(app, centre) {
                 continue;
             }
-            let down = home.gestures.pressed() == Some(app);
+            // What is in the hand is not pressed here: its copy stays as it is.
+            let down = held.is_none() && !grabbed && home.gestures.pressed() == Some(app);
             let press = widgets::press_state(ui.ctx(), id, down, tapped.as_ref() == Some(app));
             let hidden = layout.hidden.contains(app);
             let entry = Entry {
@@ -476,24 +511,46 @@ impl ShellApp {
             home.turned = home.turned.filter(|_| share < 1.0);
         }
 
+        // In the side bar the held icon has the size of the bar.
+        let small = grabbed || on_bar;
+        let bar_side = l.px(sizes::bar::APP_ICON);
+        let full = if small { bar_side } else { g.icon };
+        let share = self.motion.held(small, held.is_none() || grabbed);
+        let side = egui::lerp(g.icon..=bar_side, share);
         if let Some(drag) = &held
             && let Some(tile) = tiles.iter().find(|t| t.id == drag.app)
         {
-            let size = vec2(g.icon, g.icon) * 1.08;
-            let rect = Rect::from_center_size(drag.centre, size);
+            let grip = drag.centre - at;
+            let grip = if grabbed {
+                grip
+            } else {
+                grip * (side / g.icon)
+            };
             // Over everything, the side bar included.
             let top = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::unique("held-icon"),
             ));
+            let mark = motion::mark_on(&top);
+            let rect = Rect::from_center_size(at + grip, vec2(full, full) * 1.08);
             paint_app(&top, &drag.app, tile.icon, rect, 0.92);
+            if grabbed && !on_bar {
+                paint_badge(&top, rect, IconKind::Minus, l, p);
+            }
+            // On its way it is stretched: a new picture for each size takes time.
+            motion::scale(&top, mark, rect.center(), side / full);
         }
 
         if pages > 1 {
             draw_dots(home, ui, &g, pages, l, p, assistant);
         }
         if editing {
-            self.draw_arrange_bar(home, ui, g.bar, l, p, a);
+            let hint = match (&held, on_bar, grabbed) {
+                (Some(_), true, _) => "Let go to put it here",
+                (Some(_), false, true) => "Let go to take it off the bar",
+                _ => "Drag apps, also to the side bar",
+            };
+            self.draw_arrange_bar(home, ui, (g.bar, hint), l, p, a);
         }
         self.motion.enter(ui, page);
     }
@@ -502,7 +559,7 @@ impl ShellApp {
         &self,
         home: &mut HomeView,
         ui: &mut Ui,
-        bar: Rect,
+        (bar, hint): (Rect, &str),
         l: &Layout,
         p: &Palette,
         a: &mut Vec<UiAction>,
@@ -526,7 +583,7 @@ impl ShellApp {
             &painter,
             pos2(text_x, bar.center().y),
             Align2::LEFT_CENTER,
-            &widgets::fit_text(&painter, "Drag apps to arrange", text_size, room),
+            &widgets::fit_text(&painter, hint, text_size, room),
             text_size,
             p.text,
         );
@@ -941,7 +998,7 @@ mod tests {
         let waze = g.icon_rect(0).center();
         frame(&mut app, &ctx, &l, 1_900, waze, true);
         frame(&mut app, &ctx, &l, 2_500, waze, true);
-        let pin = app.home.pin_slots[0].center();
+        let pin = app.home.bar.slots[0].center();
         frame(&mut app, &ctx, &l, 2_600, pin, true);
         frame(&mut app, &ctx, &l, 2_700, pin, false);
         // YouTube's badge hides it.

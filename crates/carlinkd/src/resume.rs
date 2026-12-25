@@ -2,7 +2,7 @@
 //!
 //! The car cuts the power without warning, so nothing can be saved at the end.
 //! Instead a small file (`<data_dir>/last_drive.json`) follows what goes on:
-//! the app in front, the apps of the side bar, the music and the active route.
+//! the app in front, the music and the active route.
 //! After the next start the app comes back, Waze and Spotify are started
 //! behind the screen, the music goes on, and one card asks about the route.
 //!
@@ -25,8 +25,8 @@ use carlink_core::apps::{AssistantPhase, PickUp};
 use carlink_core::fsutil::{self, read_optional, write_atomic_private};
 use carlink_core::time::unix_ms;
 use carlink_core::{
-    AppId, AppLauncher, CallStatus, CoreEvent, Destination, EventBus, HomeLayout, MusicPlayer,
-    NavApp, NowPlaying, ServiceError, ShellEvent, Shutdown, Stamp, VehicleBus,
+    AppId, AppLauncher, CallStatus, CoreEvent, Destination, EventBus, MusicPlayer, NavApp,
+    NowPlaying, ServiceError, Shutdown, Stamp, VehicleBus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
@@ -40,9 +40,6 @@ const VERSION: u32 = 1;
 
 /// The Spotify app in Android.
 const SPOTIFY: &str = "com.spotify.music";
-
-/// Apps kept for the side bar.
-const RECENT: usize = 6;
 
 /// How often the state is looked at. It is written far less often.
 const LOOK: Duration = Duration::from_secs(1);
@@ -179,8 +176,6 @@ struct Saved {
     /// The start of the Pi it is from.
     boot: Option<String>,
     front: AppId,
-    /// The one used last first.
-    recent: Vec<AppId>,
     music: Option<Music>,
     route: Option<Route>,
     /// Apps that are being brought back. What is still here at the next start
@@ -197,7 +192,6 @@ impl Default for Saved {
             saved_unix_ms: None,
             boot: None,
             front: AppId::Home,
-            recent: Vec::new(),
             music: None,
             route: None,
             trying: Vec::new(),
@@ -213,8 +207,6 @@ impl Saved {
         if saved.version != VERSION {
             return None;
         }
-        saved.recent.retain(HomeLayout::can_place);
-        saved.recent.truncate(RECENT);
         saved.route = saved.route.filter(|r| r.destination.validate().is_ok());
         Some(saved)
     }
@@ -666,11 +658,6 @@ impl Resume {
     // ----- bringing the last one back -----
 
     async fn bring_back(&self, last: Saved) {
-        if !last.recent.is_empty() {
-            self.d.hub.show(ShellEvent::RecentApps {
-                apps: last.recent.clone(),
-            });
-        }
         // The daemon started again and the Pi did not: Android still runs.
         let same_boot = last.boot.is_some() && last.boot == self.d.boot;
         let mut skip = Vec::new();
@@ -1072,18 +1059,6 @@ impl Saved {
     }
 
     fn see_front(&mut self, app: &AppId) {
-        let used = match app {
-            AppId::NowPlaying => &AppId::Spotify,
-            app => app,
-        };
-        if HomeLayout::can_place(used)
-            && *used != AppId::Assistant
-            && self.recent.first() != Some(used)
-        {
-            self.recent.retain(|a| a != used);
-            self.recent.insert(0, used.clone());
-            self.recent.truncate(RECENT);
-        }
         self.front = match app {
             // Cards and pages over what is really in front.
             AppId::Assistant | AppId::Browser => return,

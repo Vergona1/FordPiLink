@@ -56,8 +56,6 @@ pub struct Snapshot {
     pub pairing: PairingState,
     pub settings: Option<SettingsSnapshot>,
     pub apps: Vec<AppInfo>,
-    /// The apps of the last drive.
-    pub recent_apps: Vec<AppId>,
     /// The app to open again after Android has started anew.
     pub open_again: Option<AppId>,
     pub arrival: Option<Waiting>,
@@ -122,11 +120,6 @@ impl Snapshot {
         out.push(ShellEvent::Pairing(self.pairing.clone()));
         if let Some(settings) = &self.settings {
             out.push(ShellEvent::Settings(settings.clone()));
-        }
-        if !self.recent_apps.is_empty() {
-            out.push(ShellEvent::RecentApps {
-                apps: self.recent_apps.clone(),
-            });
         }
         if let Some(app) = self.open_again.clone() {
             out.push(ShellEvent::OpenAgain { app });
@@ -289,7 +282,6 @@ impl Hub {
                 }
                 put(&mut now.nav, v.clone())
             }
-            ShellEvent::RecentApps { apps } => put(&mut now.recent_apps, apps.clone()),
             ShellEvent::OpenAgain { app } => put(&mut now.open_again, Some(app.clone())),
             ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
             ShellEvent::Video(v) => put(&mut now.video, v.clone()),
@@ -424,9 +416,6 @@ mod tests {
     #[test]
     fn the_card_about_the_last_route_is_repeated_until_a_route_runs() {
         let hub = Hub::new(20);
-        hub.show(ShellEvent::RecentApps {
-            apps: vec![AppId::Waze],
-        });
         let dest = Destination::from_query("Camp", DestinationSource::Shortcut);
         hub.on_core(CoreEvent::ContinueRoute(Arc::new(dest)));
         let (replay, _rx) = hub.attach();
@@ -435,9 +424,6 @@ mod tests {
                 |e| matches!(e, ShellEvent::ContinueRoute { timeout_s, .. } if *timeout_s >= 58)
             )
         );
-        assert!(replay.contains(&ShellEvent::RecentApps {
-            apps: vec![AppId::Waze]
-        }));
         hub.on_core(CoreEvent::Nav(NavStatus {
             navigating: true,
             ..NavStatus::default()

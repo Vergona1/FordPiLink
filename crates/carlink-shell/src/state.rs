@@ -157,8 +157,6 @@ pub struct ShellState {
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
     pub arrival: Option<Arrival>,
-    /// The apps of the last drive, the one used last first.
-    pub recent_apps: Vec<AppId>,
     /// An app to open as if it was tapped, until the shell has done so.
     pub open_again: Option<AppId>,
     /// Now playing.
@@ -233,7 +231,6 @@ impl Default for ShellState {
             nav: NavStatus::default(),
             recents: Vec::new(),
             arrival: None,
-            recent_apps: Vec::new(),
             open_again: None,
             now_playing: None,
             music_results: Vec::new(),
@@ -347,7 +344,6 @@ impl ShellState {
                 }
                 self.nav = status;
             }
-            ShellEvent::RecentApps { apps } => self.recent_apps = apps,
             ShellEvent::OpenAgain { app } => self.open_again = Some(app),
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {

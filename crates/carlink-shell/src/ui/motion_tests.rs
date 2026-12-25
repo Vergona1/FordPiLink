@@ -14,6 +14,7 @@ use egui::{Color32, Event, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec
 use crate::app::{OPENING_HOLD_MS, ShellApp, UiAction};
 use crate::motion::{MOST, STEP};
 use crate::screen::Screen;
+use crate::sizes::bar;
 use crate::state::ShellInput;
 use crate::theme::Palette;
 use crate::ui::testing::{demo_sized, take_targets};
@@ -763,4 +764,133 @@ fn undo_and_done_take_taps_over_the_whole_bar() {
     reel.finger(undo.center(), Some(true));
     reel.finger(undo.center(), Some(false));
     assert!(reel.app.home.arranging.is_some());
+}
+
+impl Reel {
+    /// Arranging, with the finger on what is at `from` and then at `to`.
+    fn carry(&mut self, from: Pos2, to: Pos2) {
+        if self.app.home.arranging.is_none() {
+            let home = self.app.look().home;
+            self.app.home.arranging = Some(crate::arrange::Arranging::new(home, self.now));
+            self.step();
+            self.step();
+        }
+        self.finger(from, Some(true));
+        self.finger(from + (to - from) * 0.5, None);
+        self.finger(to, None);
+    }
+
+    /// The tiles in the side bar: how high, and how much one sees of them.
+    fn bar(&self) -> Vec<(f32, f32)> {
+        let side = bar::APP_ICON;
+        // The last tile is the one in the hand.
+        let tiles = self.shapes.iter().filter_map(|s| match s {
+            Shape::Mesh(m) => {
+                let r = m.calc_bounds();
+                let in_bar = (r.center().x - bar::CX).abs() < 1.0;
+                let tile = in_bar && r.width() > side && r.width() < side * 1.5;
+                let seen = f32::from(m.vertices[0].color.a()) / 255.0;
+                tile.then_some((r.center().y, seen))
+            }
+            _ => None,
+        });
+        let mut tiles: Vec<_> = tiles.collect();
+        if self.app.home.gestures.drag.is_some() {
+            tiles.pop();
+        }
+        tiles
+    }
+
+    /// Width of the icon in the hand, which is drawn last.
+    fn held(&self) -> f32 {
+        let all = self.shapes.iter().rev();
+        let mut meshes = all.filter_map(|s| match s {
+            Shape::Mesh(m) => Some(m.calc_bounds().width()),
+            _ => None,
+        });
+        meshes.next().expect("an icon")
+    }
+}
+
+fn place(slot: usize) -> Pos2 {
+    pos2(bar::CX, bar::APP_CY[slot])
+}
+
+#[test]
+fn apps_of_the_bar_make_room_like_those_of_the_launcher() {
+    for reduced in [false, true] {
+        let mut reel = Reel::new();
+        if reduced {
+            reel.reduce();
+        }
+        reel.carry(place(0), place(1));
+        // The app below goes up; the one in the hand is at once where it will land.
+        let bar = reel.bar();
+        let ((y, seen), landing) = (bar[0], bar[1]);
+        let from = if reduced { 0.0 } else { MOST };
+        assert!(y >= bar::APP_CY[0] - 1.0 && y <= bar::APP_CY[0] + from + 1.0);
+        assert_eq!(y > bar::APP_CY[0] + 2.0, !reduced, "{bar:?}");
+        assert!(seen > 0.0 && seen < 1.0, "{bar:?}");
+        assert!((landing.0 - bar::APP_CY[1]).abs() <= 1.0, "{bar:?}");
+        assert!(reel.wait <= STEP);
+        reel.rest_for(8);
+        assert_eq!(reel.bar()[0].1, 1.0);
+        assert!(reel.app.motion.wait().is_none(), "it never rests");
+        // Let go it is simply there, and nothing else moves.
+        reel.finger(place(1), Some(false));
+        for _ in 0..3 {
+            reel.step();
+            let bar = reel.bar();
+            assert_eq!(bar.len(), 4);
+            for ((y, seen), cy) in bar.into_iter().zip(bar::APP_CY) {
+                assert!((y - cy).abs() <= 1.0 && seen == 1.0, "{y} {seen}");
+            }
+        }
+        reel.rest();
+    }
+}
+
+#[test]
+fn an_icon_in_the_hand_gets_the_size_of_the_bar_on_its_way() {
+    let mut reel = Reel::new();
+    let icon = reel.app.layout(1334, 882).home().icon_rect(2).center();
+    reel.carry(icon, icon + vec2(0.0, 60.0));
+    let large = reel.held();
+    reel.finger(place(1), None);
+    let first = reel.held();
+    assert!(first < large, "{first} {large}");
+    let mut last = first;
+    for _ in 0..5 {
+        reel.finger(place(1), None);
+        assert!(reel.held() <= last);
+        last = reel.held();
+    }
+    assert!((last / large - bar::APP_ICON / 170.0).abs() < 0.03);
+    assert!(first > last * 1.1, "{first} {last}");
+    // The others in the bar make room meanwhile.
+    reel.rest_for(3);
+    assert!(reel.app.motion.wait().is_none(), "it never rests");
+}
+
+#[test]
+fn a_tapped_app_is_marked_at_once_and_the_bar_gets_dark_with_its_picture() {
+    let mut reel = Reel::new();
+    let (key, value) = ("shell.theme".into(), serde_json::json!("light"));
+    reel.app.send(ShellCommand::SetSetting { key, value });
+    reel.rest();
+    reel.app.apply(UiAction::OpenApp(AppId::Waze));
+    let mark = |reel: &Reel| {
+        reel.shapes.iter().find_map(|s| match s {
+            Shape::Rect(r) if (r.rect.size() - bar::FRONT).length() < 0.1 => Some(r.fill),
+            _ => None,
+        })
+    };
+    reel.step();
+    assert_eq!(mark(&reel), Some(Palette::LIGHT.text));
+    // The mark follows the ground from day to night.
+    reel.rest_for(12);
+    assert_eq!(mark(&reel), Some(Palette::DARK.text));
+    reel.app.apply(UiAction::Home);
+    reel.rest();
+    assert_eq!(mark(&reel), None);
 }

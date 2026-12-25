@@ -378,7 +378,8 @@ until the daemon restarts. Left or right is often only a picture in Waze and is 
 
 `carlinkd::resume`, switch `general.pick_up` ("Pick up where I left off"). The power goes without
 warning, so `<data_dir>/last_drive.json` (0600, replaced as a whole) follows the drive: app in
-front, apps of the side bar, music, active route. A change is written at most every 3 s, the
+front, music, active route. The apps of the side bar are not in it: their places are a setting
+(`shell.home`). A change is written at most every 3 s, the
 position in the song every 30 s, the time of the route every 60 s. A damaged file is a normal
 start. Its content is never logged.
 

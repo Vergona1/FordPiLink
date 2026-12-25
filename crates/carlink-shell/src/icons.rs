@@ -131,6 +131,12 @@ pub enum IconKind {
     Queue,
     /// An arrow that bounces off: a missed call.
     Missed,
+    /// An arrow that comes in: they called.
+    CallIn,
+    /// An arrow that goes out: we called.
+    CallOut,
+    /// Star, filled: the favourites.
+    Star,
 }
 
 impl IconKind {
@@ -191,6 +197,9 @@ impl IconKind {
         Self::Warning,
         Self::Queue,
         Self::Missed,
+        Self::CallIn,
+        Self::CallOut,
+        Self::Star,
     ];
 
     /// A short name for logs and accessibility labels.
@@ -251,6 +260,9 @@ impl IconKind {
             Self::Warning => "warning",
             Self::Queue => "queue",
             Self::Missed => "missed call",
+            Self::CallIn => "incoming call",
+            Self::CallOut => "outgoing call",
+            Self::Star => "favourites",
         }
     }
 }
@@ -932,6 +944,23 @@ fn sign(kind: IconKind) -> Drawing {
             (20.8, 6.0),
             (20.8, 12.4),
         ]),
+        IconKind::CallIn => {
+            d.line(&[(18.8, 5.2), (5.6, 18.4)])
+                .line(&[(5.6, 8.8), (5.6, 18.4), (15.2, 18.4)])
+        }
+        IconKind::CallOut => {
+            d.line(&[(5.2, 18.8), (18.4, 5.6)])
+                .line(&[(8.8, 5.6), (18.4, 5.6), (18.4, 15.2)])
+        }
+        IconKind::Star => {
+            let point = |n: u8| {
+                let turn = (f32::from(n) * 36.0 - 90.0).to_radians();
+                let r = if n.is_multiple_of(2) { 10.9 } else { 5.1 };
+                (MID + r * turn.cos(), 13.0 + r * turn.sin())
+            };
+            let points: Vec<Point> = (0..10).map(point).collect();
+            d.area(1.2, &points)
+        }
     }
 }
 
@@ -1517,7 +1546,7 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 55);
+        assert_eq!(total, 58);
     }
 
     /// The apps with a tile of our own drawing.

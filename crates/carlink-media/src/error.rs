@@ -46,6 +46,18 @@ pub enum MediaError {
     },
 }
 
+/// What was being done when the compositor's socket could not be opened.
+pub(crate) const CONNECTING: &str = "connecting to the compositor";
+
+impl MediaError {
+    /// The compositor has not started yet, or is starting again.
+    pub(crate) fn is_compositor_absent(&self) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        matches!(self, Self::Io { what: CONNECTING, source }
+            if matches!(source.kind(), NotFound | ConnectionRefused))
+    }
+}
+
 impl From<MediaError> for ServiceError {
     fn from(err: MediaError) -> Self {
         match err {

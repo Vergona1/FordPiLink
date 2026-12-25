@@ -76,6 +76,15 @@ pub const COMPANION_GRACE: Duration = Duration::from_secs(45);
 /// Pause between two attempts to start the app's service.
 const START_EVERY: Duration = Duration::from_secs(30);
 
+/// The pauses after the first attempts that failed. While Android starts, it takes
+/// no service yet.
+const START_AGAIN: [Duration; 4] = [
+    Duration::from_secs(3),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
 /// The longest pause between two attempts to link an app that has its position.
 /// An older app never links, and each attempt is a call into the container.
 const LINK_EVERY_MAX: Duration = Duration::from_secs(300);
@@ -147,19 +156,20 @@ pub enum Route {
 
 /// Picks the route. `connected` is `None` when that cannot be known, because
 /// another program (gpsd) serves the app. `alone_for` is how long the
-/// container has been ready without a connected app.
+/// container has been ready without a connected app; `None` when no app has been
+/// connected since it started. Then nothing is lost by using the shell until one is.
 pub fn route(
     method: MockLocationMethod,
     installed: bool,
     connected: Option<bool>,
-    alone_for: Duration,
+    alone_for: Option<Duration>,
 ) -> Route {
     match method {
         MockLocationMethod::Shell => Route::Shell,
         MockLocationMethod::Companion => Route::Companion,
         MockLocationMethod::Auto if !installed => Route::Shell,
         MockLocationMethod::Auto => match connected {
-            Some(false) if alone_for >= COMPANION_GRACE => Route::Shell,
+            Some(false) if alone_for.is_none_or(|t| t >= COMPANION_GRACE) => Route::Shell,
             _ => Route::Companion,
         },
     }
@@ -189,6 +199,10 @@ struct Companion {
     /// When to look for the app; `None` once it was found.
     look_at: Option<Instant>,
     started: Option<Instant>,
+    /// Starts that failed since the last one that worked.
+    failures: usize,
+    /// An app was connected since the container started.
+    seen: bool,
     /// Since when the container is ready and no app is connected.
     alone_since: Option<Instant>,
     failure_logged: bool,
@@ -210,6 +224,8 @@ impl Companion {
             installed: None,
             look_at: Some(Instant::now()),
             started: None,
+            failures: 0,
+            seen: false,
             alone_since: None,
             failure_logged: false,
         }
@@ -222,6 +238,8 @@ impl Companion {
         }
         self.look_at = Some(Instant::now());
         self.started = None;
+        self.failures = 0;
+        self.seen = false;
         self.link_every = START_EVERY;
         self.cannot_link = false;
         self.alone_since = None;
@@ -254,18 +272,23 @@ impl Companion {
             }
             Ok(Answer::Started(Ok(start))) => {
                 self.failure_logged = false;
+                self.failures = 0;
                 self.cannot_link = start == CompanionStart::NoScreenService;
                 tracing::info!("started the Android location helper");
             }
-            Ok(Answer::Started(Err(e))) if !self.failure_logged => {
-                self.failure_logged = true;
-                tracing::warn!(
-                    kind = e.kind(),
-                    detail = e.message(),
-                    "the Android location helper did not start"
-                );
+            Ok(Answer::Started(Err(e))) => {
+                self.failures += 1;
+                // Counted from the answer: a call can take longer than the pause.
+                self.started = Some(Instant::now());
+                if !self.failure_logged {
+                    self.failure_logged = true;
+                    tracing::warn!(
+                        kind = e.kind(),
+                        detail = e.message(),
+                        "the Android location helper did not start"
+                    );
+                }
             }
-            Ok(Answer::Started(Err(_))) => {}
             Err(_) => tracing::warn!("a call into the container broke off"),
         }
     }
@@ -291,13 +314,19 @@ impl Companion {
         };
         if connected == Some(true) {
             self.alone_since = None;
+            self.seen = true;
         } else {
             let alone = self.alone_since.get_or_insert_with(Instant::now);
             tracing::trace!(alone_s = alone.elapsed().as_secs(), "no location helper");
         }
+        let start_every = match self.failures {
+            0 => START_EVERY,
+            n => START_AGAIN.get(n - 1).copied().unwrap_or(START_EVERY),
+        };
         // Behind a foreign gpsd one successful start has to do.
         let wants_start = match connected {
-            Some(connected) => !connected && due(self.started, START_EVERY),
+            Some(connected) => !connected && due(self.started, start_every),
+            None if self.failures > 0 => due(self.started, start_every),
             None => self.started.is_none(),
         };
         // After a restart of the daemon the app finds the position by itself,
@@ -324,7 +353,8 @@ impl Companion {
             }));
         }
         let installed = self.installed?;
-        let alone_for = self.alone_since.map(|t| t.elapsed()).unwrap_or_default();
+        let alone = self.alone_since.map(|t| t.elapsed()).unwrap_or_default();
+        let alone_for = self.seen.then_some(alone);
         Some(route(self.method, installed, connected, alone_for))
     }
 }
@@ -778,7 +808,10 @@ mod tests {
     #[test]
     fn auto_prefers_the_app_and_falls_back_to_the_shell() {
         use MockLocationMethod::{Auto, Companion, Shell};
-        let (zero, long) = (Duration::ZERO, COMPANION_GRACE);
+        let (zero, long) = (Some(Duration::ZERO), Some(COMPANION_GRACE));
+        assert_eq!(route(Auto, true, Some(false), None), Route::Shell);
+        assert_eq!(route(Auto, true, Some(true), None), Route::Companion);
+        assert_eq!(route(Auto, true, None, None), Route::Companion);
         assert_eq!(route(Auto, false, Some(false), zero), Route::Shell);
         assert_eq!(route(Auto, true, Some(false), zero), Route::Companion);
         assert_eq!(route(Auto, true, Some(false), long), Route::Shell);
@@ -832,7 +865,7 @@ mod tests {
         let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
         tokio::spawn(run(
             host.clone(),
-            vehicle,
+            vehicle.clone(),
             AS_REPORTED,
             helper,
             Some(feed),
@@ -840,7 +873,8 @@ mod tests {
         ));
         until("the app is started", || !host.companion_starts().is_empty()).await;
         assert_eq!(host.companion_starts()[0], Ipv4Addr::LOCALHOST);
-        // The app connects and gets the position; the shell stays unused.
+        // Until it connects, the shell gives the position.
+        until("the shell is used", || !host.located().is_empty()).await;
         let mut app = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
         app.get_mut()
             .write_all(b"?WATCH={\"enable\":true,\"json\":true}\n")
@@ -853,7 +887,16 @@ mod tests {
             assert!(read.await.unwrap().unwrap() > 0);
         }
         assert!(line.contains("\"lat\":30.0"), "{line}");
-        assert!(host.located().is_empty());
+        // From then on the app alone: the route is looked at once a second.
+        tokio::time::sleep(FIX_INTERVAL * 5 / 4).await;
+        vehicle.apply(&reading_at(40.0));
+        while !line.contains("\"lat\":40.0") {
+            line.clear();
+            let read = tokio::time::timeout(Duration::from_secs(5), app.read_line(&mut line));
+            assert!(read.await.unwrap().unwrap() > 0);
+        }
+        tokio::time::sleep(SHELL_EVERY * 3 / 2).await;
+        assert!(host.located().iter().all(|p| p.lat == 30.0));
     }
 
     #[tokio::test]
@@ -991,10 +1034,42 @@ mod tests {
         app.look_at = Some(Instant::now());
         app.step(serving, 0).await;
         answered(&app).await;
-        assert_eq!(app.step(serving, 0).await, Some(Route::Companion));
+        // The app is started, and the shell goes on until it connects.
+        assert_eq!(app.step(serving, 0).await, Some(Route::Shell));
         answered(&app).await;
         assert_eq!(host.companion_starts().len(), 1);
         assert_eq!(app.look_at, None);
+        assert_eq!(app.step(serving, 1).await, Some(Route::Companion));
+        // A short gap is not filled by the shell.
+        assert_eq!(app.step(serving, 0).await, Some(Route::Companion));
+        app.container_gone();
+        assert_eq!(app.step(serving, 0).await, Some(Route::Shell));
+    }
+
+    #[tokio::test]
+    async fn an_app_that_did_not_start_is_started_again_soon() {
+        let host = Arc::new(RecordingHost::with_companion());
+        host.fail_companion(2);
+        let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), None);
+        let serving = Serving::On("127.0.0.1:2947".parse().unwrap());
+        for _ in 0..2 {
+            app.step(serving, 0).await;
+            answered(&app).await;
+        }
+        for (starts, pause) in [(1, START_AGAIN[0]), (2, START_AGAIN[1]), (3, START_EVERY)] {
+            // Not at once, and then after the pause.
+            app.step(serving, 0).await;
+            assert_eq!(host.companion_starts().len(), starts);
+            if starts < 3 {
+                app.started = Instant::now().checked_sub(pause);
+                app.step(serving, 0).await;
+                answered(&app).await;
+            }
+        }
+        // The third worked: from now on there is time to connect.
+        app.started = Instant::now().checked_sub(START_AGAIN[3]);
+        app.step(serving, 0).await;
+        assert_eq!(host.companion_starts().len(), 3);
     }
 
     #[tokio::test]

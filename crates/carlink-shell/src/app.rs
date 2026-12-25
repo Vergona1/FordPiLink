@@ -544,6 +544,11 @@ impl ShellApp {
         if app == Some(AppId::Phone) && std::mem::take(&mut self.state.missed_calls) > 0 {
             self.stack.phone = PhoneTab::Recents;
         }
+        if !self.state.recent_apps.is_empty() {
+            let last = std::mem::take(&mut self.state.recent_apps);
+            let pins = self.look().home.pins;
+            self.recents.bring_back(&last, &pins);
+        }
         if app != self.seen_app {
             self.seen_app.clone_from(&app);
             if let Some(app) = app {
@@ -2037,6 +2042,31 @@ mod tests {
         )));
         assert!(app.state.nav.navigating, "the demo daemon starts guidance");
         assert!(app.state.arrival.is_none());
+    }
+
+    #[test]
+    fn the_last_drive_fills_the_side_bar_and_its_route_waits_for_a_tap() {
+        let mut app = demo();
+        app.pump(0);
+        app.recents.forget();
+        let last = vec![AppId::YouTube, AppId::Android("com.example".into())];
+        inject(&mut app, ShellEvent::RecentApps { apps: last.clone() });
+        let destination = Destination::from_query("Camp", DestinationSource::Shortcut);
+        inject(
+            &mut app,
+            ShellEvent::ContinueRoute {
+                destination,
+                timeout_s: 60,
+            },
+        );
+        app.pump(0);
+        assert_eq!(app.recents.shown(&[])[..2], last);
+        assert!(app.state.arrival.as_ref().is_some_and(|a| a.again));
+        let running = app.state.nav.navigating;
+        app.apply(UiAction::ResolveArrival { accept: false });
+        app.pump(0);
+        assert!(app.state.arrival.is_none());
+        assert_eq!(app.state.nav.navigating, running);
     }
 
     #[test]

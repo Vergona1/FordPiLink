@@ -1,7 +1,8 @@
 [Unit]
 Description=FordPiLink headless Wayland session (labwc)
-Wants=user@@UID@.service
-After=user@@UID@.service systemd-modules-load.service
+# Needs the directory of the user, not his services, which take seconds longer.
+Requires=user-runtime-dir@@UID@.service
+After=user-runtime-dir@@UID@.service systemd-modules-load.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -22,6 +23,8 @@ ExecStartPost=/usr/libexec/carlink/wait-wayland
 Restart=always
 RestartSec=2
 TimeoutStopSec=10
+# When memory runs out an app has to go, not the screen.
+OOMScoreAdjust=-500
 NoNewPrivileges=yes
 
 [Install]

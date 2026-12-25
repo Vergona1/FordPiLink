@@ -19,6 +19,18 @@ use tokio::sync::broadcast;
 /// Events a slow shell may fall behind before it gets the whole state again.
 const DEPTH: usize = 256;
 
+/// How long the card about the route of the last drive stays, seconds.
+pub const CONTINUE_S: u32 = 60;
+
+/// A destination that waits for a tap.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    destination: Destination,
+    since: Instant,
+    /// The route of the last drive, not a new one.
+    again: bool,
+}
+
 /// The latest of every state.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -44,13 +56,22 @@ pub struct Snapshot {
     pub pairing: PairingState,
     pub settings: Option<SettingsSnapshot>,
     pub apps: Vec<AppInfo>,
-    pub arrival: Option<(Destination, Instant)>,
+    /// The apps of the last drive.
+    pub recent_apps: Vec<AppId>,
+    pub arrival: Option<Waiting>,
+    /// What the driver answered to the card about the route of the last drive.
+    pub continued: Option<bool>,
 }
 
 impl Snapshot {
     /// The app in front.
     pub fn front(&self) -> AppId {
         self.foreground.clone().unwrap_or(AppId::Home)
+    }
+
+    /// The card about the route of the last drive is shown.
+    pub fn asks_to_continue(&self) -> bool {
+        self.arrival.as_ref().is_some_and(|w| w.again)
     }
 
     /// The keyboard and the video gate; open while nothing is known.
@@ -100,12 +121,31 @@ impl Snapshot {
         if let Some(settings) = &self.settings {
             out.push(ShellEvent::Settings(settings.clone()));
         }
-        if let Some((destination, since)) = &self.arrival {
-            let left = banner.saturating_sub(since.elapsed());
+        if !self.recent_apps.is_empty() {
+            out.push(ShellEvent::RecentApps {
+                apps: self.recent_apps.clone(),
+            });
+        }
+        if let Some(waiting) = &self.arrival {
+            let whole = if waiting.again {
+                Duration::from_secs(u64::from(CONTINUE_S))
+            } else {
+                banner
+            };
+            let left = whole.saturating_sub(waiting.since.elapsed());
             if left >= Duration::from_secs(1) {
-                out.push(ShellEvent::Arrival {
-                    destination: destination.clone(),
-                    timeout_s: left.as_secs() as u32,
+                let destination = waiting.destination.clone();
+                let timeout_s = left.as_secs() as u32;
+                out.push(if waiting.again {
+                    ShellEvent::ContinueRoute {
+                        destination,
+                        timeout_s,
+                    }
+                } else {
+                    ShellEvent::Arrival {
+                        destination,
+                        timeout_s,
+                    }
                 });
             }
         }
@@ -183,8 +223,12 @@ impl Hub {
     }
 
     /// The banner was answered.
-    pub fn arrival_done(&self) {
-        self.lock().now.arrival = None;
+    pub fn arrival_done(&self, accept: bool) {
+        let now = &mut self.lock().now;
+        if now.asks_to_continue() {
+            now.continued = Some(accept);
+        }
+        now.arrival = None;
     }
 
     /// Events were lost: what was still expected may never come.
@@ -233,7 +277,14 @@ impl Hub {
             } => put(&mut now.gates, Some((*keyboard_allowed, *video_allowed))),
             ShellEvent::Apps { apps } => put(&mut now.apps, apps.clone()),
             ShellEvent::Foreground { app } => put(&mut now.foreground, Some(app.clone())),
-            ShellEvent::Nav(v) => put(&mut now.nav, v.clone()),
+            ShellEvent::Nav(v) => {
+                // Another route is on its way: the old one is not asked about.
+                if v.navigating && now.asks_to_continue() {
+                    now.arrival = None;
+                }
+                put(&mut now.nav, v.clone())
+            }
+            ShellEvent::RecentApps { apps } => put(&mut now.recent_apps, apps.clone()),
             ShellEvent::NowPlaying { now: v } => put(&mut now.now, v.clone()),
             ShellEvent::Video(v) => put(&mut now.video, v.clone()),
             ShellEvent::SignInField { field } => put(&mut now.sign_in_field, field.clone()),
@@ -242,8 +293,13 @@ impl Hub {
             ShellEvent::Spotify(v) => put(&mut now.spotify, v.clone()),
             ShellEvent::Pairing(v) => put(&mut now.pairing, v.clone()),
             ShellEvent::Settings(v) => put(&mut now.settings, Some(v.clone())),
-            ShellEvent::Arrival { destination, .. } => {
-                now.arrival = Some((destination.clone(), Instant::now()));
+            ShellEvent::Arrival { destination, .. }
+            | ShellEvent::ContinueRoute { destination, .. } => {
+                now.arrival = Some(Waiting {
+                    destination: destination.clone(),
+                    since: Instant::now(),
+                    again: matches!(event, ShellEvent::ContinueRoute { .. }),
+                });
                 true
             }
             _ => true,
@@ -280,6 +336,10 @@ impl Hub {
                 destination: Destination::clone(&d),
                 timeout_s: self.banner_s,
             },
+            CoreEvent::ContinueRoute(d) => ShellEvent::ContinueRoute {
+                destination: Destination::clone(&d),
+                timeout_s: CONTINUE_S,
+            },
             CoreEvent::NowPlaying(v) => {
                 let mut inner = self.lock();
                 inner.now.local = v.map(|n| NowPlaying::clone(&n));
@@ -305,7 +365,8 @@ impl Hub {
             | CoreEvent::Button(_)
             | CoreEvent::Knob(_)
             | CoreEvent::Voice(_)
-            | CoreEvent::MediaInterrupted(_) => return,
+            | CoreEvent::MediaInterrupted(_)
+            | CoreEvent::CarSound(_) => return,
         };
         self.show(event);
     }
@@ -341,13 +402,38 @@ mod tests {
         assert!(replay.iter().any(|e| matches!(e, ShellEvent::Spotify(_))));
         assert!(!replay.iter().any(|e| matches!(e, ShellEvent::Dictation(_))));
 
-        hub.arrival_done();
+        hub.arrival_done(true);
+        assert_eq!(hub.read(|s| s.continued), None, "another card");
         let (replay, _rx) = hub.attach();
         assert!(
             !replay
                 .iter()
                 .any(|e| matches!(e, ShellEvent::Arrival { .. }))
         );
+    }
+
+    #[test]
+    fn the_card_about_the_last_route_is_repeated_until_a_route_runs() {
+        let hub = Hub::new(20);
+        hub.show(ShellEvent::RecentApps {
+            apps: vec![AppId::Waze],
+        });
+        let dest = Destination::from_query("Camp", DestinationSource::Shortcut);
+        hub.on_core(CoreEvent::ContinueRoute(Arc::new(dest)));
+        let (replay, _rx) = hub.attach();
+        assert!(
+            replay.iter().any(
+                |e| matches!(e, ShellEvent::ContinueRoute { timeout_s, .. } if *timeout_s >= 58)
+            )
+        );
+        assert!(replay.contains(&ShellEvent::RecentApps {
+            apps: vec![AppId::Waze]
+        }));
+        hub.on_core(CoreEvent::Nav(NavStatus {
+            navigating: true,
+            ..NavStatus::default()
+        }));
+        assert!(hub.read(|s| s.arrival.is_none()));
     }
 
     #[test]

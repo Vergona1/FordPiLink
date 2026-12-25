@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,6 +21,7 @@ use carlink_media::AudioGraph;
 use carlink_phone::PhoneDeps;
 use carlink_usb::UsbLink;
 use carlink_vehicle::VehicleHub;
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, watch as watch_channel};
 use tokio::task::JoinHandle;
 
@@ -27,6 +29,7 @@ use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
 use crate::phone_sound::{EitherMusic, PhoneSound};
+use crate::resume::{self, Resume};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
 use crate::watch::Sources;
@@ -64,7 +67,19 @@ fn restarting<F>(name: &'static str, stop: &Shutdown, make: impl FnMut() -> F + 
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(keep_running(name, stop.clone(), make));
+    restarting_on(&Handle::current(), name, stop, make);
+}
+
+/// The same in another runtime.
+fn restarting_on<F>(
+    runtime: &Handle,
+    name: &'static str,
+    stop: &Shutdown,
+    make: impl FnMut() -> F + Send + 'static,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    runtime.spawn(keep_running(name, stop.clone(), make));
 }
 
 /// Logs how a service ended that the car can do without.
@@ -245,6 +260,13 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             shutdown.clone(),
         ),
     );
+    // Kept until the end of this function.
+    let sound_thread = audio::SoundThread::start()
+        .inspect_err(|e| tracing::warn!(error = %e, "no thread for the sound alone"))
+        .ok();
+    let sound_runtime = sound_thread
+        .as_ref()
+        .map_or_else(Handle::current, |t| t.runtime().clone());
     let (carplay_service, carplay) = CarPlayService::new(
         cfg.clone(),
         SessionIo {
@@ -258,6 +280,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             vehicle: vehicle_bus.clone(),
         },
     );
+    let carplay_service = carplay_service.audio_on(sound_runtime.clone());
     let (links, links_rx) = mpsc::channel(1);
     let carplay_task = tasks.service("carplay", carplay_service.run(links_rx, shutdown.clone()));
 
@@ -284,33 +307,38 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             Arc::new(audio::NoAudio)
         }
     };
-    for (name, sink, gate_ms, out) in [
+    let media_sounds = Arc::new(AtomicBool::new(false));
+    for (name, sink, gate_ms, out, sounds) in [
         (
             "media sound",
             &cfg.media.media_sink,
             cfg.media.silence_gate_ms,
             media_tx,
+            media_sounds.clone(),
         ),
         (
             "prompt sound",
             &cfg.media.nav_sink,
             cfg.media.silence_gate_ms,
             nav_tx,
+            Arc::default(),
         ),
         (
             "alert sound",
             &cfg.media.alert_sink,
             audio::alert_gate_ms(cfg.media.silence_gate_ms),
             alert_tx,
+            Arc::default(),
         ),
     ] {
         let (graph, sink, stop) = (graph.clone(), sink.clone(), shutdown.clone());
-        restarting(name, &shutdown, move || {
+        restarting_on(&sound_runtime, name, &shutdown, move || {
             audio::pump(
                 graph.clone(),
                 sink.clone(),
                 gate_ms,
                 out.clone(),
+                sounds.clone(),
                 stop.clone(),
             )
         });
@@ -338,6 +366,8 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         phone.music.clone(),
         apps.music.clone(),
         apps.video.clone(),
+        apps.android.clone(),
+        apps.wishes.clone(),
     );
     let music: Arc<dyn MusicPlayer> = Arc::new(EitherMusic(sound.clone()));
     let (sink, bus, stop_rx) = (
@@ -490,10 +520,34 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             finger: tokio::sync::Mutex::default(),
         },
     }));
+    let (screen, bus, stop_rx) = (hub.clone(), events.clone(), shutdown.clone());
+    restarting("power supply", &shutdown, move || {
+        watch::power(screen.clone(), bus.clone(), "/sys".into(), stop_rx.clone())
+    });
     let (bus, stop_rx) = (events.clone(), shutdown.clone());
     restarting("hints", &shutdown, move || {
         hints.clone().follow(bus.clone(), stop_rx.clone())
     });
+    let last_drive = Resume::new(resume::Deps {
+        hub: hub.clone(),
+        events: events.clone(),
+        settings: settings.clone(),
+        launcher: apps.launcher.clone(),
+        music: music.clone(),
+        android: apps.android.clone(),
+        routes: Arc::new(apps.router.clone()),
+        car: Arc::new(carplay.clone()),
+        clock: Arc::new(resume::CarClock::new(
+            vehicle_bus.clone(),
+            cfg.vehicle.max_age_ms,
+        )),
+        sounds: media_sounds,
+        boot: resume::boot_id(),
+    });
+    let stop_rx = shutdown.clone();
+    let last_drive = tokio::spawn(keep_running("last drive", shutdown.clone(), move || {
+        last_drive.clone().run(stop_rx.clone())
+    }));
     let services = Arc::new(ipc::Services {
         hub: hub.clone(),
         events: events.clone(),
@@ -573,7 +627,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
 
     tracing::info!("stopping");
     stop.trigger();
-    finish(usb, vec![host, carplay_task, assistant_task]).await;
+    finish(usb, vec![host, carplay_task, assistant_task, last_drive]).await;
     if let Some(what) = failure {
         // systemd starts the daemon again.
         anyhow::bail!("{what}");

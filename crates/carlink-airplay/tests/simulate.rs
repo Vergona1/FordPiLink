@@ -192,7 +192,9 @@ async fn full_session(options: FakeCarOptions) {
     assert_eq!(car.observed().bad_video_frames, 0);
 
     // Touch, in display pixels both ways; we count from the corner of our part.
+    assert!(handle.uses() == 0 && !handle.audio_is_cars());
     assert_eq!(car.touch(left + 123, 77, true).await.expect("touch"), 200);
+    until("the driver was seen", || handle.uses() == 1).await;
     let touch = next("touch down", &mut input, |e| {
         matches!(e, InputEvent::Touch(_))
     })
@@ -301,6 +303,14 @@ async fn full_session(options: FakeCarOptions) {
         })
     })
     .await;
+
+    // The car takes the sound for its radio and gives it back.
+    let reply = car.change_modes(transfer(2, 1)).await.expect("take");
+    assert_eq!(reply.0, 200);
+    until("the car's own sound", || handle.audio_is_cars()).await;
+    let reply = car.change_modes(transfer(2, 2)).await.expect("give");
+    assert_eq!(reply.0, 200);
+    until("our sound", || !handle.audio_is_cars()).await;
 
     // The car takes the screen and gives it back.
     let reply = car.change_modes(transfer(1, 1)).await.expect("take");

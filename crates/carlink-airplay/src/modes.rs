@@ -212,6 +212,17 @@ impl ModesArbiter {
         self.state.audio.entity == Entity::Accessory
     }
 
+    /// `true` when the car plays its own sound, also while a voice turn or a call
+    /// of ours borrows MainAudio from it.
+    pub fn sound_is_cars(&self) -> bool {
+        let lent = [self.pre_turn_audio, self.pre_call_audio];
+        self.audio_held_by_car()
+            || lent
+                .iter()
+                .flatten()
+                .any(|before| before.entity == Entity::Accessory)
+    }
+
     /// `true` when the car currently holds MainScreen.
     pub fn screen_held_by_car(&self) -> bool {
         self.state.screen.entity == Entity::Accessory
@@ -720,5 +731,34 @@ mod tests {
         arb.end_call_audio(false);
         assert!(arb.audio_held_by_car());
         assert!(!arb.phone_call_active());
+    }
+
+    #[test]
+    fn a_turn_or_a_call_only_borrows_the_sound_from_the_radio() {
+        let resource = |id, kind| {
+            let transfer = Value::dict([
+                ("resourceID", Value::Int(id)),
+                ("transferType", Value::Int(kind)),
+            ]);
+            Value::dict([("resources", Value::Array(vec![transfer]))])
+        };
+        let mut arb = ModesArbiter::new(false);
+        arb.begin_voice_turn();
+        assert!(!arb.sound_is_cars());
+        arb.end_voice_turn();
+        arb.on_change_modes(&resource(2, 1));
+        arb.begin_voice_turn();
+        // The camera takes the screen meanwhile.
+        arb.on_change_modes(&resource(1, 1));
+        assert!(!arb.audio_held_by_car() && arb.sound_is_cars());
+        arb.end_voice_turn();
+        assert!(arb.sound_is_cars());
+        arb.begin_call_audio();
+        assert!(arb.sound_is_cars());
+        // The radio is switched off during the call.
+        arb.on_change_modes(&resource(2, 2));
+        assert!(!arb.sound_is_cars());
+        arb.end_call_audio(false);
+        assert!(!arb.sound_is_cars());
     }
 }

@@ -6,12 +6,13 @@
 //! after a successful start or resume.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use carlink_core::ServiceResult;
 use carlink_core::apps::{
-    MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, SeekTo, VideoItem, VideoStatus,
-    VideoTarget,
+    MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, PickUp, SeekTo, VideoItem,
+    VideoStatus, VideoTarget,
 };
 use carlink_core::services::{MusicPlayer, VideoPlayer};
 
@@ -21,17 +22,53 @@ use tokio::sync::watch;
 use crate::spotify::SpotifyPlayer;
 use crate::youtube::YouTubePlayer;
 
+/// Counts what the driver wants from the players: something else, or silence.
+/// Music that was paused for a moment does not go on over that.
+#[derive(Debug, Clone, Default)]
+pub struct Wishes(Arc<AtomicU64>);
+
+impl Wishes {
+    /// Another count than before says that there was a wish.
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// The driver chose who plays.
+    pub fn note(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts from the start of `work`, which can take seconds. What failed was
+    /// no choice.
+    pub(crate) async fn unless_failed<T>(
+        &self,
+        work: impl Future<Output = ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        self.note();
+        let done = work.await;
+        if done.is_err() {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        done
+    }
+}
+
 /// Spotify as the app sees it. Starting or resuming music pauses the video.
 #[derive(Debug)]
 pub struct FocusedMusic {
     music: Arc<SpotifyPlayer>,
     video: Arc<YouTubePlayer>,
+    wishes: Wishes,
 }
 
 impl FocusedMusic {
     /// Wraps the two players.
-    pub fn new(music: Arc<SpotifyPlayer>, video: Arc<YouTubePlayer>) -> Self {
-        Self { music, video }
+    pub fn new(music: Arc<SpotifyPlayer>, video: Arc<YouTubePlayer>, wishes: Wishes) -> Self {
+        Self {
+            music,
+            video,
+            wishes,
+        }
     }
 
     /// Pauses the video when it is playing.
@@ -56,17 +93,25 @@ impl MusicPlayer for FocusedMusic {
     }
 
     async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
-        let item = self.music.play(target).await?;
+        let item = self.wishes.unless_failed(self.music.play(target)).await?;
         self.yield_video().await;
         Ok(item)
     }
 
     async fn pause(&self) -> ServiceResult<()> {
+        // Also when nothing is there to pause: silence is wanted.
+        self.wishes.note();
         self.music.pause().await
     }
 
     async fn resume(&self) -> ServiceResult<()> {
-        self.music.resume().await?;
+        self.wishes.unless_failed(self.music.resume()).await?;
+        self.yield_video().await;
+        Ok(())
+    }
+
+    async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        self.wishes.unless_failed(self.music.pick_up(music)).await?;
         self.yield_video().await;
         Ok(())
     }
@@ -108,7 +153,7 @@ impl MusicPlayer for FocusedMusic {
     }
 
     async fn radio(&self, uri: &str) -> ServiceResult<()> {
-        self.music.radio(uri).await?;
+        self.wishes.unless_failed(self.music.radio(uri)).await?;
         self.yield_video().await;
         Ok(())
     }
@@ -155,12 +200,17 @@ pub async fn yield_to_local(
 pub struct FocusedVideo {
     video: Arc<YouTubePlayer>,
     music: Arc<SpotifyPlayer>,
+    wishes: Wishes,
 }
 
 impl FocusedVideo {
     /// Wraps the two players.
-    pub fn new(video: Arc<YouTubePlayer>, music: Arc<SpotifyPlayer>) -> Self {
-        Self { video, music }
+    pub fn new(video: Arc<YouTubePlayer>, music: Arc<SpotifyPlayer>, wishes: Wishes) -> Self {
+        Self {
+            video,
+            music,
+            wishes,
+        }
     }
 
     /// Pauses Spotify when it is playing.
@@ -180,17 +230,18 @@ impl VideoPlayer for FocusedVideo {
     }
 
     async fn play(&self, target: VideoTarget) -> ServiceResult<VideoItem> {
-        let item = self.video.play(target).await?;
+        let item = self.wishes.unless_failed(self.video.play(target)).await?;
         self.yield_music().await;
         Ok(item)
     }
 
     async fn pause(&self) -> ServiceResult<()> {
+        self.wishes.note();
         self.video.pause().await
     }
 
     async fn resume(&self) -> ServiceResult<()> {
-        self.video.resume().await?;
+        self.wishes.unless_failed(self.video.resume()).await?;
         self.yield_music().await;
         Ok(())
     }

@@ -177,7 +177,7 @@ fn phone_asks(pairing: &PairingState) -> Option<PhoneAsks> {
 }
 
 /// Temperature in degrees and the firmware's under-voltage alarm.
-fn health(sys: &Path) -> (Option<f32>, bool) {
+pub fn health(sys: &Path) -> (Option<f32>, bool) {
     let temperature = std::fs::read_to_string(sys.join("thermal/thermal_zone0/temp"))
         .ok()
         .and_then(|text| text.trim().parse::<f32>().ok())

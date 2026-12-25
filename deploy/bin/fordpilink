@@ -56,6 +56,12 @@ status() {
         printf '%-20s %-10s %s\n' "$u" "$(systemctl is-active "$u" || true)" \
             "$(systemctl is-enabled "$u" 2>/dev/null || true)"
     done
+    # Units of a hand-made test keep running beside the real ones.
+    s=$({
+        systemctl list-unit-files 'fpl-*' --state=enabled --no-legend --plain
+        systemctl list-units 'fpl-*' --state=active,activating --no-legend --plain
+    } 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ') || true
+    [ -z "$s" ] || echo "WARNING: left over from tests, slow the Pi down: ${s% } (systemctl disable --now <unit>)"
     echo "USB role knob:  $(find /sys/class/usb_role -mindepth 1 -printf '%f ' 2>/dev/null || true)(expected: one *-role-switch)"
     echo "USB controller: $(find /sys/class/udc -mindepth 1 -printf '%f ' 2>/dev/null || true)"
     echo "page size:      $(getconf PAGESIZE) (Waydroid needs 4096)"

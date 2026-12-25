@@ -90,6 +90,17 @@ fn write_atomic_impl(path: &Path, data: &[u8], private: bool) -> Result<(), Core
     Ok(())
 }
 
+/// Removes a file and what a cut-off write may have left beside it.
+pub fn remove(path: &Path) -> Result<(), CoreError> {
+    for path in [path, &temp_path(path)] {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_err(path, e)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Reads a file, returning `Ok(None)` when it does not exist.
 pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
     match fs::read(path) {
@@ -152,6 +163,17 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_removed_file_leaves_no_temp_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        remove(&path).unwrap();
+        fs::write(&path, b"old").unwrap();
+        fs::write(temp_path(&path), b"cut off").unwrap();
+        remove(&path).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

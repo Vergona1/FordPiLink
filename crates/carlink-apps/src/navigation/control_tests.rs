@@ -48,6 +48,10 @@ struct State {
     /// How long Android takes for a link, and how long it is seen behind.
     slow: Duration,
     behind: Duration,
+    /// How long an app takes to open.
+    opens: Duration,
+    /// Waze loads for this long, and then has a route by itself or not.
+    wakes: Option<(Duration, bool)>,
     /// Android has not started yet.
     boots: bool,
     /// Android takes no link.
@@ -81,6 +85,8 @@ impl Car {
             stopped: Vec::new(),
             slow: Duration::ZERO,
             behind: Duration::ZERO,
+            opens: Duration::ZERO,
+            wakes: None,
             boots: false,
             refuses: false,
             comes: None,
@@ -254,9 +260,16 @@ impl AndroidHost for Car {
         !self.state().boots
     }
     async fn launch(&self, package: &str) -> ServiceResult<()> {
+        let opens = self.state().opens;
+        tokio::time::sleep(opens).await;
         let mut s = self.state();
         s.launched.push(package.to_owned());
         s.page = Page::Map;
+        if let Some((after, driving)) = s.wakes {
+            s.page = Page::Search;
+            s.comes = Some((tokio::time::Instant::now() + after, Page::Map));
+            s.driving = driving;
+        }
         Ok(())
     }
     async fn force_stop(&self, package: &str) -> ServiceResult<()> {
@@ -971,4 +984,51 @@ fn a_stop_goes_where_it_costs_least() {
     assert_eq!(place_in_route(car, &stops, end, &at("x", 30.5, -97.0)), 1);
     assert_eq!(place_in_route(car, &stops, end, &at("x", 30.9, -97.0)), 2);
     assert_eq!(place_in_route(car, &stops, end, &text("somewhere")), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_route_is_sent_only_when_waze_does_not_go_on_with_it() {
+    for (goes_on, links) in [(true, 0), (false, 1)] {
+        let b = bench(None);
+        {
+            let mut s = b.car.state();
+            (s.page, s.driving) = (Page::Away, false);
+            // A cold start: far longer than one look.
+            s.opens = Duration::from_secs(40);
+            s.wakes = Some((Duration::from_secs(6), goes_on));
+        }
+        let nav = b.nav.clone();
+        let going = tokio::spawn(async move {
+            let camp = at("Camp", 30.5, -97.5);
+            nav.go_on(camp, NavApp::Waze).await
+        });
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(b.nav.is_under_way() && !going.is_finished());
+        let out = going.await.unwrap().unwrap();
+        assert_eq!(out.status, NavDelivery::Started);
+        assert_eq!(b.car.state().fired.len(), links);
+        assert!(b.nav.is_navigating() && !b.nav.is_under_way());
+        let status = b.nav.status().await.unwrap();
+        assert_eq!(status.destination.unwrap().label, "Camp");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_destination_wins_over_the_last_route() {
+    let b = bench(None);
+    {
+        let mut s = b.car.state();
+        (s.page, s.driving) = (Page::Away, false);
+        s.opens = Duration::from_secs(40);
+    }
+    let nav = b.nav.clone();
+    let camp = at("Camp", 30.5, -97.5);
+    let going = tokio::spawn(async move { nav.go_on(camp, NavApp::Waze).await });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    b.drive(NavApp::Waze, at("Lake", 30.6, -97.6)).await;
+    let out = going.await.unwrap().unwrap();
+    assert_eq!(out.status, NavDelivery::Saved);
+    assert_eq!(b.car.state().fired.len(), 1);
+    let status = b.nav.status().await.unwrap();
+    assert_eq!(status.destination.unwrap().label, "Lake");
 }

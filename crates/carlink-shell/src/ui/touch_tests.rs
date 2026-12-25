@@ -474,6 +474,7 @@ fn situations() -> Vec<Situation> {
                 destination: Destination::from_query(LONG, DestinationSource::Shortcut),
                 timeout_s: 60,
                 at_ms: b.app.now_ms(),
+                again: false,
             });
             for _ in 0..3 {
                 let now = b.app.now_ms();

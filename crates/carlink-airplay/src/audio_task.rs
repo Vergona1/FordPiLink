@@ -62,6 +62,16 @@ const MEDIA_TARGET_MS: u32 = 120;
 const PROMPT_TARGET_MS: u32 = 20;
 /// The most that is kept of music, prompts and the ringtone each.
 const MEDIA_MAX_MS: u32 = 500;
+/// Music and calls that lie this much above their lead for this long go back to
+/// it. Otherwise one stall would leave all that follows late.
+const SURPLUS_MS: u32 = 80;
+const SURPLUS_FOR_MS: u32 = 3_000;
+/// Samples up to this are silence.
+const QUIET: u16 = 64;
+/// An app that begins to sound after this pause, and for no longer than that,
+/// speaks. Music goes on.
+const SPOKEN_AFTER: Duration = Duration::from_millis(500);
+const SPOKEN_FOR: Duration = Duration::from_secs(12);
 /// Playout counters are logged this often, when there is something to tell.
 const STATS_PERIOD: Duration = Duration::from_secs(10);
 /// A packet this late is worth a log line; less is normal timer jitter.
@@ -372,6 +382,7 @@ fn post_op(ctx: &AudioContext, op: ModesOp) -> Result<crate::channel::Pending, A
         ModesOp::EndCall => arbiter.end_call_audio(ctx.shared.phone_call()),
     };
     tracing::info!(?op, state = ?arbiter.state(), "modesChanged for a duplex stream");
+    ctx.shared.note_sound(&ctx.events, arbiter.sound_is_cars());
     ctx.ctl.send(command_request(&envelope)?)
 }
 
@@ -534,6 +545,41 @@ async fn setup_stream(ctx: &AudioContext, spec: SetupSpec) -> Result<OutStream, 
 // The open speech or telephony session
 // ---------------------------------------------------------------------------
 
+/// Finds the prompts in the sound of the apps while that sound has no stream.
+/// Waze plays into the same sink as the music, which is paused at that time.
+/// Until the music has stopped the two cannot be told apart, so a prompt that
+/// begins in the first moments of the radio is lost.
+#[derive(Debug, Default)]
+struct Spoken {
+    loud_at: Option<Instant>,
+    began: Option<Instant>,
+}
+
+impl Spoken {
+    /// Sound that had its own stream. What goes on from it is no prompt.
+    fn on_air(&mut self, now: Instant, loud: bool) {
+        self.began = None;
+        if loud {
+            self.loud_at = Some(now);
+        }
+    }
+
+    /// Whether the block that comes now belongs to a prompt.
+    fn hear(&mut self, now: Instant, loud: bool) -> bool {
+        let quiet = self
+            .loud_at
+            .is_none_or(|at| now.duration_since(at) >= SPOKEN_AFTER);
+        if quiet {
+            self.began = loud.then_some(now);
+        }
+        if loud {
+            self.loud_at = Some(now);
+        }
+        self.began
+            .is_some_and(|at| now.duration_since(at) < SPOKEN_FOR)
+    }
+}
+
 struct Speech {
     id: u64,
     kind: AudioStreamKind,
@@ -594,7 +640,15 @@ impl Speech {
         let samples = convert_pcm(&chunk.samples, chunk.format, self.format);
         self.tally.received += samples.len() as u64;
         self.playout.push(&samples);
+        self.lose();
         self.update_queued();
+    }
+
+    /// Books what the buffer did not keep. Returns how much of it was cut out.
+    fn lose(&mut self) -> u64 {
+        let lost = self.playout.take_stats();
+        self.tally.dropped += lost.dropped + lost.cut;
+        lost.cut
     }
 
     /// Throws away all audio that waits, also what was not read yet.
@@ -770,6 +824,7 @@ struct Engine {
     alert_buf: PlayoutBuffer,
     alt_buf: PlayoutBuffer,
     alert_last: Option<Instant>,
+    spoken: Spoken,
     nav_last: Option<Instant>,
     /// The rest of a prompt that a voice turn interrupted is not played.
     nav_muted: bool,
@@ -794,14 +849,31 @@ fn buffer_for(format: Option<ChosenFormat>, target_ms: u32) -> PlayoutBuffer {
     )
 }
 
-/// Starts the audio task of a session.
+/// The music, which waits for late blocks and catches up after a stall.
+fn music_buffer(format: Option<ChosenFormat>) -> PlayoutBuffer {
+    settling(
+        buffer_for(format, MEDIA_TARGET_MS).refilling(),
+        format.map_or(AudioFormat::new(48_000, 2), |f| f.format),
+    )
+}
+
+fn settling(buffer: PlayoutBuffer, format: AudioFormat) -> PlayoutBuffer {
+    buffer.settling(
+        format.samples_for_ms(SURPLUS_MS),
+        format.samples_for_ms(SURPLUS_FOR_MS),
+        format.channels,
+    )
+}
+
+/// Starts the audio task of a session, on `runtime` when there is one for it.
 pub(crate) fn spawn(
     ctx: AudioContext,
     inputs: Arc<tokio::sync::Mutex<AudioInputs>>,
     cmd_tx: mpsc::Sender<AudioCmd>,
     cmd_rx: mpsc::Receiver<AudioCmd>,
+    runtime: Option<&tokio::runtime::Handle>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let task = async move {
         // The previous session's task has been stopped before this one starts.
         let inputs = inputs.lock_owned().await;
         let media_fmt = ctx
@@ -841,11 +913,12 @@ pub(crate) fn spawn(
             alt_ticker: None,
             alt_busy: None,
             alt_failed: false,
-            media_buf: buffer_for(media_fmt, MEDIA_TARGET_MS).refilling(),
+            media_buf: music_buffer(media_fmt),
             mix_buf: buffer_for(media_fmt, PROMPT_TARGET_MS),
             alert_buf: buffer_for(alert_fmt, PROMPT_TARGET_MS),
             alt_buf: buffer_for(alt_fmt, PROMPT_TARGET_MS),
             alert_last: None,
+            spoken: Spoken::default(),
             nav_last: None,
             nav_muted: false,
             speech: None,
@@ -859,7 +932,11 @@ pub(crate) fn spawn(
             unsent_packets: 0,
         };
         engine.run(inputs, cmd_rx).await;
-    })
+    };
+    match runtime {
+        Some(runtime) => runtime.spawn(task),
+        None => tokio::spawn(task),
+    }
 }
 
 /// Waits for the next packet time and returns how late it is by now.
@@ -1181,6 +1258,16 @@ impl Engine {
             .max(target + stream.samples_per_packet);
         let first_mic = self.ctx.cfg.voice.first_mic_timeout_ms;
         let now = Instant::now();
+        // A reply comes faster than it is spoken, and all of it is heard. A call is
+        // live: what waits too long only makes the two talk over each other.
+        let (playout, playout_max) = if stream.kind == AudioStreamKind::Telephony {
+            (
+                settling(PlayoutBuffer::new(target, max), format),
+                usize::MAX,
+            )
+        } else {
+            (PlayoutBuffer::lossless(target), max)
+        };
         let speech = Speech {
             id,
             kind: stream.kind,
@@ -1190,8 +1277,8 @@ impl Engine {
             mic_queue: VecDeque::new(),
             speaker_rx,
             speaker_open: true,
-            playout: PlayoutBuffer::lossless(target),
-            playout_max: max,
+            playout,
+            playout_max,
             tally: ReplyTally::default(),
             queued_ms: Arc::clone(&queued_ms),
             depack: RtpDepacketizer::new(
@@ -1491,7 +1578,8 @@ impl Engine {
                 Some(speech) if !speech.playout.is_empty() => {
                     let before = speech.playout.len();
                     let samples = speech.playout.pull(n);
-                    let taken = (before - speech.playout.len()) as u64;
+                    let cut = speech.lose();
+                    let taken = (before - speech.playout.len()) as u64 - cut;
                     speech.update_queued();
                     let sent = stream.send(Some(&samples));
                     if sent {
@@ -1520,14 +1608,34 @@ impl Engine {
     }
 
     fn on_media(&mut self, chunk: &PcmChunk) {
-        // Without a media stream on the air the audio has nowhere to go.
+        let now = Instant::now();
+        let loud = chunk.samples.iter().any(|s| s.unsigned_abs() > QUIET);
         if let Some(stream) = self
             .main
             .as_ref()
             .filter(|s| s.kind == AudioStreamKind::Media)
         {
+            self.spoken.on_air(now, loud);
             self.media_buf
                 .push(&convert_pcm(&chunk.samples, chunk.format, stream.format));
+            return;
+        }
+        // The radio plays, or a call goes on: only the way is told.
+        if self.spoken.hear(now, loud)
+            && self.ctx.shared.turn_by_turn()
+            && self.others_have_main_audio()
+        {
+            self.on_nav(chunk);
+        }
+    }
+
+    /// The car, a call or the ringtone has MainAudio. The assistant is left out:
+    /// nothing talks over it.
+    fn others_have_main_audio(&self) -> bool {
+        match self.mgr.current() {
+            Some(AudioStreamKind::Telephony | AudioStreamKind::Alert) => true,
+            Some(_) => false,
+            None => self.car_holds(),
         }
     }
 
@@ -1560,7 +1668,19 @@ impl Engine {
         if self.alt_fmt.is_some() && !self.alt_failed && self.alt_busy.is_none() {
             self.start_alt();
         }
-        self.mix_into_media(chunk);
+        if self
+            .main
+            .as_ref()
+            .is_some_and(|s| s.kind == AudioStreamKind::Media)
+        {
+            self.mix_into_media(chunk);
+        } else if self.alt_busy.is_some()
+            && let Some(alt) = self.alt_fmt
+        {
+            // The first word waits for the stream.
+            self.alt_buf
+                .push(&convert_pcm(&chunk.samples, chunk.format, alt.format));
+        }
     }
 
     /// Prompts without a stream of their own play over the media stream.
@@ -1581,6 +1701,10 @@ impl Engine {
             self.mix_into_media(chunk);
             return;
         };
+        // Silence is no reason to take the music away.
+        if !self.mgr.is_wanted(AudioStreamKind::Alert) && chunk.samples.iter().all(|s| *s == 0) {
+            return;
+        }
         self.alert_last = Some(Instant::now());
         self.alert_buf
             .push(&convert_pcm(&chunk.samples, chunk.format, format.format));
@@ -1677,10 +1801,6 @@ impl Engine {
         match outcome.and_then(|o| o.stream) {
             Some(Ok(stream)) => {
                 self.alt_ticker = Some(stream.ticker());
-                self.alt_buf = PlayoutBuffer::new(
-                    stream.format.samples_for_ms(PROMPT_TARGET_MS),
-                    stream.format.samples_for_ms(MEDIA_MAX_MS),
-                );
                 self.alt = Some(stream);
             }
             other => {
@@ -1689,6 +1809,7 @@ impl Engine {
                     .map_or_else(|| "helper task failed".to_owned(), |e| e.to_string());
                 tracing::warn!(%error, "AltAudio stream not set up; prompts stay mixed into media");
                 self.alt_failed = true;
+                self.alt_buf.flush();
             }
         }
     }
@@ -1717,7 +1838,8 @@ impl Engine {
         let music = self.media_buf.take_stats();
         let latest_tick = std::mem::take(&mut self.latest_tick);
         let unsent_packets = std::mem::take(&mut self.unsent_packets);
-        let smooth = music.underruns == 0 && music.dropped == 0 && unsent_packets == 0;
+        let lost = music.dropped + music.cut;
+        let smooth = music.underruns == 0 && lost == 0 && unsent_packets == 0;
         if smooth && latest_tick < LATE_TICK {
             return;
         }
@@ -1726,6 +1848,7 @@ impl Engine {
             underruns = music.underruns,
             lowest_fill_ms = ?music.lowest.map(|l| samples_to_ms(l as u64, format)),
             dropped_ms = samples_to_ms(music.dropped, format),
+            cut_ms = samples_to_ms(music.cut, format),
             unsent_packets,
             latest_tick_ms = u64::try_from(latest_tick.as_millis()).unwrap_or(u64::MAX),
             "audio playout"
@@ -1776,5 +1899,46 @@ impl Engine {
                 stream.send_sync();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks of 10 ms: `loud` tells for each whether it can be heard. Returns
+    /// which of them count as a prompt.
+    fn prompts(spoken: &mut Spoken, start: Instant, loud: &[bool]) -> Vec<bool> {
+        let at = |i: usize| start + Duration::from_millis(10 * i as u64);
+        loud.iter()
+            .enumerate()
+            .map(|(i, loud)| spoken.hear(at(i), *loud))
+            .collect()
+    }
+
+    #[test]
+    fn a_sound_after_a_pause_is_a_prompt_and_music_is_not() {
+        let start = Instant::now();
+        let mut spoken = Spoken::default();
+        // Music played when the car took MainAudio, and goes on for a second.
+        spoken.on_air(start, true);
+        let mut blocks = vec![true; 100];
+        // It is paused. Then two words with a short gap between them.
+        blocks.extend([false; 60]);
+        blocks.extend([true; 30]);
+        blocks.extend([false; 20]);
+        blocks.extend([true; 30]);
+        let heard = prompts(&mut spoken, start, &blocks);
+        assert!(heard[..160].iter().all(|p| !p));
+        assert!(heard[160..].iter().all(|p| *p), "the gap belongs to it");
+    }
+
+    #[test]
+    fn a_sound_that_does_not_end_is_no_prompt() {
+        let mut spoken = Spoken::default();
+        let heard = prompts(&mut spoken, Instant::now(), &[true; 2_000]);
+        let limit = usize::try_from(SPOKEN_FOR.as_millis() / 10).unwrap_or(0);
+        assert_eq!(heard.iter().filter(|p| **p).count(), limit);
+        assert!(!heard[1_999]);
     }
 }

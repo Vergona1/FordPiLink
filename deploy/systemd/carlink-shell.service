@@ -20,6 +20,8 @@ ExecStart=/usr/local/bin/carlink-shell --config /etc/carlink/carlink.toml
 Restart=always
 RestartSec=1
 TimeoutStopSec=5
+# When memory runs out an app has to go, not the screen.
+OOMScoreAdjust=-500
 # The UI needs the Wayland socket, the GPU and one loopback connection.
 NoNewPrivileges=yes
 ProtectSystem=strict

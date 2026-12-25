@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::labels::{El, Labels};
 use super::view::{Place, Row, View};
-use super::{Inner, NO_ROUTE, Order, Orders, REPORTING, StopOutcome, called_off, note};
+use super::{Inner, NO_ROUTE, Order, Orders, REPORTING, Shows, StopOutcome, called_off, note};
 use crate::app_screen::{Action, Screen};
 
 /// Pause between two looks.
@@ -1099,6 +1099,16 @@ impl Run {
 
     pub async fn glance(&mut self) -> ServiceResult<Option<RouteProgress>> {
         Ok(self.view.progress())
+    }
+
+    pub async fn shows(&mut self) -> ServiceResult<Shows> {
+        Ok(if self.view.driving() {
+            Shows::Drive
+        } else if self.view.place() == Place::Map {
+            Shows::Map
+        } else {
+            Shows::Other
+        })
     }
 
     /// Reads only; presses nothing.

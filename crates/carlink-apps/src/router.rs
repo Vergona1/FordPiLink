@@ -127,6 +127,9 @@ impl DestinationRouter {
             .nav
             .take_pending(id)
             .ok_or_else(|| ServiceError::not_found("that destination is no longer waiting"))?;
+        if pending.again && accept {
+            return self.nav.go_on(pending.destination, pending.app).await;
+        }
         if !accept {
             self.nav.remember(&pending.destination)?;
             return Ok(outcome(
@@ -144,6 +147,18 @@ impl DestinationRouter {
                 replace_active: true,
             })
             .await
+    }
+
+    /// Asks on the screen whether the route of the last drive goes on (see
+    /// [`NavigationService::offer_again`]). The answer comes to
+    /// [`DestinationRouter::resolve_arrival`].
+    pub async fn offer_again(&self, destination: Destination, app: NavApp) -> bool {
+        self.nav.offer_again(destination, app).await
+    }
+
+    /// See [`NavigationService::is_under_way`].
+    pub fn is_under_way(&self) -> bool {
+        self.nav.is_under_way()
     }
 
     /// Types text into the focused Android field (keyboard fallback).

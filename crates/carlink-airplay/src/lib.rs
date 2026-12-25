@@ -22,7 +22,7 @@ pub mod testing;
 pub mod timing;
 pub mod voice;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -109,6 +109,12 @@ pub(crate) struct Shared {
     pub(crate) streaming: AtomicBool,
     display: Mutex<Option<DisplayInfo>>,
     car: Mutex<Option<Arc<CarInfo>>>,
+    /// How often the driver has used the car's screen, a button or the knob.
+    pub(crate) uses: AtomicU64,
+    /// The car plays its own sound through MainAudio.
+    pub(crate) audio_is_cars: AtomicBool,
+    /// What the players were told about that.
+    told: Mutex<ToldSound>,
     /// What the daemon last asked for; a new session starts from these.
     phone_call: AtomicBool,
     turn_by_turn: AtomicBool,
@@ -122,6 +128,17 @@ pub(crate) struct Shared {
     /// The audio task of the live session.
     audio: Mutex<Option<mpsc::Sender<AudioCmd>>>,
 }
+
+#[derive(Debug, Default)]
+struct ToldSound {
+    /// Changes with every change of the owner.
+    turn: u64,
+    cars: bool,
+}
+
+/// The car may borrow MainAudio for a chime. The players stop only for what
+/// lasts longer: going on again costs them more than a second.
+const BORROWED: Duration = Duration::from_millis(1_000);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -146,6 +163,39 @@ impl Shared {
         self.phone_call.load(Ordering::SeqCst)
     }
 
+    /// A session begins: the players are told at once who has the sound.
+    pub(crate) fn begin_sound(&self, events: &EventBus, cars: bool) {
+        let mut told = lock(&self.told);
+        self.audio_is_cars.store(cars, Ordering::SeqCst);
+        told.turn += 1;
+        told.cars = cars;
+        events.publish(CoreEvent::CarSound(cars));
+    }
+
+    /// Who has the sound now. The players hear of it when that changed.
+    pub(crate) fn note_sound(self: &Arc<Self>, events: &EventBus, cars: bool) {
+        let mut told = lock(&self.told);
+        if self.audio_is_cars.swap(cars, Ordering::SeqCst) == cars {
+            return;
+        }
+        told.turn += 1;
+        if !cars {
+            if std::mem::take(&mut told.cars) {
+                events.publish(CoreEvent::CarSound(false));
+            }
+            return;
+        }
+        let (shared, events, turn) = (Arc::clone(self), events.clone(), told.turn);
+        tokio::spawn(async move {
+            tokio::time::sleep(BORROWED).await;
+            let mut told = lock(&shared.told);
+            if told.turn == turn {
+                told.cars = true;
+                events.publish(CoreEvent::CarSound(true));
+            }
+        });
+    }
+
     pub(crate) fn turn_by_turn(&self) -> bool {
         self.turn_by_turn.load(Ordering::SeqCst)
     }
@@ -155,6 +205,8 @@ impl Shared {
         self.streaming.store(false, Ordering::SeqCst);
         self.speech_ok.store(false, Ordering::SeqCst);
         self.telephony_ok.store(false, Ordering::SeqCst);
+        lock(&self.told).turn += 1;
+        self.audio_is_cars.store(false, Ordering::SeqCst);
         self.set_audio(None);
         self.set_display(None);
         self.set_car(None);
@@ -174,6 +226,8 @@ pub(crate) struct Ports {
     pub(crate) shared: Arc<Shared>,
     /// The PCM inputs; the audio task of each session borrows them.
     pub(crate) audio: Arc<tokio::sync::Mutex<AudioInputs>>,
+    /// Where the audio task runs; `None` is where the session runs.
+    pub(crate) audio_runtime: Option<tokio::runtime::Handle>,
 }
 
 /// Everything the session exchanges with the rest of the daemon.
@@ -324,6 +378,7 @@ impl CarPlayService {
                 nav: io.nav_audio,
                 alert: io.alert_audio,
             })),
+            audio_runtime: None,
         };
         let service = CarPlayService {
             ports,
@@ -336,6 +391,14 @@ impl CarPlayService {
             open_wait,
         };
         (service, handle)
+    }
+
+    /// Sends the sound from `runtime`, which must outlive the service. Its timers are
+    /// not held up by the rest of the daemon there.
+    #[must_use]
+    pub fn audio_on(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.ports.audio_runtime = Some(runtime);
+        self
     }
 
     /// Runs one session after another. Each `LinkUp` is served until its
@@ -478,6 +541,17 @@ impl CarPlayHandle {
     /// True while a screen stream is live.
     pub fn is_streaming(&self) -> bool {
         self.shared.streaming.load(Ordering::SeqCst)
+    }
+
+    /// How often the driver has used the car's screen, a button, the knob or the
+    /// voice button since the daemon started.
+    pub fn uses(&self) -> u64 {
+        self.shared.uses.load(Ordering::SeqCst)
+    }
+
+    /// The car plays its own sound (the radio, say) and ours would end that.
+    pub fn audio_is_cars(&self) -> bool {
+        self.shared.audio_is_cars.load(Ordering::SeqCst)
     }
 
     /// The negotiated display, once a session has reached `Negotiated`.

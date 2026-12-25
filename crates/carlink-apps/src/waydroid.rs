@@ -268,6 +268,18 @@ pub fn transport_b_uri(app: NavApp, uri_text: &str) -> Result<String, ServiceErr
     }
 }
 
+/// What the Spotify app in Android does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AndroidMusic {
+    /// It plays.
+    Playing,
+    /// It has something loaded and does not play.
+    Paused,
+    /// It has nothing loaded, or does not run.
+    #[default]
+    Nothing,
+}
+
 /// What came of a navigation intent that Android took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fired {
@@ -310,6 +322,19 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     }
     /// Presses a key in the focused field.
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
+    /// What the Spotify app does. Android tells no position in the song.
+    async fn music(&self) -> Result<AndroidMusic, ServiceError> {
+        Err(ServiceError::not_supported("Android tells nothing here"))
+    }
+    /// Lets the Spotify app go on where it stopped. `false` while it is not the
+    /// app that Android gives the play key to: then nothing was pressed.
+    async fn play_music(&self) -> Result<bool, ServiceError> {
+        Err(ServiceError::not_supported("Android tells nothing here"))
+    }
+    /// Pauses the Spotify app. `true` when it was playing.
+    async fn pause_music(&self) -> Result<bool, ServiceError> {
+        Err(ServiceError::not_supported("Android tells nothing here"))
+    }
     /// Feeds one position to Android as the mock GPS fix. Returns the first
     /// words of Android's reply, for the log.
     async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError>;
@@ -1233,6 +1258,41 @@ impl AndroidHost for Waydroid {
 
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
         Waydroid::press(self, key).await
+    }
+
+    async fn music(&self) -> Result<AndroidMusic, ServiceError> {
+        let out = self.help(&["music"]).await?;
+        match out.stdout.trim() {
+            "playing" if out.success => Ok(AndroidMusic::Playing),
+            "paused" if out.success => Ok(AndroidMusic::Paused),
+            "none" if out.success => Ok(AndroidMusic::Nothing),
+            _ => Err(ServiceError::unavailable(helper_detail(&out.stderr))),
+        }
+    }
+
+    async fn play_music(&self) -> Result<bool, ServiceError> {
+        let out = self.help(&["music-play"]).await?;
+        match out.stdout.trim() {
+            "sent" if out.success => Ok(true),
+            "absent" if out.success => Ok(false),
+            _ => Err(ServiceError::unavailable(helper_detail(&out.stderr))),
+        }
+    }
+
+    async fn pause_music(&self) -> Result<bool, ServiceError> {
+        let out = self.help(&["music-pause"]).await?;
+        match out.stdout.trim() {
+            "paused" if out.success => Ok(true),
+            "idle" if out.success => Ok(false),
+            "unread" if out.success => {
+                tracing::warn!("Android's list of players reads differently here");
+                Ok(false)
+            }
+            "absent" if out.success => Err(ServiceError::not_supported(
+                "Android gives the pause key to another app",
+            )),
+            _ => Err(ServiceError::unavailable(helper_detail(&out.stderr))),
+        }
     }
 
     async fn set_location(&self, point: GeoPoint, accuracy_m: f64) -> Result<String, ServiceError> {

@@ -722,6 +722,32 @@ pub struct PlayoutStats {
     pub lowest: Option<usize>,
     /// Samples dropped because the buffer was full.
     pub dropped: u64,
+    /// Samples cut out to get back to the target after a stall.
+    pub cut: u64,
+}
+
+/// Length of the fades at a hole in the music, and of the joint where a part was
+/// cut out: 5 ms at 48 kHz stereo.
+const FADE: usize = 480;
+
+/// How a buffer gets rid of what a stall has left in it.
+#[derive(Debug, Clone, Copy)]
+struct Settling {
+    /// More than this above the target, all the time ...
+    surplus: usize,
+    /// ... while this many samples were played, is cut out.
+    window: usize,
+    /// Samples of one moment. Only whole frames are cut.
+    channels: usize,
+    played: usize,
+    lowest: usize,
+}
+
+impl Settling {
+    fn start_over(&mut self) {
+        self.played = 0;
+        self.lowest = usize::MAX;
+    }
 }
 
 /// FIFO of PCM for playout (spec 07 §7.3, spec 03 §11.2). It gathers the target
@@ -736,6 +762,11 @@ pub struct PlayoutBuffer {
     /// Samples pulled while less than the target waited here.
     waited: usize,
     last_silent: bool,
+    /// The sound begins again after a hole.
+    after_hole: bool,
+    /// The last sample of each channel that was played.
+    tail: [i16; 2],
+    settling: Option<Settling>,
     stats: PlayoutStats,
 }
 
@@ -751,6 +782,9 @@ impl PlayoutBuffer {
             primed: false,
             waited: 0,
             last_silent: true,
+            after_hole: false,
+            tail: [0; 2],
+            settling: None,
             stats: PlayoutStats::default(),
         }
     }
@@ -766,6 +800,55 @@ impl PlayoutBuffer {
     pub fn refilling(mut self) -> Self {
         self.refill = true;
         self
+    }
+
+    /// Goes back to the target when a stall of the source has left more than
+    /// `surplus` above it for as long as `window` samples took. Without this the
+    /// sound would stay late.
+    pub fn settling(mut self, surplus: usize, window: usize, channels: u8) -> Self {
+        self.settling = Some(Settling {
+            surplus,
+            window,
+            channels: usize::from(channels.max(1)),
+            played: 0,
+            lowest: usize::MAX,
+        });
+        self
+    }
+
+    /// Notes how full the buffer is, and cuts out what was left over all the time.
+    fn settle(&mut self, taken: usize) {
+        let left = self.samples.len();
+        let Some(s) = &mut self.settling else {
+            return;
+        };
+        s.played += taken;
+        s.lowest = s.lowest.min(left);
+        if s.played < s.window {
+            return;
+        }
+        let extra = s.lowest.saturating_sub(self.target);
+        let cut = if extra > s.surplus {
+            extra - extra % s.channels
+        } else {
+            0
+        };
+        s.start_over();
+        if cut > 0 {
+            self.cut_out(cut);
+        }
+    }
+
+    /// Takes out the next `cut` samples and joins the ends with a crossfade.
+    fn cut_out(&mut self, cut: usize) {
+        let joint = FADE.min(cut).min(self.samples.len() - cut);
+        let before: Vec<i16> = self.samples.iter().take(joint).copied().collect();
+        self.samples.drain(..cut);
+        for (i, (after, before)) in self.samples.iter_mut().zip(before).enumerate() {
+            let part = share(i, joint);
+            *after = (f32::from(*after) * part + f32::from(before) * (1.0 - part)) as i16;
+        }
+        self.stats.cut += cut as u64;
     }
 
     /// Buffered samples.
@@ -811,11 +894,28 @@ impl PlayoutBuffer {
         self.waited = 0;
         let take = n.min(self.samples.len());
         let mut out: Vec<i16> = self.samples.drain(..take).collect();
+        self.settle(take);
         let silent = out.iter().all(|s| *s == 0);
+        if std::mem::take(&mut self.after_hole) {
+            fade_in(out.iter_mut());
+        }
         if take < n {
             let over = if take == 0 { self.last_silent } else { silent };
             self.stats.underruns += u64::from(!over);
             self.primed = !self.refill;
+            if self.refill {
+                self.after_hole = true;
+                // The sound ends without a click.
+                if take >= FADE {
+                    // The same backwards.
+                    fade_in(out.iter_mut().rev());
+                } else {
+                    self.fall(&mut out, n);
+                }
+            }
+        }
+        if let [.., left, right] = out[..] {
+            self.tail = [left, right];
         }
         if !silent {
             let left = self.samples.len();
@@ -826,12 +926,42 @@ impl PlayoutBuffer {
         out
     }
 
+    /// Too little is left to fade: goes on from the last sample down to 0.
+    fn fall(&self, out: &mut Vec<i16>, n: usize) {
+        let last = match out[..] {
+            [.., left, right] => [left, right],
+            _ => self.tail,
+        };
+        let length = FADE.min(n - out.len());
+        for i in 0..length {
+            let part = 1.0 - share(i, length);
+            out.push((f32::from(last[i % 2]) * part) as i16);
+        }
+    }
+
     /// Forgets everything and waits for the target again (barge-in, new turn).
     pub fn flush(&mut self) {
         self.samples.clear();
         self.primed = false;
         self.waited = 0;
         self.last_silent = true;
+        self.after_hole = false;
+        self.tail = [0; 2];
+        if let Some(settling) = &mut self.settling {
+            settling.start_over();
+        }
+    }
+}
+
+/// How far sample `i` is through a fade of `length`: above 0 and below 1.
+fn share(i: usize, length: usize) -> f32 {
+    (i + 1) as f32 / (length + 1) as f32
+}
+
+fn fade_in<'a>(samples: impl ExactSizeIterator<Item = &'a mut i16>) {
+    let length = FADE.min(samples.len());
+    for (i, sample) in samples.take(length).enumerate() {
+        *sample = (f32::from(*sample) * share(i, length)) as i16;
     }
 }
 
@@ -1226,9 +1356,9 @@ mod tests {
             PlayoutBuffer::lossless(100),
             PlayoutBuffer::new(100, 500).refilling(),
         ] {
-            pb.push(&[7; 30]);
+            pb.push(&[700; 30]);
             let heard: Vec<i16> = (0..20).flat_map(|_| pb.pull(20)).collect();
-            assert_eq!(heard.iter().filter(|s| **s == 7).count(), 30);
+            assert_eq!(heard.iter().filter(|s| **s == 700).count(), 30);
             assert_eq!(heard[..200], [0; 200], "it waits for more first");
         }
     }
@@ -1243,7 +1373,8 @@ mod tests {
         for tick in 0..blocks * 2 + 200 {
             let now_us = tick * 352 * 1_000 / 48;
             while next < blocks && arrives_us <= now_us {
-                pb.push(&[1 + next as i16; 480]);
+                // Loud enough that a fade leaves no zero.
+                pb.push(&[1_000 + next as i16; 480]);
                 next += 1;
                 arrives_us = arrives_us.max((next * 10 + delay_ms(next)) * 1_000);
             }
@@ -1264,7 +1395,9 @@ mod tests {
         ];
         for (case, delay) in delays.into_iter().enumerate() {
             let (heard, stats) = play_late(1_000, delay);
-            assert_eq!(heard.len(), 480_000, "case {case}");
+            // The end falls after the last sample.
+            let extra = heard.len().checked_sub(480_000);
+            assert!(extra.is_some_and(|e| e <= FADE), "case {case}");
             assert!(!heard.contains(&0), "case {case}");
             assert_eq!(stats.dropped, 0, "case {case}");
         }
@@ -1281,7 +1414,7 @@ mod tests {
         let pauses = heard.windows(2).filter(|w| w[0] != 0 && w[1] == 0);
         assert_eq!(pauses.count(), 1);
         let sound = heard.iter().filter(|s| **s != 0).count();
-        assert_eq!(sound, 400 * 480);
+        assert!((400 * 480..=400 * 480 + 2 * FADE).contains(&sound));
         assert_eq!(stats.underruns, 2, "the gap, and the end of the music");
     }
 
@@ -1291,11 +1424,95 @@ mod tests {
         pb.push(&[1; 8]);
         assert_eq!(pb.pull(8), vec![1; 8]);
         assert_eq!(pb.pull(8), vec![0; 8]);
-        pb.push(&[2; 4]);
+        pb.push(&[900; 4]);
         assert_eq!(pb.pull(4), vec![0; 4], "half the target is not enough");
-        pb.push(&[2; 4]);
-        assert_eq!(pb.pull(8), vec![2; 8]);
+        pb.push(&[900; 4]);
+        assert!(!pb.pull(8).contains(&0));
         assert_eq!(pb.take_stats().underruns, 1);
+    }
+
+    #[test]
+    fn a_hole_in_the_music_has_no_hard_edges() {
+        let mut pb = PlayoutBuffer::new(1_000, 9_000).refilling();
+        pb.push(&[10_000; 1_500]);
+        assert_eq!(pb.pull(1_000), vec![10_000; 1_000], "nothing to fade yet");
+        let mut heard = pb.pull(1_000);
+        pb.push(&[10_000; 2_000]);
+        heard.extend(pb.pull(1_000));
+        assert!(heard[500..1_000].iter().all(|s| *s == 0));
+        assert_eq!((heard[0], heard[1_999]), (10_000, 10_000));
+        let steps = heard.windows(2).map(|w| (w[1] - w[0]).abs());
+        assert!(steps.max().unwrap() <= 21, "a click");
+    }
+
+    #[test]
+    fn music_that_runs_out_near_a_packet_edge_has_none_either() {
+        for left in [0, 2, 100] {
+            let mut pb = PlayoutBuffer::new(1_000, 9_000).refilling();
+            pb.push(&vec![10_000; 1_000 + left]);
+            let mut heard = pb.pull(1_000);
+            heard.extend(pb.pull(1_000));
+            heard.extend(pb.pull(1_000));
+            assert!(heard[..1_000 + left].iter().all(|s| *s == 10_000));
+            assert!(heard[1_000 + left + FADE..].iter().all(|s| *s == 0));
+            let steps = heard.windows(2).map(|w| (w[1] - w[0]).abs());
+            assert!(steps.max().unwrap() <= 21, "a click with {left} left");
+        }
+        // Each channel falls from where it was.
+        let mut pb = PlayoutBuffer::new(1_000, 9_000).refilling();
+        pb.push(&[8_000, 0].repeat(500));
+        pb.pull(1_000);
+        let end = pb.pull(1_000);
+        assert!(end[0] > 7_900 && end.iter().skip(1).step_by(2).all(|s| *s == 0));
+    }
+
+    #[test]
+    fn music_does_not_stay_late_after_a_stall() {
+        let (target, surplus, second) = (11_520, 7_680, 96_000);
+        let mut pb =
+            PlayoutBuffer::new(target, 48_000)
+                .refilling()
+                .settling(surplus, 3 * second, 2);
+        let run = |pb: &mut PlayoutBuffer, seconds: usize| -> Vec<i16> {
+            (0..seconds * 100)
+                .flat_map(|_| {
+                    pb.push(&[5_000; 960]);
+                    pb.pull(960)
+                })
+                .collect()
+        };
+        pb.push(&vec![5_000; target]);
+        run(&mut pb, 10);
+        assert_eq!((pb.len(), pb.take_stats().cut), (target, 0));
+        // Nothing for 300 ms, then all of it at once.
+        for _ in 0..30 {
+            pb.pull(960);
+        }
+        pb.push(&vec![5_000; 30 * 960]);
+        assert!(pb.len() > target + surplus);
+        let heard = run(&mut pb, 7);
+        assert_eq!(pb.len(), target);
+        let stats = pb.take_stats();
+        assert_eq!((stats.cut, stats.dropped), (17_280, 0));
+        assert!(heard[960..].iter().all(|s| (4_998..=5_000).contains(s)));
+    }
+
+    #[test]
+    fn delays_that_come_and_go_are_not_cut_out() {
+        let mut pb = PlayoutBuffer::new(5_760, 24_000)
+            .refilling()
+            .settling(3_840, 144_000, 1);
+        pb.push(&[5_000; 5_760]);
+        for i in 0..2_000 {
+            // Every second one block is 200 ms late and brings the others along.
+            match i % 100 {
+                0..20 => {}
+                20 => pb.push(&[5_000; 21 * 480]),
+                _ => pb.push(&[5_000; 480]),
+            }
+            pb.pull(480);
+        }
+        assert_eq!(pb.take_stats().cut, 0);
     }
 
     #[test]

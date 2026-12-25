@@ -15,6 +15,7 @@
 //! ([`crate::app_link`]) only what goes by URL works.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ use carlink_core::vehicle::{VehicleBus, VehicleState};
 use carlink_core::{ServiceError, ServiceResult, ToastLevel};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
-use tokio::time::{timeout, timeout_at};
+use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::geocode::{GeocoderChain, NominatimGeocoder, PlaceSearch};
@@ -42,7 +43,7 @@ use crate::nav_control::{NavControl, read_notification, read_screen};
 use crate::store::RecentStore;
 use crate::uri;
 use crate::waydroid::{AndroidHost, Fired};
-use crate::waze::{REPORT_REST, StopOutcome, Waze, no_route_in};
+use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
 
 /// Default result count for place and fuel searches.
 const DEFAULT_LIMIT: usize = 5;
@@ -83,6 +84,9 @@ const OPERATION: Duration = Duration::from_secs(35);
 /// be somewhere else, and nothing goes out.
 const REPORT_START: Duration = Duration::from_secs(12);
 
+/// A route is not offered again this close to its end: the car was parked there.
+const THERE_M: f64 = 300.0;
+
 /// How long an app may take to come to the front.
 const FRONT: Duration = Duration::from_secs(7);
 
@@ -107,6 +111,17 @@ const SLOW_FRONT: Duration = Duration::from_secs(20);
 
 /// How long a look may take whether a route is still there.
 const CHECK: Duration = Duration::from_secs(2);
+
+/// A Waze that has just opened is watched this long for a route that it goes on
+/// with by itself.
+const GOES_ON: Duration = Duration::from_secs(15);
+
+/// It does not when it shows its map without a route in this many looks in a
+/// row, a second apart.
+const NO_ROUTE_LOOKS: u32 = 4;
+
+/// The driver is told when opening Waze takes longer than this.
+const OPENS_SOON: Duration = Duration::from_secs(4);
 
 /// A route that is known only from the screen has no destination to arrive at.
 /// It counts for this long after it was last seen.
@@ -138,6 +153,8 @@ pub struct PendingArrival {
     pub app: NavApp,
     /// What to do.
     pub action: NavAction,
+    /// The route of the last drive, offered again after the start.
+    pub again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +270,8 @@ pub struct NavigationService {
     turn: Arc<AsyncMutex<()>>,
     /// Changes when a new destination or a cancel ends what is going on.
     overtaken: watch::Sender<u64>,
+    /// See [`NavigationService::is_under_way`].
+    under_way: AtomicUsize,
 }
 
 /// A link that was handed to Android.
@@ -336,7 +355,14 @@ impl NavigationService {
             control: None,
             turn: Arc::default(),
             overtaken: watch::Sender::new(0),
+            under_way: AtomicUsize::new(0),
         }
+    }
+
+    /// A destination is being sent, or the route of the last drive goes on. Its
+    /// app comes to the front, so nothing else should.
+    pub fn is_under_way(&self) -> bool {
+        self.under_way.load(Ordering::SeqCst) > 0
     }
 
     /// Lets the service read and press the navigation apps.
@@ -372,9 +398,18 @@ impl NavigationService {
     /// Holds a destination for a tap and tells the screen (arrival banner).
     /// At most [`PENDING_CAP`] are held; the oldest one goes first.
     pub fn park(&self, destination: Destination, app: NavApp, action: NavAction) -> Uuid {
-        let id = destination.id;
         self.events
             .publish(CoreEvent::DestinationArrived(Arc::new(destination.clone())));
+        self.hold(PendingArrival {
+            destination,
+            app,
+            action,
+            again: false,
+        })
+    }
+
+    fn hold(&self, arrival: PendingArrival) -> Uuid {
+        let id = arrival.destination.id;
         let now = Instant::now();
         let mut pending = lock(&self.pending);
         pending.retain(|_, p| now.duration_since(p.at) < PENDING_TTL);
@@ -387,18 +422,125 @@ impl NavigationService {
                 None => break,
             }
         }
-        pending.insert(
-            id,
-            Parked {
-                arrival: PendingArrival {
-                    destination,
-                    app,
-                    action,
-                },
-                at: now,
-            },
-        );
+        pending.insert(id, Parked { arrival, at: now });
         id
+    }
+
+    /// Asks on the screen whether the route of the last drive goes on. `false`
+    /// when there is nothing to ask: a route runs, or the car is there.
+    pub async fn offer_again(&self, destination: Destination, app: NavApp) -> bool {
+        let there = match (self.car_position(), destination.coords) {
+            (Some(car), Some(at)) => car.distance_m(&at) <= THERE_M,
+            _ => false,
+        };
+        if there || destination.validate().is_err() || self.guides_already(app).await {
+            return false;
+        }
+        let shown = Arc::new(destination.clone());
+        self.hold(PendingArrival {
+            destination,
+            app,
+            action: NavAction::Navigate,
+            again: true,
+        });
+        self.events.publish(CoreEvent::ContinueRoute(shown));
+        true
+    }
+
+    /// A route runs. Waze may go on with one by itself after a start.
+    async fn guides_already(&self, app: NavApp) -> bool {
+        if self.is_navigating() {
+            return true;
+        }
+        let look = timeout(CHECK, self.sees_waze_guide());
+        let guides = app == NavApp::Waze && look.await.unwrap_or(false);
+        if guides {
+            self.saw_waze_guide();
+        }
+        guides
+    }
+
+    /// The driver goes on with the route of the last drive. When Waze did that
+    /// by itself it only comes to the front: a second link would start the
+    /// route again, or ask about a second drive.
+    pub async fn go_on(&self, destination: Destination, app: NavApp) -> ServiceResult<NavOutcome> {
+        let _mark = UnderWay::new(&self.under_way);
+        let before = *self.overtaken.borrow();
+        let guides = app == NavApp::Waze && self.waze_goes_on().await;
+        if *self.overtaken.borrow() != before {
+            // Another destination, or a stop, came while Waze opened.
+            self.remember(&destination)?;
+            return Ok(Self::outcome(NavDelivery::Saved, destination, app, None));
+        }
+        if guides {
+            self.saw_waze_guide();
+            let stored = destination.clone();
+            self.set_status(|s| {
+                s.navigating = true;
+                s.app = Some(app);
+                s.destination = Some(stored);
+            });
+            self.events
+                .publish(CoreEvent::Foreground(AppId::from_nav_app(app)));
+            return Ok(Self::outcome(NavDelivery::Started, destination, app, None));
+        }
+        self.navigate(NavRequest {
+            destination,
+            app: Some(app),
+            action: NavAction::Navigate,
+            replace_active: true,
+        })
+        .await
+    }
+
+    /// Opens Waze and watches whether it goes on with its route by itself. A Waze
+    /// that has just started shows neither the route nor its map for a while.
+    async fn waze_goes_on(&self) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let mut overtaken = self.overtaken.subscribe();
+        let waze = NavApp::Waze;
+        let watch = async {
+            let there = control.is_ready() && matches!(control.in_front(waze).await, Ok(true));
+            if !there {
+                // While Android starts this can take more than a minute.
+                let mut opens = std::pin::pin!(self.host.launch(waze.package()));
+                let opened = match timeout(OPENS_SOON, &mut opens).await {
+                    Ok(opened) => opened,
+                    Err(_) => {
+                        self.events.toast(ToastLevel::Info, "Waze is still opening");
+                        opens.await
+                    }
+                };
+                if opened.is_err() {
+                    return false;
+                }
+                self.events
+                    .publish(CoreEvent::Foreground(AppId::from_nav_app(waze)));
+            }
+            let looks = async {
+                let mut without = 0;
+                while without < NO_ROUTE_LOOKS {
+                    if control.is_ready() {
+                        let _turn = self.turn.lock().await;
+                        match control.waze().shows().await {
+                            Some(Shows::Drive) => return true,
+                            Some(Shows::Map) => without += 1,
+                            Some(Shows::Other) | None => without = 0,
+                        }
+                    }
+                    sleep(Duration::from_secs(1)).await;
+                }
+                false
+            };
+            timeout(GOES_ON, looks).await.unwrap_or(false)
+        };
+        tokio::select! {
+            biased;
+            _ = overtaken.changed() => false,
+            guides = watch => guides,
+        }
     }
 
     /// Removes and returns a parked destination that has not expired.
@@ -418,7 +560,7 @@ impl NavigationService {
         let now = Instant::now();
         let mut waiting: Vec<(Instant, Destination)> = lock(&self.pending)
             .values()
-            .filter(|p| now.duration_since(p.at) < PENDING_TTL)
+            .filter(|p| now.duration_since(p.at) < PENDING_TTL && !p.arrival.again)
             .map(|p| (p.at, p.arrival.destination.clone()))
             .collect();
         waiting.sort_by_key(|(at, _)| *at);
@@ -1176,6 +1318,22 @@ impl NavigationService {
     }
 }
 
+/// Counts one of [`NavigationService::is_under_way`] while it lives.
+struct UnderWay<'a>(&'a AtomicUsize);
+
+impl<'a> UnderWay<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Where a new stop makes the way longest the least.
 fn place_in_route(
     car: Option<GeoPoint>,
@@ -1287,6 +1445,7 @@ pub fn spawn_arrival_watch(nav: Arc<NavigationService>, vehicle: VehicleBus, mut
 #[async_trait]
 impl Navigator for NavigationService {
     async fn navigate(&self, request: NavRequest) -> ServiceResult<NavOutcome> {
+        let _mark = UnderWay::new(&self.under_way);
         let until = tokio::time::Instant::now() + ANSWER;
         request
             .destination
@@ -2164,6 +2323,41 @@ mod tests {
             )]
         );
         assert!(nav.is_navigating());
+    }
+
+    #[tokio::test]
+    async fn the_route_of_the_last_drive_starts_only_after_a_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::testkit::RecordingHost::ready());
+        let router = crate::testkit::router_for(dir.path(), host.clone());
+        let mut rx = router.events_for_test().subscribe();
+        let dest = coords_dest("Camp");
+        assert!(router.offer_again(dest.clone(), NavApp::Waze).await);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(CoreEvent::ContinueRoute(d)) if d.id == dest.id
+        ));
+        assert!(host.fired().is_empty(), "nothing starts without a tap");
+        router.resolve_arrival(dest.id, true).await.unwrap();
+        assert_eq!(host.fired().len(), 1);
+        // One card, one answer.
+        assert!(router.resolve_arrival(dest.id, true).await.is_err());
+        // Guidance runs now: there is nothing to ask.
+        assert!(!router.offer_again(dest, NavApp::Waze).await);
+        assert_eq!(host.fired().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_offered_route_is_not_announced_as_an_arrival_and_can_be_declined() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RecordingHost::default());
+        let nav = service(dir.path(), host.clone());
+        let dest = coords_dest("Camp");
+        assert!(nav.offer_again(dest.clone(), NavApp::Waze).await);
+        assert_eq!(nav.reannounce_pending(), 0);
+        let taken = nav.take_pending(dest.id).unwrap();
+        assert!(taken.again);
+        assert!(host.fired.lock().unwrap().is_empty() && !nav.is_navigating());
     }
 
     #[tokio::test]

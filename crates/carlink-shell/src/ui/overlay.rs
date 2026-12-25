@@ -151,14 +151,22 @@ impl ShellApp {
             return;
         };
         let question = Question::new(l, 2);
-        let sender = arrival.destination.sender.as_deref().unwrap_or("phone");
-        let below = format!("From {sender} · {remaining} s");
-        question.paint(ui, l, p, &arrival.destination.label, &below);
+        let label = &arrival.destination.label;
+        if arrival.again {
+            let title = format!("Continue to {label}?");
+            question.paint(ui, l, p, &title, "The route of your last drive");
+        } else {
+            let sender = arrival.destination.sender.as_deref().unwrap_or("phone");
+            let below = format!("From {sender} · {remaining} s");
+            question.paint(ui, l, p, label, &below);
+        }
+        let (yes, no) = if arrival.again {
+            ("Continue", "Not now")
+        } else {
+            ("Go", "Dismiss")
+        };
         let size = l.text(sizes::CONTROL);
-        let choices = [
-            ("Go", Look::Primary, true),
-            ("Dismiss", Look::Normal, false),
-        ];
+        let choices = [(yes, Look::Primary, true), (no, Look::Normal, false)];
         for ((label, look, accept), rect) in choices.into_iter().zip(question.stacked(l)) {
             if widgets::pill(ui, rect, label, None, look, p, size) {
                 a.push(UiAction::ResolveArrival { accept });
@@ -607,6 +615,7 @@ mod tests {
                 ),
                 timeout_s: 20,
                 at_ms: 0,
+                again: false,
             });
             Question::new(l, 2).rect.center()
         };

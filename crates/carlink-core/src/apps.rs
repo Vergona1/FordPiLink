@@ -346,6 +346,17 @@ pub enum MediaSource {
     Phone,
 }
 
+/// Music that played before the power was cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PickUp {
+    /// The item; without it the player goes on with what it remembers.
+    pub uri: Option<String>,
+    /// The list it played from.
+    pub context_uri: Option<String>,
+    /// Where in the item, ms.
+    pub position_ms: u64,
+}
+
 /// What is playing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NowPlaying {

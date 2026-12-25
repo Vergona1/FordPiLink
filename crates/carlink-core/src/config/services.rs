@@ -31,6 +31,9 @@ pub struct MediaConfig {
     pub x264_preset: String,
     /// Name of the compositor's headless output that is captured.
     pub output_name: String,
+    /// Pictures a second that the compositor and every app draw. 0: as many as the
+    /// car gets. More costs computing time and makes a touch show a little sooner.
+    pub output_hz: u32,
     /// Name of the uinput touch device.
     pub touch_device_name: String,
     /// Contacts advertised by the uinput device.
@@ -70,6 +73,7 @@ impl Default for MediaConfig {
             ffmpeg_path: PathBuf::from("ffmpeg"),
             x264_preset: "superfast".into(),
             output_name: "HEADLESS-1".into(),
+            output_hz: 0,
             touch_device_name: "carlink-touch".into(),
             touch_max_contacts: 5,
             pw_cat_path: PathBuf::from("pw-cat"),

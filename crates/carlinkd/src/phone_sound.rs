@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_core::apps::{MediaSource, RepeatMode};
+use carlink_apps::focus::Wishes;
+use carlink_apps::waydroid::AndroidHost;
+use carlink_core::apps::{MediaSource, PickUp, RepeatMode};
 use carlink_core::{
     AudioFormat, CoreEvent, LocalAudio, MusicItem, MusicKind, MusicPage, MusicPlayer, MusicTarget,
     NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown, VideoPlayer,
@@ -199,6 +201,8 @@ pub struct PhoneSound {
     phone: PhoneMusic,
     music: Arc<dyn MusicPlayer>,
     video: Arc<dyn VideoPlayer>,
+    android: Arc<dyn AndroidHost>,
+    wishes: Wishes,
     arbiter: Mutex<Arbiter>,
 }
 
@@ -208,12 +212,16 @@ impl PhoneSound {
         phone: PhoneMusic,
         music: Arc<dyn MusicPlayer>,
         video: Arc<dyn VideoPlayer>,
+        android: Arc<dyn AndroidHost>,
+        wishes: Wishes,
     ) -> Arc<Self> {
         Arc::new(Self {
             hub,
             phone,
             music,
             video,
+            android,
+            wishes,
             arbiter: Mutex::default(),
         })
     }
@@ -251,6 +259,17 @@ impl PhoneSound {
 
     /// Stops the apps, and asks again when one of them goes on.
     fn silence_apps(self: &Arc<Self>) {
+        // An app that was paused for a moment does not go on over the phone.
+        self.wishes.note();
+        // The Spotify app in Android plays without telling anybody here.
+        let android = self.android.clone();
+        tokio::spawn(async move {
+            if android.is_ready().await
+                && let Err(e) = android.pause_music().await
+            {
+                tracing::debug!(kind = e.kind(), "Android's music was not stopped");
+            }
+        });
         let this = self.clone();
         tokio::spawn(async move {
             for _ in 0..SILENCE_TRIES {
@@ -312,7 +331,7 @@ impl PhoneSound {
         let mut sound: Option<mpsc::Receiver<PcmChunk>> = None;
         let mut car: Option<mpsc::Sender<PcmChunk>> = None;
         let mut again = (Instant::now(), RETRY.0);
-        let (mut interrupted, mut in_call) = (false, false);
+        let (mut interrupted, mut in_call, mut car_sounds) = (false, false, false);
         // Stopped by us for the time of an interruption.
         let mut stopped = false;
         let mut resume_at: Option<Instant> = None;
@@ -323,6 +342,7 @@ impl PhoneSound {
                 changed = state.changed(), if open => open = changed.is_ok(),
                 event = events.recv() => match event {
                     Ok(CoreEvent::MediaInterrupted(on)) => interrupted = on,
+                    Ok(CoreEvent::CarSound(on)) => car_sounds = on,
                     Ok(CoreEvent::Call(call)) => in_call = call.status.is_in_call(),
                     Ok(_) | Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => return,
@@ -337,7 +357,7 @@ impl PhoneSound {
                 _ = tick.tick() => {}
             }
             let phone = state.borrow().clone();
-            let held = interrupted || in_call;
+            let held = interrupted || in_call || car_sounds;
             let now = Instant::now();
 
             if let Some(chunk) = block {
@@ -478,6 +498,11 @@ impl MusicPlayer for EitherMusic {
         self.0.music.resume().await
     }
 
+    async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        self.not_on_the_phone("go on with other music")?;
+        self.0.music.pick_up(music).await
+    }
+
     async fn next(&self) -> ServiceResult<()> {
         if self.0.plays() {
             return self.0.phone.press(PhoneKey::Next).await;
@@ -542,7 +567,12 @@ impl MusicPlayer for EitherMusic {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use carlink_apps::app_link::LinkToken;
+    use carlink_apps::waydroid::{AndroidKey, CompanionStart};
     use carlink_core::services::AudioNode;
     use carlink_core::{EventBus, ShutdownHandle};
     use carlink_phone::PhoneTrack;
@@ -710,6 +740,53 @@ mod tests {
         assert_eq!((now.title.as_str(), now.playing), ("Old song", false));
     }
 
+    /// Remembers whether its music was stopped.
+    #[derive(Debug, Default)]
+    struct FakeAndroid(AtomicBool);
+
+    #[async_trait]
+    impl AndroidHost for FakeAndroid {
+        async fn is_ready(&self) -> bool {
+            true
+        }
+        async fn launch(&self, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn force_stop(&self, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn fire_intent(&self, _: carlink_core::NavApp, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn press(&self, _: AndroidKey) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn set_location(
+            &self,
+            _: carlink_core::nav::GeoPoint,
+            _: f64,
+        ) -> ServiceResult<String> {
+            Ok(String::new())
+        }
+        async fn companion_installed(&self) -> ServiceResult<bool> {
+            Ok(false)
+        }
+        async fn start_companion(
+            &self,
+            _: Ipv4Addr,
+            _: Option<&LinkToken>,
+        ) -> ServiceResult<CompanionStart> {
+            Ok(CompanionStart::Started)
+        }
+        async fn pause_music(&self) -> ServiceResult<bool> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
     /// The node of the phone, and what reaches the media sink.
     struct Graph {
         phone: Mutex<Option<mpsc::Receiver<PcmChunk>>>,
@@ -746,13 +823,27 @@ mod tests {
         }
     }
 
+    async fn next<T>(keys: &mut mpsc::Receiver<T>) -> T {
+        let key = tokio::time::timeout(Duration::from_secs(5), keys.recv());
+        key.await.expect("the phone is asked").unwrap()
+    }
+
     #[tokio::test]
     async fn the_phone_is_heard_steered_and_silenced_for_the_assistant() {
         let dir = tempfile::tempdir().unwrap();
         let (to, _stop_apps) = crate::ipc::tests::services(dir.path()).await;
         let (phone_music, state, mut keys) = PhoneMusic::channel();
         let hub = Hub::new(20);
-        let sound = PhoneSound::new(hub.clone(), phone_music, to.music.clone(), to.video.clone());
+        let android = Arc::new(FakeAndroid::default());
+        let wishes = Wishes::default();
+        let sound = PhoneSound::new(
+            hub.clone(),
+            phone_music,
+            to.music.clone(),
+            to.video.clone(),
+            android.clone(),
+            wishes.clone(),
+        );
         let (phone_tx, phone_rx) = mpsc::channel(4);
         let (car, mut heard) = mpsc::channel(64);
         let graph = Arc::new(Graph {
@@ -779,25 +870,38 @@ mod tests {
             (MediaSource::Phone, "Song")
         );
 
+        // The Spotify app in Android was stopped.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !android.0.load(Ordering::SeqCst) || wishes.count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
         // The buttons go to the phone.
         let music = EitherMusic(sound.clone());
         let pressed = tokio::spawn(async move { music.next().await });
-        let (key, reply) = keys.recv().await.unwrap();
+        let (key, reply) = next(&mut keys).await;
         assert_eq!(key, PhoneKey::Next);
         reply.send(Ok(())).unwrap();
         pressed.await.unwrap().unwrap();
 
-        // The assistant speaks: the phone is stopped, and goes on after it.
-        events.publish(CoreEvent::MediaInterrupted(true));
-        let (key, reply) = keys.recv().await.unwrap();
-        assert_eq!(key, PhoneKey::Pause);
-        reply.send(Ok(())).unwrap();
-        let mut paused = phone("Song");
-        paused.playing = false;
-        state.send_replace(paused);
-        events.publish(CoreEvent::MediaInterrupted(false));
-        let (key, _) = keys.recv().await.unwrap();
-        assert_eq!(key, PhoneKey::Play);
+        // The assistant speaks, then the car plays its radio: the phone is stopped
+        // each time, and goes on after it.
+        for event in [CoreEvent::MediaInterrupted, CoreEvent::CarSound] {
+            state.send_replace(phone("Song"));
+            events.publish(event(true));
+            let (key, reply) = next(&mut keys).await;
+            assert_eq!(key, PhoneKey::Pause);
+            reply.send(Ok(())).unwrap();
+            let mut paused = phone("Song");
+            paused.playing = false;
+            state.send_replace(paused);
+            events.publish(event(false));
+            let (key, _) = next(&mut keys).await;
+            assert_eq!(key, PhoneKey::Play);
+        }
 
         // An app takes the car: what it plays is shown again.
         sound.give_way();

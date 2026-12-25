@@ -13,6 +13,7 @@ log_level = "info"
 log_dir = "/var/lib/carlink/log"
 units = "imperial"
 locale = "en-US"
+pick_up = true
 
 [safety]
 allow_video_in_motion = true
@@ -203,6 +204,7 @@ encoder_threads = 1
 ffmpeg_path = "ffmpeg"
 x264_preset = "superfast"
 output_name = "HEADLESS-1"
+output_hz = 0
 touch_device_name = "carlink-touch"
 touch_max_contacts = 5
 pw_cat_path = "pw-cat"

@@ -2,7 +2,7 @@
 //!
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
-//! The screen is `app` (Waze, which draws the rest itself), `home`, `arrange`, `opening`, `assistant`, `arrival`, `badge` (a
+//! The screen is `app` (Waze, which draws the rest itself), `home`, `arrange`, `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
 //! missed call), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
@@ -48,7 +48,15 @@ fn main() -> anyhow::Result<()> {
         argv.extend(["--screen", "settings"]);
     } else if !matches!(
         screen.as_str(),
-        "app" | "home" | "home-phone" | "arrange" | "opening" | "assistant" | "arrival" | "badge"
+        "app"
+            | "home"
+            | "home-phone"
+            | "arrange"
+            | "opening"
+            | "assistant"
+            | "arrival"
+            | "continue"
+            | "badge"
     ) && !PAGES.contains(&screen.as_str())
         && call(screen).is_none()
     {
@@ -266,6 +274,14 @@ fn over_home(screen: &str) -> anyhow::Result<Option<ShellEvent>> {
                 DestinationSource::Shortcut,
             ),
             timeout_s: 20,
+        }),
+        "continue" => Some(ShellEvent::ContinueRoute {
+            destination: Destination::from_coords(
+                "Lakeside Park",
+                GeoPoint::new(30.26, -97.75),
+                DestinationSource::Shortcut,
+            ),
+            timeout_s: 60,
         }),
         _ => None,
     })

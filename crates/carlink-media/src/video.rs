@@ -43,6 +43,7 @@ use crate::pacing::{
     CapturePacer, KeyframeSchedule, VideoControl, VideoReport, VideoTimers, WorkerCommand,
     frame_interval_us,
 };
+use crate::priority::set_nice;
 
 /// Delays before a failed worker is started again, in order; the last one repeats. Short at
 /// first: when the car starts the Pi, the compositor is ready a moment after the car.
@@ -68,9 +69,13 @@ const RETIRE_POLL: Duration = Duration::from_millis(5);
 const IDLE_CAPTURE_WAIT: Duration = Duration::from_millis(20);
 /// How long a paused worker sleeps between two looks at its commands.
 const PAUSE_POLL: Duration = Duration::from_millis(20);
-/// Nice value of the encode thread: before the apps, which only make the next picture late.
-#[cfg(target_os = "linux")]
-const ENCODE_NICE: libc::c_int = -5;
+/// Nice value of the encode thread: before the apps, which only make the next picture late,
+/// and behind the sound, where a late packet is a hole.
+const ENCODE_NICE: i32 = -5;
+/// While the compositor has no socket yet, it is looked for this often, for this long. An
+/// attempt that finds none costs next to nothing.
+const COMPOSITOR_POLL: Duration = Duration::from_millis(200);
+const COMPOSITOR_WAIT: Duration = Duration::from_secs(60);
 /// Interval of the "captured frame does not fit" warning, in microseconds.
 const MISMATCH_LOG_EVERY_US: u64 = 10_000_000;
 
@@ -124,6 +129,8 @@ struct WorkerEnd {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RestartPolicy {
     attempt: usize,
+    /// Since when the compositor has not been there.
+    absent_since: Option<Instant>,
 }
 
 impl RestartPolicy {
@@ -138,9 +145,16 @@ impl RestartPolicy {
         delay
     }
 
+    /// The compositor is not there at `now`. The pause until the next look, `None` when it
+    /// has been away for so long that the usual delays apply.
+    fn compositor_absent(&mut self, now: Instant) -> Option<Duration> {
+        let since = *self.absent_since.get_or_insert(now);
+        (now.duration_since(since) < COMPOSITOR_WAIT).then_some(COMPOSITOR_POLL)
+    }
+
     /// Forgets earlier failures; used when the car starts a new session.
     fn reset(&mut self) {
-        self.attempt = 0;
+        *self = Self::default();
     }
 }
 
@@ -256,6 +270,18 @@ impl Supervisor {
         match end.result {
             Ok(()) => tracing::info!("video pipeline stopped"),
             Err(e) if running && self.display.is_some() => {
+                if e.is_compositor_absent() {
+                    let first = self.policy.absent_since.is_none();
+                    if let Some(pause) = self.policy.compositor_absent(Instant::now()) {
+                        if first {
+                            tracing::info!("the compositor is not there yet; waiting for it");
+                        }
+                        self.retry_at = Some(tokio::time::Instant::now() + pause);
+                        return;
+                    }
+                } else {
+                    self.policy.absent_since = None;
+                }
                 let delay = self.policy.next_delay(end.ran_for);
                 tracing::error!(
                     error = %e,
@@ -677,14 +703,14 @@ fn video_thread(
     stop: &AtomicBool,
 ) -> Result<(), MediaError> {
     let settings = EncoderSettings::for_display(cfg, display);
-    log_stream_size(&cfg.carplay.video, display, &settings);
     let open = |mode| capture::make_source(&cfg.media, mode);
     let source = open(output_mode(&settings, display))?;
+    log_stream_size(&cfg.carplay.video, display, &settings);
     let capture = source.name();
     with_capture(source, &open, settings.fps, |feed| {
         // Only now: the capture thread would inherit both, and an encoder process should.
         pin_to_core(cfg.media.encoder_core);
-        raise_priority();
+        set_nice(ENCODE_NICE, "video encoder");
         let mut encoder = make_encoder(cfg, display)?;
         tracing::info!(
             capture,
@@ -1088,24 +1114,6 @@ fn pin_to_core(core: Option<usize>) {
 #[cfg(not(target_os = "linux"))]
 fn pin_to_core(_core: Option<usize>) {}
 
-/// Puts the calling thread before the apps (Linux only; a no-op elsewhere). The service unit
-/// must allow it.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn raise_priority() {
-    // SAFETY: setpriority has no memory preconditions. On Linux 0 means the calling thread.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, ENCODE_NICE) } != 0 {
-        tracing::info!(
-            error = %std::io::Error::last_os_error(),
-            nice = ENCODE_NICE,
-            "the encode thread keeps its normal priority"
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn raise_priority() {}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1222,6 +1230,66 @@ mod tests {
         assert!(delays.is_sorted());
         assert!(delays[..5].iter().sum::<Duration>() <= Duration::from_secs(2));
         assert_eq!(delays[8..], [Duration::from_secs(10); 2]);
+    }
+
+    #[test]
+    fn a_compositor_that_is_not_there_yet_is_looked_for_often() {
+        let mut policy = RestartPolicy::default();
+        let start = Instant::now();
+        for s in [0, 10, 59] {
+            let pause = policy.compositor_absent(start + Duration::from_secs(s));
+            assert_eq!(pause, Some(COMPOSITOR_POLL), "after {s} s");
+        }
+        let later = start + COMPOSITOR_WAIT;
+        assert_eq!(policy.compositor_absent(later), None);
+        // The looks do not count as failures.
+        assert_eq!(policy.next_delay(Duration::ZERO), RESTART_BACKOFF[0]);
+        policy.reset();
+        assert_eq!(policy.compositor_absent(later), Some(COMPOSITOR_POLL));
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_socket_shortens_the_pause() {
+        let failed = |kind: std::io::ErrorKind| {
+            Err(MediaError::Io {
+                what: crate::error::CONNECTING,
+                source: kind.into(),
+            })
+        };
+        for (result, pause) in [
+            (failed(std::io::ErrorKind::NotFound), COMPOSITOR_POLL),
+            (
+                failed(std::io::ErrorKind::ConnectionRefused),
+                COMPOSITOR_POLL,
+            ),
+            (
+                failed(std::io::ErrorKind::PermissionDenied),
+                RESTART_BACKOFF[6],
+            ),
+            (Err(MediaError::Capture("gone".into())), RESTART_BACKOFF[6]),
+        ] {
+            let (out, _out_rx) = tokio::sync::mpsc::channel(1);
+            let (ends, _ends_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut sup = Supervisor::new(Arc::new(Config::default()), out, ends);
+            sup.display = Some(DisplayInfo::new(64, 64, 30));
+            sup.policy.attempt = 6;
+            sup.worker = Some(Worker {
+                id: 7,
+                commands: std_mpsc::channel().0,
+                stop: Arc::default(),
+                handle: None,
+            });
+            let before = tokio::time::Instant::now();
+            let end = WorkerEnd {
+                id: 7,
+                ran_for: Duration::ZERO,
+                result,
+            };
+            sup.worker_ended(end, true).await;
+            let after = tokio::time::Instant::now();
+            let at = sup.retry_at().unwrap();
+            assert!(before + pause <= at && at <= after + pause, "{pause:?}");
+        }
     }
 
     #[test]

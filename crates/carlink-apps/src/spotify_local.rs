@@ -45,6 +45,15 @@ pub enum LocalCommand {
         /// The song.
         uri: String,
     },
+    /// Play an item from a position on: music of an earlier drive.
+    PlayFrom {
+        /// The list it was in, when it is known.
+        context: Option<String>,
+        /// The item.
+        uri: String,
+        /// Where in the item, ms.
+        position_ms: u32,
+    },
     /// Random order on or off.
     Shuffle(bool),
     /// Repeat the list, the song or nothing.
@@ -104,7 +113,9 @@ async fn started(
 /// Starts what a play command names and returns what plays then.
 pub async fn play(player: &dyn LocalPlayer, command: LocalCommand) -> ServiceResult<NowPlaying> {
     let wanted = match &command {
-        LocalCommand::Play(uri) | LocalCommand::PlayIn { uri, .. } => Some(uri.clone()),
+        LocalCommand::Play(uri)
+        | LocalCommand::PlayIn { uri, .. }
+        | LocalCommand::PlayFrom { uri, .. } => Some(uri.clone()),
         _ => None,
     };
     let before = player.now().filter(|n| n.playing).and_then(|n| n.uri);
@@ -332,6 +343,12 @@ pub(crate) mod fake {
             match command {
                 LocalCommand::Play(uri) | LocalCommand::PlayIn { uri, .. } if !self.deaf => {
                     self.load(&uri, true);
+                }
+                LocalCommand::PlayFrom {
+                    uri, position_ms, ..
+                } if !self.deaf => {
+                    self.load(&uri, true);
+                    self.state.lock().unwrap().moved(position_ms, true);
                 }
                 LocalCommand::Shuffle(on) => {
                     self.state.lock().unwrap().shuffled(on);

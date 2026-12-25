@@ -102,6 +102,8 @@ pub enum CoreEvent {
     Nav(NavStatus),
     /// A destination arrived from the phone and waits for a tap.
     DestinationArrived(Arc<Destination>),
+    /// The route of the last drive can go on, and waits for a tap.
+    ContinueRoute(Arc<Destination>),
     /// Now-playing changed; `None` when nothing is loaded.
     NowPlaying(Option<Arc<NowPlaying>>),
     /// Video player status changed.
@@ -124,6 +126,9 @@ pub enum CoreEvent {
     /// Media must pause (`true`) or may resume (`false`): a call or the
     /// assistant took MainAudio.
     MediaInterrupted(bool),
+    /// The car plays its own sound through MainAudio, the radio say, and ours is
+    /// not heard (`true`), or ours is heard again (`false`).
+    CarSound(bool),
 }
 
 /// Default capacity of the event bus.

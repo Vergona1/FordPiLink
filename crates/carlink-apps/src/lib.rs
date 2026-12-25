@@ -73,7 +73,7 @@ pub use pairing::{PairError, PairingManager};
 pub use router::{DestinationRouter, Submission};
 
 use app_link::AppLink;
-use focus::{FocusedMusic, FocusedVideo};
+use focus::{FocusedMusic, FocusedVideo, Wishes};
 use nav_control::NavControl;
 use process::ChildEnv;
 use setup::Setup;
@@ -136,6 +136,10 @@ pub struct Apps {
     pub router: DestinationRouter,
     /// The two Spotify sign-ins for the Settings screen.
     pub spotify: SpotifyAccounts,
+    /// The Android container.
+    pub android: Arc<dyn AndroidHost>,
+    /// What the driver wants from the players. The daemon notes the phone there.
+    pub wishes: Wishes,
     /// The setup page; the daemon attaches what it knows of the car.
     pub setup: Setup,
 }
@@ -386,16 +390,38 @@ pub async fn start(
 
     spotify::spawn_poller(spotify.clone(), shutdown.clone());
     navigation::spawn_arrival_watch(nav.clone(), deps.vehicle.clone(), shutdown.clone());
+    let wishes = Wishes::default();
     {
         let video = youtube.clone() as Arc<dyn VideoPlayer>;
         let music = spotify.clone() as Arc<dyn MusicPlayer>;
         let (events, stop) = (deps.events.clone(), shutdown.clone());
+        let wishes = wishes.clone();
         tokio::spawn(keep_running("media guard", shutdown.clone(), move || {
-            media_guard(events.clone(), video.clone(), music.clone(), stop.clone())
+            media_guard(
+                events.clone(),
+                video.clone(),
+                music.clone(),
+                wishes.clone(),
+                stop.clone(),
+            )
         }));
     }
 
     if cfg.apps.waydroid.enabled {
+        let (android, events, stop) = (host.clone(), deps.events.clone(), shutdown.clone());
+        let wishes = wishes.clone();
+        tokio::spawn(keep_running(
+            "Android media guard",
+            shutdown.clone(),
+            move || {
+                android_guard(
+                    events.clone(),
+                    android.clone(),
+                    wishes.clone(),
+                    stop.clone(),
+                )
+            },
+        ));
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, link, shutdown.clone());
     }
@@ -517,8 +543,16 @@ pub async fn start(
         }));
     }
 
-    let music: Arc<dyn MusicPlayer> = Arc::new(FocusedMusic::new(spotify.clone(), youtube.clone()));
-    let video: Arc<dyn VideoPlayer> = Arc::new(FocusedVideo::new(youtube.clone(), spotify.clone()));
+    let music: Arc<dyn MusicPlayer> = Arc::new(FocusedMusic::new(
+        spotify.clone(),
+        youtube.clone(),
+        wishes.clone(),
+    ));
+    let video: Arc<dyn VideoPlayer> = Arc::new(FocusedVideo::new(
+        youtube.clone(),
+        spotify.clone(),
+        wishes.clone(),
+    ));
     Ok(Apps {
         navigator: nav,
         music,
@@ -527,6 +561,8 @@ pub async fn start(
         pairing,
         router,
         spotify: accounts,
+        android: host,
+        wishes,
         setup,
     })
 }
@@ -938,6 +974,9 @@ async fn bind_and_serve(
 /// How long one try to pause a player may take.
 const PAUSE_BUDGET: Duration = Duration::from_secs(2);
 
+/// Pause between the end of an interruption and the music.
+const RESUME_DELAY: Duration = Duration::from_secs(1);
+
 /// How long the players may take to go on after an interruption.
 const RESUME_BUDGET: Duration = Duration::from_secs(10);
 
@@ -969,20 +1008,133 @@ async fn silence(
         .unwrap_or(false)
 }
 
-/// Pauses playing media while the assistant or a phone call holds the audio,
-/// and resumes what it paused one second after both are over (spec 06 section
-/// 5). A player that does not answer, or is just starting something, is asked
+/// Who has the sound of the car in place of our media.
+#[derive(Debug, Default, Clone, Copy)]
+struct Holders {
+    interrupted: bool,
+    in_call: bool,
+    car: bool,
+}
+
+impl Holders {
+    /// Takes an event. `None` when it says nothing about the sound, else whether
+    /// the media has to be silent now.
+    fn take(&mut self, event: &CoreEvent) -> Option<bool> {
+        let (holder, on, repeats) = match event {
+            CoreEvent::MediaInterrupted(on) => (&mut self.interrupted, *on, true),
+            CoreEvent::Call(call) => (&mut self.in_call, call.status.is_in_call(), false),
+            CoreEvent::CarSound(on) => (&mut self.car, *on, false),
+            _ => return None,
+        };
+        let was = std::mem::replace(holder, on);
+        (repeats || was != on).then_some(on)
+    }
+
+    fn any(self) -> bool {
+        self.interrupted || self.in_call || self.car
+    }
+}
+
+/// The same as [`media_guard`] for the Spotify app in Android, which plays without
+/// telling anybody. In a task of its own: a call into the container can take
+/// seconds, and the other players must not wait for it.
+async fn android_guard(
+    events: EventBus,
+    android: Arc<dyn AndroidHost>,
+    wishes: Wishes,
+    mut stop: Shutdown,
+) {
+    const RETRIES: [Duration; 3] = [
+        Duration::from_millis(500),
+        Duration::from_millis(1_500),
+        Duration::from_secs(4),
+    ];
+    let mut rx = events.subscribe();
+    let mut holders = Holders::default();
+    let mut ours = false;
+    let mut asked = 0;
+    let mut next = None;
+    let mut tries = 0;
+    loop {
+        let due = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = stop.wait() => return,
+            () = due => {}
+            event = rx.recv() => {
+                let now = tokio::time::Instant::now();
+                match event {
+                    Ok(event) => {
+                        if !holders.any() && !ours {
+                            asked = wishes.count();
+                        }
+                        match holders.take(&event) {
+                            Some(true) => (next, tries) = (Some(now), 0),
+                            Some(false) if !holders.any() => {
+                                (next, tries) = (ours.then(|| now + RESUME_DELAY), 0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+                continue;
+            }
+        }
+        next = None;
+        let pause = holders.any();
+        if !pause && wishes.count() != asked {
+            tracing::info!("Android's music stays paused: the driver chose something else");
+            ours = false;
+            continue;
+        }
+        let ready = android.is_ready().await;
+        let done = match pause {
+            _ if !ready => Err(ServiceError::unavailable("Android does not answer")),
+            true => android.pause_music().await.map(|paused| {
+                ours |= paused;
+                true
+            }),
+            false => android.play_music().await,
+        };
+        let again = match &done {
+            Ok(done) => !done,
+            Err(e) => e.is_retryable(),
+        };
+        if again && let Some(wait) = RETRIES.get(tries) {
+            tries += 1;
+            next = Some(tokio::time::Instant::now() + *wait);
+            continue;
+        }
+        match done {
+            Ok(true) => {}
+            Ok(false) => tracing::info!("Android gives the play key to another app or to none"),
+            Err(e) => tracing::info!(kind = e.kind(), pause, "Android's music did not follow"),
+        }
+        ours &= pause;
+    }
+}
+
+/// Pauses playing media while the assistant, a phone call or the car's own sound
+/// holds the audio, and resumes what it paused one second after all are over
+/// (spec 06 section 5). A player that does not answer, or is just starting something, is asked
 /// again until it is silent; after that the user may start it again. A new
-/// interruption cancels a pending resume. Calls are followed directly:
+/// interruption cancels a pending resume, and so does what the driver asks a
+/// player for meanwhile. Calls are followed directly:
 /// [`CoreEvent::MediaInterrupted`] speaks for the car's audio stream and the
 /// assistant, which may both be done while a call goes on.
 async fn media_guard(
     events: EventBus,
     video: Arc<dyn VideoPlayer>,
     music: Arc<dyn MusicPlayer>,
+    wishes: Wishes,
     mut stop: Shutdown,
 ) {
-    const RESUME_DELAY: Duration = Duration::from_secs(1);
     // Doubled up to the second value: a call can be long, and Spotify limits
     // how often it may be asked.
     const PAUSE_RETRY: (Duration, Duration) =
@@ -1007,16 +1159,17 @@ async fn media_guard(
     let mut pause_at: Option<tokio::time::Instant> = None;
     let mut pause_retry = PAUSE_RETRY.0;
     let mut resume_at: Option<tokio::time::Instant> = None;
-    let mut interrupted = false;
-    let mut in_call = false;
+    let mut holders = Holders::default();
+    let mut asked = 0;
     loop {
         tokio::select! {
             _ = stop.wait() => break,
             _ = tokio::time::sleep_until(pause_at.unwrap_or(far)), if pause_at.is_some() => {}
             _ = tokio::time::sleep_until(resume_at.unwrap_or(far)), if resume_at.is_some() => {
                 resume_at = None;
-                let go_video = std::mem::take(&mut paused_video);
-                let go_music = std::mem::take(&mut paused_music);
+                let same = wishes.count() == asked;
+                let go_video = std::mem::take(&mut paused_video) && same;
+                let go_music = std::mem::take(&mut paused_music) && same;
                 let resume_video = async {
                     if go_video && !matches!(video_plays().await, Ok(true)) {
                         let _ = video.resume().await;
@@ -1032,23 +1185,19 @@ async fn media_guard(
                 continue;
             }
             ev = rx.recv() => {
+                if !holders.any() && !paused_video && !paused_music {
+                    asked = wishes.count();
+                }
                 let pause = match ev {
-                    Ok(CoreEvent::MediaInterrupted(on)) => {
-                        interrupted = on;
-                        on
-                    }
-                    Ok(CoreEvent::Call(call)) => {
-                        let was = std::mem::replace(&mut in_call, call.status.is_in_call());
-                        if was == in_call {
-                            continue;
-                        }
-                        in_call
-                    }
-                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Ok(event) => match holders.take(&event) {
+                        Some(on) => on,
+                        None => continue,
+                    },
+                    Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 };
                 if !pause {
-                    if !interrupted && !in_call {
+                    if !holders.any() {
                         pause_at = None;
                         if paused_video || paused_music {
                             resume_at = Some(tokio::time::Instant::now() + RESUME_DELAY);
@@ -1254,7 +1403,13 @@ mod tests {
         let client = geocode::build_client(Duration::from_secs(30)).unwrap();
         let music = Arc::new(SpotifyPlayer::new(Arc::new(cfg), client, events.clone()));
         let (handle, stop) = ShutdownHandle::new();
-        tokio::spawn(media_guard(events.clone(), video, music, stop));
+        tokio::spawn(media_guard(
+            events.clone(),
+            video,
+            music,
+            Wishes::default(),
+            stop,
+        ));
         tokio::task::yield_now().await;
         (browser, events, handle)
     }
@@ -1306,6 +1461,82 @@ mod tests {
         browser.wait_for(ran("v.pause()")).await;
         events.publish(CoreEvent::MediaInterrupted(false));
         browser.wait_for(ran("v.play()")).await;
+    }
+
+    #[tokio::test]
+    async fn media_is_paused_while_the_car_plays_its_radio() {
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, events, _handle) = guarded(dir.path(), false).await;
+        events.publish(CoreEvent::CarSound(true));
+        browser.wait_for(ran("v.pause()")).await;
+        // A turn of the assistant ends; the radio goes on.
+        events.publish(CoreEvent::MediaInterrupted(true));
+        events.publish(CoreEvent::MediaInterrupted(false));
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        let plays = ran("v.play()");
+        assert!(!browser.calls().iter().any(|(m, p)| plays(m, p)));
+        events.publish(CoreEvent::CarSound(false));
+        browser.wait_for(ran("v.play()")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_music_of_android_is_paused_and_goes_on() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let android = Arc::new(testkit::RecordingHost::ready());
+        let events = EventBus::new(16);
+        let (_handle, stop) = ShutdownHandle::new();
+        let wishes = Wishes::default();
+        tokio::spawn(android_guard(
+            events.clone(),
+            android.clone(),
+            wishes.clone(),
+            stop,
+        ));
+        tokio::task::yield_now().await;
+        let step = async |event, after_ms| {
+            events.publish(event);
+            tokio::time::sleep(Duration::from_millis(after_ms)).await;
+            android.music_plays.load(SeqCst)
+        };
+        // Music that did not play is not started.
+        assert!(!step(CoreEvent::MediaInterrupted(true), 100).await);
+        assert!(!step(CoreEvent::MediaInterrupted(false), 5_000).await);
+        // Android is busy for a moment. The radio follows the assistant.
+        android.music_plays.store(true, SeqCst);
+        android.pause_failures.store(2, SeqCst);
+        assert!(step(CoreEvent::MediaInterrupted(true), 100).await);
+        assert!(!step(CoreEvent::CarSound(true), 3_000).await);
+        assert!(!step(CoreEvent::MediaInterrupted(false), 5_000).await);
+        // Going on fails at first, or Android gives the key to nobody yet.
+        android.play_failures.store(2, SeqCst);
+        assert!(!step(CoreEvent::CarSound(false), 500).await);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(android.music_plays.load(SeqCst));
+        // After the turn the driver has other music, or none.
+        assert!(!step(CoreEvent::MediaInterrupted(true), 1_000).await);
+        assert!(!step(CoreEvent::MediaInterrupted(false), 500).await);
+        wishes.note();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!android.music_plays.load(SeqCst));
+        // That counts for this one turn only.
+        android.music_plays.store(true, SeqCst);
+        assert!(!step(CoreEvent::MediaInterrupted(true), 1_000).await);
+        assert!(step(CoreEvent::MediaInterrupted(false), 2_000).await);
+    }
+
+    #[tokio::test]
+    async fn only_what_worked_or_a_pause_counts_as_a_wish() {
+        let wishes = Wishes::default();
+        let failed = async { Err::<(), _>(ServiceError::not_found("no such song")) };
+        assert!(wishes.unless_failed(failed).await.is_err());
+        assert_eq!(wishes.count(), 0);
+        let slow = wishes.clone();
+        let done = wishes.unless_failed(async move {
+            assert_eq!(slow.count(), 1, "from the start");
+            Ok(())
+        });
+        done.await.unwrap();
+        assert_eq!(wishes.count(), 1);
     }
 
     #[tokio::test]

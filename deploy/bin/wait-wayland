@@ -1,11 +1,21 @@
 #!/bin/sh
 # Holds carlink-compositor.service in "starting" until clients can connect.
-# Then gives the screen the size of the last car, which carlinkd keeps.
+# Then gives the screen the size of the last car, which carlinkd keeps, and 30
+# pictures a second (or media.output_hz of the settings). It starts with 60, and
+# the car is sent no more than 30.
 fit() {
-    size=$(cat "${LAST_SCREEN:-/var/lib/carlink/last_screen}" 2>/dev/null) || return 0
-    case $size in *[!0-9x]* | '' | x* | *x) return 0 ;; esac
-    WAYLAND_DISPLAY=wayland-carlink timeout 5 \
-        wlr-randr --output HEADLESS-1 --custom-mode "$size" || echo "the screen kept its size" >&2
+    size=$(cat "${LAST_SCREEN:-/var/lib/carlink/last_screen}" 2>/dev/null) || size=
+    # The size that a new screen has.
+    case $size in *[!0-9x]* | '' | x* | *x) size=1280x720 ;; esac
+    hz=$(sed -n 's/^output_hz *= *\([0-9]\{1,3\}\) *\(#.*\)\{0,1\}$/\1/p' \
+        "${CARLINK_TOML:-/etc/carlink/carlink.toml}" 2>/dev/null) || hz=
+    [ "${hz:-0}" -ge 30 ] || hz=30
+    # The versions of wlr-randr want the rate with or without its unit.
+    for mode in "$size@${hz}Hz" "$size@$hz" "$size"; do
+        WAYLAND_DISPLAY=wayland-carlink timeout 5 \
+            wlr-randr --output HEADLESS-1 --custom-mode "$mode" && return 0
+    done
+    echo "the screen kept its size" >&2
 }
 
 i=0

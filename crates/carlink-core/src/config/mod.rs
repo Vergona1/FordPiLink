@@ -137,6 +137,9 @@ pub struct GeneralConfig {
     pub units: Units,
     /// IETF language tag for the UI and prompts.
     pub locale: String,
+    /// After a power cut, open the app of the last drive again, go on with the
+    /// music and offer the route that was active.
+    pub pick_up: bool,
 }
 
 impl Default for GeneralConfig {
@@ -150,6 +153,7 @@ impl Default for GeneralConfig {
             log_dir: PathBuf::from("/var/lib/carlink/log"),
             units: Units::Imperial,
             locale: "en-US".into(),
+            pick_up: true,
         }
     }
 }
@@ -502,6 +506,10 @@ impl Config {
         check(
             !self.media.output_name.is_empty(),
             "media.output_name must not be empty",
+        );
+        check(
+            self.media.output_hz <= 120,
+            "media.output_hz must be 0 to 120",
         );
         check(
             is_android_package(&self.apps.waydroid.companion_package),
@@ -936,6 +944,7 @@ mod tests {
             ("media", "ffmpeg_path = ''", "media.ffmpeg_path"),
             ("media", "x264_preset = 'warp'", "media.x264_preset"),
             ("media", "output_name = ''", "media.output_name"),
+            ("media", "output_hz = 500", "media.output_hz"),
             (
                 "apps.waydroid",
                 "companion_package = 'a; b.c'",

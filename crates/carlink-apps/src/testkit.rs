@@ -72,6 +72,14 @@ pub struct RecordingHost {
     companion_is_old: AtomicBool,
     /// How often the link of the app was switched off.
     unlinked: AtomicUsize,
+    /// How many more starts of the app fail.
+    companion_failures: AtomicUsize,
+    /// The Spotify app plays.
+    pub music_plays: AtomicBool,
+    /// How many more times it cannot be paused.
+    pub pause_failures: AtomicUsize,
+    /// How many more times it gets no play key.
+    pub play_failures: AtomicUsize,
 }
 
 impl RecordingHost {
@@ -99,6 +107,11 @@ impl RecordingHost {
     /// The calls that start our location app hang from now on.
     pub fn hang_companion(&self) {
         self.companion_hangs.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the next `times` starts of our location app fail.
+    pub fn fail_companion(&self, times: usize) {
+        self.companion_failures.store(times, Ordering::SeqCst);
     }
 
     /// Our location app is of a version without a link.
@@ -205,6 +218,28 @@ impl AndroidHost for RecordingHost {
         Ok("ok".into())
     }
 
+    async fn play_music(&self) -> Result<bool, ServiceError> {
+        let left = self.play_failures.load(Ordering::SeqCst);
+        if left > 0 {
+            self.play_failures.store(left - 1, Ordering::SeqCst);
+            return if left == 1 {
+                Ok(false)
+            } else {
+                Err(ServiceError::unavailable("Android is busy"))
+            };
+        }
+        self.music_plays.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    async fn pause_music(&self) -> Result<bool, ServiceError> {
+        if self.pause_failures.load(Ordering::SeqCst) > 0 {
+            self.pause_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ServiceError::unavailable("Android is busy"));
+        }
+        Ok(self.music_plays.swap(false, Ordering::SeqCst))
+    }
+
     async fn companion_installed(&self) -> Result<bool, ServiceError> {
         if self.app_list_failures.load(Ordering::SeqCst) > 0 {
             self.app_list_failures.fetch_sub(1, Ordering::SeqCst);
@@ -228,6 +263,10 @@ impl AndroidHost for RecordingHost {
             .push(feed);
         if self.companion_hangs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        if self.companion_failures.load(Ordering::SeqCst) > 0 {
+            self.companion_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ServiceError::unavailable("Android is starting"));
         }
         Ok(if self.companion_is_old.load(Ordering::SeqCst) {
             CompanionStart::NoScreenService

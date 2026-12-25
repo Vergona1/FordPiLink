@@ -137,6 +137,9 @@ step_config() {
         say "kept: $conf"
         [ "$(toml_get shell spawn <"$DEST$conf")" = false ] ||
             warn "$conf: set spawn = false under [shell]; carlink-shell.service starts the UI"
+        case $(toml_get general log_level <"$DEST$conf") in
+            *debug* | *trace*) warn "$conf: log_level under [general] writes very much; use \"info\" for driving" ;;
+        esac
         return 0
     fi
     tmp=$(mktemp)

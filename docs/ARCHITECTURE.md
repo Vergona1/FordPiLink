@@ -140,7 +140,23 @@ ringtone / chimes  ─► sink "carlink_alert" ─► MainAudio alert
 One MainAudio stream exists at a time. `airplay::AudioStreamManager` owns it; priority is
 telephony > speech > alert > media (`AudioStreamKind::main_audio_priority`). When a higher kind
 opens, the manager tears media down, publishes `CoreEvent::MediaInterrupted(true)` (the apps
-pause their players), and restores it afterwards with `MediaInterrupted(false)`.
+pause their players), and restores it afterwards with `MediaInterrupted(false)`. When the car takes
+MainAudio for its own sound for more than 1 s, `CoreEvent::CarSound(true)` pauses them in the same way.
+A shorter borrow, a chime say, leaves them running. A voice turn or a call under the radio changes
+nothing in that. What the driver asks a player for meanwhile (`focus::Wishes`: play, resume, pause, the
+phone) wins: nothing that was paused goes on over it. An alert opens
+on sound only: silence in its sink never takes the music away.
+
+**Prompts without a media stream.** Waze plays into `carlink_media`, like the music. While the car
+or a call has MainAudio and guidance is active, a sound there that begins after 500 ms of silence is
+taken for a prompt and goes out as AltAudio, for 12 s at most: what lasts longer is music. During a
+turn of the assistant nothing is sent. A prompt in the first moments of the radio is lost: until the
+music has stopped the two cannot be told apart. That needs a sink of Android's own. Whether the car lowers its radio for AltAudio is UNCONFIRMED.
+
+**After a hole.** Music and calls play with a small lead. Where the sound runs out it fades, and it
+goes on when the lead is there again. What stays more than 80 ms above the lead for 3 s is cut out
+with a cross-fade, so that one stall does not leave all that follows late. Replies of the assistant
+are never cut.
 
 **Phone.** What the phone plays over Bluetooth (A2DP) arrives as a PipeWire node that is linked to
 nothing. `carlinkd/src/phone_sound.rs` captures it and writes it to `carlink_media` while the phone
@@ -357,6 +373,41 @@ until the daemon restarts. Left or right is often only a picture in Waze and is 
   and of the texts only those that equal a known label.
 * The driver works by touching another company's app and can break with any update of it. Whether its terms
   allow that is for the owner to decide.
+
+### 3.9 Going on with the last drive
+
+`carlinkd::resume`, switch `general.pick_up` ("Pick up where I left off"). The power goes without
+warning, so `<data_dir>/last_drive.json` (0600, replaced as a whole) follows the drive: app in
+front, apps of the side bar, music, active route. A change is written at most every 3 s, the
+position in the song every 30 s, the time of the route every 60 s. A damaged file is a normal
+start. Its content is never logged.
+
+After the car shows its first picture:
+
+| From | What | Only when |
+|---|---|---|
+| 2 s | our own screen that was in front | nothing was touched, home is in front |
+| 5 s | the song in our own player, at its position (`MusicPlayer::pick_up`) | it was playing; no touch, call, assistant, other sound or car radio; up to 90 s |
+| 10 s | the Android app or YouTube that was in front; behind one of our own screens Waze and Spotify | Android is on; no touch; no destination on its way; up to 2 min |
+| 12 s | the card "Continue to ...?" (`ShellEvent::ContinueRoute`), for 60 s | the route is less than 2 h old, no route runs |
+| then | the play key for the Spotify app (`carlink-intent music-play`) | as for the song, up to 90 s after Spotify was started and 3 min in all; where it goes on is up to Spotify |
+
+- The Pi has no battery for its clock. The age of a route counts only with the time of the car's
+  GPS or a clock that the network has set; it is waited for up to 3 minutes. Without it there is
+  no card.
+- All of Android has one window, so nothing is started behind an Android app that is in front. When
+  Spotify was playing it is started before that app.
+- The tap that answers the card does not count as the driver taking over. Any other touch does.
+- A tap on Continue brings Waze to the front first and watches it for up to 15 s. When Waze guides by
+  itself again, no second route is sent. The question that Waze itself may ask after a start is not
+  known to the label table yet (UNCONFIRMED). The route stays in the file until it runs, 3 min at most.
+- Every app is written down before it is brought back and struck out after a healthy minute. After
+  two starts in a row that broke off in that time the apps are left out once. Their route is kept for
+  the start after that, and the app in front and the music until the driver touches the screen.
+- Without a player that has sounded since its start, Android gives the play key to the one that had
+  it last. The helper sends it only when that is Spotify (UNCONFIRMED on the Pi).
+- When only the daemon starts again (same boot id), there is no card and nothing is started behind
+  the screen.
 
 ---
 
@@ -619,7 +670,7 @@ pub struct SessionIo {
     pub nav_audio: mpsc::Receiver<PcmChunk>,       // prompts -> AltAudio
     pub alert_audio: mpsc::Receiver<PcmChunk>,     // ringtone -> MainAudio alert
     pub input: mpsc::Sender<InputEvent>,           // touch, buttons, knob, voice
-    pub events: EventBus,                          // Link, Display, NightMode, ScreenOwned, MediaInterrupted
+    pub events: EventBus,                          // Link, Display, NightMode, ScreenOwned, MediaInterrupted, CarSound
     pub vehicle: VehicleBus,                       // set_car_info, NightMode sample
 }
 
@@ -773,7 +824,8 @@ Chromium when it is missing and otherwise only raises its window. There is no se
 
 HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, else the IPv4
 address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
-(pause / resume the active player) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
+and `CarSound` (pause / resume the active player; the Spotify app in Android through
+`carlink-intent music-pause` and `music-play`) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
 `DestinationArrived`. Cargo feature `librespot` (off by default: its audio back ends need C) adds
 the in-process Connect device and its announcement through avahi; without it Spotify is controlled
 through the Web API on whatever Connect device carries `apps.spotify.device_name`.
@@ -1021,7 +1073,9 @@ telephony format) nothing preempts media, so the daemon pauses the active player
 
 ## 7. Threading, latency and RAM
 
-**Threads.** One multi-thread tokio runtime with 2 workers for all I/O. Dedicated OS threads:
+**Threads.** One multi-thread tokio runtime with 2 workers for all other I/O. The sound to the car
+(capture pumps and RTP pacing) has a thread and a runtime of its own at nice -11, which its `pw-cat`
+programs inherit. Dedicated OS threads:
 capture (with the Wayland dispatch) and convert + encode, so that the next picture is captured while
 one is encoded; the encode thread runs at nice -5 and is pinned only when `media.encoder_core` is set
 (unset by default). The uinput writer is plain non-blocking writes on
@@ -1073,12 +1127,12 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 
 | Section | Owner crate | What it holds |
 |---|---|---|
-| `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale` |
+| `[general]` | all | `data_dir`, `runtime_dir`, `secrets_dir`, `enforce_secret_permissions`, `log_level`, `log_dir`, `units`, `locale`, `pick_up = true` (go on where the last drive stopped) |
 | `[safety]` | daemon, shell, assistant, apps | `allow_video_in_motion = true`, `allow_keyboard_in_motion = true`, `moving_threshold_mps` |
 | `[usb]`, `[usb.identity]`, `[usb.power]` | usb | identity (VID/PID/bcdDevice/strings/serial format and rotation), configfs paths, UDC and role-switch method/path, `uac1_*`, `hide_carplay`, `usbmux_mode_reply`, `unknown_vendor_out`, `role_switch_on_any_value`, all timers of spec 01 §8.4, `ncm = "userspace" \| "kernel"`, TAP name, NCM alt-setting delay and NTB caps, `car_device_ids`, `reattach_wait_ms`, `reattach_max`, `transfer_retries`, `known_cars_path`, probe log and sampling, brown-out loop limit, `supply = "car_vbus" \| "car_vbus_holdup" \| "separate5v"` |
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
-| `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name`, uinput device, `pw-*` paths, sink and source names, block size, silence gate |
+| `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |

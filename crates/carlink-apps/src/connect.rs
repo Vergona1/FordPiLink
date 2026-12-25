@@ -941,22 +941,24 @@ impl ConnectDevice {
         self.set_playing(false);
     }
 
-    /// Plays a context, from one of its songs on when that is given.
+    /// Plays a context, from one of its songs on when that is given, and its
+    /// first item from a position on.
     fn load(
         &self,
         spirc: &Spirc,
         context: &str,
         track: Option<String>,
+        seek_to: u32,
     ) -> Result<(), librespot_core::Error> {
         let shuffle = lock(&self.playback).shuffle_for(context);
         let options = LoadRequestOptions {
             start_playing: true,
+            seek_to,
             context_options: Some(LoadContextOptions::Options(Options {
                 shuffle,
                 ..Options::default()
             })),
             playing_track: track.map(PlayingTrack::Uri),
-            ..LoadRequestOptions::default()
         };
         let uri = match lock(&self.catalog).as_ref() {
             Some(catalog) => catalog.context_uri(context),
@@ -1006,8 +1008,16 @@ impl LocalPlayer for ConnectDevice {
             LocalCommand::Repeat(mode) => spirc
                 .repeat(mode != RepeatMode::Off)
                 .and_then(|()| spirc.repeat_track(mode == RepeatMode::One)),
-            LocalCommand::Play(uri) => self.load(spirc, &uri, None),
-            LocalCommand::PlayIn { context, uri } => self.load(spirc, &context, Some(uri)),
+            LocalCommand::Play(uri) => self.load(spirc, &uri, None, 0),
+            LocalCommand::PlayIn { context, uri } => self.load(spirc, &context, Some(uri), 0),
+            LocalCommand::PlayFrom {
+                context,
+                uri,
+                position_ms,
+            } => match context {
+                Some(context) => self.load(spirc, &context, Some(uri), position_ms),
+                None => self.load(spirc, &uri, None, position_ms),
+            },
         };
         sent.map_err(|_| ServiceError::unavailable("Spotify is not connected"))
     }

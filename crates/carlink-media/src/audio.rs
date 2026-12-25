@@ -774,6 +774,8 @@ pub enum Gate {
 /// Tracks continuous digital silence of the media sink (`media.silence_gate_ms`). The
 /// caller decides what a closed gate means; the RTP stream is never torn down, because
 /// the car expects packets while a stream is set up (spec 03 section 11.2).
+///
+/// It starts closed: an empty sink gives silence, and nothing was heard yet.
 #[derive(Debug, Clone)]
 pub struct SilenceGate {
     limit_us: u64,
@@ -783,9 +785,10 @@ pub struct SilenceGate {
 impl SilenceGate {
     /// A gate with the limit in milliseconds (0: never closes).
     pub fn new(silence_gate_ms: u32) -> Self {
+        let limit_us = u64::from(silence_gate_ms) * 1_000;
         Self {
-            limit_us: u64::from(silence_gate_ms) * 1_000,
-            silent_us: 0,
+            limit_us,
+            silent_us: limit_us,
         }
     }
 
@@ -1078,10 +1081,12 @@ mod tests {
         let silent = PcmChunk::silence(AudioFormat::MEDIA, 24_000); // 500 ms
         let loud = PcmChunk::new(AudioFormat::MEDIA, vec![1000; 48_000]);
         let mut gate = SilenceGate::new(800);
-        assert_eq!(gate.observe(&silent), Gate::Open);
-        assert_eq!(gate.observe(&silent), Gate::Closed);
-        assert_eq!(gate.observe(&loud), Gate::Open);
-        assert_eq!(gate.observe(&silent), Gate::Open);
+        assert_eq!(gate.observe(&silent), Gate::Closed, "nothing heard yet");
+        for _ in 0..2 {
+            assert_eq!(gate.observe(&loud), Gate::Open);
+            assert_eq!(gate.observe(&silent), Gate::Open);
+            assert_eq!(gate.observe(&silent), Gate::Closed);
+        }
         let mut never = SilenceGate::new(0);
         assert_eq!(never.observe(&silent), Gate::Open);
         assert_eq!(never.observe(&silent), Gate::Open);

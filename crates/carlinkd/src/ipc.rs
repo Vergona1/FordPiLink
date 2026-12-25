@@ -676,7 +676,7 @@ async fn perform(
         ShellCommand::GetRecents => return recents(to, reply).await,
         ShellCommand::CancelNavigation => return to.navigator.cancel().await,
         ShellCommand::ResolveArrival { id, accept } => {
-            to.hub.arrival_done();
+            to.hub.arrival_done(accept);
             let outcome = to.router.resolve_arrival(id, accept).await?;
             return match outcome.status {
                 NavDelivery::Failed => Err(ServiceError::Backend(

@@ -53,6 +53,8 @@ pub struct Arrival {
     pub timeout_s: u32,
     /// Monotonic time it arrived, ms.
     pub at_ms: u64,
+    /// It is the route of the last drive, not a new destination.
+    pub again: bool,
 }
 
 /// Motion gates as the daemon last reported them.
@@ -155,6 +157,8 @@ pub struct ShellState {
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
     pub arrival: Option<Arrival>,
+    /// The apps of the last drive, the one used last first.
+    pub recent_apps: Vec<AppId>,
     /// Now playing.
     pub now_playing: Option<NowPlaying>,
     /// Latest Spotify search results.
@@ -223,6 +227,7 @@ impl Default for ShellState {
             nav: NavStatus::default(),
             recents: Vec::new(),
             arrival: None,
+            recent_apps: Vec::new(),
             now_playing: None,
             music_results: Vec::new(),
             music_pages: Vec::new(),
@@ -326,7 +331,13 @@ impl ShellState {
             ShellEvent::NavResult { request_id, result } => {
                 self.nav_answer = Some((request_id, result));
             }
-            ShellEvent::Nav(status) => self.nav = status,
+            ShellEvent::Nav(status) => {
+                if status.navigating && self.arrival.as_ref().is_some_and(|a| a.again) {
+                    self.arrival = None;
+                }
+                self.nav = status;
+            }
+            ShellEvent::RecentApps { apps } => self.recent_apps = apps,
             ShellEvent::Recents { items } => self.recents = items,
             ShellEvent::Arrival {
                 destination,
@@ -336,6 +347,18 @@ impl ShellState {
                     destination,
                     timeout_s,
                     at_ms: now_ms,
+                    again: false,
+                });
+            }
+            ShellEvent::ContinueRoute {
+                destination,
+                timeout_s,
+            } => {
+                self.arrival = Some(Arrival {
+                    destination,
+                    timeout_s,
+                    at_ms: now_ms,
+                    again: true,
                 });
             }
             ShellEvent::NowPlaying { now } => self.now_playing = now,
@@ -829,6 +852,25 @@ mod tests {
         assert_eq!(s.toasts.front().map(|t| t.text.as_str()), Some("t6"));
         s.prune_toasts(TOAST_TTL_MS + 100);
         assert_eq!(s.toasts.len(), 0);
+    }
+
+    #[test]
+    fn the_card_about_the_last_route_goes_when_a_route_runs() {
+        let mut s = ShellState::new();
+        let ask = ShellEvent::ContinueRoute {
+            destination: Destination::from_query("Camp", DestinationSource::Shortcut),
+            timeout_s: 60,
+        };
+        s.apply(event(ask), 0);
+        assert!(s.arrival.as_ref().is_some_and(|a| a.again));
+        s.apply(event(ShellEvent::Nav(NavStatus::default())), 0);
+        assert!(s.arrival.is_some());
+        let on_the_way = NavStatus {
+            navigating: true,
+            ..NavStatus::default()
+        };
+        s.apply(event(ShellEvent::Nav(on_the_way)), 0);
+        assert!(s.arrival.is_none());
     }
 
     #[test]

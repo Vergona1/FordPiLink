@@ -7,16 +7,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use carlink_airplay::bplist::Value;
 use carlink_airplay::testing::{FakeCar, FakeCarHandle, FakeCarOptions};
 use carlink_airplay::{CarPlayHandle, CarPlayService, LinkUp, SessionIo};
 use carlink_core::config::Config;
-use carlink_core::event::EventBus;
+use carlink_core::event::{CoreEvent, EventBus};
 use carlink_core::media::{AudioFormat, PcmChunk};
 use carlink_core::services::{SpeechAudio, SpeechKind, SpeechRequest, SpeechStream};
 use carlink_core::shutdown::ShutdownHandle;
 use carlink_core::transport::{CarPlayStartHint, NetLink};
 use carlink_core::vehicle::VehicleBus;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const WAIT: Duration = Duration::from_secs(40);
 /// Samples of a mono packet.
@@ -35,6 +36,8 @@ struct Session {
     car: FakeCarHandle,
     handle: CarPlayHandle,
     media: mpsc::Sender<PcmChunk>,
+    alert: mpsc::Sender<PcmChunk>,
+    events: broadcast::Receiver<CoreEvent>,
     dir: PathBuf,
     shutdown: ShutdownHandle,
     /// Held open while the session lasts.
@@ -50,6 +53,10 @@ impl Drop for Session {
 
 impl Session {
     async fn start() -> Self {
+        Self::start_on(None).await
+    }
+
+    async fn start_on(audio: Option<tokio::runtime::Handle>) -> Self {
         let car = FakeCar::start_with(FakeCarOptions::default())
             .await
             .expect("fake car");
@@ -68,6 +75,8 @@ impl Session {
         let (nav, nav_rx) = mpsc::channel(8);
         let (alert, alert_rx) = mpsc::channel(8);
         let (input_tx, input) = mpsc::channel(64);
+        let bus = EventBus::new(256);
+        let events = bus.subscribe();
         let io = SessionIo {
             video: video_rx,
             video_requests: requests_tx,
@@ -75,10 +84,13 @@ impl Session {
             nav_audio: nav_rx,
             alert_audio: alert_rx,
             input: input_tx,
-            events: EventBus::new(256),
+            events: bus,
             vehicle: VehicleBus::new(5_000),
         };
-        let (service, handle) = CarPlayService::new(Arc::new(cfg), io);
+        let (mut service, handle) = CarPlayService::new(Arc::new(cfg), io);
+        if let Some(audio) = audio {
+            service = service.audio_on(audio);
+        }
         let (shutdown, listener) = ShutdownHandle::new();
         let (links, links_rx) = mpsc::channel(1);
         tokio::spawn(service.run(links_rx, listener));
@@ -110,10 +122,43 @@ impl Session {
             car,
             handle,
             media,
+            alert,
+            events,
             dir,
             shutdown,
-            _keep: Box::new((video, requests, nav, alert, input, links, hint_tx, ended_tx)),
+            _keep: Box::new((video, requests, nav, input, links, hint_tx, ended_tx)),
         }
+    }
+
+    /// The car takes MainAudio for its radio, or gives it back.
+    async fn radio(&mut self, on: bool) {
+        let transfer = Value::dict([
+            ("resourceID", Value::Int(2)),
+            ("transferType", Value::Int(if on { 1 } else { 2 })),
+        ]);
+        let modes = Value::dict([("resources", Value::Array(vec![transfer]))]);
+        let reply = self.car.change_modes(modes).await.expect("changeModes");
+        assert_eq!(reply.0, 200);
+        let handle = self.handle.clone();
+        until("the change", || handle.audio_is_cars() == on).await;
+    }
+
+    /// Plays blocks of 10 ms of the apps in real time.
+    async fn play(&self, value: i16, blocks: usize) {
+        for _ in 0..blocks {
+            let block = PcmChunk::new(AudioFormat::MEDIA, vec![value; 960]);
+            self.media.send(block).await.expect("media open");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The samples the car heard on its second stream.
+    fn heard_beside(&self, value: i16) -> usize {
+        let audio = self.car.observed().audio;
+        let beside = audio.iter().filter(|a| a.stream_type == 101);
+        beside
+            .map(|a| a.samples.iter().filter(|s| **s == value).count())
+            .sum()
     }
 
     async fn speech(&self) -> SpeechStream {
@@ -163,6 +208,12 @@ impl Ear<'_> {
     fn sound(&mut self) -> usize {
         self.update();
         self.heard.iter().filter(|s| **s != 0).count()
+    }
+
+    /// How often this sample was played.
+    fn count(&mut self, value: i16) -> usize {
+        self.update();
+        self.heard.iter().filter(|s| **s == value).count()
     }
 
     /// Everything between the first sound and the last one.
@@ -305,15 +356,160 @@ async fn music_that_ran_out_comes_back_in_one_piece() {
     let block = |value| PcmChunk::new(AudioFormat::MEDIA, vec![value; 960]);
     // 22 blocks are 30 packets: the buffer runs empty at the edge of a packet.
     for _ in 0..22 {
-        session.media.send(block(1)).await.expect("media open");
+        session.media.send(block(1_000)).await.expect("media open");
     }
-    until("the first piece", || ear.sound() == 22 * 960).await;
+    until("the first piece", || {
+        ear.count(1_000) == 22 * 960 && ear.heard.ends_with(&[0; PACKET])
+    })
+    .await;
     ear.heard.clear();
-    session.media.send(block(2)).await.expect("media open");
+    session.media.send(block(2_000)).await.expect("media open");
     tokio::time::sleep(Duration::from_millis(80)).await;
     for _ in 1..22 {
-        session.media.send(block(2)).await.expect("media open");
+        session.media.send(block(2_000)).await.expect("media open");
     }
-    until("the second piece", || ear.sound() == 22 * 960).await;
-    assert_eq!(ear.played().len(), 22 * 960, "a hole in the music");
+    // It fades in at the start and falls at the end, 480 samples each.
+    until("the second piece", || {
+        ear.sound() > 960 && ear.heard.ends_with(&[0; PACKET])
+    })
+    .await;
+    let length = ear.played().len();
+    assert!(length.abs_diff(22 * 960 + 480) < 8, "a hole: {length}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_is_heard_over_the_radio_and_music_is_not() {
+    let mut session = Session::start().await;
+    session
+        .handle
+        .set_turn_by_turn_active(true)
+        .await
+        .expect("guidance");
+    session.play(5_000, 5).await;
+    session.radio(true).await;
+    // The music goes on for a moment until it is paused.
+    session.play(5_000, 20).await;
+    session.play(0, 60).await;
+    assert_eq!(session.heard_beside(5_000), 0);
+    session.play(6_000, 30).await;
+    until("the whole prompt", || {
+        session.heard_beside(6_000) == 30 * 960
+    })
+    .await;
+    assert_eq!(session.heard_beside(5_000), 0);
+    session.radio(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_players_do_not_stop_for_a_chime_and_stay_silent_after_a_turn() {
+    let mut session = Session::start().await;
+    let change = |id, kind| {
+        let transfer = Value::dict([
+            ("resourceID", Value::Int(id)),
+            ("transferType", Value::Int(kind)),
+        ]);
+        Value::dict([("resources", Value::Array(vec![transfer]))])
+    };
+    while session.events.try_recv().is_ok() {}
+    session.car.change_modes(change(2, 1)).await.expect("take");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.car.change_modes(change(2, 2)).await.expect("give");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = |session: &mut Session| {
+        std::iter::from_fn(|| session.events.try_recv().ok())
+            .filter_map(|e| match e {
+                CoreEvent::CarSound(on) => Some(on),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(told(&mut session).is_empty(), "a chime");
+    session.radio(true).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(told(&mut session), [true]);
+    let stream = session.speech().await;
+    // The car changes only the screen during the turn.
+    session.car.change_modes(change(1, 1)).await.expect("take");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(session.handle.audio_is_cars());
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(session.handle.audio_is_cars());
+    assert!(told(&mut session).is_empty(), "the radio went on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_guidance_nothing_is_heard_over_the_radio() {
+    let mut session = Session::start().await;
+    session.radio(true).await;
+    session.play(6_000, 30).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let audio = session.car.observed().audio;
+    assert!(audio.iter().all(|a| a.stream_type != 101));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silence_of_the_alert_sink_leaves_the_music_alone() {
+    let mut session = Session::start().await;
+    let streams = session.car.observed().audio.len();
+    let block = |value| PcmChunk::new(AudioFormat::MEDIA, vec![value; 960]);
+    for _ in 0..30 {
+        session.alert.send(block(0)).await.expect("alert open");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(session.car.observed().audio.len(), streams);
+    while let Ok(event) = session.events.try_recv() {
+        assert!(!matches!(event, CoreEvent::MediaInterrupted(_)));
+    }
+    // A ring is one.
+    session.alert.send(block(9_000)).await.expect("alert open");
+    until("the ringtone", || {
+        session.car.observed().audio.len() > streams
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_does_not_stay_late_after_a_stall() {
+    let session = Session::start().await;
+    let stream = session
+        .handle
+        .open(SpeechRequest {
+            kind: SpeechKind::Telephony,
+            preferred_rate: 16_000,
+        })
+        .await
+        .expect("the call opens");
+    let block = PcmChunk::new(stream.format, vec![5_000; stream.format.samples_for_ms(20)]);
+    // 400 ms that were held up come at once, and the call goes on.
+    for _ in 0..20 {
+        stream.speaker.send(block.clone()).await.expect("open");
+    }
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let started = Instant::now();
+    let mut most = 0;
+    while started.elapsed() < Duration::from_secs(5) {
+        ticker.tick().await;
+        stream.speaker.send(block.clone()).await.expect("open");
+        most = most.max(stream.control.queued_ms());
+    }
+    assert!(most >= 300, "{most} ms");
+    let now = stream.control.queued_ms();
+    assert!(now <= 150, "still {now} ms late");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sound_runs_where_it_is_told_to() {
+    let build = || {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        runtime.worker_threads(1).enable_all().build()
+    };
+    let sound = std::thread::spawn(build).join().unwrap().expect("runtime");
+    let session = Session::start_on(Some(sound.handle().clone())).await;
+    assert!(sound.metrics().num_alive_tasks() > 0);
+    let mut ear = session.listen();
+    session.play(5_000, 22).await;
+    until("the music", || ear.count(5_000) == 22 * 960).await;
+    drop(session);
+    sound.shutdown_background();
 }

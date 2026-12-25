@@ -15,7 +15,7 @@ use std::time::Duration;
 use carlink_core::config::link::{CarPlayConfig, SecurityProfile};
 use carlink_core::error::{ServiceError, ServiceResult};
 use carlink_core::event::{CoreEvent, LinkPhase, LinkStatus};
-use carlink_core::input::{Button, InputEvent, SiriAction, VoiceTrigger};
+use carlink_core::input::{Button, InputEvent, SiriAction, TouchPhase, VoiceTrigger};
 use carlink_core::media::{AudioStreamKind, DisplayInfo, EncodedVideo, Rect, VideoRequest};
 use carlink_core::shutdown::{Shutdown, ShutdownHandle};
 use carlink_core::time::mono_ms;
@@ -1382,6 +1382,7 @@ impl<'a> Boot<'a> {
             Arc::clone(&self.ports.audio),
             audio_tx.clone(),
             audio_rx,
+            self.ports.audio_runtime.as_ref(),
         ));
         shared.set_audio(Some(audio_tx.clone()));
 
@@ -1389,6 +1390,8 @@ impl<'a> Boot<'a> {
         // old stream, perhaps of another size: this one starts clean.
         while self.ports.video.try_recv().is_ok() {}
         let screen_ours = !lock(&arbiter).screen_held_by_car();
+        let audio_is_cars = lock(&arbiter).sound_is_cars();
+        shared.begin_sound(&self.ports.events, audio_is_cars);
         if self
             .ports
             .video_requests
@@ -1701,6 +1704,9 @@ impl Live<'_> {
             CarEvent::Input(events) => {
                 // Touches on a screen the car is using were already held back
                 // by the decoder.
+                if events.iter().any(by_hand) {
+                    self.ports.shared.uses.fetch_add(1, Ordering::SeqCst);
+                }
                 for event in events {
                     match event {
                         InputEvent::Button(b) if b.button == Button::Voice => {
@@ -1730,6 +1736,8 @@ impl Live<'_> {
                 self.post_modes(|a| Some(a.modes_changed()));
                 let (screen_is_cars, audio_is_cars) = {
                     let arbiter = lock(&self.arbiter);
+                    let sound = arbiter.sound_is_cars();
+                    self.ports.shared.note_sound(&self.ports.events, sound);
                     (arbiter.screen_held_by_car(), arbiter.audio_held_by_car())
                 };
                 self.ports
@@ -1750,6 +1758,9 @@ impl Live<'_> {
             }
             CarEvent::Siri(wire) => match SiriAction::from_wire(wire) {
                 Some(action) => {
+                    if action == SiriAction::ButtonDown {
+                        self.ports.shared.uses.fetch_add(1, Ordering::SeqCst);
+                    }
                     for trigger in self.voice.on_action(action, mono_ms()) {
                         self.voice_trigger(trigger);
                     }
@@ -1995,6 +2006,17 @@ impl Live<'_> {
     }
 }
 
+/// A finger that came down, a press or a turn: the car does not send these by
+/// itself, as it may do with releases.
+fn by_hand(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Touch(touch) => touch.contacts.iter().any(|c| c.phase == TouchPhase::Down),
+        InputEvent::Button(edge) => edge.pressed,
+        InputEvent::Knob(knob) => (knob.rotate, knob.dx, knob.dy) != (0, 0, 0),
+        InputEvent::Voice { .. } => true,
+    }
+}
+
 /// Whether a frame dropped for lack of room calls for a new keyframe request:
 /// the first one dropped, and every keyframe, since the encoder sends no other
 /// one by itself (`carplay.video.keyframe_interval` 0).
@@ -2032,6 +2054,29 @@ mod tests {
 
     fn cfg() -> CarPlayConfig {
         Config::from_toml_str("").expect("defaults").carplay
+    }
+
+    #[test]
+    fn only_what_a_hand_did_counts_as_use() {
+        use carlink_core::input::{ButtonEvent, KnobEvent, TouchEvent};
+        let touch = |phase| by_hand(&InputEvent::Touch(TouchEvent::single(0, 1, 1, phase, 0)));
+        assert!(touch(TouchPhase::Down));
+        assert!(!touch(TouchPhase::Up) && !touch(TouchPhase::Cancel));
+        let press = |pressed| {
+            by_hand(&InputEvent::Button(ButtonEvent {
+                button: Button::Home,
+                pressed,
+                time_ms: 0,
+            }))
+        };
+        assert!(press(true) && !press(false));
+        let turn = |rotate| {
+            by_hand(&InputEvent::Knob(KnobEvent {
+                rotate,
+                ..KnobEvent::default()
+            }))
+        };
+        assert!(turn(-1) && !turn(0));
     }
 
     fn display(pairs: Vec<(&str, Value)>) -> Value {

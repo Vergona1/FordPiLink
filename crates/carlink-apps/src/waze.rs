@@ -88,6 +88,17 @@ pub enum StopOutcome {
     Choices(Vec<String>),
 }
 
+/// What one short look at Waze shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shows {
+    /// A route is driven.
+    Drive,
+    /// The map without a route.
+    Map,
+    /// It still loads, asks something, or shows another page.
+    Other,
+}
+
 /// Places do not go into logs.
 impl fmt::Debug for StopOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -357,6 +368,12 @@ impl Waze {
     pub async fn glance(&self) -> Option<RouteProgress> {
         let seen = task!(self, "glance", GLANCE, |run| run.glance());
         seen.ok().flatten()
+    }
+
+    /// One short look. `None` when Waze is not in front or does not answer.
+    pub async fn shows(&self) -> Option<Shows> {
+        let seen = task!(self, "shows", GLANCE, |run| run.shows());
+        seen.ok()
     }
 
     /// Ends guidance with Waze's own button. When no route is seen the error is

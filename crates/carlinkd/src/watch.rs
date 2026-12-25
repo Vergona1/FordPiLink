@@ -1,5 +1,6 @@
 //! Tasks that keep the car screen's state true.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,8 +8,8 @@ use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::{
     AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
-    ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony, VehicleBus,
-    VideoPlayer,
+    ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony, ToastLevel,
+    VehicleBus, VideoPlayer,
 };
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -18,6 +19,7 @@ use tokio::time::MissedTickBehavior;
 use crate::hub::{Hub, Snapshot};
 use crate::network;
 use crate::settings::Settings;
+use crate::setup;
 
 /// The page in front is asked this often, so that the keyboard opens soon
 /// after a tap on its text field.
@@ -28,6 +30,13 @@ const PAGE_BEHIND: Duration = Duration::from_secs(3);
 
 /// How often the network status on the Settings screen is looked up.
 const NETWORK_EVERY: Duration = Duration::from_secs(15);
+
+/// How often the supply voltage is looked at. The kernel shows an alarm for about
+/// two seconds.
+const POWER_EVERY: Duration = Duration::from_secs(1);
+
+/// Said once after each start.
+const LOW_POWER: &str = "The Pi gets too little power and slows down. It needs a stronger 5 V supply or a shorter cable.";
 
 /// What the tasks read.
 pub struct Sources {
@@ -263,6 +272,52 @@ pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
     }
 }
 
+/// Writes down when the supply voltage gets too low and when it is good again,
+/// with the clock and the temperature of the Pi: that explains a picture that
+/// stutters. The driver is told once.
+pub async fn power(hub: Arc<Hub>, events: EventBus, sys: PathBuf, mut shutdown: Shutdown) {
+    let (mut was_low, mut told) = (false, false);
+    let mut tick = tokio::time::interval(POWER_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.wait() => return,
+            _ = tick.tick() => {}
+        }
+        let sys = sys.clone();
+        let look = tokio::task::spawn_blocking(move || {
+            let (temperature_c, low) = setup::health(&sys.join("class"));
+            (temperature_c, low, clock_mhz(&sys))
+        });
+        let Ok((temperature_c, low, clock_mhz)) = look.await else {
+            continue;
+        };
+        if low != was_low {
+            was_low = low;
+            if low {
+                tracing::warn!(?clock_mhz, ?temperature_c, "the supply voltage is too low");
+            } else {
+                tracing::info!(
+                    ?clock_mhz,
+                    ?temperature_c,
+                    "the supply voltage is good again"
+                );
+            }
+        }
+        // Nobody sees a message without a screen.
+        if low && !told && hub.has_screen() {
+            told = true;
+            events.toast(ToastLevel::Warning, LOW_POWER);
+        }
+    }
+}
+
+fn clock_mhz(sys: &Path) -> Option<u32> {
+    let file = sys.join("devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
+    let khz: u32 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+    Some(khz / 1_000)
+}
+
 async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
     let cfg = src.settings.current();
     let files = cfg.clone();
@@ -289,6 +344,7 @@ async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
         wifi_ssid: net.ssid.clone(),
         online: net.online,
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        pick_up: cfg.general.pick_up,
         look: cfg.shell.look(),
     }
 }
@@ -316,6 +372,45 @@ pub fn gate(hub: &Hub, pick: fn((bool, bool)) -> bool, what: &str) -> ServiceRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn too_little_power_is_told_once() {
+        let sys = tempfile::tempdir().unwrap();
+        let sensor = sys.path().join("class/hwmon/hwmon0");
+        std::fs::create_dir_all(&sensor).unwrap();
+        std::fs::write(sensor.join("name"), "rpi_volt\n").unwrap();
+        let alarm = |on: bool| {
+            // Replaced in one step, so that nobody reads an empty file.
+            let new = sensor.join("new");
+            std::fs::write(&new, if on { "1\n" } else { "0\n" }).unwrap();
+            std::fs::rename(new, sensor.join("in0_lcrit_alarm")).unwrap();
+        };
+        let cpu = sys.path().join("devices/system/cpu/cpu0/cpufreq");
+        std::fs::create_dir_all(&cpu).unwrap();
+        std::fs::write(cpu.join("scaling_cur_freq"), "1500000\n").unwrap();
+        assert_eq!(clock_mhz(sys.path()), Some(1_500));
+
+        let hub = Hub::new(20);
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let (stop, shutdown) = carlink_core::ShutdownHandle::new();
+        alarm(true);
+        let task = tokio::spawn(power(hub.clone(), events, sys.path().into(), shutdown));
+        // The screen comes while the alarm stays on.
+        tokio::time::sleep(POWER_EVERY * 3 / 2).await;
+        assert!(rx.try_recv().is_err());
+        let _screen = hub.attach();
+        let told = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let warning = ToastLevel::Warning;
+        assert!(matches!(told, Ok(Ok(CoreEvent::Toast { level, .. })) if level == warning));
+        for on in [false, true] {
+            alarm(on);
+            tokio::time::sleep(POWER_EVERY * 5 / 2).await;
+        }
+        assert!(rx.try_recv().is_err(), "once is enough");
+        stop.trigger();
+        task.await.unwrap();
+    }
 
     #[test]
     fn pairing_takes_each_half_from_its_owner() {

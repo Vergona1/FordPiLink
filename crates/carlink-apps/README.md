@@ -7,7 +7,7 @@ phone-facing destination API with its web page.
 
 | Module | Role |
 | --- | --- |
-| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music and video during `MediaInterrupted`); phone API supervisor (binds again when the server stops) |
+| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music, video and the Spotify app in Android during `MediaInterrupted`, a call and `CarSound`); phone API supervisor (binds again when the server stops) |
 | `uri.rs` | Strict intent-URI builders and input parsing; charset gate and per-app host allow-lists |
 | `navigation.rs` | `Navigator`: destinations, places, fuel along route, cancel, recents |
 | `router.rs` | `DestinationRouter`: one entry point for phone and keyboard destinations; arrival policy |
@@ -262,7 +262,8 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 6. Play a YouTube video by search. Pause, resume, seek, volume, mute,
    fullscreen, next, previous, close. Confirm the page stays on H.264.
 7. Start a phone call or the assistant while music plays. Confirm playback
-   pauses and resumes afterward.
+   pauses and resumes afterward. Do the same with the Spotify app in Android, and
+   with the radio of the car.
 8. Play Spotify on the device named in `device_name`. Confirm play, pause,
    skip, volume, and seek.
 9. Confirm the API is unreachable from a non-Wi-Fi network and on `0.0.0.0`.
@@ -448,7 +449,7 @@ route:
 | --- | --- |
 | `companion` | The helper app only |
 | `shell` | `cmd location` only |
-| `auto` | The app when it is installed; the shell when it is not, or when the app has not been connected for 45 s |
+| `auto` | The app when it is installed; the shell when it is not, or until the app has connected once since the container started, and when it has not been connected for 45 s |
 
 Only one route feeds Android at a time.
 
@@ -456,7 +457,9 @@ Only one route feeds Android at a time.
 `location_feed.rs` answers the app in gpsd's protocol on `<waydroid0 address>:2947`.
 No gpsd is needed. When the container is ready, `carlink-intent companion <address>`
 grants the right, turns Android's location setting on and starts the service. It
-is repeated every 30 s while the app is not connected. If another program already
+is repeated every 30 s while the app is not connected. A start that failed is
+repeated after 3, 3, 5 and 10 s, because Android takes no service while it
+starts. If another program already
 holds the port, the app is left to read from that one, and `auto` cannot tell
 whether that works. The container is asked for the app again after 10 s when it
 cannot list its apps (Android is still starting), and after 5 minutes when the

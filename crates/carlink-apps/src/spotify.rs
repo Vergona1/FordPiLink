@@ -32,8 +32,8 @@ use carlink_core::ServiceError;
 use carlink_core::ServiceResult;
 use carlink_core::ToastLevel;
 use carlink_core::apps::{
-    AppId, MediaSource, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, RepeatMode,
-    SeekTo,
+    AppId, MediaSource, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying, PickUp,
+    RepeatMode, SeekTo,
 };
 use carlink_core::config::{Config, SpotifyConfig};
 use carlink_core::event::{CoreEvent, EventBus};
@@ -1556,6 +1556,36 @@ impl MusicPlayer for SpotifyPlayer {
         Ok(())
     }
 
+    async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        let Some(player) = self.local.get() else {
+            // Another device plays for the car. It remembers its own position.
+            return self.resume().await;
+        };
+        if !player.online() {
+            return Err(ServiceError::unavailable("Spotify is not connected"));
+        }
+        let Some(uri) = music.uri else {
+            return local::resume(player.as_ref()).await;
+        };
+        parse_spotify_uri(&uri).ok_or_else(|| ServiceError::invalid("not a Spotify URI"))?;
+        let context = music.context_uri.filter(|c| pages::is_list(c));
+        let list = context.as_ref().and_then(|list| {
+            let (title, songs) = self.pages.list(list)?;
+            Some(PlayedList {
+                uri: list.clone(),
+                title,
+                songs,
+            })
+        });
+        player.playing_list(list);
+        let command = LocalCommand::PlayFrom {
+            context,
+            uri,
+            position_ms: u32::try_from(music.position_ms).unwrap_or(0),
+        };
+        local::play(player.as_ref(), command).await.map(drop)
+    }
+
     async fn next(&self) -> ServiceResult<()> {
         if let Some(player) = self.local().await {
             return loaded(player)?.send(LocalCommand::Next);
@@ -1844,6 +1874,55 @@ impl MusicPlayer for SpotifyPlayer {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn music_of_the_last_drive_goes_on_without_taking_the_screen() {
+        use crate::spotify_local::fake::FakeLocal;
+        use crate::spotify_pages::fake::uri;
+        let dir = tempfile::tempdir().unwrap();
+        let (player, _port, events) = login_player(dir.path(), "http://127.0.0.1:1".into()).await;
+        let fake = Arc::new(FakeLocal::new(false));
+        player.attach_local(fake.clone());
+        let mut rx = events.subscribe();
+        let music = PickUp {
+            uri: Some(uri("track", "s1")),
+            context_uri: Some(uri("playlist", "p1")),
+            position_ms: 61_000,
+        };
+        player.pick_up(music.clone()).await.unwrap();
+        let from = LocalCommand::PlayFrom {
+            context: music.context_uri.clone(),
+            uri: uri("track", "s1"),
+            position_ms: 61_000,
+        };
+        assert_eq!(*fake.sent.lock().unwrap(), [from]);
+        let now = fake.state.lock().unwrap().now().unwrap();
+        assert!(now.playing && now.position_ms.unwrap() >= 61_000);
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, CoreEvent::Foreground(_)));
+        }
+        // What is no list is left out, and what is no item is refused.
+        let music = PickUp {
+            context_uri: Some("spotify:search:words".into()),
+            ..music
+        };
+        player.pick_up(music.clone()).await.unwrap();
+        assert!(matches!(
+            fake.sent.lock().unwrap().last(),
+            Some(LocalCommand::PlayFrom { context: None, .. })
+        ));
+        let bad = PickUp {
+            uri: Some("file:///etc/passwd".into()),
+            ..music
+        };
+        assert!(player.pick_up(bad).await.is_err());
+        // Without an item the player knows best.
+        player.pick_up(PickUp::default()).await.unwrap();
+        assert_eq!(
+            fake.sent.lock().unwrap().last(),
+            Some(&LocalCommand::Resume)
+        );
+    }
+
     use super::*;
 
     #[test]

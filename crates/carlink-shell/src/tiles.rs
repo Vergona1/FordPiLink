@@ -173,6 +173,20 @@ impl Recents {
         self.shown.insert(0, app.clone());
     }
 
+    /// Shows the apps of the last drive, the one used last first, with pinned
+    /// ones in what is left. Without effect once an app was opened.
+    pub fn bring_back(&mut self, apps: &[AppId], pins: &[AppId]) {
+        if !self.shown.is_empty() || apps.is_empty() {
+            return;
+        }
+        for app in apps.iter().filter(|a| HomeLayout::can_place(a)).chain(pins) {
+            if self.shown.len() < Self::MAX && !self.shown.contains(app) {
+                self.shown.push(app.clone());
+            }
+        }
+        self.used = self.shown.iter().rev().cloned().collect();
+    }
+
     /// The apps to show, from top to bottom.
     pub fn shown<'a>(&'a self, pins: &'a [AppId]) -> &'a [AppId] {
         if self.shown.is_empty() {
@@ -300,5 +314,24 @@ mod tests {
             .find(|t| t.action == TileAction::Launch(AppId::GoogleMaps))
             .expect("maps tile");
         assert!(!maps.available);
+    }
+
+    #[test]
+    fn the_side_bar_of_the_last_drive_comes_back_until_an_app_is_opened() {
+        let pins = [AppId::Waze, AppId::Phone, AppId::YouTube];
+        let mut bar = Recents::default();
+        bar.bring_back(&[AppId::Spotify, AppId::Home, AppId::Waze], &pins);
+        assert_eq!(
+            bar.shown(&pins),
+            [AppId::Spotify, AppId::Waze, AppId::Phone]
+        );
+        // The one used longest ago leaves first.
+        bar.opened(&AppId::Settings, &pins);
+        assert_eq!(
+            bar.shown(&pins),
+            [AppId::Settings, AppId::Spotify, AppId::Waze]
+        );
+        bar.bring_back(&[AppId::YouTube], &pins);
+        assert_eq!(bar.shown(&pins)[0], AppId::Settings);
     }
 }

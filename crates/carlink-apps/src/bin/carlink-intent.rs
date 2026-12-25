@@ -15,6 +15,12 @@
 //! - `stop <package>`: `am force-stop`
 //! - `type`: reads one line from stdin and types it with `input text`
 //! - `key <enter|backspace>`: `input keyevent`
+//! - `music`: whether the Spotify app plays; prints `playing`, `paused` or
+//!   `none`, and nothing of what it plays
+//! - `music-play`: the play key, only while Android would give it to the Spotify
+//!   app; prints `sent` or `absent`
+//! - `music-pause`: the pause key, under the same condition; prints `paused` when
+//!   that app was playing, `idle` when it was not, or `absent`
 //! - `area <width> <height> <percent>`: the size of Android's picture in its
 //!   window, and how large it draws; prints `session=<width>x<height>`, the size of
 //!   the window
@@ -157,6 +163,9 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["stop", package] => stop(package).map(|()| None),
         ["type"] => type_from_stdin().map(|()| None),
         ["key", name] => key(name).map(|()| None),
+        ["music"] => music().map(|m| Some(format!("{m}\n"))),
+        ["music-play"] => music_play().map(Some),
+        ["music-pause"] => music_pause().map(|m| Some(format!("{m}\n"))),
         ["area", width, height, percent] => area(width, height, percent).map(Some),
         ["keep"] => keep().map(Some),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
@@ -164,7 +173,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["companion-off"] => companion_off().map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | area <width> <height> <percent> | keep | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> | keep | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
         ),
     }
 }
@@ -623,6 +632,100 @@ fn key(name: &str) -> Result<()> {
     };
     shell(&format!("input keyevent {code}\nexit\n"), one_call())?;
     Ok(())
+}
+
+/// Android's list of players, without the lines that name a song.
+/// UNCONFIRMED on the Pi: the lines are those of Android 13.
+const SESSIONS: &str = "dumpsys media_session | grep -E \
+    '^ *(package=|state=|Media button session is |Last MediaButtonReceiver: )'";
+
+fn music() -> Result<&'static str> {
+    let out = shell(&format!("{SESSIONS}\nexit\n"), one_call())?;
+    Ok(music_state(&out.stdout))
+}
+
+/// What the player of Spotify does. Each player has a line with its package and
+/// after it one with its state: `state=PlaybackState {state=3, position=...`,
+/// with the name beside the number on newer Androids.
+fn music_state(stdout: &str) -> &'static str {
+    let (mut ours, mut found) = (false, "none");
+    for line in stdout.lines().map(str::trim) {
+        if let Some(package) = line.strip_prefix("package=") {
+            ours = package == SPOTIFY_PACKAGE;
+        } else if let Some((_, state)) = line.split_once("PlaybackState {state=")
+            && ours
+        {
+            let state = state.split([',', ' ', '}']).next().unwrap_or_default();
+            let digits: String = state.chars().filter(char::is_ascii_digit).collect();
+            match digits.as_str() {
+                // Playing, and buffering on the way there.
+                "3" | "6" => return "playing",
+                "0" | "" => {}
+                _ => found = "paused",
+            }
+        }
+    }
+    found
+}
+
+/// Another player must not start in place of Spotify, so Android is asked first
+/// who gets the key.
+fn music_play() -> Result<String> {
+    let out = shell(&music_play_script(), one_call())?;
+    match out.stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some("sent") => Ok("sent\n".to_owned()),
+        Some("absent") => Ok("absent\n".to_owned()),
+        _ => bail!("Android did not tell which player gets the key"),
+    }
+}
+
+/// Until something has played since the start of Android, no player has the key.
+/// Then the one that had it last gets it.
+fn music_play_script() -> String {
+    let package = SPOTIFY_PACKAGE.replace('.', "\\.");
+    format!(
+        "list=$({SESSIONS})\n\
+         who=other\n\
+         case \"$list\" in\n\
+         *'Media button session is {SPOTIFY_PACKAGE}/'*) who=spotify ;;\n\
+         *'Media button session is null'*)\n\
+         echo \"$list\" | grep -E 'Last MediaButtonReceiver: .*[ {{=]{package}[/ }}]' >/dev/null &&\n\
+         who=spotify ;;\n\
+         esac\n\
+         if [ $who = spotify ]; then input keyevent 126 && echo sent; else echo absent; fi\n\
+         exit\n"
+    )
+}
+
+/// The answer tells whether Spotify played before the key, so that nobody starts
+/// music that the driver had stopped.
+fn music_pause() -> Result<&'static str> {
+    let out = shell(&music_pause_script(), one_call())?;
+    Ok(pause_answer(&out.stdout))
+}
+
+fn music_pause_script() -> String {
+    format!(
+        "list=$({SESSIONS})\n\
+         echo \"$list\"\n\
+         case \"$list\" in\n\
+         *'Media button session is {SPOTIFY_PACKAGE}/'*) input keyevent 127 && echo sent ;;\n\
+         esac\nexit\n"
+    )
+}
+
+fn pause_answer(stdout: &str) -> &'static str {
+    let sent = stdout.lines().any(|l| l.trim() == "sent");
+    let has_state = ["PlaybackState {state=", "state=null"]
+        .iter()
+        .any(|sign| stdout.contains(sign));
+    match music_state(stdout) {
+        "playing" if sent => "paused",
+        "playing" => "absent",
+        // The key went out and nobody knows whether the music played.
+        _ if sent && !has_state => "unread",
+        _ => "idle",
+    }
 }
 
 /// `true` when Android's reply to the mock-location script says the command
@@ -1091,6 +1194,65 @@ mod tests {
         assert_eq!(open_answer(started, "Error type 3"), None);
         let starting = "cmd: Can't find service: package";
         assert_eq!(open_answer("none: \n", starting), None);
+    }
+
+    #[test]
+    fn the_state_of_spotify_is_told_and_nothing_else() {
+        let player = |package: &str, state: &str| {
+            format!(
+                "      package={package}\n      \
+                 state=PlaybackState {{state={state}, position=1200, speed=1.0}}\n"
+            )
+        };
+        let of = |parts: &[String]| music_state(&parts.concat());
+        let other = player("org.example.radio", "3");
+        let spotify = |state: &str| player(SPOTIFY_PACKAGE, state);
+        assert_eq!(of(std::slice::from_ref(&other)), "none");
+        assert_eq!(of(&[other.clone(), spotify("3")]), "playing");
+        assert_eq!(of(&[spotify("PLAYING(3)")]), "playing");
+        assert_eq!(of(&[spotify("2"), other]), "paused");
+        assert_eq!(of(&[spotify("NONE(0)")]), "none");
+        assert_eq!(
+            music_state("package=com.spotify.music\nstate=null\n"),
+            "none"
+        );
+        assert_eq!(music_state(""), "none");
+    }
+
+    #[test]
+    fn the_pause_key_is_only_for_spotify() {
+        let script = music_pause_script();
+        let check = script.find("session is com.spotify.music/").unwrap();
+        assert!(check < script.find("input keyevent 127").unwrap());
+        assert_eq!(script.matches("keyevent").count(), 1);
+        let list = |state: &str| {
+            format!(
+                "package=com.spotify.music\nstate=PlaybackState {{state={state}, position=1}}\n"
+            )
+        };
+        assert_eq!(pause_answer(&(list("3") + "sent\n")), "paused");
+        assert_eq!(pause_answer(&(list("2") + "sent\n")), "idle");
+        assert_eq!(
+            pause_answer(&list("3")),
+            "absent",
+            "another app has the key"
+        );
+        assert_eq!(pause_answer(""), "idle");
+        assert_eq!(pause_answer("package=com.spotify.music\nsent\n"), "unread");
+    }
+
+    #[test]
+    fn the_play_key_is_only_for_spotify() {
+        let script = music_play_script();
+        let check = script.find("session is com.spotify.music/").unwrap();
+        assert!(check < script.find("input keyevent 126").unwrap());
+        assert_eq!(script.matches("keyevent").count(), 1);
+        // The lines with a title never leave Android.
+        assert!(!SESSIONS.contains("metadata") && !SESSIONS.contains("description"));
+        // Without a session the last receiver decides.
+        let nobody = script.find("session is null").unwrap();
+        let last = script.find("Last MediaButtonReceiver: .*[ {=]com\\.spotify\\.music[/ }]");
+        assert!(nobody < last.unwrap());
     }
 
     #[test]

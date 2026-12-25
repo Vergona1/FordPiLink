@@ -106,6 +106,8 @@ struct ModeState {
     mode: ZwlrOutputModeV1,
     width: i32,
     height: i32,
+    /// mHz; 0 when the compositor names none.
+    refresh: i32,
 }
 
 /// How a configuration request ended.
@@ -433,7 +435,7 @@ impl WaylandCapture {
         };
         let path = dir.join(&media.wayland_display);
         let stream = UnixStream::connect(&path).map_err(|e| MediaError::Io {
-            what: "connecting to the compositor",
+            what: crate::error::CONNECTING,
             source: e,
         })?;
         let conn = Connection::from_socket(stream)
@@ -922,7 +924,8 @@ fn wait_until(
 }
 
 /// Sets the head of the captured output (`output_name`; the first head when the output has no
-/// name) to the requested mode, unless it has it already.
+/// name) to the requested mode, unless it has it already. The rate matters as much as the
+/// size: Android and every app draw at the rate of the output.
 /// A failure is logged with both sizes and is not fatal: the mismatch warning of the
 /// video worker then explains the black border.
 fn configure_output(
@@ -947,13 +950,14 @@ fn configure_output(
         .current_mode
         .as_ref()
         .and_then(|m| events.modes.iter().find(|s| s.mode == *m))
-        .map(|s| (s.width, s.height));
+        .map(|s| (s.width, s.height, s.refresh));
     let wanted_size = (wanted.width as i32, wanted.height as i32);
-    if current == Some(wanted_size) {
+    if current.is_some_and(|mode| super::has_mode(mode, wanted)) {
         tracing::info!(
             width = wanted.width,
             height = wanted.height,
-            "output already has the wanted size"
+            fps = wanted.fps,
+            "output already has the wanted mode"
         );
         return Ok(());
     }
@@ -999,9 +1003,10 @@ fn configure_output(
                     ?outcome,
                     actual_width = current.map_or(0, |c| c.0),
                     actual_height = current.map_or(0, |c| c.1),
+                    actual_mhz = current.map_or(0, |c| c.2),
                     wanted_width = wanted.width,
                     wanted_height = wanted.height,
-                    "could not set the output mode; capture will not match the encoder"
+                    "could not set the output mode; another size does not match the encoder"
                 );
                 return Ok(());
             }
@@ -1178,13 +1183,18 @@ impl Dispatch<ZwlrOutputModeV1, ()> for Events {
                     mode: proxy.clone(),
                     width: 0,
                     height: 0,
+                    refresh: 0,
                 });
                 state.modes.len() - 1
             }
         };
-        if let zwlr_output_mode_v1::Event::Size { width, height } = event {
-            state.modes[index].width = width;
-            state.modes[index].height = height;
+        let known = &mut state.modes[index];
+        match event {
+            zwlr_output_mode_v1::Event::Size { width, height } => {
+                (known.width, known.height) = (width, height);
+            }
+            zwlr_output_mode_v1::Event::Refresh { refresh } => known.refresh = refresh,
+            _ => {}
         }
     }
 }

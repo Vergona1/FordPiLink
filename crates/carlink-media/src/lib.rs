@@ -23,6 +23,7 @@ pub mod encoder;
 pub mod error;
 pub mod input;
 pub mod pacing;
+pub mod priority;
 pub mod resample;
 pub mod video;
 

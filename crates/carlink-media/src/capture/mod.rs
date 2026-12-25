@@ -257,12 +257,32 @@ fn pick_output<'a, T>(outputs: &'a [(T, String)], wanted: &str) -> Option<&'a (T
         .or_else(|| outputs.first())
 }
 
+impl OutputMode {
+    /// Drawn `hz` times a second (`media.output_hz`), but never less often than wanted.
+    fn at_least(self, hz: u32) -> Self {
+        Self {
+            fps: self.fps.max(hz),
+            ..self
+        }
+    }
+}
+
+/// Whether an output with this width, height and refresh rate (mHz, 0 when it is not known)
+/// is as `wanted`. Compositors round the rate.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn has_mode((width, height, refresh): (i32, i32, i32), wanted: OutputMode) -> bool {
+    let size = (i64::from(width), i64::from(height));
+    size == (i64::from(wanted.width), i64::from(wanted.height))
+        && (i64::from(refresh) - i64::from(wanted.fps) * 1_000).abs() < 1_000
+}
+
 /// Opens the capture back end selected by `media.capture`, on the compositor output
 /// `media.output_name`.
 pub fn make_source(
     media: &MediaConfig,
     output: OutputMode,
 ) -> Result<Box<dyn FrameSource>, MediaError> {
+    let output = output.at_least(media.output_hz);
     match media.capture {
         CaptureBackend::TestPattern => {
             TestPattern::new(output.width, output.height).map(|s| Box::new(s) as _)
@@ -431,6 +451,22 @@ mod tests {
     fn test_pattern_rejects_odd_sizes() {
         assert!(TestPattern::new(63, 32).is_err());
         assert!(TestPattern::new(0, 32).is_err());
+    }
+
+    #[test]
+    fn an_output_at_another_rate_is_not_as_wanted() {
+        let wanted = OutputMode {
+            width: 1334,
+            height: 882,
+            fps: 30,
+        };
+        assert!(has_mode((1334, 882, 30_000), wanted));
+        assert!(has_mode((1334, 882, 29_970), wanted));
+        assert!(!has_mode((1334, 882, 60_000), wanted));
+        assert!(!has_mode((1334, 882, 0), wanted), "nobody knows its rate");
+        assert!(!has_mode((1280, 882, 30_000), wanted));
+        assert_eq!(wanted.at_least(0).fps, 30);
+        assert!(has_mode((1334, 882, 60_000), wanted.at_least(60)));
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod network;
 mod pair;
 mod phone_sound;
 mod report;
+mod resume;
 mod settings;
 mod setup;
 mod shell;

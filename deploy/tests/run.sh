@@ -140,6 +140,60 @@ read -ra pre_words <<<"${pre//\/run\/user\/@UID@/$work/run}"
 check_ok "compositor unit cleans up before it starts" "${pre_words[@]}"
 check "no stale Wayland socket is left" "" "$(ls "$work/run")"
 
+# --- the screen gets 30 pictures a second, whatever is known of its size ---
+mkdir "$work/randr-bin"
+cat >"$work/randr-bin/wlr-randr" <<'EOF'
+#!/bin/sh
+echo "$4" >>"$RANDR_LOG"
+case $4 in *Hz) [ "$RANDR_UNIT" = yes ] ;; esac
+EOF
+printf '#!/bin/sh\nshift\nexec "$@"\n' >"$work/randr-bin/timeout"
+chmod +x "$work/randr-bin/wlr-randr" "$work/randr-bin/timeout"
+# Only the function: there is no socket here.
+sed -n '/^fit() {/,/^}/p' bin/wait-wayland >"$work/fit"
+modes() { # <content of last_screen> <yes|no: takes a unit> [line of the settings]
+    : >"$work/randr"
+    printf '%s' "$1" >"$work/last_screen"
+    printf '[media]\n%s\n' "${3:-}" >"$work/settings.toml"
+    RANDR_LOG=$work/randr RANDR_UNIT=$2 LAST_SCREEN=$work/last_screen \
+        CARLINK_TOML=$work/settings.toml PATH=$work/randr-bin:$PATH \
+        sh -euc '. "$1"; fit' sh "$work/fit"
+    tr '\n' ' ' <"$work/randr"
+}
+check "the screen of the last car at 30 Hz" "1334x882@30Hz " "$(modes 1334x882 yes)"
+check "a wlr-randr that wants no unit" "1334x882@30Hz 1334x882@30 " "$(modes 1334x882 no)"
+check "a screen that is not known yet" "1280x720@30Hz " "$(modes '' yes)"
+check "a rate in the settings" "1334x882@60Hz " "$(modes 1334x882 yes 'output_hz = 60')"
+check "no rate in the settings" "1334x882@30Hz " "$(modes 1334x882 yes 'output_hz = 0')"
+check "a damaged size" "1280x720@30Hz " "$(modes '13;4x' yes)"
+
+# --- the units of the screen ---
+check "the compositor does not wait for the user manager" "" "$(grep -E '^(Wants|Requires|After)=.*user@@UID@' systemd/carlink-compositor.service || true)"
+check "it waits for the runtime directory" 2 "$(grep -cE '^(Requires|After)=user-runtime-dir@@UID@\.service' systemd/carlink-compositor.service)"
+for u in compositor shell; do
+    check "$u outlives the apps when memory runs out" 1 "$(grep -c '^OOMScoreAdjust=-500$' "systemd/carlink-$u.service")"
+done
+# carlinkd would hand it on to the browser and to Android.
+check "carlinkd does not" 0 "$(grep -c '^OOMScoreAdjust=' systemd/carlinkd.service || true)"
+
+# --- units left over from tests ---
+status_with() { # <unit that is enabled> <unit that runs>
+    (
+        systemctl() {
+            case "$1 $2" in
+                "list-unit-files fpl-*") [ -z "$enabled" ] || echo "$enabled enabled enabled" ;;
+                "list-units fpl-*") [ -z "$running" ] || echo "$running loaded active running a test" ;;
+            esac
+        }
+        # shellcheck disable=SC2034 # read by the function above
+        enabled=$1 running=$2
+        eval "$(sed -n '/^status() {/,/^}/p' bin/fordpilink)"
+        status 2>/dev/null
+    ) | grep '^WARNING' || true
+}
+check "status is quiet without test units" "" "$(status_with '' '')"
+check "status names them" 1 "$(status_with fpl-a.service fpl-b.service | grep -c 'fpl-a.service fpl-b.service')"
+
 # --- root and the directories of the carlink user ---
 check "probe unit reads nothing of the carlink user" "" "$(grep -E '^(ExecCondition|EnvironmentFile)=.*/var/lib/carlink/' systemd/carlink-probe.service || true)"
 check "fordpilink writes nothing there as root" "" "$(grep -nE '(>|chown|install -d|mktemp|rm -f).*(/var/lib/carlink|/etc/carlink/secrets)/' bin/fordpilink || true)"
@@ -185,7 +239,7 @@ check "no placeholder left" "" "$(grep -rlE '@[A-Z_]+@' "$root/etc" || true)"
 for s in system user; do
     check "$s.slice goes before Android" $'[Slice]\nCPUWeight=400' "$(grep -v '^#' "$root/etc/systemd/system/$s.slice.d/50-carlink.conf")"
 done
-check "the encoder may go before the apps" 1 "$(grep -c '^LimitNICE=-5$' "$root/etc/systemd/system/carlinkd.service")"
+check "sound and picture may go before the apps" 1 "$(grep -c '^LimitNICE=-11$' "$root/etc/systemd/system/carlinkd.service")"
 check "dock width that differs from the settings is told" 1 "$(grep -c 'dock_px under .* is 148, but the dock is 120 wide' "$work/log1")"
 check "sudoers has one rule" 'carlink ALL=(root) NOPASSWD: /usr/libexec/carlink-intent' "$(grep NOPASSWD "$root/etc/sudoers.d/carlink-intent")"
 check "cdc_ncm is blocked in userspace mode" yes "$([ -f "$root/etc/modprobe.d/carlink-cdc-ncm.conf" ] && echo yes)"
@@ -204,6 +258,12 @@ check "the old default dock width is replaced" "74 -219 0 74 " "$(android_x)"
 check "a dock width as in the settings is no warning" "" "$(grep dock_px "$work/log4" || true)"
 check "the default dock width is not stored" 0 "$(grep -c '^DOCK_WIDTH=' "$root/var/lib/fordpilink-install/options" || true)"
 cp "$work/options" "$root/var/lib/fordpilink-install/options"
+
+check "the usual log level is no warning" "" "$(grep log_level "$work/log2" || true)"
+cp "$root/etc/carlink/carlink.toml" "$work/carlink.toml"
+printf '[general]\nlog_level = "info,carlink_usb=trace"\n' >>"$root/etc/carlink/carlink.toml"
+check "a log level for tests is told" 1 "$(bash install.sh --steps config 2>&1 | grep -c 'log_level under')"
+cp "$work/carlink.toml" "$root/etc/carlink/carlink.toml"
 
 printf '[usb]\nncm = "kernel"\n' >>"$root/etc/carlink/carlink.toml"
 bash install.sh --steps modules >/dev/null

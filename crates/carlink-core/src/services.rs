@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::apps::{
     AppId, AppInfo, CallState, Contact, MusicItem, MusicKind, MusicPage, MusicTarget, NowPlaying,
-    SeekTo, TextField, VideoItem, VideoStatus, VideoTarget,
+    PickUp, SeekTo, TextField, VideoItem, VideoStatus, VideoTarget,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::media::{AudioFormat, PcmChunk};
@@ -113,6 +113,11 @@ pub trait MusicPlayer: Send + Sync {
     async fn pause(&self) -> ServiceResult<()>;
     /// Resumes.
     async fn resume(&self) -> ServiceResult<()>;
+    /// Goes on with music of an earlier drive. Unlike [`MusicPlayer::play`] it
+    /// leaves the screen alone.
+    async fn pick_up(&self, _music: PickUp) -> ServiceResult<()> {
+        Err(ServiceError::not_supported("this player cannot do that"))
+    }
     /// Next track.
     async fn next(&self) -> ServiceResult<()>;
     /// Previous track.

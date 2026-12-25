@@ -1,5 +1,6 @@
 //! `--simulate`: the whole daemon with a made-up car (ARCHITECTURE 5.10).
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -149,13 +150,37 @@ impl Car {
     }
 }
 
+/// Reads `--simulate-drive`: NMEA sentences, one group for each second, with an
+/// empty line between groups.
+pub fn read_drive(path: &std::path::Path) -> anyhow::Result<VecDeque<Vec<String>>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading the drive {}", path.display()))?;
+    let drive = drive_groups(&text);
+    anyhow::ensure!(!drive.is_empty(), "the drive has no sentences");
+    Ok(drive)
+}
+
+fn drive_groups(text: &str) -> VecDeque<Vec<String>> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines
+        .split(|line| line.is_empty())
+        .filter(|group| !group.is_empty())
+        .map(|group| group.iter().map(|&line| line.to_owned()).collect())
+        .collect()
+}
+
 /// Stands in for the USB side: one host phase that lasts until shutdown.
-pub async fn usb(sessions: mpsc::Sender<HostSession>, mut shutdown: Shutdown) {
+pub async fn usb(
+    sessions: mpsc::Sender<HostSession>,
+    drive: VecDeque<Vec<String>>,
+    mut shutdown: Shutdown,
+) {
     let (phone, car) = BytePipe::pair(BYTE_PIPE_DEPTH);
     let options = Iap2Options {
         offer_carplay_start: true,
         location: true,
         vehicle_status: true,
+        drive,
         ..Iap2Options::default()
     };
     let car_task = tokio::spawn(Iap2Car::new(options).run(car, Some(Duration::from_secs(1))));
@@ -228,6 +253,12 @@ pub async fn judge(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drive_file_is_split_at_empty_lines() {
+        let drive = drive_groups("\r\n$A*1\r\n$B*2\r\n\r\n\n$C*3\n");
+        assert_eq!(drive, [vec!["$A*1", "$B*2"], vec!["$C*3"]]);
+    }
 
     #[test]
     fn a_simulation_never_touches_the_real_state() {

@@ -7,6 +7,7 @@ use std::time::Duration;
 use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
+use carlink_core::nav::Guidance;
 use carlink_core::{
     AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
     PhoneLists, ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony,
@@ -251,6 +252,25 @@ pub async fn pairing(
     }
 }
 
+/// Shows the next turn. When its source ends there is none.
+pub async fn turns(
+    hub: Arc<Hub>,
+    mut turns: watch::Receiver<Option<Guidance>>,
+    mut shutdown: Shutdown,
+) {
+    loop {
+        let guidance = turns.borrow_and_update().clone();
+        hub.show(ShellEvent::Turns { guidance });
+        tokio::select! {
+            () = shutdown.wait() => return,
+            changed = turns.changed() => if changed.is_err() {
+                hub.show(ShellEvent::Turns { guidance: None });
+                return;
+            },
+        }
+    }
+}
+
 fn join_pairing(http: &PairingState, bluetooth: &PairingState) -> PairingState {
     PairingState {
         http_code: http.http_code.clone(),
@@ -418,6 +438,38 @@ mod tests {
         assert!(rx.try_recv().is_err(), "once is enough");
         stop.trigger();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_shown_once_for_each_change_and_ends_with_its_source() {
+        let hub = Hub::new(20);
+        let shown = |metres| {
+            Some(Guidance {
+                metres_to_turn: Some(metres),
+                ..Guidance::default()
+            })
+        };
+        let of = |event: &ShellEvent| match event {
+            ShellEvent::Turns { guidance } => Some(guidance.clone()),
+            _ => None,
+        };
+        let (source, seen) = watch::channel(shown(300));
+        let (_stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let (_, mut screen) = hub.attach();
+        let task = tokio::spawn(turns(hub.clone(), seen, shutdown));
+        let mut next = async || of(&screen.recv().await.unwrap()).unwrap();
+        assert_eq!(next().await, shown(300));
+        // The watch repeats itself each second; the screen gets only news.
+        source.send_replace(shown(300));
+        tokio::task::yield_now().await;
+        source.send_replace(shown(280));
+        assert_eq!(next().await, shown(280));
+        // A new shell gets it, and a new one after the end gets the end.
+        assert_eq!(hub.attach().0.iter().find_map(of), Some(shown(280)));
+        drop(source);
+        assert_eq!(next().await, None);
+        task.await.unwrap();
+        assert_eq!(hub.attach().0.iter().find_map(of), Some(None));
     }
 
     #[test]

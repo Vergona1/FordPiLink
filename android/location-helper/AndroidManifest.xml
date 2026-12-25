@@ -7,8 +7,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.fordpilink.location"
-    android:versionCode="3"
-    android:versionName="1.2">
+    android:versionCode="5"
+    android:versionName="1.4">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33" />
 
@@ -44,6 +44,21 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/screen_service" />
+        </service>
+
+        <!--
+          Reads the notifications of Waze and Google Maps for the next turn. Off
+          until the daemon asks Android for the right (nav.control.turns). The
+          permission lets only Android itself bind it.
+        -->
+        <service
+            android:name=".TurnListener"
+            android:exported="true"
+            android:label="FordPiLink next turn"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
         </service>
 
         <receiver

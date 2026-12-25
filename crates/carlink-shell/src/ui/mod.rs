@@ -15,6 +15,7 @@ pub mod search;
 pub mod settings;
 mod settings_bar;
 pub(crate) mod setup;
+pub(crate) mod turn;
 pub mod widgets;
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use carlink_core::ipc::{
 };
 use carlink_core::ipc::{PairedDevice, PairingState, SettingsSnapshot};
 use carlink_core::media::DisplayInfo;
-use carlink_core::nav::NavAction;
+use carlink_core::nav::{Guidance, GuidanceState, NavAction, Turn, TurnKind};
 use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
@@ -307,6 +307,73 @@ fn with_other_size(display: DisplayInfo) -> DisplayInfo {
     }
 }
 
+/// What the daemon can say of the next turn, for the demo and for pictures: `turn`,
+/// `maps` (as Google Maps tells it), `unknown`, `no-distance`, `rest`, `long`,
+/// `roundabout`, `enter` (one without a number), `time` and `clock` (only what is
+/// left of the drive), `exit`, `arrive`, `arrived`, `rerouting`. The roads do not exist.
+pub fn turn(name: &str) -> Option<Guidance> {
+    let next = |kind, road: &str, metres| Guidance {
+        app: Some(NavApp::Waze),
+        turns: vec![Turn {
+            kind,
+            road: Some(road.into()),
+            metres: None,
+        }],
+        metres_to_turn: metres,
+        metres_left: Some(19_300),
+        seconds_left: Some(18 * 60),
+        ..Guidance::default()
+    };
+    let state = |state| Guidance {
+        state,
+        ..Guidance::default()
+    };
+    Some(match name {
+        "turn" => {
+            let mut now = next(TurnKind::Right, "Demo Street", Some(152));
+            now.turns.push(Turn {
+                road: Some("Sample Avenue".into()),
+                ..Turn::default()
+            });
+            now
+        }
+        "maps" => Guidance {
+            app: Some(NavApp::GoogleMaps),
+            // Noon of a day in 2025, in New York.
+            arrival: Some(1_750_003_200),
+            ..next(TurnKind::Left, "toward Demo Street", Some(640))
+        },
+        "unknown" => next(TurnKind::Unknown, "Demo Street", Some(152)),
+        "no-distance" => next(TurnKind::Right, "Demo Street", None),
+        "rest" => Guidance {
+            turns: Vec::new(),
+            metres_to_turn: None,
+            ..next(TurnKind::Unknown, "", None)
+        },
+        "long" => next(
+            TurnKind::SlightLeft,
+            "North Demonstration Boulevard of the Long Names / Sample State Highway 1234 East",
+            Some(1_126),
+        ),
+        "roundabout" => next(TurnKind::Roundabout { exit: 2 }, "Demo Circle", Some(290)),
+        "enter" => next(TurnKind::Roundabout { exit: 0 }, "Demo Circle", Some(290)),
+        "time" => Guidance {
+            seconds_left: Some(4_800),
+            ..Guidance::default()
+        },
+        "clock" => Guidance {
+            // 12:45 PM in New York.
+            arrival: Some(1_750_005_900),
+            ..Guidance::default()
+        },
+        "exit" => next(TurnKind::ExitRight, "Exit 12: Demo Road", Some(1_610)),
+        "arrive" => next(TurnKind::Arrive, "Demo Street", Some(60)),
+        "arrived" => state(GuidanceState::Arrived),
+        "rerouting" => state(GuidanceState::Rerouting),
+        _ => return None,
+    })
+}
+
 impl FakeDaemon {
     /// A daemon reporting `display` to the car, with `unix_ms` as its clock.
     pub fn new(display: DisplayInfo, unix_ms: u64) -> Self {
@@ -426,6 +493,18 @@ impl FakeDaemon {
         daemon
     }
 
+    fn push_turn(&mut self) {
+        let guidance = self.navigating.then(|| {
+            let mut now = turn("turn").unwrap_or_default();
+            now.app = Some(self.nav_app);
+            // Some way each second, and then the same turn again.
+            let gone = (self.tick_no % 40) as u32 * 14;
+            now.metres_to_turn = now.metres_to_turn.map(|m| (m + 400).saturating_sub(gone));
+            now
+        });
+        self.push(ShellEvent::Turns { guidance });
+    }
+
     /// The next queued event, if any.
     pub fn pop_event(&mut self) -> Option<ShellEvent> {
         self.out.pop_front()
@@ -501,6 +580,7 @@ impl FakeDaemon {
             ShellCommand::CancelNavigation => {
                 self.navigating = false;
                 self.push(ShellEvent::Nav(self.nav_status()));
+                self.push_turn();
             }
             ShellCommand::FindFuel { request_id } => {
                 let items = STATIONS
@@ -527,6 +607,7 @@ impl FakeDaemon {
                 if accept {
                     self.navigating = true;
                     self.push(ShellEvent::Nav(self.nav_status()));
+                    self.push_turn();
                 }
             }
             ShellCommand::Music(cmd) => self.music(cmd),
@@ -673,6 +754,7 @@ impl FakeDaemon {
             navigating: self.navigating,
             destination: Some(destination),
         }));
+        self.push_turn();
         self.push(ShellEvent::Recents {
             items: self.recents.clone(),
         });
@@ -1124,6 +1206,9 @@ impl FakeDaemon {
             self.push(ShellEvent::Call(self.call.clone()));
         }
 
+        if self.navigating {
+            self.push_turn();
+        }
         if self.playing {
             self.position_ms = self.position_ms.saturating_add(1000);
             if t.is_multiple_of(5) {

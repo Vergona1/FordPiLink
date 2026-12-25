@@ -332,6 +332,15 @@ struct Card {
     seen: bool,
 }
 
+/// Where the next turn is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnPlace {
+    /// In the side bar.
+    Bar,
+    /// Above the icons of the home screen.
+    Home,
+}
+
 /// Something that takes another place among others of its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Settled(egui::Id);
@@ -364,6 +373,9 @@ pub struct Motion {
     /// Where the screen comes from: 1 is the right, -1 the left.
     from: f32,
     pill: Option<Glide>,
+    /// How much one sees of the next turn in each [`TurnPlace`], and the picture it
+    /// was asked for last.
+    turns: [(Glide, u64); 2],
     /// How small the icon in the hand is: 1 is the size of the side bar.
     held: Glide,
     cards: Vec<Card>,
@@ -388,6 +400,7 @@ impl Default for Motion {
             screen: Glide::rest(1.0),
             from: 1.0,
             pill: None,
+            turns: [(Glide::rest(0.0), 0); 2],
             held: Glide::rest(0.0),
             cards: Vec::new(),
             cards_seen: 0,
@@ -507,6 +520,27 @@ impl Motion {
         pill.aim(to, PILL_MS, now);
         let pill = *pill;
         self.watch(pill)
+    }
+
+    /// How much one sees of the next turn. It is there or gone at once when its place
+    /// was not on the screen before, or is taken by something else (`at_once`).
+    pub(crate) fn turn(&mut self, place: TurnPlace, on: bool, at_once: bool) -> f32 {
+        let to = f32::from(u8::from(on));
+        let (share, seen) = &mut self.turns[place as usize];
+        let covered = *seen + 1 < self.frame;
+        *seen = self.frame;
+        if covered || at_once || self.instant {
+            *share = Glide::rest(to);
+        }
+        let ms = if on { CARD_IN_MS } else { CARD_OUT_MS };
+        share.aim(to, ms, self.now);
+        let share = *share;
+        self.watch(share)
+    }
+
+    /// How far something is from its place that comes from the top edge.
+    pub(crate) fn below_top(&self, share: f32) -> Vec2 {
+        self.to_edge(Edge::Top, share)
     }
 
     /// How far the icon in the hand is from its size in the launcher (0) to the one

@@ -253,6 +253,9 @@ impl ShellApp {
             ui.scope_id().with("home-grid"),
             Sense::click_and_drag(),
         );
+        // After the grid, so that its taps are not the grid's.
+        let free = |line: Rect| !editing && !questions.iter().any(|card| covers(*card, line));
+        self.draw_home_turn(ui, l, p, a, free);
         let (at, touching) = ui.input(|i| {
             let touching = i.pointer.primary_down() && i.pointer.has_pointer();
             (i.pointer.interact_pos().unwrap_or(Pos2::ZERO), touching)

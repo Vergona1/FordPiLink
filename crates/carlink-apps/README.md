@@ -30,6 +30,7 @@ phone-facing destination API with its web page.
 | `location_feed.rs` | gpsd-compatible position server for `android/location-helper` on the `waydroid0` address |
 | `app_link.rs` | The link to that app for reading and pressing the navigation apps; `app_screen.rs` is its contract |
 | `waze.rs` | The driver for Waze's screens; `waze/labels.rs` has the names of the buttons |
+| `turns.rs` | The next turn out of the notifications of Waze and Google Maps and out of Waze's turn panel (off by default): `turns/read.rs` reads a notification, `turns/panel.rs` the panel, `turns/grid.rs` compares arrows, `turns/answer.rs` puts a turn into words, `turns/shapes.rs` is the diagnostic |
 | `nav_control.rs` | Joins link and driver for `navigation.rs`; reads a guidance notification |
 | `pairing.rs` | Pairing by QR code or six digits, lockout, bearer tokens (only SHA-256 stored), the key and counter of each browser |
 | `seal.rs` | The sealed messages of the setup page (HKDF-SHA256, ChaCha20-Poly1305) |
@@ -51,7 +52,7 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[nav.geocoder]` `order`, `min_chars`, `timeout_ms`, `max_results`,
   `google_key_file`, `mapbox_key_file`, and the base URLs (`nominatim_base` is the last resort)
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`
-- `[nav.control]` `enabled`, `waze_labels`, `diagnostic`
+- `[nav.control]` `enabled`, `waze_labels`, `diagnostic`, `turns`
 - `[apps.waydroid]` `enabled`, `command`, `ready_timeout_s`, `use_am_start`,
   `extra_apps`, `dock_px`, `mock_location`, `mock_location_method`, `companion_package`,
   `smooth_location`, `location_hz`, `car_position_delay_ms`, `render_scale_pct`,
@@ -137,6 +138,8 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   only. The package is a constant in the helper, not an argument. With the token of
   the app link on stdin it also turns on that app's accessibility service, and no other.
   `companion-off` takes exactly that service out again and has the app forget its token.
+- `turns <on|off>` gives that app's notification listener the right to read notifications,
+  or takes it away, and touches no other listener.
 - The app link binds the `waydroid0` address only and accepts only that subnet and only
   a client with the token. The threat model is in `docs/ARCHITECTURE.md`, section 3.8.
 - `open <package>` starts an app inside the one window of Android
@@ -314,7 +317,7 @@ road. Nothing of it has been tried on the real Waze.
 
 Before:
 
-1. Build version 3 of `android/location-helper` and install it over the old one. It must be signed
+1. Build version 4 of `android/location-helper` and install it over the old one. It must be signed
    with the same key, or Android refuses it.
 2. In `/etc/carlink/carlink.toml`:
 
@@ -381,6 +384,93 @@ programs, where the token is for a moment. Without it, it may.
 switches the accessibility service of the helper app off and has the app forget its token; services of
 other apps stay on. Check it in Android's settings under Accessibility: "FordPiLink voice control" has to
 be off. With an older `carlink-intent`, or while `carlinkd` does not run, switch it off there by hand.
+
+## The next turn
+
+**Off by default** (`nav.control.turns = false`). When it is on, the helper app reads the
+notifications of Waze and Google Maps, and Waze's turn panel while Waze is in front. This probably conflicts with Waze's terms, which forbid
+automated access to its content; the choice is the owner's. Android gives a listener the
+notifications of all apps: ours drops every other app by its package name before it reads
+anything else.
+
+With the switch on, the daemon gives the listener its right once for each start of Android, and with
+the switch off it takes the right away. It needs `nav.control.enabled` and version 5 of
+`android/location-helper` (version 4 gives no shapes of arrows and no panel). After installing that
+app, restart `carlinkd`.
+
+The turn goes to three places: to the car's own displays (`iap2.guidance`, not together with
+`guidance_demo`), to the shell as the event `turns`, and into the answer of the voice assistant about
+the drive, where it replaces what an older screen said.
+
+**Google Maps** has been seen with a route: the distance as title, the road as text, "15 min · 2.4 mi ·
+9:14 AM GMT+0 ETA" as third text, and the direction only as an arrow. The minutes, the distance left and
+the time of arrival come from the third text. The arrival is left out when it does not fit the minutes
+left, for example because the clock of the Pi is wrong.
+
+**Waze** has no turn in its notification. While it is in front, its panel gives the distance, the road and
+the road after that. The direction is a picture there, so it is mostly `unknown`. The panel is found by
+the names in `waze-labels.toml` (`turn_distance`, `turn_street`, `turn_toward`, `turn_direction`; restart
+`carlinkd` after a change), else by its look. One found by its look counts only after its distance has fallen once,
+and again after each new find, or when the road changes before its turn was near.
+With another app in front the last reading counts on by the wheel speed, for 2 minutes and 1.5 km at
+most. It ends earlier: 80 m before the turn (15 m when the reading was nearer than 160 m), when the
+speed is not known, or when the car has turned by more than 50 degrees. Nothing brings Waze to the front.
+
+**The panel of Waze has been seen as a picture only.** Of every other form of a notification only what
+is surely a turn becomes one:
+
+- It has to be ongoing, of a fitting category, and without a word of a report, traffic alert or ad.
+- The direction comes from English words ("Turn right onto ..."), else from the table of icons, else
+  it is `unknown`. It is never guessed.
+- "12 mi left", "Arrive in 18 min" and the like speak of the whole drive. A distance in another field
+  after the instruction may do so too, so it is not taken as that of the turn.
+- Only the app with the route that the daemon started or saw counts. When it knows of none and both
+  apps have a route, there is no turn. After a route by hand in the other app there may be none either.
+- Without words and without a known icon, a distance and a road count only if the app itself calls
+  the notification `navigation`.
+- A reading is shown for 3 s, then counted down by the car's speed for 5 s more, then dropped.
+  It goes earlier when the car has driven 15 m further than the distance to it.
+  When the notification goes, the turn goes at once. An app that does not renew its notification
+  while the car stands at a light therefore loses its turn until the next change.
+
+**First drive.** In `/etc/carlink/carlink.toml`:
+
+```toml
+[nav.control]
+turns = true
+diagnostic = true
+```
+
+Restart `carlinkd` and drive a route with Waze, then one with Google Maps, with Spotify in front.
+`sudo cat /var/lib/carlink/turn-shapes.txt` then shows, without any text, name or place:
+
+- how often each notification was renewed, and the pauses between (3 s and 8 s matter),
+- the field names, with `x` for every letter and `9` for every digit, and what was read out of them,
+- the hash of each icon, the directions read beside it, and when it changed,
+- how Waze's panel was found, the names and classes of its elements, and whether it has any text,
+- a drawing of each arrow in 16 x 16 signs, with a guess of its direction by its form. The guess is for
+  comparing only and is never used.
+
+The file of the start before is `turn-shapes.old.txt`. Set `diagnostic` back to `false` afterwards.
+
+**Icons.** `turn-icons.json` in `general.data_dir` gives known icons a direction. It is read when
+`carlinkd` starts, and without it no icon is known:
+
+```json
+{"0123456789abcdef": "left", "00000000000000aa": {"roundabout": {"exit": 2}}, "small": "logo",
+ "shapes": [{"kind": "right", "cells": "<256 digits>"}]}
+```
+
+Entries for `shapes` can be copied from the diagnostic, with the direction in place of the question mark.
+A shape also fits the same arrow in another size or colour. It counts only when it is near enough and no
+arrow of another direction is nearly as near; else the direction stays `unknown`.
+
+Directions: `straight`, `left`, `right`, `slight_left`, `slight_right`, `sharp_left`, `sharp_right`,
+`u_turn`, `exit_left`, `exit_right`, `arrive`. An icon that is not known hides the direction of all
+others, because it may be the arrow of the next turn. So the app's own sign needs the word `logo`, by its
+hash or by its place (`small`, `large`, `view.<name>`). For Google Maps in the form above only the large
+icon counts, so its small sign needs no entry. The same arrow in another colour has another hash.
+Keep the table on the Pi: icons of an app do not belong into this repository.
 
 ## Spotify login and device
 

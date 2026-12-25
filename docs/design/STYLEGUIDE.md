@@ -130,10 +130,37 @@ End or Back, Home.
 - Spotify is the built-in player, as on the home screen. The Android app is an entry of its own and can have
   a place too.
 - An app that is not installed leaves its place empty. It is back there when it returns.
-- The slot for End or Back is at y 660. From y 608 to 750 there is room for a block of 110 px.
+- The slot for End or Back is at y 660. While neither is there, the next turn has the room from y 608 to 750
+  (see "Next turn").
 - Back is there only over an external app. Our own deeper pages have a round Back at the top left.
 - Holding Home over an app opens the sheet to type into it.
 - The bar stands on the picture of the home screen or of the song, else on the plain ground.
+
+### Next turn
+
+It shows only what the navigation app tells, while that app is not in front.
+
+- **In the side bar**: a ground of 132 x 130 px at y 679, an arrow of 74, the distance in 42 bold with its unit
+  in 31. No name of a road: there is no room to read one. The whole room of 148 x 142 takes the tap, which
+  opens the map of the route. End and Back go first, and Back is there over every app: no block beside a map.
+- **On the home screen**: one line above the icons, y 8 to 82, from x 168 to the right margin: the arrow (64),
+  the distance (52 bold), the road (38), and at the right what is left of the drive (34). It covers no icon and
+  no badge. A card at the top (a call, a destination) takes its place, and so does arranging apps.
+- **Arrows**: our own, on the grid of 24, with a stroke of 3.2 so that they are read in a glance. The road
+  one leaves is there at 45 %. A roundabout is a closed ring with the way in at the bottom and no
+  arrow, because where the exit is on it is not known. The number of the exit is in it (at least 31 bold, up to
+  9), and on the home screen "Exit 2" or "Roundabout" stands before the road. The destination and the rest of the drive have the flag.
+- **Not known**: no direction, no arrow: "Next" and the distance. No distance: the arrow and "Next". No turn:
+  the flag and the rest of the drive. Never guess left or right.
+- **Distance**: steps of 50 ft below 1000 ft, then 0.1 mi, from 10 mi on whole miles. Metric: 10 m below
+  100 m, 50 m below 1 km, then 0.1 km. "Now" at the turn itself. What the app calls 0.1 mi stays 0.1 mi.
+- **Only a time is left**: in the side bar "80 min", from 100 min on "2:05 h", and the clock without AM or PM.
+- **Road**: whole, then with short words ("N Demo Blvd"), then only the first of several names, then an
+  ellipsis. "then" and the road after it only where both are whole.
+- **Without a turn for a moment** the ground stays for 3 s with the icon of the map and no number, because an
+  old one is worse than none. Then it fades. After the arrival it goes at once, and a
+  route that ended behind an app leaves nothing.
+- A new turn or number is simply there; only the ground fades.
 
 ## 6. Home
 
@@ -141,7 +168,7 @@ End or Back, Home.
 - The order is one list for both sizes. More apps make more pages; swipe, or tap a dot.
 - A badge at the top right corner counts news, "99+" at most.
 - The background is a still picture of our own: large smooth curves in violet and blue.
-- No cards beside the grid.
+- No cards beside the grid. The next turn is a line above it.
 
 | Gesture | Result |
 |---|---|
@@ -272,6 +299,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | One level deeper / back | The new content comes 40 px and fades in; the old one is cut. The bar and the ground stay | 200 / 133 ms |
 | Tab | The content is cut; the pill of the chosen tab comes from 48 px away at most | 167 ms |
 | Card in / out | 32 px from its edge, and a fade | 233 / 133 ms |
+| Next turn, comes / goes | A fade; the line on the home screen also comes 32 px from the top. Its numbers never move | 233 / 133 ms |
 | Page swipe | 1:1 with the finger, then a spring (response 0.30 s, no bounce) that takes over its speed | about 280 ms |
 | Page turned by its dot | A fade | 167 ms |
 | Icons that make room, on the home screen and in the side bar | 48 px at most, and a fade. One that lands is at once at its place | 167 ms |

@@ -50,6 +50,8 @@ pub struct Options {
     pub simulate_for: Option<Duration>,
     /// Screen of the made-up car, pixels.
     pub simulate_size: (u32, u32),
+    /// The way the made-up car drives.
+    pub simulate_drive: Option<std::path::PathBuf>,
     /// What `settings::overlay` applied to the configuration.
     pub saved: BTreeMap<String, serde_json::Value>,
     /// Parts of the configuration file could not be used; the log names them.
@@ -210,7 +212,11 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         None
     };
     let usb = if options.simulate {
-        tokio::spawn(simulate::usb(sessions_tx, shutdown.clone()))
+        let drive = match &options.simulate_drive {
+            Some(path) => simulate::read_drive(path)?,
+            None => Default::default(),
+        };
+        tokio::spawn(simulate::usb(sessions_tx, drive, shutdown.clone()))
     } else {
         let usb = UsbLink::new(cfg.clone(), events.clone()).run(sessions_tx, shutdown.clone());
         if cfg!(target_os = "linux") {
@@ -503,6 +509,12 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             stop_rx.clone(),
         )
     });
+    if let Some(turns) = apps.turns.clone() {
+        let (screen, stop_rx) = (hub.clone(), shutdown.clone());
+        restarting("next turn", &shutdown, move || {
+            watch::turns(screen.clone(), turns.clone(), stop_rx.clone())
+        });
+    }
     let hints = Arc::new(setup::Hints::default());
     apps.setup.attach(Arc::new(setup::Host {
         hub: hub.clone(),
@@ -599,6 +611,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             vehicle_bus,
             calls: calls_tx,
             media,
+            turns: apps.turns.clone(),
             fixed_hint: car.as_ref().map(simulate::Car::hint),
             milestones: milestones.clone(),
             notes: Notes::start(&cfg),

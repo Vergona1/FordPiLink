@@ -25,7 +25,7 @@ final class ControlTests {
     private static final String TOKEN = new String(new char[64]).replace('\0', 'a');
 
     /** An element whose fields stand for the live app. */
-    private static final class Fake implements Element {
+    static final class Fake implements Element {
         String app = ScreenControl.WAZE;
         int window = 7;
         String text;
@@ -37,6 +37,7 @@ final class ControlTests {
         boolean editable;
         boolean scrollable;
         boolean gone;
+        boolean broken;
         boolean takes = true;
         boolean textRead;
         int clicks;
@@ -137,12 +138,27 @@ final class ControlTests {
         }
 
         @Override
+        public List<Element> findById(String resourceName) {
+            List<Element> found = new ArrayList<Element>();
+            if (resourceName.equals(res)) {
+                found.add(this);
+            }
+            for (Fake child : children) {
+                found.addAll(child.findById(resourceName));
+            }
+            return found;
+        }
+
+        @Override
         public Element parent() {
             return parent;
         }
 
         @Override
         public boolean refresh() {
+            if (broken) {
+                throw new IllegalStateException("broken");
+            }
             return !gone;
         }
 
@@ -198,6 +214,7 @@ final class ControlTests {
                         return Arrays.asList("Turn \"right\"", "0.4 mi");
                     }
                 },
+                new TurnFeed(),
                 new ControlRequests.Journal() {
                     @Override
                     public void done(String op, String result, long tookMs) {}
@@ -421,7 +438,7 @@ final class ControlTests {
             public void settle() {}
         };
         final List<String> journal = new ArrayList<String>();
-        ControlRequests r = new ControlRequests(new ScreenControl(broken, 0), null,
+        ControlRequests r = new ControlRequests(new ScreenControl(broken, 0), null, null,
                 new ControlRequests.Journal() {
                     @Override
                     public void done(String op, String result, long tookMs) {
@@ -542,7 +559,7 @@ final class ControlTests {
         Events events = new Events();
         ControlClient client = new ControlClient(
                 server.getInetAddress().getHostAddress(), server.getLocalPort(), TOKEN,
-                requests(new FakeDevice(new Fake("caf\u00e9"))), events);
+                requests(new FakeDevice(new Fake("caf\u00e9"))), new TurnFeed(), events);
         Thread thread = new Thread(client, "control-test");
         thread.setDaemon(true);
         thread.start();

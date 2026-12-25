@@ -117,5 +117,13 @@ case "$screen" in
     *'="com.waze,com.google.android.apps.maps"'*) ;;
     *) die "the screen service is not limited to Waze and Google Maps" ;;
 esac
+# Only Android itself may bind the services that read other apps.
+manifest=$(aapt dump xmltree build/fordpilink-location.apk AndroidManifest.xml)
+for right in BIND_ACCESSIBILITY_SERVICE BIND_NOTIFICATION_LISTENER_SERVICE; do
+    case "$manifest" in
+        *"android.permission.$right"*) ;;
+        *) die "a service that reads other apps is not protected by $right" ;;
+    esac
+done
 rm -f build/unsigned.apk build/aligned.apk
 echo "Built $(pwd)/build/fordpilink-location.apk"

@@ -8,7 +8,8 @@ L1 of `docs/spec/06-apps-phone.md` section 1.3.7 and the one part of the project
 that is not Rust. It is original code without third-party dependencies.
 
 It also reads and presses the screens of Waze and Google Maps for the voice
-assistant, see "Screen link".
+assistant, see "Screen link", and if the owner switches it on their notifications for the
+next turn, see "Next turn".
 
 **State: the position part runs on the Pi (Waydroid, Android 13); the screen link
 has not run on Android yet.** With a simulated drive at 2 Hz the
@@ -43,6 +44,10 @@ its sending. See "What was checked".
 | `ControlRequests`, `ControlClient`, `ControlTarget` | the protocol and its connection |
 | `Settle`, `Guidance` | waiting for a quiet screen; notification texts |
 | `AndroidElement`, `ScreenService`, `ControlLink` | the Android side of the screen link |
+| `TurnFeed`, `TurnReport` | which notifications are told, and what of them |
+| `TurnListener` | the Android side of that |
+| `IconShape` | the rough shape of an icon |
+| `PanelWatch` | Waze's turn panel, read while Waze is in front |
 
 ## Screen link
 
@@ -122,6 +127,67 @@ The start extras are `--es control_token <64 hex digits> --ei control_port 2948`
 app takes them only with a private IPv4 address as `host`, and keeps them in its private
 storage, so that the link comes back when Android restarts the app.
 
+## Next turn
+
+`TurnListener` is a notification listener. **It is off by default.** The daemon gives it its
+right only with `nav.control.turns = true`, and takes the right away without it. Reading Waze
+this way probably conflicts with Waze's terms: that is the owner's choice.
+
+Android gives a listener the notifications of **every** app. `TurnFeed` compares the package
+name first and drops all but `com.waze` and `com.google.android.apps.maps` before anything
+else is read. Of these two nothing is read either until the daemon has asked, and nothing any
+more once its connection has ended.
+
+It uses the connection of the screen link, so that has to be on. The daemon asks once for
+each connection; then lines without an `id` come by themselves, on a thread of their own that
+does not wait for a look at a screen:
+
+    daemon: {"id":7,"op":"turns","on":true,"panel":["navBarDistance"],"screen":false}
+    app:    {"id":7,"ok":{}}
+    app:    {"turns":{"listening":true}}
+    app:    {"turns":{"app":"com.waze","key":"<hash>","ongoing":true,"category":"...","channel":"...",
+             "texts":[["title","..."]],"kinds":[["user","Person"]],"icons":[["large","<hash>"]],
+             "shapes":[["large","<256 digits>"]],"age_ms":3}}
+    app:    {"turns":{"app":"com.waze","key":"<hash>","gone":true,"age_ms":0}}
+
+- After the request, and when the listener comes back, all notifications that are there are told.
+- Of each notification only the newest state waits for sending. `age_ms` counts from its posting.
+- `listening` false: Android took the right away or stopped the listener. All that was told is void.
+- `texts` has texts, numbers and switches by field name, at most 60 of 200 characters; `kinds`
+  only the type of any other value. A layout of the app's own gives `view.<resource name>`.
+- An icon is only a hash of 16 digits, of the icon drawn in 32 x 32 with 4 steps for each
+  colour. The picture never leaves the app.
+- `shapes` has the rough shape of the same icon: 16 x 16 cells from `0` (empty) to `3` (full), row
+  by row, cut to the drawing. Size, place and colour do not count.
+- Nothing of a notification is logged.
+
+**Waze's own turn panel.** Waze's notification has no turn. So when the request has a `panel`, the
+accessibility service of the screen link also reads the panel while Waze is in front. It never
+brings Waze to the front. `panel` has the resource names to look for:
+
+    app:    {"turns":{"app":"com.waze","panel":"names","found":1,"nodes":[["<name>","<class>","<text>","<description>"]],"age_ms":0}}
+    app:    {"turns":{"app":"com.waze","panel":"away","age_ms":0}}
+    app:    {"turns":{"app":"com.waze","screen":[["<name>","<class>","9.9 xx","xxx"]],"visited":90,"with_text":12,"age_ms":0}}
+
+- It looks after Waze changed something, at most once a second, and then only below the panel. A panel
+  that stands still is confirmed every 2 s.
+- `names`: found by a name. Without a distance and a road around it, the element is told once and
+  looked for again after 2 s. `search`: found by its look, a distance beside a name on a screen that
+  also shows a time. That search looks at up to 400 elements, so it runs at most every 10 s, then
+  every 20, 40 and 60 s, also when a panel was found and lost. The pause begins at 10 s again after a
+  panel that stayed.
+- `found` is another number each time a panel was found anew, so it may be something else.
+- With `"screen":true` in the request, which the daemon sends for its diagnostic only, what a search
+  saw comes as `screen`, with every letter as `x` and every digit as `9`.
+- `none`: Waze is in front without a panel, the panel went before Waze did, or reading it failed.
+  `away`: another app came to the front with the panel still there; that app is not read.
+- Texts of the panel go over the link only and are not logged.
+
+By hand, on and off:
+
+    sudo waydroid shell -- cmd notification allow_listener org.fordpilink.location/org.fordpilink.location.TurnListener
+    sudo waydroid shell -- cmd notification disallow_listener org.fordpilink.location/org.fordpilink.location.TurnListener
+
 ## Build
 
 On the Pi (Debian 13), in this directory:
@@ -179,6 +245,8 @@ Requirements on the Pi:
 |---|---|
 | `Sending the car's position` | working |
 | `Connected to gpsd, no current position` | gpsd has no fix, or no source |
+| `Turns: notifications can be read` | Android has given the right for the next turn |
+| `Turn panel: ...` | looking at Waze failed; the type of the first error in a row, tried again after 10 s |
 | `Screen link: connected` | the daemon can read Waze and Google Maps |
 | `Screen link: no connection (...)` | the daemon does not listen, or took a newer token |
 | `No connection to gpsd at ...` | gpsd does not listen on the bridge, or the address differs |
@@ -203,6 +271,13 @@ screens) and both connections (against local fake servers). It needs only a JDK 
   `android.jar` of API 35, every Android member it names exists since API 23 or
   earlier by the SDK's own list, and `aapt` packs the manifest and resources. No
   complete APK of version 3 was built.
+- For version 4, on Windows: the tests pass, the app compiles against the `android.jar` of
+  API 35, and `aapt` packs the manifest. It was not compiled against API 23 and no APK was built.
+- For version 5, on Windows: the tests pass, and the Android side of the turns and of the screen
+  link compiles against hand-written stand-ins for Android's classes. It was not compiled
+  against an `android.jar`, and no APK was built.
+- **UNCONFIRMED on a real Waydroid:** whether Waze shows its turn panel to an accessibility
+  service, under which names, and what shapes the arrows of Google Maps have.
 - **UNCONFIRMED on a real Waydroid:** the whole screen link, and how much Waze and
   Google Maps show to an accessibility service.
 - **Not run:** `build.sh` with the Debian packages, because Docker was not running.

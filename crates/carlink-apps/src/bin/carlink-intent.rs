@@ -49,6 +49,9 @@
 //! - `companion-off`: takes that service (and no other) out of the ones that are
 //!   on, and has the app forget its token; prints `screen=off`, or
 //!   `screen=absent` and `screen=refused` as above
+//! - `turns <on|off>`: gives our own app (and no other) the right to read
+//!   notifications, or takes it away; prints `turns=on`, `turns=off`,
+//!   `turns=absent` (an app without that service) or `turns=refused`
 //! - `has-companion`: prints `yes` or `no`, whether that app is installed
 //!
 //! The number and length of the arguments are bounded, and `waydroid` runs
@@ -124,6 +127,8 @@ const STATE_LIMIT: Duration = Duration::from_secs(4);
 const LINK_RESERVE: Duration = Duration::from_secs(8);
 /// Our accessibility service, as Android writes it in its settings.
 const SCREEN_SERVICE: &str = "org.fordpilink.location/org.fordpilink.location.ScreenService";
+/// Our service that reads notifications.
+const TURN_LISTENER: &str = "org.fordpilink.location/org.fordpilink.location.TurnListener";
 /// Root-only directory for the helper's own state. Never inside the daemon's
 /// runtime directory, which the unprivileged user can write.
 const MARKER_DIR: &str = "/run/carlink-intent";
@@ -196,9 +201,11 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
         ["companion-off"] => companion_off().map(Some),
+        ["turns", "on"] => turns(true).map(Some),
+        ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | android-state | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }
@@ -1002,6 +1009,51 @@ fn companion_off() -> Result<String> {
     Ok(screen_answer(&out.stdout).to_owned())
 }
 
+/// The script that gives or takes the right to read notifications. `cmd
+/// notification` changes only the service it is told; Android writes the list
+/// of all a moment later. The right is taken away without a look at that list:
+/// were it not up to date, the right would stay. UNCONFIRMED on the Android of the container.
+fn turns_script(on: bool) -> String {
+    let (first, command, there, gone) = if on {
+        ("look", "allow_listener", "echo turns=on; exit 0", ":")
+    } else {
+        (":", "disallow_listener", ":", "echo turns=off; exit 0")
+    };
+    format!(
+        "if ! dumpsys package {COMPANION_PACKAGE} | grep TurnListener >/dev/null; then\n\
+         echo turns=absent; exit 0\n\
+         fi\n\
+         look() {{\n\
+         on=$(settings get secure enabled_notification_listeners) || return\n\
+         case \":$on:\" in\n\
+         *:{TURN_LISTENER}:*|*:{COMPANION_PACKAGE}/.TurnListener:*) {there};;\n\
+         *) {gone};;\n\
+         esac\n\
+         }}\n\
+         {first}\n\
+         cmd notification {command} {TURN_LISTENER} >/dev/null 2>&1\n\
+         for i in 1 2 3; do\n\
+         look\n\
+         sleep 1\n\
+         done\n\
+         echo turns=refused\nexit\n"
+    )
+}
+
+fn turns(on: bool) -> Result<String> {
+    let out = shell(&turns_script(on), one_call())?;
+    Ok(turns_answer(&out.stdout).to_owned())
+}
+
+fn turns_answer(stdout: &str) -> &'static str {
+    match stdout.trim() {
+        "turns=on" => "turns=on\n",
+        "turns=off" => "turns=off\n",
+        "turns=absent" => "turns=absent\n",
+        _ => "turns=refused\n",
+    }
+}
+
 fn screen_answer(stdout: &str) -> &'static str {
     match stdout.trim() {
         "screen=on" => "screen=on\n",
@@ -1569,6 +1621,76 @@ mod tests {
         assert_eq!(run("fail"), "screen=refused\n");
         let old = screen_run(&script, "FeedService", "a.b/.C");
         assert_eq!(old, "screen=absent\n");
+    }
+
+    /// Runs the script against a pretended Android: this package, this list of
+    /// listeners, and a `cmd` that does this. Prints the commands it got too.
+    #[cfg(target_os = "linux")]
+    fn turns_run(on: bool, package: &str, list: &str, cmd: &str) -> String {
+        let fakes = format!(
+            "list='{list}'\n\
+             dumpsys() {{ echo '{package}'; }}\n\
+             sleep() {{ :; }}\n\
+             cmd() {{ echo \"$*\" >&3; {cmd}; }}\n\
+             settings() {{ [ \"$list\" != fail ] && echo \"$list\"; }}\n\
+             exec 3>&1\n"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        run_script(
+            Command::new("/bin/sh"),
+            &(fakes + &turns_script(on)),
+            deadline,
+        )
+        .unwrap()
+        .stdout
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_our_listener_is_given_and_loses_the_right() {
+        let ours = "org.fordpilink.location/.TurnListener";
+        let both = format!("a.b/.C:{TURN_LISTENER}");
+        let allow = format!("notification allow_listener {TURN_LISTENER}\n");
+        let take = format!("notification disallow_listener {TURN_LISTENER}\n");
+        let run = |on, list: &str, cmd: &str| turns_run(on, ours, list, cmd);
+        // A right that is there is not given again.
+        assert_eq!(run(true, &both, ":"), "turns=on\n");
+        assert_eq!(run(true, ours, ":"), "turns=on\n");
+        for list in ["null", "", "a.b/.C", "a.b/.TurnListener"] {
+            assert_eq!(run(false, list, ":"), take.clone() + "turns=off\n");
+        }
+        let given = format!("list='{both}'");
+        assert_eq!(run(true, "a.b/.C", &given), allow.clone() + "turns=on\n");
+        assert_eq!(run(false, &both, "list=null"), take.clone() + "turns=off\n");
+        assert_eq!(run(true, "null", ":"), allow.clone() + "turns=refused\n");
+        assert_eq!(run(false, &both, ":"), take + "turns=refused\n");
+        assert_eq!(run(true, "fail", ":"), allow + "turns=refused\n");
+        assert_eq!(
+            turns_run(true, "FeedService", "null", ":"),
+            "turns=absent\n"
+        );
+    }
+
+    #[test]
+    fn the_right_to_read_turns_is_for_our_service_only() {
+        for on in [true, false] {
+            let script = turns_script(on);
+            assert_eq!(script.matches("cmd notification").count(), 1);
+            let word = if on {
+                " allow_listener "
+            } else {
+                " disallow_listener "
+            };
+            assert!(script.contains(&format!("{word}{TURN_LISTENER} ")));
+            assert!(!script.contains("settings put"));
+        }
+        assert!(run(&["turns".into(), "maybe".into()]).is_err());
+        for good in ["turns=on\n", "turns=off\n", "turns=absent\n"] {
+            assert_eq!(turns_answer(good), good);
+        }
+        for bad in ["", "Error: no such command", "turns=on\nx"] {
+            assert_eq!(turns_answer(bad), "turns=refused\n");
+        }
     }
 
     #[test]

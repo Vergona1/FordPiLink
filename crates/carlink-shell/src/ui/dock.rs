@@ -1,6 +1,6 @@
 //! The side bar: the arrows for the other size of the picture, the clock (which is
 //! the assistant's button too), signal and Wi-Fi, the four fixed apps (see
-//! `bar_apps`), the end of a call or Back, and Home.
+//! `bar_apps`), the end of a call, Back or the next turn (see `turn`), and Home.
 //!
 //! Everything is placed from the usable area ([`Layout`]), so a safe area that does
 //! not start at the top left of the window moves the whole bar with it.
@@ -139,6 +139,7 @@ impl ShellApp {
         self.draw_signal(&painter, l, p);
         self.draw_bar_apps(ui, l, p, a);
         self.draw_slot(ui, l, p, a);
+        self.draw_dock_turn(ui, l, p, a);
         self.draw_home_button(ui, l, p, a);
     }
 

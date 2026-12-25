@@ -1,5 +1,7 @@
 package org.fordpilink.location;
 
+import java.util.List;
+
 /**
  * One live element of an app's screen: Android's AccessibilityNodeInfo, or a
  * fake one in the tests. Any call may find that the element is gone.
@@ -39,6 +41,9 @@ interface Element {
 
     /** May be null: the screen can change at any time. */
     Element child(int index);
+
+    /** The elements inside with this resource name, given with the package. */
+    List<Element> findById(String resourceName);
 
     /** The element around this one, or null. */
     Element parent();

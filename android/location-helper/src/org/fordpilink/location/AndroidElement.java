@@ -3,6 +3,8 @@ package org.fordpilink.location;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.ArrayList;
+import java.util.List;
 
 /** An element of a real screen. */
 final class AndroidElement implements Element {
@@ -98,6 +100,17 @@ final class AndroidElement implements Element {
     @Override
     public Element child(int index) {
         return of(info.getChild(index));
+    }
+
+    @Override
+    public List<Element> findById(String resourceName) {
+        List<Element> found = new ArrayList<Element>();
+        for (AccessibilityNodeInfo one : info.findAccessibilityNodeInfosByViewId(resourceName)) {
+            if (one != null) {
+                found.add(of(one));
+            }
+        }
+        return found;
     }
 
     @Override

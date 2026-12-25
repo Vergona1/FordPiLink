@@ -30,6 +30,8 @@ public final class Tests {
         int run = 0;
         List<Method> tests = new ArrayList<Method>(Arrays.asList(Tests.class.getDeclaredMethods()));
         tests.addAll(Arrays.asList(ControlTests.class.getDeclaredMethods()));
+        tests.addAll(Arrays.asList(TurnTests.class.getDeclaredMethods()));
+        tests.addAll(Arrays.asList(PanelTests.class.getDeclaredMethods()));
         for (Method test : tests) {
             if (!test.getName().startsWith("test")) {
                 continue;

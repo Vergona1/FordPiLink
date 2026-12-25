@@ -160,6 +160,7 @@ fn the_bytes_are_those_of_the_specification() {
     let mut rig = Rig::new(true, false);
     rig.route(Some(Guidance {
         state: GuidanceState::Active,
+        app: None,
         road: Some("Elm".into()),
         destination: Some("Home".into()),
         turns: vec![Turn {
@@ -351,6 +352,22 @@ fn a_route_that_is_not_told_again_is_cleared() {
     rig.wait(9_000);
     rig.ask(&[1]);
     assert_eq!(states(&rig.told()), [Some(0)]);
+}
+
+#[test]
+fn a_route_that_is_told_again_unchanged_stays_without_more_messages() {
+    let mut rig = Rig::new(true, false);
+    rig.ask(&[]);
+    rig.route(Some(two_turns()));
+    rig.wait(1_500);
+    assert!(!rig.told().is_empty());
+    for _ in 0..3 * LIFE.as_secs() {
+        rig.wait(1_000);
+        rig.route(Some(two_turns()));
+    }
+    assert!(rig.told().is_empty());
+    rig.wait(LIFE.as_millis() as u64);
+    assert_eq!(states(&rig.told()).first(), Some(&Some(0)));
 }
 
 #[test]

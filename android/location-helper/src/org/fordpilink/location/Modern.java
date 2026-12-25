@@ -39,6 +39,18 @@ final class Modern {
         return new Notification.Builder(context);
     }
 
+    /** The channel of a notification; null before Android 8 and when it has none. */
+    static String channelId(Notification from) {
+        if (Build.VERSION.SDK_INT >= API_26) {
+            try {
+                return (String) Notification.class.getMethod("getChannelId").invoke(from);
+            } catch (ReflectiveOperationException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     /** Starts a service that shows a notification, also from the background. */
     static void startForegroundService(Context context, Intent intent) {
         if (Build.VERSION.SDK_INT >= API_26) {

@@ -14,6 +14,8 @@ use egui::{
     vec2,
 };
 
+use carlink_core::nav::TurnKind;
+
 use crate::theme;
 
 /// Every icon the shell draws.
@@ -245,6 +247,14 @@ impl IconKind {
 const MID: f32 = 12.0;
 /// Width of a stroke on the grid.
 const STROKE: f32 = 2.0;
+/// Width of the way of a turn: it is read while driving.
+const WAY: f32 = 3.2;
+/// Middle of a roundabout.
+const ROUND: Point = (12.0, 10.2);
+/// Its radius, up to the middle of the line.
+const ROUND_R: f32 = 8.0;
+/// How strong the road is that one leaves.
+const ROAD: f32 = 0.45;
 /// Steps along the cloth of the flag.
 const WAVE: usize = 14;
 
@@ -349,6 +359,19 @@ impl Drawing {
     /// A line whose corners have the radius `r`.
     fn bent(self, r: f32, points: &[Point]) -> Self {
         self.part(Form::line(&rounded(points, r, false)), STROKE / 2.0)
+    }
+
+    /// The same as wide as the way of a turn.
+    fn way(self, r: f32, points: &[Point]) -> Self {
+        self.part(Form::line(&rounded(points, r, false)), WAY / 2.0)
+    }
+
+    /// The point of such a way: at `tip`, for one that goes `turn` degrees off
+    /// straight up, clockwise. Its sides go back by `long`.
+    fn tip(self, tip: Point, turn: f32, long: f32) -> Self {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let side = |x: f32| (tip.0 + x * cos - long * sin, tip.1 + x * sin + long * cos);
+        self.way(0.0, &[side(-long), tip, side(long)])
     }
 
     /// A closed line whose corners have the radius `r`.
@@ -876,6 +899,57 @@ fn sign(kind: IconKind) -> Drawing {
     }
 }
 
+/// The way of a turn, and the road that goes on without us. The ones to the left are
+/// those to the right in a mirror. `None` where there is no arrow of its own: for a
+/// turn that is not known, and the destination, which has the flag.
+fn turn(kind: TurnKind) -> Option<(Drawing, Option<Drawing>)> {
+    let d = Drawing::default;
+    let mirrored =
+        |kind| turn(kind).map(|(way, road)| (way.mirrored(), road.map(Drawing::mirrored)));
+    let way = match kind {
+        TurnKind::Unknown | TurnKind::Arrive => return None,
+        TurnKind::Left => return mirrored(TurnKind::Right),
+        TurnKind::SlightLeft => return mirrored(TurnKind::SlightRight),
+        TurnKind::SharpLeft => return mirrored(TurnKind::SharpRight),
+        TurnKind::ExitLeft => return mirrored(TurnKind::ExitRight),
+        TurnKind::Straight => d()
+            .way(0.0, &[(12.0, 21.0), (12.0, 4.0)])
+            .tip((12.0, 3.6), 0.0, 5.4),
+        TurnKind::Right => {
+            d().way(4.0, &[(5.2, 21.0), (5.2, 9.0), (19.6, 9.0)])
+                .tip((20.0, 9.0), 90.0, 5.4)
+        }
+        TurnKind::SlightRight => {
+            d().way(3.0, &[(7.4, 21.0), (7.4, 14.2), (17.0, 4.6)])
+                .tip((17.4, 4.2), 45.0, 5.4)
+        }
+        TurnKind::SharpRight => {
+            d().way(1.6, &[(4.6, 21.0), (4.6, 2.4), (19.0, 16.8)])
+                .tip((19.2, 17.0), 135.0, 4.8)
+        }
+        // To the left, where the other lanes are.
+        TurnKind::UTurn => d()
+            .way(5.6, &[(19.6, 21.0), (19.6, 3.6), (8.4, 3.6), (8.4, 17.0)])
+            .tip((8.4, 17.4), 180.0, 5.0),
+        TurnKind::ExitRight => {
+            let way =
+                d().way(3.0, &[(5.4, 21.0), (5.4, 17.4), (18.4, 7.0)])
+                    .tip((18.8, 6.7), 51.0, 5.4);
+            // It ends before the way, so that one sees which is ours.
+            let road = d().way(0.0, &[(5.4, 11.6), (5.4, 3.0)]);
+            return Some((way, Some(road)));
+        }
+        // The way in, and a ring that is the same on all sides: where the exit is on
+        // it is not known, only its number, which stands in the middle.
+        TurnKind::Roundabout { .. } => {
+            let (x, y) = ROUND;
+            d().way(0.0, &arc(x, y, ROUND_R, 90.0, 450.0))
+                .way(0.0, &[(x, y + ROUND_R), (x, 21.8)])
+        }
+    };
+    Some((way, None))
+}
+
 /// The colour of one layer on a tile.
 #[derive(Debug, Clone, Copy)]
 enum Ink {
@@ -1038,6 +1112,13 @@ fn white(n: usize, mask: Vec<f32>) -> ColorImage {
 /// A sign for a place of `n` pixels.
 fn sign_picture(kind: IconKind, n: usize) -> ColorImage {
     white(n, drawn(&sign(kind), n, n as f32 * SIGN_GRID / 24.0))
+}
+
+/// One layer of a turn for a place of `n` pixels.
+fn turn_picture(kind: TurnKind, road: bool, n: usize) -> ColorImage {
+    let layers = turn(kind).map(|(way, side)| if road { side } else { Some(way) });
+    let layer = layers.flatten().unwrap_or_default();
+    white(n, drawn(&layer, n, n as f32 * SIGN_GRID / 24.0))
 }
 
 /// How a tile looks.
@@ -1227,6 +1308,8 @@ fn wash_picture(n: usize) -> ColorImage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Picture {
     Sign(IconKind),
+    /// The way of a turn, or the road that goes on (`true`).
+    Turn(TurnKind, bool),
     Tile(TileLook),
     Wash,
 }
@@ -1259,6 +1342,7 @@ fn kept(ctx: &Context, picture: Picture, n: usize) -> (TextureHandle, usize) {
     }
     let image = match picture {
         Picture::Sign(kind) => sign_picture(kind, n),
+        Picture::Turn(kind, road) => turn_picture(kind, road, n),
         Picture::Tile(look) => tile_picture(look, &tile_form(ctx, n)),
         Picture::Wash => wash_picture(n),
     };
@@ -1359,6 +1443,27 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
     show(painter, Picture::Sign(kind), rect, color);
 }
 
+/// The middle of the roundabout in `rect`, where its number goes.
+pub fn roundabout_centre(rect: Rect) -> egui::Pos2 {
+    let unit = rect.width() * SIGN_GRID / 24.0;
+    rect.center() + vec2(ROUND.0 - MID, ROUND.1 - MID) * unit
+}
+
+/// Draws the arrow of a turn in `color`. [`TurnKind::Unknown`] has none.
+pub fn paint_turn(painter: &Painter, kind: TurnKind, rect: Rect, color: Color32) {
+    // Its number is not part of the drawing.
+    let kind = match kind {
+        TurnKind::Roundabout { .. } => TurnKind::Roundabout { exit: 0 },
+        kind => kind,
+    };
+    let Some((_, road)) = turn(kind) else { return };
+    if road.is_some() {
+        let faint = color.gamma_multiply(ROAD);
+        show(painter, Picture::Turn(kind, true), rect, faint);
+    }
+    show(painter, Picture::Turn(kind, false), rect, color);
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1451,6 +1556,110 @@ mod tests {
                 .save(folder.join(format!("signs-{name}.png")))
                 .unwrap();
         }
+    }
+
+    /// Every turn with an arrow.
+    const TURNS: [TurnKind; 11] = [
+        TurnKind::Straight,
+        TurnKind::Left,
+        TurnKind::Right,
+        TurnKind::SlightLeft,
+        TurnKind::SlightRight,
+        TurnKind::SharpLeft,
+        TurnKind::SharpRight,
+        TurnKind::UTurn,
+        TurnKind::ExitLeft,
+        TurnKind::ExitRight,
+        TurnKind::Roundabout { exit: 0 },
+    ];
+
+    /// The same for the arrows of the turns, in the two sizes they are shown in and
+    /// a large one:
+    /// `cargo test -p carlink-shell --lib turn_sheet -- --ignored`
+    #[test]
+    #[ignore = "writes the pictures in assets/icons"]
+    fn turn_sheet() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        for (name, p) in [("night", Palette::DARK), ("day", Palette::LIGHT)] {
+            let ground = [p.background.r(), p.background.g(), p.background.b()];
+            let mut sheet = image::RgbImage::from_pixel(11 * 180 + 20, 270, image::Rgb(ground));
+            for (i, kind) in TURNS.into_iter().enumerate() {
+                for (n, dx, dy) in [(160, 0, 0), (74, 0, 170), (64, 90, 175)] {
+                    let (x, y) = (i * 180 + 20 + dx, 15 + dy);
+                    let faint = p.background.lerp_to_gamma(p.text, ROAD);
+                    for (road, ink) in [(true, faint), (false, p.text)] {
+                        stamp(&mut sheet, &turn_picture(kind, road, n), x, y, ink);
+                    }
+                }
+            }
+            let file = folder.join(format!("turns-{name}.png"));
+            sheet.save(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_turn_but_the_unknown_one_has_its_own_arrow() {
+        let ctx = Context::default();
+        for kind in [TurnKind::Unknown, TurnKind::Arrive] {
+            assert!(turn(kind).is_none(), "{kind:?}");
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let place = Rect::from_min_size(pos2(0.0, 0.0), vec2(74.0, 74.0));
+                paint_turn(ui.painter(), kind, place, Color32::WHITE);
+            });
+            full.textures_delta.clear();
+            assert!(full.shapes.is_empty(), "{kind:?}");
+        }
+        let n = 240;
+        let whole = |kind, n: usize| {
+            let (way, road) = turn(kind).expect("an arrow");
+            let mut mask = drawn(&way, n, n as f32 / 24.0);
+            if let Some(road) = road {
+                for (all, a) in mask.iter_mut().zip(drawn(&road, n, n as f32 / 24.0)) {
+                    *all = all.max(a * ROAD);
+                }
+            }
+            mask
+        };
+        for kind in TURNS {
+            let mask = whole(kind, n);
+            let seen = mask.iter().enumerate().filter(|(_, a)| **a > 0.2);
+            let (mut low, mut high) = ([n; 2], [0; 2]);
+            for (i, _) in seen {
+                for (k, at) in [i % n, i / n].into_iter().enumerate() {
+                    (low[k], high[k]) = (low[k].min(at), high[k].max(at + 1));
+                }
+            }
+            for k in 0..2 {
+                let (a, b) = (low[k] as f32 / 10.0, high[k] as f32 / 10.0);
+                assert!(a >= 0.5 && b <= 23.5, "{kind:?}: {a} to {b}");
+                assert!(((a + b) / 2.0 - MID).abs() < 1.3, "{kind:?}: {a} to {b}");
+            }
+        }
+        // As large as in the side bar, and blurred by a glance.
+        let masks = TURNS.map(|kind| blurred(&whole(kind, 74), 74, 3.0));
+        for i in 0..masks.len() {
+            for j in 0..i {
+                let apart = difference(&masks[i], &masks[j]);
+                assert!(apart > 0.15, "{:?} and {:?}: {apart}", TURNS[i], TURNS[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_roundabout_points_nowhere() {
+        let n = 240;
+        let (way, road) = turn(TurnKind::Roundabout { exit: 1 }).expect("a sign");
+        assert!(road.is_none());
+        let mask = drawn(&way, n, n as f32 / 24.0);
+        for (i, a) in mask.iter().enumerate() {
+            let (x, y) = (i % n, i / n);
+            let other = mask[y * n + n - 1 - x];
+            assert!((a - other).abs() < 0.01, "left and right at {x}, {y}");
+        }
+        // The ring is closed, and the way in is below it.
+        let seen = |y: f32| mask[(y * 10.0) as usize * n + n / 2] > 0.5;
+        assert!(seen(ROUND.1 - ROUND_R) && seen(ROUND.1 + ROUND_R));
+        assert!(seen(22.5) && !seen(ROUND.1));
     }
 
     #[test]

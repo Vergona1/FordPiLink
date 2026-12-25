@@ -1,10 +1,13 @@
 package org.fordpilink.location;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /** Answers the daemon's requests, one line each. */
 final class ControlRequests implements ControlClient.Handler {
+    private static final int MAX_PANEL_NAMES = 100;
+
     /** Guidance lines of an app; the Android side knows the clock. */
     interface GuidanceSource {
         List<String> lines(String app);
@@ -17,11 +20,14 @@ final class ControlRequests implements ControlClient.Handler {
 
     private final ScreenControl screen;
     private final GuidanceSource guidance;
+    private final TurnFeed turns;
     private final Journal journal;
 
-    ControlRequests(ScreenControl screen, GuidanceSource guidance, Journal journal) {
+    ControlRequests(ScreenControl screen, GuidanceSource guidance, TurnFeed turns,
+            Journal journal) {
         this.screen = screen;
         this.guidance = guidance;
+        this.turns = turns;
         this.journal = journal;
     }
 
@@ -56,6 +62,14 @@ final class ControlRequests implements ControlClient.Handler {
             } else if ("guidance".equals(wanted)) {
                 op = "guidance";
                 append(ok, guidance.lines(app(request)));
+            } else if ("turns".equals(wanted)) {
+                op = "turns";
+                Object on = request.get("on");
+                if (!(on instanceof Boolean)) {
+                    throw new Refusal(Refusal.INVALID, "on is missing");
+                }
+                turns.follow((Boolean) on, panelNames(request.get("panel")),
+                        Boolean.TRUE.equals(request.get("screen")));
             } else {
                 throw new Refusal(Refusal.INVALID, "unknown op");
             }
@@ -94,6 +108,21 @@ final class ControlRequests implements ControlClient.Handler {
             return screen.back(app, look);
         }
         throw new Refusal(Refusal.INVALID, "unknown action");
+    }
+
+    /** Without them, as an older daemon asks, the panel of Waze is not read. */
+    private static List<String> panelNames(Object value) throws Refusal {
+        List<String> names = new ArrayList<String>();
+        if (value instanceof List) {
+            for (Object name : (List<?>) value) {
+                if (!(name instanceof String) || !((String) name).matches("\\w{1,80}")
+                        || names.size() == MAX_PANEL_NAMES) {
+                    throw new Refusal(Refusal.INVALID, "bad names of the panel");
+                }
+                names.add((String) name);
+            }
+        }
+        return names;
     }
 
     private static String app(Map<?, ?> from) throws Refusal {

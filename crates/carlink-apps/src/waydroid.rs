@@ -376,6 +376,11 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     async fn unlink_companion(&self) -> Result<(), ServiceError> {
         Ok(())
     }
+    /// Gives our location app the right to read notifications, or takes it away.
+    /// `false` when the app is of a version that has no use for it.
+    async fn allow_turns(&self, _on: bool) -> Result<bool, ServiceError> {
+        Ok(false)
+    }
 }
 
 /// How our location app was started.
@@ -1244,6 +1249,26 @@ impl Waydroid {
         }
     }
 
+    /// See [`AndroidHost::allow_turns`].
+    pub async fn allow_turns(&self, on: bool) -> Result<bool, ServiceError> {
+        if !self.recently_ready() {
+            return Err(ServiceError::unavailable("Waydroid is not ready"));
+        }
+        let (word, done) = if on {
+            ("on", "turns=on")
+        } else {
+            ("off", "turns=off")
+        };
+        let out = self.help(&["turns", word]).await?;
+        match out.stdout.trim() {
+            "turns=absent" if out.success => Ok(false),
+            answer if out.success && answer == done => Ok(true),
+            _ => Err(ServiceError::unavailable(
+                "Android did not change the right to read notifications",
+            )),
+        }
+    }
+
     /// The name of an app as the launcher shows it.
     fn app_name(&self, package: &str) -> String {
         if let Some(app) = [NavApp::Waze, NavApp::GoogleMaps]
@@ -1631,6 +1656,10 @@ impl AndroidHost for Waydroid {
 
     async fn unlink_companion(&self) -> Result<(), ServiceError> {
         Waydroid::unlink_companion(self).await
+    }
+
+    async fn allow_turns(&self, on: bool) -> Result<bool, ServiceError> {
+        Waydroid::allow_turns(self, on).await
     }
 }
 

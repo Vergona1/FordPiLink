@@ -513,6 +513,9 @@ pub enum GuidanceState {
 pub struct Guidance {
     /// How the route stands.
     pub state: GuidanceState,
+    /// The app that says it. It may be another than the one in [`NavStatus`], which
+    /// knows nothing of a route that was started by hand.
+    pub app: Option<NavApp>,
     /// The road the car is on.
     pub road: Option<String>,
     /// Name of the destination.
@@ -535,18 +538,25 @@ impl Guidance {
     /// After [`FRESH`](Self::FRESH) the distance may be counted down for this
     /// much longer.
     pub const COUNT_DOWN: Duration = Duration::from_secs(5);
+    /// The car has passed a turn when it drove this much further than the
+    /// distance to it, metres.
+    pub const PASSED_M: f64 = 15.0;
 
     /// What may still be shown of a reading of this `age`. `driven_m` is the
     /// way since the reading by the wheel speed; without it nothing is shown
-    /// once the reading is no longer fresh.
+    /// once the reading is no longer fresh. After the turn nothing is shown.
     pub fn counted_down(&self, age: Duration, driven_m: Option<f64>) -> Option<Self> {
+        let driven = driven_m.filter(|m| m.is_finite() && *m >= 0.0);
+        let passed = driven
+            .zip(self.metres_to_turn)
+            .is_some_and(|(driven, turn)| driven > f64::from(turn) + Self::PASSED_M);
+        if passed || age > Self::FRESH + Self::COUNT_DOWN {
+            return None;
+        }
         if age <= Self::FRESH {
             return Some(self.clone());
         }
-        if age > Self::FRESH + Self::COUNT_DOWN {
-            return None;
-        }
-        let driven = driven_m.filter(|m| m.is_finite() && *m >= 0.0)? as u32;
+        let driven = driven? as u32;
         let less = |metres: Option<u32>| metres.map(|m| m.saturating_sub(driven));
         Some(Self {
             metres_to_turn: less(self.metres_to_turn),
@@ -598,8 +608,11 @@ mod tests {
         let later = at(4.0, Some(60.5)).unwrap();
         assert_eq!(later.metres_to_turn, Some(40));
         assert_eq!(later.metres_left, Some(940));
-        assert_eq!(at(8.0, Some(120.0)).unwrap().metres_to_turn, Some(0));
-        assert_eq!(at(8.1, Some(120.0)), None);
+        assert_eq!(at(8.0, Some(115.0)).unwrap().metres_to_turn, Some(0));
+        assert_eq!(at(8.1, Some(60.0)), None);
+        // The turn is behind the car, also soon after the reading.
+        assert_eq!(at(8.0, Some(116.0)), None);
+        assert_eq!(at(1.5, Some(116.0)), None);
         // The way is not known without a speed.
         assert_eq!(at(3.1, None), None);
         assert_eq!(at(3.1, Some(f64::NAN)), None);

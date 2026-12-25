@@ -295,6 +295,8 @@ trip_progress, cancel_navigation)
        Waze:        waze.rs (the driver) ─► AppScreen ─► app_link.rs, TCP 2948 on the Waydroid bridge
                       ◄─ our app in Android connects out, hello with token
                     ScreenService (accessibility) ─► looks at Waze and presses its buttons
+                    TurnListener (notifications) ─► turns.rs, the next turn; off unless nav.control.turns
+                    PanelWatch (Waze's turn panel, only while Waze is in front) ─► turns.rs
        Google Maps: stops and roads to avoid: the route is fired again with Google's documented URL;
                     the state of the drive: its notification, else its screen
 ```

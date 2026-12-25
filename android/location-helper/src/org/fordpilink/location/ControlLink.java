@@ -15,6 +15,9 @@ final class ControlLink {
     private static final String KEY_PORT = "port";
     private static final String KEY_TOKEN = "token";
 
+    /** What the notifications of the two apps show; filled by {@link TurnListener}. */
+    static final TurnFeed TURNS = new TurnFeed();
+
     private static ControlClient.Handler handler;
     private static ControlClient client;
     private static ControlTarget connectedTo;
@@ -58,7 +61,7 @@ final class ControlLink {
         stop();
         connectedTo = target;
         client = new ControlClient(target.host, target.port, target.token, handler,
-                new LogListener());
+                TURNS, new LogListener());
         new Thread(client, "control").start();
     }
 

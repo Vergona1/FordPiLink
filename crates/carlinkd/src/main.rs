@@ -56,6 +56,10 @@ struct Args {
     /// Screen of the made-up car.
     #[arg(long, value_name = "WxH", value_parser = simulate::parse_size, default_value = "800x480")]
     simulate_size: (u32, u32),
+    /// Drives the made-up car: a file with NMEA sentences, one group for each second,
+    /// with an empty line between groups.
+    #[arg(long, value_name = "FILE", requires = "simulate")]
+    simulate_drive: Option<PathBuf>,
     /// Pair a phone from this terminal; the daemon must be running.
     #[arg(long)]
     pair_phone: bool,
@@ -137,6 +141,7 @@ fn start(args: Args) -> anyhow::Result<()> {
             simulate,
             simulate_for: args.simulate_for.map(Duration::from_secs),
             simulate_size: args.simulate_size,
+            simulate_drive: args.simulate_drive,
             saved,
             damaged_config: damaged || !problems.is_empty(),
             watchdog,

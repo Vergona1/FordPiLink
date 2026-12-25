@@ -40,6 +40,9 @@ pub struct FakeCarOptions {
     pub route_guidance: bool,
     /// Sentences the fake car emits for location (must carry checksums).
     pub nmea_sentences: Vec<String>,
+    /// A drive: one group of sentences for each [`FakeCar::telemetry`], in
+    /// order. After the last group the car stands there and repeats it.
+    pub drive: VecDeque<Vec<String>>,
     /// Ignore the phone's IdentificationRejected (spec 02 §5.3 "not honoured").
     pub ignore_rejection: bool,
 }
@@ -53,6 +56,7 @@ impl Default for FakeCarOptions {
             vehicle_status: true,
             route_guidance: false,
             ignore_rejection: false,
+            drive: VecDeque::new(),
             nmea_sentences: vec![
                 nmea("GPGGA,120000.00,4851.402000,N,00221.102000,E,6,17,0.8,35.0,M,44.8,M,,"),
                 nmea("GPRMC,120000.00,A,4851.402000,N,00221.102000,E,21.208,218.18,210926,,,E"),
@@ -220,6 +224,9 @@ impl FakeCar {
     /// them about once per second. Empty before the phone asked for any.
     pub fn telemetry(&mut self) -> Vec<Bytes> {
         if self.location_on {
+            if let Some(next) = self.opts.drive.pop_front() {
+                self.opts.nmea_sentences = next;
+            }
             self.send_location();
         }
         if self.vehicle_status_on {
@@ -921,6 +928,27 @@ mod tests {
             .expect("the car stops with the phone")
             .expect("car joins");
         assert!(car.authenticated && car.saw_location_request());
+    }
+
+    #[test]
+    fn a_drive_goes_on_group_by_group_and_ends_where_it_ends() {
+        let now = Instant::now();
+        let mut session = Iap2Session::new(&config(Iap2StartStrategy::RejectStartSession));
+        let mut car = FakeCar::new(FakeCarOptions {
+            drive: [vec![nmea("PASCD,1")], vec![nmea("PASCD,2")]].into(),
+            ..FakeCarOptions::default()
+        });
+        let _ = bring_up(&mut session, &mut car, now);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let blocks = car.telemetry();
+            for event in pump(&mut session, &mut car, now, blocks) {
+                if let Iap2Event::Nmea(s) = event {
+                    seen.push(s.trim().to_owned());
+                }
+            }
+        }
+        assert_eq!(seen, [nmea("PASCD,1"), nmea("PASCD,2"), nmea("PASCD,2")]);
     }
 
     #[test]

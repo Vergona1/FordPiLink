@@ -371,6 +371,13 @@ fn situations() -> Vec<Situation> {
             b.app.pump(0);
             b.app.apply(UiAction::Home);
         }),
+        ("a turn on home", |b| {
+            b.app.state.turns = crate::demo::turn("long")
+        }),
+        ("a turn beside the player", |b| {
+            b.app.open(Screen::NowPlaying);
+            b.app.state.turns = crate::demo::turn("turn");
+        }),
         ("search", |b| b.app.open(Screen::Search)),
         ("search with text", |b| {
             b.app.open(Screen::Search);
@@ -718,10 +725,11 @@ fn a_page_that_fails_says_why_and_can_be_asked_for_again() {
 
 /// The situations in which everything on the screen is of the bar, the launcher or
 /// the cards.
-const FRAME: [&str; 6] = [
+const FRAME: [&str; 7] = [
     "home",
     "a waiting call",
     "a call beside another screen",
+    "a turn on home",
     "arrival and toasts",
     "assistant",
     "typing into an app",
@@ -767,14 +775,16 @@ fn hit_areas_of_the_bar_and_the_launcher_are_large_and_apart() {
             if call {
                 b.app.state.call.status = CallStatus::Active;
             }
+            b.app.state.turns = crate::demo::turn("turn");
             b.draw();
             b.app.apply(UiAction::Home);
             b.draw();
             take_targets();
             b.draw();
             let mut hits: Vec<(Rect, String)> = take_targets();
-            // The arrows, the clock, four apps, Home, both halves of the dots.
-            assert_eq!(hits.len(), if call { 10 } else { 9 }, "{hits:?}");
+            // The arrows, the clock, four apps, End or the turn, Home, the line of the
+            // turn, both halves of the dots.
+            assert_eq!(hits.len(), 11, "{hits:?}");
             for (i, cell) in b.layout().home().cells.iter().enumerate() {
                 hits.push((*cell, format!("cell {i}")));
             }

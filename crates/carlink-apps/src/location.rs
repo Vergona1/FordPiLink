@@ -21,7 +21,7 @@
 //! one comes.
 //!
 //! The car tells its course only while it moves. A position without one gets the
-//! course of the last move (see `heading.rs`).
+//! direction of the last move, and backing up does not turn it round (see `heading.rs`).
 //!
 //! The positions, the look at the container and the calls of the shell route are
 //! tasks of their own: a container that answers slowly holds up no position.
@@ -51,6 +51,8 @@ use crate::waydroid::{AndroidHost, CompanionStart};
 use heading::HeldHeading;
 use smooth::Smoother;
 
+/// An older gear is not believed: the car may have been shifted since.
+const GEAR_MAX_AGE_MS: u64 = 3_000;
 /// Time between two looks at the container, and between two fixes when the car
 /// reports no new one and nothing is smoothed.
 pub const FIX_INTERVAL: Duration = Duration::from_secs(1);
@@ -486,6 +488,7 @@ async fn run(
         fixes,
         clock: FeedClock::start(),
         held,
+        vehicle: vehicle.clone(),
     };
     // Dropped at the end of this function, and the tasks with it.
     let mut parts = JoinSet::new();
@@ -506,12 +509,18 @@ struct Output {
     fixes: watch::Sender<Option<Motion>>,
     clock: FeedClock,
     held: HeldHeading,
+    /// Knows the gear.
+    vehicle: VehicleBus,
 }
 
 impl Output {
     fn send(&mut self, mut fix: Option<Motion>) {
         if let Some(fix) = &mut fix {
-            self.held.fill(fix);
+            let now = Stamp::now();
+            let gear = self
+                .vehicle
+                .read(|s| s.gear.filter(|g| g.is_fresh(now, GEAR_MAX_AGE_MS)));
+            self.held.fill(fix, gear.map(|g| g.value));
             if let Some((file, heading)) = self.held.take_due(fix) {
                 tokio::task::spawn_blocking(move || heading::write(&file, heading));
             }
@@ -803,6 +812,7 @@ mod tests {
                     fixes,
                     clock,
                     held,
+                    vehicle: VehicleBus::new(5_000),
                 },
                 seen,
             )
@@ -1378,6 +1388,7 @@ mod tests {
         let (fixes, seen) = watch::channel(None);
         let output = Output {
             held: HeldHeading::default(),
+            vehicle: vehicle.clone(),
             feed: None,
             fixes,
             clock: FeedClock::start(),

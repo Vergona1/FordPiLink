@@ -1031,7 +1031,9 @@ fn spawn_container_tasks(
     }
     if waydroid.mock_location() {
         let options = location::Options::from_config(cfg);
-        location::spawn(host.clone(), deps.vehicle.clone(), options, link, shutdown);
+        let heading = Some(cfg.general.data_dir.join("heading"));
+        let vehicle = deps.vehicle.clone();
+        location::spawn(host.clone(), vehicle, options, link, heading, shutdown);
     }
 }
 

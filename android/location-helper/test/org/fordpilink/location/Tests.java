@@ -168,6 +168,32 @@ public final class Tests {
         }
     }
 
+    static void testTheBearingOfTheLastMoveStays() {
+        FixFeed feed = new FixFeed();
+        double none = Double.NaN;
+        feed.offer(new Report("car", GNSS, new Fix(1, 0, none, 0, none, 5)), 0);
+        check(Double.isNaN(feed.poll(0).bearingDeg));
+        feed.offer(new Report("car", GNSS + 500, new Fix(1, 0, none, 9, 270, 5)), 500);
+        equal(270.0, feed.poll(500).bearingDeg);
+        feed.offer(new Report("car", GNSS + 1000, new Fix(1, 0, none, 0, none, 5)), 1000);
+        Fix stands = feed.poll(1000);
+        equal(270.0, stands.bearingDeg);
+        equal(0.0, stands.speedMps);
+        // Also after the fix was lost, and north is a bearing like any other.
+        feed.offer(new Report("car", GNSS + 1500, null), 1500);
+        feed.offer(new Report("car", GNSS + 2000, new Fix(1, 0, none, none, none, 5)), 2000);
+        equal(270.0, feed.poll(2000).bearingDeg);
+        feed.offer(new Report("car", GNSS + 2500, new Fix(1, 0, none, 9, 0, 5)), 2500);
+        equal(0.0, feed.poll(2500).bearingDeg);
+    }
+
+    static void testTheErrorOfTheBearingFollowsTheSpeed() {
+        equal(2.0, new Fix(1, 0, 0, 20, 90, 5).bearingAccuracyDeg());
+        equal(5.0, new Fix(1, 0, 0, 2, 90, 5).bearingAccuracyDeg());
+        equal(10.0, new Fix(1, 0, 0, 0, 90, 5).bearingAccuracyDeg());
+        equal(10.0, new Fix(1, 0, 0, Double.NaN, 90, 5).bearingAccuracyDeg());
+    }
+
     static void testRepeatsEachSecondThenStopsWhenTheFeedStops() {
         FixFeed feed = new FixFeed();
         feed.offer(at(0), 0);

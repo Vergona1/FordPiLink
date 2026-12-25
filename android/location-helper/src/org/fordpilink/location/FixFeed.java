@@ -36,6 +36,8 @@ final class FixFeed {
     private static final long NEVER = Long.MIN_VALUE;
 
     private Fix fix;
+    /** The bearing of the last move, or NaN. */
+    private double bearingDeg = Double.NaN;
     /** When the car was at {@link #fix}, on the monotonic clock. */
     private long fixAtMs;
     private boolean unpublished;
@@ -74,6 +76,13 @@ final class FixFeed {
         sourceFixMs = receivedMs;
         lastTimeMs = report.timeMs;
         fix = report.fix;
+        // A receiver tells no course while the car stands, and the car still points
+        // the same way. Without a bearing a map may turn to north.
+        if (Double.isNaN(fix.bearingDeg)) {
+            fix = fix.pointing(bearingDeg);
+        } else {
+            bearingDeg = fix.bearingDeg;
+        }
         fixAtMs = report.timeMs - offsetMs;
         unpublished = true;
     }

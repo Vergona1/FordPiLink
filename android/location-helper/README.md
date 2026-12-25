@@ -27,6 +27,8 @@ its sending. See "What was checked".
 - Every current fix (`mode >= 2`) is published at once. If reports pause, the last
   position is repeated once a second until it is 5 s old. When the speed is known,
   the accuracy radius grows by the distance the car may have covered. Then the app publishes nothing, and apps see the position age.
+- Every position has a bearing as soon as the car has moved once: while it stands, the
+  one of the last move. Bearing, speed and altitude come with an estimated error.
 - When the receiver reports that it lost its fix, publishing stops at once.
 - Reports buffered while the container was frozen are dropped: a report whose GNSS
   time lags the best one seen by over 3 s is not current. This uses the monotonic
@@ -275,6 +277,8 @@ screens) and both connections (against local fake servers). It needs only a JDK 
   API 35, and `aapt` packs the manifest. It was not compiled against API 23 and no APK was built.
 - For version 5, on Windows: the tests pass, and the Android side of the turns and of the screen
   link compiles against hand-written stand-ins for Android's classes. It was not compiled
+  against an `android.jar`, and no APK was built.
+- For version 6, on Windows: the tests pass. `TestProvider` and `Modern` were not compiled
   against an `android.jar`, and no APK was built.
 - **UNCONFIRMED on a real Waydroid:** whether Waze shows its turn panel to an accessibility
   service, under which names, and what shapes the arrows of Google Maps have.

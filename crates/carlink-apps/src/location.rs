@@ -20,12 +20,17 @@
 //! each report as it comes, and for a short while the last one again when no new
 //! one comes.
 //!
+//! The car tells its course only while it moves. A position without one gets the
+//! course of the last move (see `heading.rs`).
+//!
 //! The positions, the look at the container and the calls of the shell route are
 //! tasks of their own: a container that answers slowly holds up no position.
 
+mod heading;
 pub mod smooth;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +48,7 @@ use crate::app_link::AppLink;
 use crate::app_screen::AppScreen;
 use crate::location_feed::{self, Feed, FeedClock, Motion, Serving, tpv_line};
 use crate::waydroid::{AndroidHost, CompanionStart};
+use heading::HeldHeading;
 use smooth::Smoother;
 
 /// Time between two looks at the container, and between two fixes when the car
@@ -439,12 +445,13 @@ impl Options {
 
 /// Starts the feed. It stops at shutdown. The app gets the token of `link` when it
 /// is started. With [`MockLocationMethod::Shell`] the app is never started, so it
-/// never links.
+/// never links. `heading_file` keeps the direction of the car over a start.
 pub fn spawn(
     host: Arc<dyn AndroidHost>,
     vehicle: VehicleBus,
     options: Options,
     link: Option<Arc<AppLink>>,
+    heading_file: Option<PathBuf>,
     stop: Shutdown,
 ) {
     let feed = (options.method != MockLocationMethod::Shell).then(|| {
@@ -455,7 +462,11 @@ pub fn spawn(
         )
     });
     let companion = Companion::new(options.method, host.clone(), link);
-    tokio::spawn(run(host, vehicle, options, companion, feed, stop));
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(|| HeldHeading::new(heading_file)).await;
+        let held = read.unwrap_or_default();
+        run(host, vehicle, options, companion, feed, held, stop).await;
+    });
 }
 
 async fn run(
@@ -464,6 +475,7 @@ async fn run(
     options: Options,
     companion: Companion,
     feed: Option<Feed>,
+    held: HeldHeading,
     mut stop: Shutdown,
 ) {
     let feed = feed.map(Arc::new);
@@ -473,6 +485,7 @@ async fn run(
         feed: feed.clone(),
         fixes,
         clock: FeedClock::start(),
+        held,
     };
     // Dropped at the end of this function, and the tasks with it.
     let mut parts = JoinSet::new();
@@ -492,10 +505,17 @@ struct Output {
     /// The shell route.
     fixes: watch::Sender<Option<Motion>>,
     clock: FeedClock,
+    held: HeldHeading,
 }
 
 impl Output {
-    fn send(&self, fix: Option<Motion>) {
+    fn send(&mut self, mut fix: Option<Motion>) {
+        if let Some(fix) = &mut fix {
+            self.held.fill(fix);
+            if let Some((file, heading)) = self.held.to_store(fix) {
+                tokio::task::spawn_blocking(move || heading::write(&file, heading));
+            }
+        }
         // A connected app gets its line whatever the container state says.
         if let Some(feed) = &self.feed {
             feed.send(tpv_line(fix.as_ref(), self.clock.now_ms()));
@@ -505,7 +525,7 @@ impl Output {
 }
 
 /// Sends the position of the present moment at an even pace.
-async fn send_evenly(mut epochs: EpochReceiver, smooth: Smooth, output: Output) {
+async fn send_evenly(mut epochs: EpochReceiver, smooth: Smooth, mut output: Output) {
     // The clock of the reports, counted by the timer that paces the positions.
     let (began, began_ms) = (tokio::time::Instant::now(), mono_ms());
     let mut track = LiveTrack::new(smooth.car_delay_ms);
@@ -524,7 +544,7 @@ async fn send_evenly(mut epochs: EpochReceiver, smooth: Smooth, output: Output) 
 }
 
 /// Sends each report as it comes, and once a second the last one.
-async fn send_reports(vehicle: VehicleBus, max_age_ms: u64, output: Output) {
+async fn send_reports(vehicle: VehicleBus, max_age_ms: u64, mut output: Output) {
     let mut last: Option<(Motion, Instant)> = None;
     let mut news = vehicle.subscribe();
     let mut sent = None;
@@ -769,6 +789,52 @@ mod tests {
         assert_eq!(fix_to_send(None, None, t0), None);
     }
 
+    #[tokio::test]
+    async fn every_position_has_a_direction_once_the_car_has_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("heading");
+        let output = |held| {
+            let (fixes, seen) = watch::channel(None);
+            let clock = FeedClock::start();
+            let feed = None;
+            (
+                Output {
+                    feed,
+                    fixes,
+                    clock,
+                    held,
+                },
+                seen,
+            )
+        };
+        let heading = |seen: &watch::Receiver<Option<Motion>>| {
+            let fix = *seen.borrow();
+            fix.and_then(|f| f.heading_deg)
+        };
+        let (mut out, seen) = output(HeldHeading::new(Some(file.clone())));
+        out.send(Some(fix(30.0)));
+        assert_eq!(heading(&seen), None);
+        let moves = Motion {
+            speed_mps: Some(20.0),
+            heading_deg: Some(90.0),
+            ..fix(30.0)
+        };
+        out.send(Some(moves));
+        // A gap, a position without motion, and a stop.
+        out.send(None);
+        out.send(Some(fix(30.1)));
+        assert_eq!(heading(&seen), Some(90.0));
+        out.send(Some(Motion {
+            speed_mps: Some(0.0),
+            ..fix(30.1)
+        }));
+        until("the direction is stored", || file.exists()).await;
+        // The next start of the daemon.
+        let (mut out, seen) = output(HeldHeading::new(Some(file.clone())));
+        out.send(Some(fix(30.1)));
+        assert_eq!(heading(&seen), Some(90.0));
+    }
+
     #[test]
     fn accuracy_falls_back_when_missing_or_bad() {
         assert_eq!(accuracy_or_default(None), DEFAULT_ACCURACY_M);
@@ -869,6 +935,7 @@ mod tests {
             AS_REPORTED,
             helper,
             Some(feed),
+            HeldHeading::default(),
             stop,
         ));
         until("the app is started", || !host.companion_starts().is_empty()).await;
@@ -916,6 +983,7 @@ mod tests {
             AS_REPORTED,
             helper,
             Some(feed),
+            HeldHeading::default(),
             stop,
         ));
         let mut app = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
@@ -977,6 +1045,7 @@ mod tests {
             AS_REPORTED,
             helper,
             Some(feed),
+            HeldHeading::default(),
             stop,
         );
         tokio::spawn(feeding);
@@ -1116,7 +1185,15 @@ mod tests {
         let vehicle = bus_at(31.0);
         let (_handle, stop) = ShutdownHandle::new();
         let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
-        tokio::spawn(run(host.clone(), vehicle, AS_REPORTED, helper, None, stop));
+        tokio::spawn(run(
+            host.clone(),
+            vehicle,
+            AS_REPORTED,
+            helper,
+            None,
+            HeldHeading::default(),
+            stop,
+        ));
         until("the shell is used", || !host.located().is_empty()).await;
         assert_eq!(host.located()[0].lat, 31.0);
         assert!(host.companion_starts().is_empty());
@@ -1300,6 +1377,7 @@ mod tests {
     fn even_feed(vehicle: &VehicleBus, hz: u8) -> (JoinSet<()>, watch::Receiver<Option<Motion>>) {
         let (fixes, seen) = watch::channel(None);
         let output = Output {
+            held: HeldHeading::default(),
             feed: None,
             fixes,
             clock: FeedClock::start(),
@@ -1389,7 +1467,15 @@ mod tests {
             // The app is not installed, so the slow shell is the route.
             let helper = Companion::new(MockLocationMethod::Auto, host.clone(), None);
             let (bus, options) = (vehicle.clone(), smoothed(2));
-            tokio::spawn(run(host.clone(), bus, options, helper, Some(feed), stop));
+            tokio::spawn(run(
+                host.clone(),
+                bus,
+                options,
+                helper,
+                Some(feed),
+                HeldHeading::default(),
+                stop,
+            ));
             tokio::spawn(drive(vehicle, 20));
             let lines = app_lines(addr, 8).await;
             for pair in lines.windows(2) {
@@ -1412,7 +1498,15 @@ mod tests {
             let (_handle, stop) = ShutdownHandle::new();
             let helper = Companion::new(MockLocationMethod::Shell, host.clone(), None);
             let (bus, options) = (vehicle.clone(), smoothed(hz));
-            tokio::spawn(run(host.clone(), bus, options, helper, None, stop));
+            tokio::spawn(run(
+                host.clone(),
+                bus,
+                options,
+                helper,
+                None,
+                HeldHeading::default(),
+                stop,
+            ));
             tokio::spawn(drive(vehicle, 40));
             tokio::time::sleep(Duration::from_millis(5_050)).await;
             let before = host.located().len();

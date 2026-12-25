@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.location.Location;
 import android.os.Build;
 
 /**
@@ -49,6 +50,32 @@ final class Modern {
             }
         }
         return null;
+    }
+
+    /** Error of the bearing, degrees (68 %). */
+    static void setBearingAccuracy(Location location, float degrees) {
+        set(location, "setBearingAccuracyDegrees", degrees);
+    }
+
+    /** Error of the speed, m/s (68 %). */
+    static void setSpeedAccuracy(Location location, float metersPerSecond) {
+        set(location, "setSpeedAccuracyMetersPerSecond", metersPerSecond);
+    }
+
+    /** Error of the altitude, m (68 %). */
+    static void setVerticalAccuracy(Location location, float meters) {
+        set(location, "setVerticalAccuracyMeters", meters);
+    }
+
+    private static void set(Location location, String method, float value) {
+        if (Build.VERSION.SDK_INT < API_26) {
+            return;
+        }
+        try {
+            Location.class.getMethod(method, float.class).invoke(location, value);
+        } catch (ReflectiveOperationException e) {
+            // The position is good without it.
+        }
     }
 
     /** Starts a service that shows a notification, also from the background. */

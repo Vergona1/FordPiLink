@@ -40,6 +40,11 @@ final class TestProvider {
             // Something else removed the provider, or this Android refuses it.
             failed(e, now);
             return false;
+        } catch (IllegalStateException e) {
+            // Android's location service starts or ends. Without this the app would
+            // end with it, and the maps would stand until it runs again.
+            failed(e, now);
+            return false;
         }
         if (lastError != null) {
             Log.i(FeedService.TAG, name + " provider works again");
@@ -90,6 +95,8 @@ final class TestProvider {
             // Not allowed to mock; adding the provider reports that.
         } catch (IllegalArgumentException e) {
             // There was no such test provider.
+        } catch (IllegalStateException e) {
+            // Android's location service starts or ends.
         }
     }
 
@@ -99,12 +106,16 @@ final class TestProvider {
         location.setLongitude(fix.longitude);
         if (!Double.isNaN(fix.altitudeM)) {
             location.setAltitude(fix.altitudeM);
+            Modern.setVerticalAccuracy(location, (float) (1.5 * fix.accuracyM));
         }
         if (!Double.isNaN(fix.speedMps)) {
             location.setSpeed((float) fix.speedMps);
+            Modern.setSpeedAccuracy(location, (float) Fix.SPEED_ACCURACY_MPS);
         }
         if (!Double.isNaN(fix.bearingDeg)) {
             location.setBearing((float) fix.bearingDeg);
+            // An app may take a bearing without its error for a bad one.
+            Modern.setBearingAccuracy(location, (float) fix.bearingAccuracyDeg());
         }
         location.setAccuracy((float) fix.accuracyM);
         location.setTime(System.currentTimeMillis());

@@ -110,14 +110,19 @@ impl ShellApp {
         let area = l.dock_rect();
         let painter = ui.painter().with_clip_rect(area);
         // The picture of home or of the song goes on behind the bar; elsewhere it
-        // stands on a strip.
-        let ours = self.centre_is_ours() && self.opening.is_none();
-        if self.launcher_visible() {
+        // stands on a strip, as beside the picture of an app that opens.
+        let (ours, screen) = (self.ours_drawn(), self.stack.current());
+        if screen == Screen::Home && ours {
             self.home.wallpaper.paint(&painter, l.screen(), p);
-        } else if self.stack.current() == Screen::NowPlaying && ours {
-            self.draw_backdrop(&painter, l, p, self.now_ms());
+        } else if screen == Screen::NowPlaying && ours {
+            self.draw_backdrop(&painter, l, p);
         } else {
             painter.rect_filled(area, 0.0, p.dock);
+        }
+        let covered = self.opening_share();
+        if ours && covered > 0.0 {
+            let strip = Palette::DARK.dock.gamma_multiply(covered);
+            painter.rect_filled(area, 0.0, strip);
         }
         let panel = bar::PANEL;
         let panel = Rect::from_min_max(
@@ -135,11 +140,6 @@ impl ShellApp {
         self.draw_recents(ui, l, p, a);
         self.draw_slot(ui, l, p, a);
         self.draw_home_button(ui, l, p, a);
-    }
-
-    /// The home screen is what one sees.
-    fn launcher_visible(&self) -> bool {
-        self.stack.current() == Screen::Home && self.centre_is_ours() && self.opening.is_none()
     }
 
     /// The arrows, only while the car offers another size.
@@ -171,20 +171,21 @@ impl ShellApp {
 
     /// The clock, or the microphone while the assistant is at work. A tap starts or
     /// ends it.
-    fn draw_clock(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
+    fn draw_clock(&mut self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
         let hit = l.bar_hit(bar::CLOCK_HIT.center().y, bar::CLOCK_HIT.height());
         let response = widgets::hit(ui, hit, "dock-clock");
         let painter = ui.painter();
         let pill = l.bar_place(bar::CLOCK_CY, bar::CLOCK);
         let radius = pill.height() / 2.0;
         let active = assistant_active(self.state.assistant.phase);
+        // Only its colour moves, also beside a map.
+        let share = self.motion.pill(active);
+        painter.rect_filled(pill, radius, p.raised.lerp_to_gamma(p.amber, share));
         if active {
-            painter.rect_filled(pill, radius, p.amber);
             let side = pill.height() * 0.9;
             let place = Rect::from_center_size(pill.center(), vec2(side, side));
             icons::paint(painter, IconKind::Mic, place, Color32::BLACK);
         } else {
-            painter.rect_filled(pill, radius, p.raised);
             let clock = format::dock_clock(crate::app::unix_ms(), self.imperial());
             let mut font = widgets::bold_font(painter, l.text(bar::CLOCK_TEXT));
             let wide = widgets::figures_width(painter, &clock, &font) / l.px(bar::CLOCK_ROOM);
@@ -262,17 +263,15 @@ impl ShellApp {
             let Some(app) = apps.get(i) else {
                 if arranging {
                     let line = Stroke::new(2.0, p.text_dim);
-                    let radius = l.px(bar::RECENT_RADIUS);
-                    ui.painter()
-                        .rect_stroke(icon, radius, line, StrokeKind::Inside);
+                    icons::paint_tile_line(ui.painter(), icon.shrink(1.0), line);
                 }
                 continue;
             };
             let response = widgets::hit(ui, hit, ("dock-app", app));
             let (painter, press) = (ui.painter(), widgets::press(&response));
             let icon = press.shrink(icon);
-            paint_app(painter, app, tiles::icon_for(app), icon, 1.0, p);
-            press.paint_app(painter, app, icon, l.px(bar::RECENT_RADIUS));
+            paint_app(painter, app, tiles::icon_for(app), icon, 1.0);
+            press.paint_app(painter, app, icon);
             if arranging {
                 paint_badge(painter, icon, IconKind::Minus, l, p);
             } else if self.news(app) > 0 {

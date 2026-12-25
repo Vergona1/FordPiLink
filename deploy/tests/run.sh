@@ -329,6 +329,8 @@ check "Android's window is as wide as the wide part of the screen" $'width 1920\
     "$(sed -n 's/.*waydroid prop set persist.waydroid.\(width\|height\) /\1 /p' "$work/android")"
 check "movement inside the apps is left alone" "" "$(grep animator "$work/android" || true)"
 check "this comes before the session ends" 1 "$(sed -n '/ transition_animation_scale/,$p' "$work/android" | grep -c 'waydroid session stop')"
+check "Android begins dark, as the car screen does" 'cmd uimode night yes' \
+    "$(sed -n 's/^would run: waydroid shell -- \(cmd uimode .*\)/\1/p' "$work/android")"
 check "location app is installed as carlink" 1 "$(bash waydroid-setup.sh location x.apk | grep -c 'runuser -u carlink .*waydroid app install .*fordpilink-location.apk')"
 check "certify names the Google Play tile" 1 "$(bash waydroid-setup.sh certify | grep -c 'extra_apps = .*com.android.vending')"
 check "clock cap kept" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"

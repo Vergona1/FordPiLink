@@ -20,6 +20,7 @@ use crate::dictation::Target;
 use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
+use crate::motion::{self, CardKey, Edge};
 use crate::screen::Screen;
 use crate::sizes::{self, card, phone};
 use crate::theme::Palette;
@@ -47,21 +48,41 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let screen = l.screen();
-        self.draw_setup(ui, l, p, a, now_ms);
+        if self.setup.is_some() {
+            // Nothing of the settings may show or take taps around the sheet.
+            let area = l.beside_dock();
+            let _ = widgets::hit(ui, area, "setup-backdrop");
+            ui.painter().rect_filled(area, 0.0, p.background);
+            let mark = motion::mark(ui);
+            self.draw_setup(ui, l, p, a, now_ms);
+            self.motion.enter(ui, mark);
+        }
         if self.type_sheet.is_some() {
             self.draw_type_sheet(ui, l, p, screen, now_ms);
         }
+        // Nothing moves over a map.
+        let still = !self.centre_is_ours();
+        let leaving = self.motion.begin_cards(ui);
         let card = self.assistant_card(ui.painter(), l, p);
         if let Some(card) = &card {
+            let mark = motion::mark(ui);
             self.draw_assistant(ui, l, p, a, card);
+            let key = CardKey::Assistant;
+            self.motion.card(ui, key, Edge::Bottom, mark, still);
         }
         if self.state.arrival.is_some() {
+            let mark = motion::mark(ui);
             self.draw_arrival(ui, l, p, a, now_ms);
+            let key = CardKey::Arrival;
+            self.motion.card(ui, key, Edge::Top, mark, still);
         }
         if let Some(card) = self.call_card(l) {
+            let mark = motion::mark(ui);
             self.draw_incoming_call(ui, l, p, a, &card);
+            self.motion.card(ui, CardKey::Call, Edge::Top, mark, still);
         }
-        self.draw_toasts(ui, l, p, card.map(|card| card.rect));
+        self.draw_toasts(ui, l, p, card.map(|card| card.rect), still);
+        self.motion.end_cards(ui, leaving, still);
     }
 
     /// The cover drawn instead of the whole UI while the daemon is away.
@@ -170,7 +191,7 @@ impl ShellApp {
         let response = widgets::hit(ui, hit, "assistant-close");
         let side = l.px(60.0);
         let button = Rect::from_center_size(hit.center(), vec2(side, side));
-        painter.circle_filled(button.center(), side / 2.0, p.raised);
+        painter.circle_filled(button.center(), side / 2.0, p.surface_hi);
         icons::paint(painter, IconKind::Close, button.shrink(side * 0.1), p.text);
         widgets::press(&response).paint(painter, button, side / 2.0, p.pressed);
         if response.clicked() {
@@ -347,7 +368,7 @@ impl ShellApp {
     /// and away from the keyboard. A tap dismisses one. The phone screen with a call
     /// has its buttons there: one message then, and above it all when the assistant
     /// has the lower edge.
-    fn draw_toasts(&mut self, ui: &Ui, l: &Layout, p: &Palette, card: Option<Rect>) {
+    fn draw_toasts(&mut self, ui: &Ui, l: &Layout, p: &Palette, card: Option<Rect>, still: bool) {
         let painter = ui.painter();
         // Over an app only what must be seen.
         let news = self.centre_is_ours();
@@ -356,10 +377,10 @@ impl ShellApp {
         let above = self.keyboard_shown() || (call && card.is_some());
         let most = if call { 1 } else { TOASTS_SHOWN };
         let mut place = Toasts::new(l, card, above, self.question_height(l));
+        let edge = if above { Edge::Top } else { Edge::Bottom };
         let mut dismissed = None;
-        for (index, toast) in self
-            .state
-            .toasts
+        let toasts = &self.state.toasts;
+        for (index, toast) in toasts
             .iter()
             .enumerate()
             .rev()
@@ -367,6 +388,7 @@ impl ShellApp {
             .take(most)
         {
             let rect = place.next(l);
+            let mark = motion::mark(ui);
             // The id counts from the oldest toast, so it stays with its toast when a
             // newer one arrives.
             if widgets::hit(ui, rect, ("toast", count - index, toast.at_ms)).clicked() {
@@ -391,6 +413,10 @@ impl ShellApp {
             let line = widgets::fit_text(painter, &toast.text, size, room);
             let at = pos2(left, rect.center().y);
             widgets::text(painter, at, Align2::LEFT_CENTER, &line, size, p.text);
+            let peers = toasts.iter().take(index);
+            let same = peers.filter(|t| t.at_ms == toast.at_ms).count();
+            let key = CardKey::Toast(toast.at_ms, same);
+            self.motion.card(ui, key, edge, mark, still);
         }
         if let Some(index) = dismissed {
             self.state.dismiss_toast(index);
@@ -825,7 +851,7 @@ mod tests {
                 screen: Screen::Home,
                 failures: 0,
                 there: None,
-                over_player: false,
+                from: 0,
             });
             l.home().icon_rect(1).center()
         };
@@ -846,7 +872,7 @@ mod tests {
                 assert!(l.beside_dock().contains(at), "{name} {w}x{h}");
                 let actions = tap(&l, at, |ui, a| {
                     app.draw_screen(ui, &l, &palette, a, 0);
-                    app.draw_opening(ui, &l, &palette, a, 0);
+                    app.draw_opening(ui, &l, a, 0);
                     app.draw_overlays(ui, &l, &palette, a, 0);
                 });
                 let opened = actions.iter().any(|a| matches!(a, UiAction::OpenApp(_)));

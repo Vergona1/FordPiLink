@@ -285,11 +285,6 @@ impl ShellApp {
         let view = sheet.view(pairing, wifi.is_some(), now_ms);
         let g = geometry(l);
         let painter = ui.painter().clone();
-        // Nothing of the settings may show or take taps around the sheet.
-        let mut all = l.screen();
-        all.min.x += l.dock_w;
-        let _ = widgets::hit(ui, all, "setup-backdrop");
-        painter.rect_filled(all, 0.0, p.background);
 
         let title = "Set up with your phone";
         let pen = &Pen::new(ui, l, p);

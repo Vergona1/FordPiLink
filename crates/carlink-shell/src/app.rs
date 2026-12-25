@@ -29,6 +29,7 @@ use crate::inbox::{self, SharedInbox};
 use crate::ipc_client::{self, Wake};
 use crate::keyboard::{KeyRepeat, Keyboard};
 use crate::layout::{Layout, TAP_MAX_S};
+use crate::motion::{self, Motion, STEP};
 use crate::screen::{PhoneTab, Screen, ScreenStack, SettingsPage};
 use crate::search::SearchModel;
 use crate::state::{Gates, ShellInput, ShellState, TOAST_TTL_MS};
@@ -57,6 +58,9 @@ const MINUTE_MS: u64 = 60_000;
 /// How long the picture of an app that opens stays once the app is in front, ms.
 /// Until then the compositor may still show the window that was there before.
 pub(crate) const OPENING_HOLD_MS: u64 = 250;
+/// The picture of an app that opens is not shown when the app is in front within this
+/// time of the tap, ms.
+pub(crate) const OPENING_WAIT_MS: u64 = 150;
 /// How long the arrows wait for the car to give the picture another size, ms.
 const SIZE_SWITCH_MS: u64 = 2_000;
 /// How long the dock stays over a fullscreen video, ms.
@@ -65,8 +69,6 @@ const DOCK_LINGER_MS: u64 = 5_000;
 const ANIMATION_REPAINT_MS: u64 = 250;
 /// Redraw interval while a key is held for repeat, ms.
 const KEY_REPEAT_REPAINT_MS: u64 = 40;
-/// Between two pictures of something that moves: the car shows 30 a second.
-const STEP: Duration = Duration::from_nanos(33_333_333);
 /// After a `Hello`, how long the shell waits for the daemon's `Foreground` replay
 /// before it reports its own screen, ms. Reporting earlier could tell a daemon
 /// that has Waze in front that the launcher is.
@@ -212,12 +214,18 @@ pub struct ShellApp {
     pub(crate) nav_choices: Vec<Place>,
     pub(crate) list_offset: usize,
     pub(crate) started: Instant,
+    /// A time that stands still, for tests and for pictures of the demo.
+    clock: Option<u64>,
+    /// What moves on the screen.
+    pub(crate) motion: Motion,
     /// The launcher's pages, gestures and picture.
     pub(crate) home: HomeView,
     /// An app that was started, until it is in front.
     pub(crate) opening: Option<Opening>,
     /// An external app showed through as of the last pump.
     seen_uncovered: bool,
+    /// Our notice was there in place of a video as of the last pump.
+    seen_gate: bool,
     /// The window is marked as see-through. It is made that way.
     see_through: bool,
     /// The apps in the side bar.
@@ -230,6 +238,8 @@ pub struct ShellApp {
     fade: (Palette, Palette, u64),
     /// The player was in front when these colours were chosen.
     fade_player: bool,
+    /// A finger is on the glass.
+    touched: bool,
     external_mode: ExternalMode,
     /// Strip mode: the window is currently shrunk to the dock.
     window_external: bool,
@@ -304,15 +314,19 @@ impl ShellApp {
             nav_choices: Vec::new(),
             list_offset: 0,
             started: Instant::now(),
+            clock: None,
+            motion: Motion::default(),
             home: HomeView::default(),
             opening: None,
             seen_uncovered: false,
+            seen_gate: false,
             see_through: true,
             recents: Recents::default(),
             seen_app: None,
             home_press: HomePress::Up,
             fade: (Palette::DARK, Palette::DARK, 0),
             fade_player: false,
+            touched: false,
             external_mode: options.external_mode,
             window_external: false,
             dock_until: None,
@@ -364,7 +378,13 @@ impl ShellApp {
 
     /// Monotonic milliseconds since the window opened.
     pub fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.clock
+            .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
+    }
+
+    /// Stops the clock at `ms`, to see one moment of something that moves.
+    pub fn set_clock(&mut self, ms: u64) {
+        self.clock = Some(ms);
     }
 
     /// The layout for a window of `window_w` x `window_h` pixels. The car's safe
@@ -466,14 +486,13 @@ impl ShellApp {
 
     /// The player is on the screen. It is dark by day too, for its cover.
     fn player_in_front(&self) -> bool {
-        if let Some(opening) = &self.opening {
-            return opening.over_player;
-        }
-        self.stack.current() == Screen::NowPlaying && self.centre_is_ours() && self.player_shown()
+        self.stack.current() == Screen::NowPlaying
+            && (self.centre_is_ours() || self.opening.is_some())
+            && self.player_shown()
     }
 
     /// The colours to draw with now: between day and night they cross over once,
-    /// with the player they change at once.
+    /// with the player they change at once. Under a finger they wait.
     fn faded_palette(&mut self, now_ms: u64) -> Palette {
         let to = self.palette();
         let player = self.player_in_front();
@@ -481,16 +500,70 @@ impl ShellApp {
         // The first colours are simply there.
         if self.fade.2 == 0 || moved {
             self.fade = (to, to, now_ms.max(1));
-        } else if to != self.fade.1 {
-            self.fade = (self.fade.1, to, now_ms.max(1));
+        } else if to != self.fade.1 && !self.touched {
+            self.fade = (self.fade_at(now_ms), to, now_ms.max(1));
         }
-        let (from, _, since) = self.fade;
+        self.fade_at(now_ms)
+    }
+
+    /// The colours of the fade at a time.
+    pub(crate) fn fade_at(&self, now_ms: u64) -> Palette {
+        let (from, to, since) = self.fade;
         let t = now_ms.saturating_sub(since) as f32 / theme::FADE_MS as f32;
         if t >= 1.0 || from == to {
             to
         } else {
             from.mix(&to, t)
         }
+    }
+
+    /// How much one sees of the picture of an app that opens.
+    pub(crate) fn opening_share(&self) -> f32 {
+        let now = self.motion.now();
+        self.opening.as_ref().map_or(0.0, |o| o.share(now))
+    }
+
+    /// One of our screens is drawn. It also stays until the picture of an app that
+    /// opens has covered it.
+    pub(crate) fn ours_drawn(&self) -> bool {
+        (self.centre_is_ours() || self.opening.is_some()) && self.opening_share() < 1.0
+    }
+
+    /// The page of ours that one sees.
+    fn place(&self) -> Option<motion::Place> {
+        if !self.ours_drawn() || self.state.video_gate_closed() {
+            return None;
+        }
+        let screen = self.stack.current();
+        let (steps, part, tabs) = match screen {
+            Screen::NowPlaying => self.music.place(),
+            Screen::Phone => {
+                let quiet = self.state.call.status == CallStatus::Idle;
+                let contact = self.contact_shown.as_ref().filter(|_| quiet);
+                let shown = contact.map(|c| c.name.clone());
+                (
+                    usize::from(shown.is_some()),
+                    shown.unwrap_or_default(),
+                    false,
+                )
+            }
+            _ => (0, String::new(), false),
+        };
+        let page = if screen == Screen::Settings {
+            self.stack.page()
+        } else {
+            SettingsPage::Main
+        };
+        let steps = steps + usize::from(page != SettingsPage::Main);
+        let setup = self.setup.is_some();
+        Some(motion::Place {
+            depth: (self.stack.depth() + usize::from(setup), steps),
+            screen,
+            page,
+            part: if setup { "setup".into() } else { part },
+            tabs: tabs && !setup,
+            call: screen == Screen::Phone && self.state.call.status != CallStatus::Idle,
+        })
     }
 
     /// Starts an app from its icon.
@@ -510,13 +583,18 @@ impl ShellApp {
                     return;
                 }
                 if self.centre_is_ours() {
+                    let now = self.now_ms();
+                    // The picture of an app that is there already stays, for another try
+                    // or for the next app.
+                    let before = self.opening.take();
+                    let before = before.filter(|o| o.app == app || o.share(now) > 0.0);
                     self.opening = Some(Opening {
                         app: app.clone(),
-                        since: self.now_ms(),
+                        since: now,
+                        from: before.map_or(now + OPENING_WAIT_MS, |o| o.from),
                         screen: self.stack.current(),
                         failures: self.state.launch_failures,
                         there: None,
-                        over_player: self.player_in_front(),
                     });
                 }
                 self.send(ShellCommand::Launch { app });
@@ -524,26 +602,28 @@ impl ShellApp {
         }
     }
 
-    /// Shows the picture of an app that comes to the front in place of our own
-    /// screen, tapped or not, and ends it when the app is there or will not come.
+    /// Keeps our own screen, or the picture of an app that opens, until the window of
+    /// the app is there, tapped or not. Ends it when the app will not come.
     fn watch_opening(&mut self, now_ms: u64) {
         // With the video gate closed our notice is there instead of the app.
         let external = !self.centre_is_ours();
         let was = std::mem::replace(&mut self.seen_uncovered, external);
         let came = external && !was;
+        let gated = std::mem::replace(&mut self.seen_gate, self.state.video_gate_closed());
         if came && let Some(app) = self.state.foreground.clone() {
-            // Without a tap the last picture tells what it replaces.
-            let (since, over_player) = match &self.opening {
-                Some(opening) if opening.app == app => (opening.since, opening.over_player),
-                _ => (now_ms, self.fade_player),
+            let (since, from) = match &self.opening {
+                Some(opening) if opening.app == app => (opening.since, opening.from),
+                // In place of our notice, not of the screen below it.
+                _ if gated => (now_ms, now_ms.saturating_sub(motion::OPENING_MS as u64)),
+                _ => (now_ms, now_ms + OPENING_WAIT_MS),
             };
             self.opening = Some(Opening {
                 app,
                 since,
+                from,
                 screen: self.stack.current(),
                 failures: self.state.launch_failures,
                 there: Some(now_ms),
-                over_player,
             });
         }
         let over = self.opening.as_ref().is_some_and(|o| {
@@ -999,6 +1079,7 @@ impl ShellApp {
     /// Per-frame housekeeping: inputs, answers, debounce, the watches, and the
     /// screen notification to the daemon.
     pub(crate) fn pump(&mut self, now_ms: u64) {
+        self.motion.set_now(now_ms);
         let mut inputs = Vec::new();
         self.transport.drain(unix_ms(), &mut inputs);
         for input in inputs {
@@ -1368,6 +1449,10 @@ impl ShellApp {
     /// Opens what no `--screen` names, for pictures of the demo. `false` when it does
     /// not know `name` either.
     pub fn show_page(&mut self, name: &str) -> bool {
+        if name == "opening" {
+            self.show_opening();
+            return true;
+        }
         let settings = match name {
             "driving" => Some(SettingsPage::Driving),
             "spotify" => Some(SettingsPage::Spotify),
@@ -1416,6 +1501,19 @@ impl ShellApp {
         true
     }
 
+    /// Shows the picture of an app that opens, without starting the app.
+    fn show_opening(&mut self) {
+        let now = self.now_ms();
+        self.opening = Some(Opening {
+            app: AppId::Waze,
+            since: now,
+            from: now,
+            screen: self.stack.current(),
+            failures: self.state.launch_failures,
+            there: None,
+        });
+    }
+
     /// How long until the screen needs the next redraw when nothing happens: what the
     /// daemon reports and what the user does wake the window by themselves.
     fn next_repaint(&self, now_ms: u64) -> Duration {
@@ -1462,22 +1560,16 @@ impl ShellApp {
             let left = (toast.at_ms + TOAST_TTL_MS).saturating_sub(now_ms);
             wait = wait.min(left.max(1));
         }
-        if let Some(opening) = &self.opening {
-            let left = opening.there.map_or(ANIMATION_REPAINT_MS, |there| {
-                (there + OPENING_HOLD_MS).saturating_sub(now_ms)
-            });
+        if let Some(left) = self.opening.as_ref().and_then(|o| o.next_ms(now_ms)) {
             wait = wait.min(left.max(1));
-        }
-        if self.stack.current() == Screen::NowPlaying
-            && self.centre_is_ours()
-            && let Some(soon) = self.music_repaint_ms()
-        {
-            wait = wait.min(soon);
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));
         }
-        let wait = Duration::from_millis(wait);
+        let mut wait = Duration::from_millis(wait);
+        if let Some(soon) = self.motion.wait() {
+            wait = wait.min(soon);
+        }
         if self.fade.0 != self.fade.1 && now_ms.saturating_sub(self.fade.2) < theme::FADE_MS {
             wait.min(STEP)
         } else {
@@ -1574,6 +1666,10 @@ impl eframe::App for ShellApp {
         ctx.set_pixels_per_point(1.0);
         let now = self.now_ms();
         self.pump(now);
+        self.touched = ctx.input(|i| i.pointer.any_down());
+        if self.state.ready() && self.stack.current() == Screen::NowPlaying && self.ours_drawn() {
+            self.begin_music(now);
+        }
         let palette = self.faded_palette(now);
         theme::apply(&ctx, &palette);
         self.covers.receive(&ctx, now);
@@ -1594,11 +1690,17 @@ impl eframe::App for ShellApp {
         }
 
         let layout = self.window_layout(ui.max_rect().size());
-        // Beside an app the side bar stands on a dark strip, by day too.
-        let dock_palette = if self.centre_is_ours() || self.opening.is_some() {
-            palette
-        } else {
-            Palette::DARK
+        let reduced = self.look().reduce_motion;
+        self.motion.begin(now, layout.px(1.0), reduced);
+        self.motion.fit(layout.screen());
+        let place = self.place().filter(|_| self.state.ready());
+        self.motion.show(place);
+        // Beside an app the side bar stands on a dark strip, by day too, and also
+        // beside the picture of one that opens.
+        let dock_palette = match self.opening_share() {
+            _ if !self.ours_drawn() => Palette::DARK,
+            share if share > 0.0 => palette.mix(&Palette::DARK, share),
+            _ => palette,
         };
         self.apply_tap_options(&ctx, &layout);
         self.sync_see_through(&ctx);
@@ -1648,15 +1750,14 @@ impl eframe::App for ShellApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(&mut root, |ui| {
-                if self.opening.is_some() {
-                    self.draw_opening(ui, &layout, &palette, &mut actions, now);
-                } else if !ours {
-                    // An external app shows through; overlays are drawn below.
-                } else if self.state.video_gate_closed() {
+                // Without a screen of ours an external app shows through; overlays
+                // are drawn below.
+                if self.state.video_gate_closed() {
                     crate::ui::media::draw_video_hidden(ui.painter(), &layout, &palette);
-                } else {
+                } else if self.ours_drawn() {
                     self.draw_screen(ui, &layout, &palette, &mut actions, now);
                 }
+                self.draw_opening(ui, &layout, &mut actions, now);
             });
 
         self.draw_overlays(&mut root, &layout, &palette, &mut actions, now);
@@ -2344,7 +2445,7 @@ mod tests {
             screen: Screen::Home,
             failures: 0,
             there: None,
-            over_player: false,
+            from: 0,
         });
         app.open(Screen::Phone);
         assert!(app.opening.is_none() && app.sent.contains(&ShellCommand::GoHome));

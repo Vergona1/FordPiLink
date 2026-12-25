@@ -34,6 +34,8 @@ pub(crate) fn demo_sized(size: &str) -> ShellApp {
     let options = Options::parse_from(argv).expect("options");
     let mut app = demo_app(&options, Arc::new(Config::default()));
     app.pump(0);
+    // Most tests look at where things end. Those about the way there switch it on.
+    app.motion.set_instant(true);
     app
 }
 

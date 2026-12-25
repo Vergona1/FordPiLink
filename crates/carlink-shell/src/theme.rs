@@ -65,10 +65,6 @@ pub const CALL: Color32 = Color32::from_rgb(0x1F, 0x9D, 0x46);
 /// Buttons that take a call, by day and by night. White words go on it.
 pub const ANSWER: Color32 = Color32::from_rgb(0x18, 0x70, 0x34);
 
-/// White 22 %: the line around the assistant's icon, which is close to the curves
-/// of the home picture.
-pub const ASSISTANT_EDGE: Color32 = Color32::from_rgba_premultiplied(56, 56, 56, 56);
-
 /// Black 28 %, over a bright or coloured ground under the finger.
 const PRESSED_BRIGHT: Color32 = Color32::from_black_alpha(71);
 /// Black 35 %, over the assistant's icon.
@@ -99,6 +95,27 @@ pub fn app_colours(app: &AppId) -> (Color32, Color32) {
         AppId::Settings => (rgb(0x5B, 0x6B, 0x73), Color32::WHITE),
         AppId::Home | AppId::Browser | AppId::Android(_) => (rgb(0x2D, 0x55, 0x65), Color32::WHITE),
     }
+}
+
+/// The least contrast of `ink` on any of `grounds`.
+fn clearest(ink: Color32, grounds: &[Color32]) -> f64 {
+    let all = grounds.iter().map(|ground| contrast(ink, *ground));
+    all.fold(f64::INFINITY, f64::min)
+}
+
+/// The see-through colour that looks like `seen` on `ground`.
+fn glaze(seen: Color32, ground: Color32, alpha: u8) -> Color32 {
+    let rest = 1.0 - f32::from(alpha) / 255.0;
+    let part = |seen: u8, ground: u8| {
+        let own = f32::from(seen) - f32::from(ground) * rest;
+        (own.round() as u8).min(alpha)
+    };
+    Color32::from_rgba_premultiplied(
+        part(seen.r(), ground.r()),
+        part(seen.g(), ground.g()),
+        part(seen.b(), ground.b()),
+        alpha,
+    )
 }
 
 /// `wash`, or `other` where `wash` could hardly be seen on `ground`.
@@ -140,27 +157,49 @@ impl Palette {
         }
     }
 
-    /// The colours on the way from `self` to `to`, `t` in `0.0..=1.0`.
+    /// The colours on the way from `self` to `to`, `t` in `0.0..=1.0`. Grounds fade.
+    /// What is written on them changes at once, when the new colour is the clearer
+    /// one: half way, words and ground would be the same grey.
     #[must_use]
     pub fn mix(&self, to: &Palette, t: f32) -> Palette {
+        if t <= 0.0 {
+            return *self;
+        }
+        if t >= 1.0 {
+            return *to;
+        }
         let m = |a: Color32, b: Color32| a.lerp_to_gamma(b, t);
+        let background = m(self.background, to.background);
+        let surface = m(self.surface, to.surface);
+        let surface_hi = m(self.surface_hi, to.surface_hi);
+        let accent = m(self.accent, to.accent);
+        let clearer = |a: Color32, b: Color32, grounds: &[Color32]| {
+            clearest(b, grounds) > clearest(a, grounds)
+        };
+        let turned = clearer(self.text, to.text, &[background, surface, surface_hi]);
+        let ink = |a: Color32, b: Color32| if turned { b } else { a };
+        let on_accent = if clearer(self.on_accent, to.on_accent, &[accent]) {
+            to.on_accent
+        } else {
+            self.on_accent
+        };
         Palette {
-            background: m(self.background, to.background),
+            background,
             dock: m(self.dock, to.dock),
-            surface: m(self.surface, to.surface),
+            surface,
             key: m(self.key, to.key),
-            surface_hi: m(self.surface_hi, to.surface_hi),
-            text: m(self.text, to.text),
-            text_dim: m(self.text_dim, to.text_dim),
-            accent: m(self.accent, to.accent),
-            on_accent: m(self.on_accent, to.on_accent),
-            warning: m(self.warning, to.warning),
-            danger: m(self.danger, to.danger),
+            surface_hi,
+            text: ink(self.text, to.text),
+            text_dim: ink(self.text_dim, to.text_dim),
+            accent,
+            on_accent,
+            warning: ink(self.warning, to.warning),
+            danger: ink(self.danger, to.danger),
             danger_fill: m(self.danger_fill, to.danger_fill),
-            ok: m(self.ok, to.ok),
+            ok: ink(self.ok, to.ok),
             amber: m(self.amber, to.amber),
             badge: m(self.badge, to.badge),
-            raised: m(self.raised, to.raised),
+            raised: glaze(surface, background, m(self.raised, to.raised).a()),
             pressed: m(self.pressed, to.pressed),
             glass: m(self.glass, to.glass),
             edge: m(self.edge, to.edge),
@@ -406,6 +445,34 @@ mod tests {
         let (day, night) = (Palette::LIGHT, Palette::DARK);
         assert_eq!(day.mix(&night, 0.0), day);
         assert_eq!(day.mix(&night, 1.0), night);
+    }
+
+    #[test]
+    fn words_stay_readable_while_day_and_night_cross_over() {
+        for (from, to) in [
+            (Palette::LIGHT, Palette::DARK),
+            (Palette::DARK, Palette::LIGHT),
+        ] {
+            let mut last = from;
+            for step in 0..=100 {
+                let p = from.mix(&to, step as f32 / 100.0);
+                let raised = p.background.blend(p.raised);
+                for ground in [p.background, p.surface, p.surface_hi, raised] {
+                    let ratio = contrast(p.text, ground);
+                    assert!(ratio >= 3.0, "{step}: {ratio:.2} on {ground:?}");
+                }
+                for behind in p.curves {
+                    let ratio = contrast(p.text, behind.blend(p.name_pill));
+                    assert!(ratio >= 3.0, "{step}: {ratio:.2} for a name");
+                }
+                assert!(contrast(p.on_accent, p.accent) >= 3.0, "{step}");
+                // A pill fades with its ground, and nothing jumps.
+                assert!(raised.r().abs_diff(p.surface.r()) <= 2, "{step}");
+                assert!(p.raised.a().abs_diff(last.raised.a()) <= 4, "{step}");
+                assert!(p.raised.r().abs_diff(last.raised.r()) <= 6, "{step}");
+                last = p;
+            }
+        }
     }
 
     #[test]

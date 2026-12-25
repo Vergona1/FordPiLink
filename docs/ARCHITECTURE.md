@@ -292,7 +292,8 @@ gpsd TPV (optional USB GNSS) ─────────────────
 
 **The direction of the car.** A map turns with the car only when a position has a bearing. The sentences of
 the car have none while it stands, so `location/heading.rs` gives every position the direction of the last
-move and keeps it in `<data_dir>/heading` over a restart. Our app in Android (`TestProvider`) sends it on `gps`
+move and keeps it in `<data_dir>/heading` over a restart. It is where the car points: in reverse the course
+is turned round, by the fresh gear, or, when that is not known, by the last direction while the car is slow. Our app in Android (`TestProvider`) sends it on `gps`
 and `fused` with its error, also for a position that it repeats. Only the backup way without our app
 (`cmd location`) has no field for it.
 
@@ -444,7 +445,7 @@ module; the summary below is what other crates may rely on.
 | `android` | `AndroidPhase { Off, Starting, Restarting, Up, Stuck }`, `AndroidStatus { phase, opening, drawing }`: how far Android is, and which of its apps is on its way |
 | `patience` | `Patience`, `Say`: a failure that is tried again is info at first and a warning only when it lasts |
 | `apps` | `AppId`, `AppInfo`, `MusicKind`, `MusicItem`, `MusicTarget`, `NowPlaying`, `MediaSource`, `VideoItem`, `VideoTarget`, `VideoStatus`, `SeekTo`, `CallState` (+ `waiting: Option<WaitingCall>`), `CallStatus`, `ContactsRead`, `Contact`, `PhoneNumber`, `PhoneLists`, `CallRecord`, `CallKind`, `SpotifyAccount`, `SignInState`, `SpotifyStatus`, `AssistantPhase`, `AssistantUiState`, `AssistantSpend` |
-| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all, read_lists}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, turn_map_with_car, report, progress}`, `AppLauncher::restart_android`, `MusicPlayer::restart` |
+| `services` | traits `Navigator`, `MusicPlayer`, `VideoPlayer`, `Telephony`, `AppLauncher`, `VehicleDataSource`, `SpeechAudio`, `SpeechControl`, `LocalAudio`; `SpeechStream`, `SpeechRequest`, `SpeechKind`, `SpeechDirection`, `SpeechCloseReason`, `AudioNode`. Methods with a `NotSupported` default body: `Telephony::{reject_waiting, swap_calls, hang_up_all, read_lists}`, `AppLauncher::open_sign_in_page`, `LocalAudio::find_nodes_by_property`, `Navigator::{add_stop, remove_stops, route_options, choose_route, set_route_preferences, turn_map_with_car, report, progress}`, `AppLauncher::restart_all`, `MusicPlayer::restart` |
 | `ipc` | `ShellCommand`, `ShellEvent`, `MusicCommand`, `VideoCommand`, `CallCommand`, `SpotifyCommand`, `PairingCommand`, `DestinationInput`, `PairingState`, `PairedDevice`, `SettingsSnapshot`; `encode_line`, `decode_line`, `LineBuffer`, `IPC_VERSION`, `MAX_LINE_BYTES` |
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
@@ -862,19 +863,29 @@ the shell does not wait for the app.
 is known is taken out of `NavigationService` first (`TakenRoute`) and goes on afterwards, with the stops of
 Google Maps; when a tap on another app comes in between, the card "Continue the route?" offers it. Of a route
 that was started inside the app only Waze itself may know the way. YouTube gets a new browser. Spotify is a
-part of the daemon: `ConnectDevice` ends its session and makes a new one, and what played goes on.
-`restart_android` tells `Health` that the owner wants it; the rest is the way of a broken Android.
+part of the daemon: `ConnectDevice` ends its session and makes a new one. Nobody waits for that: `EitherMusic`
+looks on in the background and lets go on what played as soon as Spotify has its connection, up to 10 min
+later, unless the driver wanted something else meanwhile. `restart_all` tells `Health` that the owner wants
+Android anew (the rest is the way of a broken Android), ends YouTube, and restarts Spotify too.
+A restart that stops a route, and that of all apps, needs a second tap; by voice the assistant asks first
+when a route would be lost for good, and always for all apps.
 
 **How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` (the default) draws 10 points
-above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below. A new
+above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below.
+A finer map moves less smoothly: on the Pi 26.6 pictures a second were measured at 80 per cent and 22.7 at 90,
+in the usual part of the screen; the wide part at 75 was not measured. The stream has its own share in how a
+moving map looks: `media.encoder_max_qp` (42) limits how coarse a picture may get, and the bitrate that
+grows with the size ends at 5.5 Mbit/s. Both are chosen, not measured. A new
 scale may end a route, so it waits, like the scale of the other part of the screen, until some looks in a row
-at the map app say that no route runs (`android_watch::fit_scale`).
+at the map app say that no route runs (`android_watch::fit_scale`). With no map app in front, and no route
+known, it comes at once. After a choice in the settings a message says what it waits for.
 
 **A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.
-The cause is not proven. After each change of size while Waze or Google Maps was opened last,
-`carlink-intent redraw` shows Android's home screen for a moment and the app again: Android gives it a new
-surface, its process and its route stay. It does nothing when another app is in front.
-`redraw_after_resize = false` turns it off. No picture is looked at: a map at night, or without internet,
+The cause is not proven. With `redraw_after_resize = true` (off by default), after each change of size while
+Waze or Google Maps was opened last, `carlink-intent redraw` shows Android's home screen for a moment and the app again: Android gives it a new
+surface, its process and its route stay. Nothing covers Android's home screen meanwhile. It does nothing when
+another app is in front, and opens an app that did not come back again. That it helps is not proven either, so it
+stays off until `maps-check.sh --redraw` has shown it in the car. No picture is looked at: a map at night, or without internet,
 is dark and flat too.
 
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
@@ -1339,7 +1350,9 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   a task fail, not press something else.
 * **The names of Waze's settings for the map** ("Map display", "Keep map north up") come from help pages too.
   A wrong one makes `turn_map_with_car` fail and changes nothing; `nav.control.waze_labels` corrects it.
-* **The empty map of Waze** has not been reproduced: whether the new surface helps is open. "Restart" does.
+* **The empty map of Waze** has not been reproduced, and no remedy is proven. A restart of the app is expected
+  to help, but without internet the map stays empty after it too. In the car, while it is empty: run
+  `maps-check.sh` as it is, then with `--redraw`, and only then restart Waze.
 * **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
   there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the

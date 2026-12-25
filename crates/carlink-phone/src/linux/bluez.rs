@@ -32,7 +32,9 @@ use super::{HFP_AG_UUID, HfpLink, bounded, bus_error, name_owner};
 use crate::PairingCommand;
 use crate::once::Outage;
 use crate::pairing::PairingMachine;
-use crate::reconnect::{self, KnownPhone, Outcome, Reconnect, outcome_of};
+use crate::reconnect::{
+    self, CarWatch, KnownPhone, Outcome, Reconnect, outcome_of, wants_bluetooth,
+};
 use crate::service::COMMAND_TIMEOUT;
 
 pub(super) const BLUEZ: &str = "org.bluez";
@@ -74,8 +76,6 @@ const SAME_END: Duration = Duration::from_secs(5);
 const CALLED_BACK: Duration = Duration::from_secs(30);
 /// Ended again within this time, somebody does not want it.
 const UNWANTED: Duration = Duration::from_secs(60);
-/// A car that was away for less than this only lost the link for a moment.
-const CAR_AWAY: Duration = Duration::from_secs(60);
 /// The answer to pairing while Bluetooth is switched off.
 const SWITCHED_OFF: &str = "Bluetooth is switched off in Settings";
 
@@ -181,27 +181,6 @@ impl Agent {
     }
 }
 
-/// Tells a start of the car from a short loss of its link.
-#[derive(Debug, Default)]
-struct CarWatch {
-    up: bool,
-    down_since: Option<Instant>,
-}
-
-impl CarWatch {
-    /// `true` when the car was started.
-    fn started(&mut self, up: bool, now: Instant) -> bool {
-        if std::mem::replace(&mut self.up, up) == up {
-            return false;
-        }
-        if !up {
-            self.down_since = Some(now);
-            return false;
-        }
-        self.down_since.take().is_none_or(|at| now >= at + CAR_AWAY)
-    }
-}
-
 /// The last hands-free link: whose it was, and when it began and ended.
 #[derive(Debug)]
 struct LastLink {
@@ -297,8 +276,9 @@ async fn run(
         if shutdown.is_triggered() {
             return;
         }
+        let on = wants_bluetooth(&settings.get().phone, &car, false, Instant::now());
         let ready = tokio::select! {
-            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg, settings.get().phone.bluetooth)) => r,
+            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg, on)) => r,
             _ = shutdown.wait() => return,
         };
         match ready {
@@ -309,7 +289,7 @@ async fn run(
                 let mut actor = Actor {
                     cfg: cfg.clone(),
                     settings: settings.clone(),
-                    bluetooth: now.phone.bluetooth,
+                    bluetooth: on,
                     auto_connect: now.phone.auto_connect,
                     car_events: &mut car_events,
                     car: &mut car,
@@ -594,8 +574,10 @@ impl Actor<'_> {
     /// Takes over the switches of the Settings screen.
     async fn follow_settings(&mut self, now: Instant) {
         let cfg = self.settings.get();
-        if self.bluetooth != cfg.phone.bluetooth {
-            self.bluetooth = cfg.phone.bluetooth;
+        let pairing = self.machine.is_open(mono_ms());
+        let on = wants_bluetooth(&cfg.phone, self.car, pairing, now);
+        if self.bluetooth != on {
+            self.bluetooth = on;
             self.next_devices = now;
             if !self.bluetooth {
                 self.close_window().await;
@@ -615,7 +597,11 @@ impl Actor<'_> {
             }
             PairingCommand::Start { reply } => {
                 let seconds = self.cfg.pairing_timeout_s;
-                let result = self.set_window(true, seconds).await;
+                // Away from the car it is off; pairing at home must still work.
+                let result = match self.switch_on().await {
+                    Ok(()) => self.set_window(true, seconds).await,
+                    Err(e) => Err(e),
+                };
                 match &result {
                     // The window is only recorded as open once BlueZ accepted it.
                     Ok(()) => {
@@ -657,6 +643,14 @@ impl Actor<'_> {
                 let _ = reply.send(result);
             }
         }
+    }
+
+    async fn switch_on(&mut self) -> ServiceResult<()> {
+        if !self.bluetooth {
+            set_power(&self.conn, &self.adapter, true).await?;
+            self.bluetooth = true;
+        }
+        Ok(())
     }
 
     async fn set_window(&self, on: bool, timeout_s: u32) -> ServiceResult<()> {
@@ -1176,20 +1170,6 @@ pub(super) async fn set_prop(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_short_loss_of_the_car_is_not_a_start() {
-        let mut car = CarWatch::default();
-        let start = Instant::now();
-        let s = |s: u64| start + Duration::from_secs(s);
-        assert!(!car.started(false, s(0)));
-        assert!(car.started(true, s(1)), "the first one");
-        assert!(!car.started(true, s(2)));
-        assert!(!car.started(false, s(100)));
-        assert!(!car.started(true, s(120)));
-        assert!(!car.started(false, s(200)));
-        assert!(car.started(true, s(300)));
-    }
 
     #[test]
     fn only_a_link_that_worked_can_be_disconnected_on_purpose() {

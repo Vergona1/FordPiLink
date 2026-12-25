@@ -359,6 +359,7 @@ alias = "FordPiLink"
 pairing_timeout_s = 180
 auto_accept_pairing = false
 bluetooth = true
+bluetooth_with_car = false
 auto_connect = true
 play_audio = true
 reconnect_interval_s = 10

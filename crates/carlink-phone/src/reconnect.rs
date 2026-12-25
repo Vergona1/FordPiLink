@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use carlink_core::config::PhoneConfig;
 use carlink_core::fsutil;
 use tokio::time::Instant;
 
@@ -240,6 +241,40 @@ pub fn save_last(path: &Path, address: Option<&str>) {
     }
 }
 
+/// A car that was away for less than this only lost the link for a moment.
+const CAR_AWAY: Duration = Duration::from_secs(60);
+
+/// Tells a start of the car from a short loss of its link.
+#[derive(Debug, Default)]
+pub struct CarWatch {
+    up: bool,
+    down_since: Option<Instant>,
+}
+
+impl CarWatch {
+    /// `true` when the car was started.
+    pub fn started(&mut self, up: bool, now: Instant) -> bool {
+        if std::mem::replace(&mut self.up, up) == up {
+            return false;
+        }
+        if !up {
+            self.down_since = Some(now);
+            return false;
+        }
+        self.down_since.take().is_none_or(|at| now >= at + CAR_AWAY)
+    }
+
+    /// CarPlay runs, or its link was lost only a moment ago.
+    pub fn is_near(&self, now: Instant) -> bool {
+        self.up || self.down_since.is_some_and(|at| now < at + CAR_AWAY)
+    }
+}
+
+/// Whether the adapter is to be on.
+pub fn wants_bluetooth(cfg: &PhoneConfig, car: &CarWatch, pairing: bool, now: Instant) -> bool {
+    cfg.bluetooth && (!cfg.bluetooth_with_car || pairing || car.is_near(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +465,42 @@ mod tests {
         save_last(&path, None);
         assert!(!path.exists());
         save_last(&path, None);
+    }
+
+    #[test]
+    fn a_short_loss_of_the_car_is_not_a_start() {
+        let mut car = CarWatch::default();
+        let start = Instant::now();
+        let s = |s: u64| start + Duration::from_secs(s);
+        assert!(!car.started(false, s(0)));
+        assert!(car.started(true, s(1)), "the first one");
+        assert!(!car.started(true, s(2)));
+        assert!(!car.started(false, s(100)));
+        assert!(!car.started(true, s(120)));
+        assert!(!car.started(false, s(200)));
+        assert!(car.started(true, s(300)));
+    }
+
+    #[test]
+    fn bluetooth_follows_the_car_when_asked_to() {
+        let start = Instant::now();
+        let s = |s: u64| start + Duration::from_secs(s);
+        let mut car = CarWatch::default();
+        let mut cfg = PhoneConfig::default();
+        assert!(wants_bluetooth(&cfg, &car, false, s(0)), "it is not asked");
+        cfg.bluetooth_with_car = true;
+        assert!(!wants_bluetooth(&cfg, &car, false, s(0)), "at home");
+        assert!(wants_bluetooth(&cfg, &car, true, s(0)), "a phone is paired");
+        car.started(true, s(10));
+        assert!(wants_bluetooth(&cfg, &car, false, s(10)));
+        car.started(false, s(600));
+        assert!(
+            wants_bluetooth(&cfg, &car, false, s(630)),
+            "a short loss of the link must not end a call"
+        );
+        assert!(!wants_bluetooth(&cfg, &car, false, s(660)));
+        cfg.bluetooth = false;
+        car.started(true, s(700));
+        assert!(!wants_bluetooth(&cfg, &car, true, s(700)), "switched off");
     }
 }

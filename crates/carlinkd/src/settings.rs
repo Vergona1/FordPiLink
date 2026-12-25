@@ -37,6 +37,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "general.units" => cfg.general.units = typed::<Units>(key, value)?,
         "nav.default_app" => cfg.nav.default_app = typed(key, value)?,
         "phone.bluetooth" => cfg.phone.bluetooth = typed(key, value)?,
+        "phone.bluetooth_with_car" => cfg.phone.bluetooth_with_car = typed(key, value)?,
         "phone.auto_connect" => cfg.phone.auto_connect = typed(key, value)?,
         "phone.play_audio" => cfg.phone.play_audio = typed(key, value)?,
         "shell.theme" => cfg.shell.theme = typed(key, value)?,

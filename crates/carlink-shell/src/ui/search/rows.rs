@@ -221,11 +221,6 @@ impl Columns {
     }
 }
 
-/// How many rows of the phone fit from `top` down, in both columns.
-pub(crate) fn page_rows(g: &Grid, top: f32) -> usize {
-    (((g.height - EDGE - top) / phone::ROW).floor().max(1.0)) as usize * 2
-}
-
 /// The room of `count` rows between a field and the keyboard and, when they do not
 /// fit, the places of the arrows (see [`Pen::arrows_at`]). They stand at the right
 /// edge of the screen as in every list, beside each other when the room is low.

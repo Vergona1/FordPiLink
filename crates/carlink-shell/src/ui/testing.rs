@@ -179,7 +179,7 @@ mod screens {
                     }
                 }
                 app.open(Screen::Phone);
-                app.stack.phone = PhoneTab::Calls;
+                app.stack.phone = PhoneTab::Recents;
             }),
             ("keypad", |app| {
                 app.open(Screen::Phone);
@@ -354,7 +354,7 @@ mod screens {
             let app = &self.app;
             let field = (&app.music_query, &app.video_query, &app.contact_filter);
             format!(
-                "{:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {} {}",
+                "{:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {} {} {}",
                 app.sent.len(),
                 app.stack,
                 app.music.spot(),
@@ -368,6 +368,7 @@ mod screens {
                 app.keyboard,
                 app.setup.is_some(),
                 app.forgets.is_some(),
+                app.contact_shown.is_some(),
             )
         }
     }
@@ -547,7 +548,7 @@ mod screens {
     }
 
     #[test]
-    fn a_low_row_has_its_words_beside_each_other() {
+    fn the_name_of_a_contact_ends_before_its_numbers() {
         for (size, low) in [(SIZES[0], true), (SIZES[0], false), (SIZES[1], true)] {
             let mut stage = Stage::new(size, |app| {
                 app.open(Screen::Phone);
@@ -555,20 +556,18 @@ mod screens {
             });
             stage.app.contact_filter_open = low;
             stage.app.state.contacts[0].name = LONG.into();
-            stage.app.state.contacts[0].numbers[0].label = "Weekend".into();
+            let more = stage.app.state.contacts[1].numbers.clone();
+            stage.app.state.contacts[0].numbers.extend(more);
+            stage.app.state.contacts.truncate(3);
             let all = placed_words(&mut stage);
             let place = |what: &dyn Fn(&str) -> bool| {
                 let found = all.iter().find(|(text, _)| what(text));
                 found.expect("the words").1
             };
             let name = place(&|t| t.starts_with("Dr. W") && t.ends_with('…'));
-            let number = place(&|t| t == "Weekend");
-            if low {
-                assert!((name.center().y - number.center().y).abs() < 6.0);
-                assert!(name.right() < number.left(), "{name:?} {number:?}");
-            } else {
-                assert!(name.bottom() <= number.top() + 4.0, "{name:?} {number:?}");
-            }
+            let number = place(&|t| t == "2 numbers");
+            assert!((name.center().y - number.center().y).abs() < 6.0);
+            assert!(name.right() < number.left(), "{name:?} {number:?}");
         }
     }
 
@@ -590,9 +589,9 @@ mod screens {
                 app.open(Screen::Phone);
                 app.stack.phone = PhoneTab::Contacts;
             };
-            assert!((12.0..=180.0).contains(&right(contacts, "(\"row\", ", false)));
-            // The arrows need their room.
-            assert!((104.0..=180.0).contains(&right(contacts, "(\"row\", ", true)));
+            // The strip of letters needs its room. Names of one letter have none.
+            assert_eq!(right(contacts, "(\"row\", ", false), 122.0);
+            assert_eq!(right(contacts, "(\"row\", ", true), sizes::frame::RIGHT);
             let fuel = right(|app| app.open(Screen::Fuel), "(\"row\", ", false);
             assert!((12.0..=180.0).contains(&fuel), "{fuel}");
             let settings: Set = |app| app.open(Screen::Settings);

@@ -554,6 +554,22 @@ impl Motion {
         self.watch(self.held)
     }
 
+    /// How much one sees of something that stays for `stay` ms after `since` and then
+    /// fades.
+    pub(crate) fn lingers(&mut self, since: u64, stay: u64, fade: f32) -> f32 {
+        let age = self.now.saturating_sub(since);
+        if self.instant {
+            return 0.0;
+        }
+        if age < stay {
+            self.wake_in(stay - age);
+            return 1.0;
+        }
+        let share = 1.0 - (age - stay) as f32 / fade;
+        self.moving |= share > 0.0;
+        share.max(0.0)
+    }
+
     /// Where the pill of the chosen tab is, from its place, and how much one sees.
     pub(crate) fn tab(&mut self, tabs: &str, place: egui::Pos2) -> (Vec2, f32) {
         let key = Settled(egui::Id::unique(("tab", tabs)));

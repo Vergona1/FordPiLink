@@ -111,6 +111,8 @@ pub struct RecentCall {
     pub incoming: bool,
     /// Nobody answered.
     pub missed: bool,
+    /// The phone did not say who called whom.
+    pub unsure: bool,
     /// When it began, Unix milliseconds. The phone may not tell it.
     pub at_unix_ms: Option<u64>,
 }
@@ -624,6 +626,7 @@ impl ShellState {
                 number: None,
                 incoming: call.incoming || call.status == CallStatus::Incoming,
                 missed: false,
+                unsure: false,
                 at_unix_ms: self.clock_known().then(crate::app::unix_ms),
             });
         }
@@ -645,6 +648,7 @@ impl ShellState {
             number: call.number.clone(),
             incoming: matches!(call.kind, CallKind::Incoming | CallKind::Missed),
             missed: call.kind == CallKind::Missed,
+            unsure: call.kind == CallKind::Unknown,
             at_unix_ms: call
                 .at_clock_ms
                 .map(|ms| crate::format::unix_of_clock(ms, call.at_utc)),

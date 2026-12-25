@@ -314,10 +314,24 @@ pub mod phone {
     pub const LEFT: f32 = frame::LEFT;
     /// Height of a row.
     pub const ROW: f32 = 110.0;
-    /// Height of a favourite.
-    pub const FAVOURITE: f32 = 170.0;
-    /// Diameter of a key.
+    /// The round picture of a favourite.
+    pub const FACE: f32 = 160.0;
+    /// The least width of a favourite, and from one row of them to the next.
+    pub const FACE_CELL: Vec2 = vec2(344.0, 320.0);
+    /// Height of somebody in the lists of calls and contacts.
+    pub const PERSON_ROW: f32 = 100.0;
+    /// The round picture there.
+    pub const PERSON: f32 = 76.0;
+    /// Height of a letter between the contacts.
+    pub const LETTER_HIGH: f32 = 52.0;
+    /// Width of the strip of letters, to the edge of the screen.
+    pub const STRIP: f32 = 110.0;
+    /// The round picture on the page of a contact.
+    pub const PORTRAIT: f32 = 220.0;
+    /// Diameter of a key beside a call.
     pub const KEY: f32 = 130.0;
+    /// Diameter of a key of the dial pad.
+    pub const PAD_KEY: f32 = 110.0;
     /// Text size of a digit.
     pub const DIGIT: f32 = 52.0;
     /// Diameter of a round button of the call screen.

@@ -122,8 +122,12 @@ const CONTACTS: &[(&str, &str)] = &[
     ("Maximiliana Exampleton-Featherstonehaugh", "+15125550142"),
 ];
 
-/// Contacts after them that have only a number in their name.
-const MORE_CONTACTS: usize = 24;
+/// Contacts after them: each of these first names with each of these last names.
+const FIRST_NAMES: [&str; 20] = [
+    "Ada", "Bruno", "Carla", "Dario", "Elin", "Farid", "Greta", "Hugo", "Ines", "Jonas", "Kira",
+    "Leo", "Mila", "Nadia", "Otto", "Petra", "Quinn", "Rosa", "Tomas", "Vera",
+];
+const LAST_NAMES: [&str; 2] = ["Example", "Sample"];
 
 /// The favourites of the made-up iPhone, and what they are called there.
 const FAVOURITES: &[(&str, &str, &str)] = &[
@@ -1007,17 +1011,26 @@ impl FakeDaemon {
                 let q = query.to_lowercase();
                 let known = CONTACTS.iter().map(|(n, d)| ((*n).into(), (*d).into()));
                 // More of them than the screen has room for.
-                let more = (1..=MORE_CONTACTS)
-                    .map(|n| (format!("Demo Person {n}"), format!("+151255502{n:02}")));
+                let more = (0..FIRST_NAMES.len() * LAST_NAMES.len()).map(|n| {
+                    let first = FIRST_NAMES[n / LAST_NAMES.len()];
+                    let last = LAST_NAMES[n % LAST_NAMES.len()];
+                    (format!("{first} {last}"), format!("+151255502{n:02}"))
+                });
                 let items = known
                     .chain(more)
                     .filter(|(name, _): &(String, String)| name.to_lowercase().contains(&q))
                     .map(|(name, number)| Contact {
-                        name,
-                        numbers: vec![PhoneNumber {
+                        // One of them has a second number to pick from.
+                        numbers: std::iter::once(PhoneNumber {
                             label: "mobile".into(),
                             number,
-                        }],
+                        })
+                        .chain((name == "Ada Sample").then(|| PhoneNumber {
+                            label: "work".into(),
+                            number: "+15125550160".into(),
+                        }))
+                        .collect(),
+                        name,
                         address: None,
                     })
                     .collect();

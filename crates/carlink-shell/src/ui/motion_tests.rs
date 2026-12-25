@@ -17,7 +17,7 @@ use crate::dictation::Target;
 use crate::motion::{MOST, STEP};
 use crate::screen::grid::EDGE;
 use crate::screen::{PhoneTab, Screen};
-use crate::sizes::{MIN_TOUCH, bar};
+use crate::sizes::{MIN_TOUCH, bar, phone};
 use crate::state::ShellInput;
 use crate::theme::Palette;
 use crate::ui::roll::List;
@@ -76,7 +76,7 @@ impl Reel {
 
     /// Pictures until all that began is over.
     fn rest(&mut self) {
-        for _ in 0..30 {
+        for _ in 0..45 {
             self.step();
         }
         assert!(self.app.motion.wait().is_none(), "it never rests");
@@ -729,16 +729,17 @@ fn long_lists() -> Vec<(&'static str, &'static str, Fill)> {
             ..CallRecord::default()
         });
         app.state.phone_lists.calls = calls.collect();
+        app.state.phone_lists.favourites = app.state.contacts[..40].to_vec();
     }
     vec![
         ("(\"row\", 2", "(\"row\", 299", |app| {
             phone(app, PhoneTab::Contacts)
         }),
         ("(\"call\", 0", "(\"call\", 39", |app| {
-            phone(app, PhoneTab::Calls)
+            phone(app, PhoneTab::Recents)
         }),
-        ("(\"favourite\", 0", "(\"call\", 39", |app| {
-            phone(app, PhoneTab::Calls)
+        ("(\"favourite\", 0", "(\"favourite\", 39", |app| {
+            phone(app, PhoneTab::Favourites)
         }),
         ("(\"row\", 0", "(\"row\", 299", |app| {
             phone(app, PhoneTab::Contacts);
@@ -871,13 +872,20 @@ fn every_list_follows_the_finger_and_no_scroll_dials_or_opens() {
         }
         assert!(reel.app.list.y() < 0.01, "{i}");
         assert_eq!(page(&reel), before, "{i}");
-        // The arrows are still there.
-        let down = target(&mut reel, "list-down").center();
-        reel.finger(down, Some(true));
-        reel.finger(down, Some(false));
-        reel.step();
-        assert!(reel.app.list.y() > 50.0, "{i}: {}", reel.app.list.y());
-        assert_eq!(page(&reel), before, "{i}");
+        // The pages of the phone have no arrows; elsewhere they are still there.
+        if i < 5 {
+            take_targets();
+            reel.step();
+            let all = take_targets();
+            assert!(!all.iter().any(|(_, name)| name.contains("list-down")));
+        } else {
+            let down = target(&mut reel, "list-down").center();
+            reel.finger(down, Some(true));
+            reel.finger(down, Some(false));
+            reel.step();
+            assert!(reel.app.list.y() > 50.0, "{i}: {}", reel.app.list.y());
+            assert_eq!(page(&reel), before, "{i}");
+        }
         // Down to the other end: the last row is whole there, with no empty room
         // under it.
         let down = |reel: &mut Reel| {
@@ -903,7 +911,9 @@ fn every_list_follows_the_finger_and_no_scroll_dials_or_opens() {
         let bottom = target(&mut reel, last);
         assert!(bottom.height() >= MIN_TOUCH - 0.5, "{i}: {bottom:?}");
         let room = reel.app.list.seen().bottom() - bottom.bottom();
-        assert!((-0.5..=EDGE + 0.5).contains(&room), "{i}: {room}");
+        // The favourites have the distance between two rows there.
+        let most = if i == 2 { 70.0 } else { EDGE };
+        assert!((-0.5..=most + 0.5).contains(&room), "{i}: {room}");
         // A tap there does something, so the scrolls above could have as well.
         reel.finger(bottom.center(), Some(true));
         reel.finger(bottom.center(), Some(false));
@@ -1055,6 +1065,148 @@ fn a_spoken_name_shows_its_first_matches() {
     assert_eq!(reel.app.contact_filter, "bronco");
     assert!(reel.app.list.most() > 2_000.0);
     assert_eq!(reel.app.list.y(), 0.0);
+}
+
+/// The phone book with ten people for each letter.
+fn letters(app: &mut ShellApp) {
+    long_lists()[0].2(app);
+    for (n, contact) in app.state.contacts.iter_mut().enumerate() {
+        let letter = char::from(b'A' + (n / 10 % 26) as u8);
+        contact.name = format!("{letter}. Demo {n}");
+    }
+    app.state.contacts.truncate(260);
+}
+
+#[test]
+fn a_finger_slides_over_the_letters_and_calls_nobody() {
+    let mut reel = Reel::new();
+    for _ in 0..2 {
+        letters(&mut reel.app);
+        reel.rest();
+    }
+    let sent = reel.app.sent.len();
+    take_targets();
+    reel.step();
+    let all = take_targets();
+    let strip = all.iter().find(|(_, name)| name.contains("list-letters"));
+    let strip = strip.expect("the strip").0;
+    let mut at = pos2(strip.center().x, strip.top() + 20.0);
+    reel.finger(at, Some(true));
+    assert_eq!(reel.app.list.y(), 0.0);
+    let mut before = 0.0;
+    while at.y < strip.bottom() {
+        reel.drag(&mut at, vec2(-6.0, 25.0), 1);
+        let y = reel.app.list.y();
+        assert!(y >= before, "{y} {before}");
+        // Exactly at the beginning of a letter, or at the end of the list.
+        let letter = 10.0 * phone::PERSON_ROW + phone::LETTER_HIGH;
+        assert!(y % letter < 0.1 || y == reel.app.list.most(), "{y}");
+        before = y;
+    }
+    // By now the finger is over the names, and it still means the strip.
+    assert!(at.x < strip.left());
+    let last = 25.0 * (10.0 * phone::PERSON_ROW + phone::LETTER_HIGH);
+    assert_eq!(before, last, "the last letter");
+    reel.finger(at, Some(false));
+    reel.step();
+    assert!(!reel.app.list.rolls() && reel.app.list.y() == before);
+    assert_eq!(reel.app.sent.len(), sent);
+    assert!(reel.app.guard.dialled().is_none());
+}
+
+#[test]
+fn the_letter_over_the_names_takes_no_tap_for_them() {
+    let mut reel = Reel::new();
+    for _ in 0..2 {
+        letters(&mut reel.app);
+        reel.rest();
+    }
+    // The second name lies half below the letter.
+    reel.app.list = List::at(phone::PERSON_ROW * 1.6);
+    reel.rest();
+    let sent = reel.app.sent.len();
+    take_targets();
+    reel.step();
+    let all = take_targets();
+    let rows = all.iter().filter(|(_, name)| name.contains("\"row\""));
+    let first = rows.map(|(r, _)| r.top()).fold(f32::MAX, f32::min);
+    let under = reel.app.list.seen().top();
+    assert!(first >= under + phone::LETTER_HIGH, "{first} {under}");
+    let on = pos2(400.0, under + 20.0);
+    reel.finger(on, Some(true));
+    reel.finger(on, Some(false));
+    reel.step();
+    assert_eq!(reel.app.sent.len(), sent);
+}
+
+#[test]
+fn a_page_without_arrows_shows_a_bar_only_while_it_moves() {
+    let mut reel = Reel::new();
+    for _ in 0..2 {
+        long_lists()[1].2(&mut reel.app);
+        reel.rest();
+    }
+    let bars = |reel: &Reel| {
+        let thin = |s: &&Shape| {
+            matches!(s, Shape::Rect(r) if (r.rect.width() - 6.0).abs() < 0.1
+                && r.rect.left() > 1_300.0)
+        };
+        fn flat(s: &Shape) -> Vec<&Shape> {
+            match s {
+                Shape::Vec(all) => all.iter().flat_map(flat).collect(),
+                other => vec![other],
+            }
+        }
+        let all = reel.shapes.iter().flat_map(flat);
+        all.collect::<Vec<_>>().iter().copied().filter(thin).count()
+    };
+    assert_eq!(bars(&reel), 0);
+    let mut at = pos2(700.0, 600.0);
+    reel.finger(at, Some(true));
+    reel.drag(&mut at, vec2(0.0, -30.0), 3);
+    assert_eq!(bars(&reel), 1);
+    reel.finger(at, Some(false));
+    reel.rest_for(120);
+    reel.rest();
+    assert_eq!(bars(&reel), 0);
+}
+
+#[test]
+fn zero_that_is_held_begins_a_number_with_a_plus() {
+    let mut reel = Reel::new();
+    reel.app.open(Screen::Phone);
+    reel.app.stack.phone = PhoneTab::Keypad;
+    reel.rest();
+    let key = |reel: &mut Reel, name: &str| {
+        take_targets();
+        reel.step();
+        let all = take_targets();
+        let found = all.into_iter().find(|(_, what)| what.contains(name));
+        found.unwrap_or_else(|| panic!("no {name}")).0.center()
+    };
+    let zero = key(&mut reel, "(\"dial-key\", \"0\")");
+    let hold = |reel: &mut Reel, at: Pos2, pictures: usize| {
+        reel.finger(at, Some(true));
+        for _ in 0..pictures {
+            reel.step();
+        }
+        reel.finger(at, Some(false));
+        reel.step();
+    };
+    hold(&mut reel, zero, 1);
+    assert_eq!(reel.app.phone_digits, "0");
+    // A plus inside a number would be none.
+    hold(&mut reel, zero, 20);
+    assert_eq!(reel.app.phone_digits, "00");
+    let delete = key(&mut reel, "Delete");
+    hold(&mut reel, delete, 1);
+    assert_eq!(reel.app.phone_digits, "0", "a tap takes one away");
+    reel.app.phone_digits = "0123456".into();
+    reel.step();
+    hold(&mut reel, delete, 40);
+    assert_eq!(reel.app.phone_digits, "", "a finger that stays takes all");
+    hold(&mut reel, zero, 20);
+    assert_eq!(reel.app.phone_digits, "+");
 }
 
 #[test]

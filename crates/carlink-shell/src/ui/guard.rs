@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn a_second_tap_on_end_calls_nobody() {
         for width in [1334, 1920] {
-            for tab in [PhoneTab::Contacts, PhoneTab::Calls, PhoneTab::Keypad] {
+            for tab in [PhoneTab::Contacts, PhoneTab::Recents, PhoneTab::Keypad] {
                 let mut car = Car::new(width);
                 car.app.open(Screen::Phone);
                 car.app.stack.phone = tab;

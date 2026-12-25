@@ -4,6 +4,8 @@
 
 pub(crate) mod bar_apps;
 mod calls;
+mod contacts;
+mod dial_pad;
 pub mod dock;
 pub(crate) mod guard;
 pub mod home;
@@ -11,6 +13,8 @@ pub mod media;
 pub(crate) mod music;
 pub mod opening;
 pub mod overlay;
+mod pages;
+pub(crate) mod people;
 pub mod phone;
 pub(crate) mod roll;
 pub mod search;

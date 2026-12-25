@@ -225,6 +225,22 @@ pub fn call_time(unix_ms: u64, now_ms: u64, twelve_hour: bool) -> String {
     }
 }
 
+/// The same, short: `"6:12 PM"` today, then `"Yesterday"`, `"Monday"`, and `"Dec 3"`
+/// from a week on.
+pub fn call_day(unix_ms: u64, now_ms: u64, twelve_hour: bool) -> String {
+    let day = |ms: u64| -> Option<NaiveDate> {
+        let utc = DateTime::from_timestamp_millis(ms as i64)?;
+        Some(utc.with_timezone(&Local).date_naive())
+    };
+    let days = day(unix_ms).zip(day(now_ms));
+    match days.map(|(then, today)| ((today - then).num_days(), then)) {
+        None | Some((0, _)) => clock_text(unix_ms, twelve_hour),
+        Some((1, _)) => "Yesterday".to_owned(),
+        Some((2..7, then)) => then.format("%A").to_string(),
+        Some((_, then)) => then.format("%b %-d").to_string(),
+    }
+}
+
 /// The Unix time at which a clock showed `clock_ms`, counted from the start of 1970 on
 /// that clock: one with our time, or with UTC. An hour that our clock skipped is
 /// taken as the next one.

@@ -166,6 +166,17 @@ fn main() -> anyhow::Result<()> {
                 _ => vec![button(to, false), Event::PointerGone],
             });
         }
+        if screen == "phone-letters" && i == 6 {
+            // A finger on the strip of letters.
+            let on = pos2(w as f32 - h as f32 * 0.06, h as f32 * 0.55);
+            events.push(Event::PointerMoved(on));
+            events.push(Event::PointerButton {
+                pos: on,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         if holding && i >= 1 {
             let along = vec2(i as f32 * w as f32 * 0.012, h as f32 * 0.02 * i as f32);
             events.push(Event::PointerMoved(if i > 12 { at + along } else { at }));
@@ -450,7 +461,7 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 24] = [
+const PAGES: [&str; 33] = [
     "cover",
     "layout-reset",
     "forget-asks",
@@ -468,6 +479,15 @@ const PAGES: [&str; 24] = [
     "vehicle",
     "about",
     "phone-contacts",
+    "phone-contacts-alone",
+    "phone-contacts-waiting",
+    "phone-letters",
+    "phone-contact",
+    "phone-add",
+    "phone-recents",
+    "phone-recents-waiting",
+    "phone-number",
+    "phone-alone",
     "phone-off",
     "phone-no-favourites",
     "phone-no-calls",

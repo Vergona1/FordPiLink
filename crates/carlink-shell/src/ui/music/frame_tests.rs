@@ -288,7 +288,7 @@ fn screens() -> Vec<(&'static str, Set)> {
                 ring(app, number);
             }
             app.open(Screen::Phone);
-            app.stack.phone = PhoneTab::Calls;
+            app.stack.phone = PhoneTab::Recents;
         }),
         ("keypad", |app| {
             app.open(Screen::Phone);
@@ -759,9 +759,9 @@ fn the_tabs_stay_where_they_are_without_anything_recent() {
         stage.app.state.recent_calls.clear();
         stage.app.state.phone_lists.calls.clear();
         let place = stage.target("(\"tab\", \"Keypad\")");
-        let at = stage.target("(\"tab\", \"Calls\")").center();
+        let at = stage.target("(\"tab\", \"Recents\")").center();
         stage.tap(at);
-        assert!(stage.says("No recent calls."));
+        assert!(stage.says("No recent calls"));
         assert_eq!(stage.target("(\"tab\", \"Keypad\")"), place);
     }
 }
@@ -864,8 +864,7 @@ fn lists_have_two_columns_and_songs_only_where_their_names_fit() {
         for (name, set) in screens() {
             let what = match name {
                 "music home" | "music library" => "\"tile\"",
-                "contacts" | "fuel" => "(\"row\"",
-                "recent calls" => "(\"call\"",
+                "fuel" => "(\"row\"",
                 "music results" => "\"song\"",
                 _ => continue,
             };
@@ -984,7 +983,7 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
                 ring(app, number);
             }
             app.open(Screen::Phone);
-            app.stack.phone = PhoneTab::Calls;
+            app.stack.phone = PhoneTab::Recents;
             app.state.phone_lists = carlink_core::PhoneLists::default();
         });
         let contact = &mut stage.app.state.contacts[0];
@@ -996,8 +995,9 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
             let found = found.unwrap_or_else(|| panic!("no {who}"));
             assert_eq!(found.colour, Palette::DARK.danger, "{who}");
         }
-        let kind = |w: &&Words| w.text.contains("Missed") || w.text.contains("Incoming");
-        assert_eq!(words.iter().filter(kind).count(), 0);
+        // Which phone it was, when that is known, else a word for the call.
+        let count = |text: &str| words.iter().filter(|w| w.text == text).count();
+        assert_eq!((count("Mobile"), count("Missed")), (1, 2));
         // A tap calls back, and a call without a number is no button.
         let all = stage.targets();
         let rows = all.iter().filter(|(_, w)| w.contains("(\"call\""));
@@ -1018,13 +1018,13 @@ fn the_phone_book_shows_names_and_no_button_to_refresh() {
         let contact = stage.app.state.contacts[0].clone();
         let words = stage.words();
         let has = |text: &str| words.iter().any(|w| w.text == text);
-        assert!(has(&contact.name) && has("Mobile"));
+        assert!(has("Alex Demo") && has("A") && !has("Mobile"));
         assert!(!has(&contact.numbers[0].number) && !has("Refresh"));
 
         // Nothing there, and no phone: the way to one.
         stage.app.state.contacts.clear();
         stage.app.state.call.phone_connected = false;
-        assert!(stage.says("Connect your phone to see its contacts."));
+        assert!(stage.says("Connect it to see your contacts."));
         let at = stage.target("Connect a phone").center();
         stage.tap(at);
         assert_eq!(stage.app.stack.current(), Screen::Bluetooth);
@@ -1070,7 +1070,7 @@ fn the_contacts_page_says_why_there_are_none_and_leads_to_the_iphone() {
     let mut stage = Stage::new(1334, contacts);
     stage.app.state.contacts.clear();
     stage.app.state.no_contacts = true;
-    let empty = "Your phone sent no contacts.";
+    let empty = "Your iPhone sent no contacts.";
     assert!(!stage.says(empty), "the last read brought some");
     stage.app.state.call.contacts = carlink_core::ContactsRead::Empty;
     assert!(stage.says(empty));

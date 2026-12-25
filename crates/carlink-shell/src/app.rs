@@ -205,6 +205,10 @@ pub struct ShellApp {
     pub(crate) call_keypad: bool,
     /// Somebody is looked for to call beside the call that is up.
     pub(crate) adding_call: bool,
+    /// Somebody tapped a tab of the phone: it opens there again.
+    pub(crate) phone_tab_chosen: bool,
+    /// The phone book in its order, and who has which number.
+    pub(crate) book: crate::ui::people::Book,
     pub(crate) contact_filter: String,
     pub(crate) contact_filter_open: bool,
     /// The contact whose numbers are listed, to pick one.
@@ -336,6 +340,8 @@ impl ShellApp {
             phone_digits: String::new(),
             call_keypad: false,
             adding_call: false,
+            phone_tab_chosen: false,
+            book: crate::ui::people::Book::default(),
             contact_filter: String::new(),
             contact_filter_open: false,
             contact_shown: None,
@@ -719,7 +725,7 @@ impl ShellApp {
     fn watch_missed_calls(&mut self) {
         let phone = self.stack.current() == Screen::Phone && !self.state.external_foreground();
         if phone && std::mem::take(&mut self.state.missed_calls) > 0 {
-            self.stack.phone = PhoneTab::Calls;
+            self.stack.phone = PhoneTab::Recents;
         }
     }
 
@@ -855,6 +861,10 @@ impl ShellApp {
         if screen == Screen::Search {
             self.begin_search();
         }
+        if screen == Screen::Phone && self.stack.current() != screen {
+            // The whole phone book is asked for, not what was searched last.
+            self.contact_filter.clear();
+        }
         self.entry_commands(screen);
         if screen == Screen::NowPlaying && self.stack.current() != screen {
             // The first picture decides between the player and the start page.
@@ -864,8 +874,8 @@ impl ShellApp {
         self.adding_call = false;
         self.list = List::default();
         if screen == Screen::Phone && self.stack.current() != screen {
-            // Whoever is called most is one tap away.
-            self.stack.phone = PhoneTab::Calls;
+            // Whoever is called most is one tap away, and everybody can be found.
+            self.choose_phone_tab();
         }
         self.stack.push(screen);
     }
@@ -1656,9 +1666,15 @@ impl ShellApp {
                 self.state.phone_lists.favourites_read = ContactsRead::Empty;
                 self.state.phone_lists.calls_read = ContactsRead::Read;
             }
-            (None, "phone-contacts") => {
+            (None, "phone-contacts" | "phone-letters" | "phone-contacts-waiting") => {
                 self.open(Screen::Phone);
                 self.stack.phone = PhoneTab::Contacts;
+                if name == "phone-contacts-waiting" {
+                    // An older question, so that the answer does not count.
+                    self.state.contacts.clear();
+                    let request_id = Some(self.request_id());
+                    self.state.expected.contacts = request_id;
+                }
             }
             (None, "phone-off" | "phone-no-favourites" | "phone-no-calls" | "phone-waiting") => {
                 self.open(Screen::Phone);
@@ -1670,6 +1686,9 @@ impl ShellApp {
                 if name != "phone-no-favourites" {
                     lists.calls.clear();
                     lists.calls_read = ContactsRead::Empty;
+                }
+                if name == "phone-no-calls" {
+                    self.stack.phone = PhoneTab::Recents;
                 }
                 if name == "phone-waiting" {
                     lists.favourites_read = ContactsRead::NotYet;
@@ -1684,9 +1703,55 @@ impl ShellApp {
                 self.open(Screen::Display);
                 self.open(Screen::SideBar);
             }
-            (None, "phone-keypad") => {
+            (None, "phone-keypad" | "phone-number") => {
                 self.open(Screen::Phone);
                 self.stack.phone = PhoneTab::Keypad;
+                if name == "phone-number" {
+                    self.phone_digits = "5125550199".into();
+                }
+            }
+            (None, "phone-recents" | "phone-recents-waiting") => {
+                self.open(Screen::Phone);
+                self.stack.phone = PhoneTab::Recents;
+                if name == "phone-recents-waiting" {
+                    self.state.phone_lists.calls.clear();
+                    self.state.phone_lists.calls_read = ContactsRead::NotYet;
+                }
+            }
+            (None, "phone-add") => {
+                self.open(Screen::Phone);
+                self.state.call.status = CallStatus::Active;
+                self.state.call.can_add = true;
+                self.state.call.name = Some("Alex Demo".into());
+                self.adding_call = true;
+            }
+            (None, "phone-alone" | "phone-contacts-alone") => {
+                self.open(Screen::Phone);
+                self.state.call.phone_connected = false;
+                self.state.phone_lists.favourites.clear();
+                self.state.contacts.clear();
+                if name == "phone-contacts-alone" {
+                    self.stack.phone = PhoneTab::Contacts;
+                    let request_id = Some(self.request_id());
+                    self.state.expected.contacts = request_id;
+                }
+            }
+            (None, "phone-contact") => {
+                self.open(Screen::Phone);
+                self.stack.phone = PhoneTab::Contacts;
+                let number = |label: &str, number: &str| carlink_core::PhoneNumber {
+                    label: label.into(),
+                    number: number.into(),
+                };
+                self.contact_shown = Some(carlink_core::Contact {
+                    name: "Alex Demo".into(),
+                    numbers: vec![
+                        number("mobile", "+15125550123"),
+                        number("home", "+15125550124"),
+                        number("work", "+15125550125"),
+                    ],
+                    address: None,
+                });
             }
             (None, "phone-filter") => {
                 self.open(Screen::Phone);
@@ -3211,7 +3276,7 @@ mod tests {
         }
         app.open(Screen::Phone);
         app.pump(0);
-        assert_eq!(app.stack.phone, PhoneTab::Calls);
+        assert_eq!(app.stack.phone, PhoneTab::Recents);
         assert_eq!(app.state.missed_calls, 0);
     }
 

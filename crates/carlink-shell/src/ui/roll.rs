@@ -10,12 +10,21 @@ use egui::{Pos2, Rect, Vec2, pos2};
 
 use crate::app::ShellApp;
 use crate::motion::{Motion, Roll, Trail};
-use crate::screen::grid::{EDGE, Pen};
+use crate::screen::grid::{EDGE, Pen, area};
 use crate::sizes::{MIN_TOUCH, frame, lists};
 
 /// Lower edge of the tabs, or of the title, of a screen: a list goes out of sight
 /// there.
 pub(crate) const TOP_BAR: f32 = frame::TITLE_CY + lists::MINI_HEIGHT / 2.0 + 3.0;
+
+/// The bar beside a list without arrows: how long it stays after the last movement,
+/// and how long it fades, ms.
+const BAR_MS: u64 = 900;
+const BAR_FADE_MS: f32 = 300.0;
+/// Its width, from its left side to the edge of the screen, and its least height.
+const BAR_WIDE: f32 = 6.0;
+const BAR_RIGHT: f32 = 15.0;
+const BAR_LEAST: f32 = 60.0;
 
 /// What moves a list, in design pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +182,8 @@ impl<K: Copy + PartialEq> Rolling<K> {
 pub(crate) struct List {
     y: f32,
     rolling: Rolling<()>,
+    /// Where it was in the last picture that moved it, and when that was.
+    moved: Option<(f32, u64)>,
     /// How far it could be moved in the last picture, and where one saw it.
     #[cfg(test)]
     last: Option<(f32, Rect)>,
@@ -201,6 +212,12 @@ impl List {
     /// How far it is moved.
     pub(crate) fn y(&self) -> f32 {
         self.y
+    }
+
+    /// Puts it somewhere at once.
+    pub(crate) fn put(&mut self, y: f32) {
+        self.y = y;
+        self.rolling.stop();
     }
 
     #[cfg(test)]
@@ -357,6 +374,56 @@ impl ShellApp {
         if long {
             seen.max.x = seen.max.x.min(places[0].x).min(places[1].x);
         }
+        self.move_list(pen, seen, most);
+        let List { y, rolling, .. } = &mut self.list;
+        if long {
+            let by = pen.arrows_at(places, *y > 0.5, *y < most - 0.5);
+            if by != 0 {
+                rolling.stop();
+                *y = frame.turned(*y, by);
+            }
+        }
+        self.lying(frame, seen)
+    }
+
+    /// The same without arrows. While it moves, and for a moment after that and after
+    /// it came, a thin bar at the right edge says how much there is, if `bar`.
+    pub(crate) fn roll_page(&mut self, pen: &Pen<'_>, frame: Frame, bar: bool) -> Lying {
+        let most = frame.most();
+        self.move_list(pen, frame.seen, most);
+        let (y, now) = (self.list.y, self.motion.now());
+        let since = match self.list.moved {
+            Some((at, since)) if (at - y).abs() < 0.1 => since,
+            _ => now,
+        };
+        self.list.moved = Some((y, since));
+        if bar && frame.is_long() {
+            let share = self.motion.lingers(since, BAR_MS, BAR_FADE_MS);
+            if share > 0.0 {
+                let track = [frame.seen.top() + EDGE, frame.seen.bottom() - EDGE];
+                let room = track[1] - track[0];
+                let part = frame.room() / (frame.room() + most);
+                let high = (room * part).max(BAR_LEAST).min(room);
+                let top = track[0] + (room - high) * (y / most);
+                let r = area(pen.g.width - BAR_RIGHT, top, BAR_WIDE, high);
+                let ink = pen.p.text_dim.gamma_multiply(0.7 * share);
+                pen.fill(r, BAR_WIDE / 2.0, ink);
+            }
+        }
+        self.lying(frame, frame.seen)
+    }
+
+    fn lying(&self, frame: Frame, seen: Rect) -> Lying {
+        Lying {
+            frame,
+            top: frame.rest[0] - self.list.y,
+            seen,
+            caught: self.list.rolling.caught(),
+        }
+    }
+
+    /// Moves the list by the finger, or lets it roll on.
+    fn move_list(&mut self, pen: &Pen<'_>, seen: Rect, most: f32) {
         let ground = Ground {
             list: seen,
             // Whatever moves the list is no tap for egui.
@@ -371,19 +438,6 @@ impl ShellApp {
         let List { y, rolling, .. } = &mut self.list;
         rolling.follow(pen, &mut self.motion, ground, y, |_, _| ());
         rolling.hold((), y, most);
-        if long {
-            let by = pen.arrows_at(places, *y > 0.5, *y < most - 0.5);
-            if by != 0 {
-                rolling.stop();
-                *y = frame.turned(*y, by);
-            }
-        }
-        Lying {
-            frame,
-            top: frame.rest[0] - *y,
-            seen,
-            caught: rolling.caught(),
-        }
     }
 }
 

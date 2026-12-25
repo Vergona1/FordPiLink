@@ -25,6 +25,11 @@ pub struct MediaConfig {
     /// Encoder threads. Keep 1 for the lowest delay: the external encoder always
     /// writes one slice per frame, so more threads hold back whole frames.
     pub encoder_threads: u8,
+    /// The coarsest step of the built-in encoder's quantiser, 26 to 51. Less keeps a
+    /// moving map clearer, and such pictures get larger and take longer to encode. 51 is
+    /// no limit.
+    #[serde(deserialize_with = "encoder_max_qp")]
+    pub encoder_max_qp: u8,
     /// `ffmpeg` executable of the external encoder.
     pub ffmpeg_path: PathBuf,
     /// x264 preset of the external encoder (`ultrafast` to `medium`).
@@ -61,6 +66,14 @@ pub struct MediaConfig {
     pub silence_gate_ms: u32,
 }
 
+/// What `encoder_max_qp` may be.
+const ENCODER_MAX_QP: std::ops::RangeInclusive<u8> = 26..=51;
+
+fn encoder_max_qp<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
+    let qp = u8::deserialize(de)?;
+    Ok(qp.clamp(*ENCODER_MAX_QP.start(), *ENCODER_MAX_QP.end()))
+}
+
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
@@ -70,6 +83,7 @@ impl Default for MediaConfig {
             encoder: EncoderBackend::Auto,
             encoder_core: None,
             encoder_threads: 1,
+            encoder_max_qp: 42,
             ffmpeg_path: PathBuf::from("ffmpeg"),
             x264_preset: "superfast".into(),
             output_name: "HEADLESS-1".into(),
@@ -229,10 +243,15 @@ pub enum ThemeMode {
 
 /// How fine the apps from Android draw. A finer map has fewer pictures per second:
 /// the graphics chip of the Pi is the limit. The size of texts does not change.
+///
+/// Measured on the Pi with a moving Waze map in the usual part of the screen: 26.6
+/// pictures a second at 80 per cent, 22.7 at 90. A question of Waze covered a part of the
+/// map during both, so the true numbers may be lower. The wide part was not measured with
+/// the scale of [`Self::Sharp`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapQuality {
-    /// The finest picture that still moves well.
+    /// The finest picture. It moves less smoothly than the others.
     #[default]
     Sharp,
     /// Between the two.
@@ -247,7 +266,8 @@ impl MapQuality {
 
     /// The scales Android draws with in the usual and in the wide part of the screen, per
     /// cent, from those that are configured for [`Self::Balanced`]. The wide part has
-    /// more points already: 10 more per cent there would halve the pictures per second.
+    /// more points already, so it gets a smaller step. How large that may be is a guess
+    /// until it is measured.
     pub fn scales(self, usual: u16, wide: u16) -> (u16, u16) {
         let (usual, wide) = match self {
             Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
@@ -320,7 +340,8 @@ pub struct WaydroidConfig {
     /// of Google Maps and Waze. The notifications still arrive. Off takes it back.
     pub quiet_apps: bool,
     /// After a change of size the map app in front is hidden and shown again inside
-    /// Android, so that it draws its map anew. Off when that does more harm than good.
+    /// Android, so that it draws its map anew. Android's own home screen is seen for that
+    /// moment. Off until it is proven that this brings an empty map back.
     pub redraw_after_resize: bool,
 }
 
@@ -382,7 +403,7 @@ impl Default for WaydroidConfig {
             render_scale_pct: 80,
             render_scale_wide_pct: 70,
             quiet_apps: true,
-            redraw_after_resize: true,
+            redraw_after_resize: false,
         }
     }
 }

@@ -63,6 +63,8 @@ pub struct EncoderSettings {
     pub keyframe_interval: u32,
     /// Encoder threads.
     pub threads: u8,
+    /// The coarsest step of the quantiser, up to 51. Only OpenH264 has it.
+    pub max_qp: u8,
 }
 
 /// Rounds a dimension down to the even value that 4:2:0 needs.
@@ -72,11 +74,14 @@ const fn even_down(v: u32) -> u32 {
 
 /// The configured bitrate is meant for a picture of this many pixels.
 const BITRATE_PIXELS: u64 = 1280 * 720;
-/// More is of no use on a map, and takes time to encode. kbit/s.
-const MOST_KBPS: u64 = 12_000;
+/// A large picture gets no more than this by its size, kbit/s. More bits take more time to
+/// encode, and at 1920 wide with 4000 kbit/s half of the pictures took 23 ms and 5 % of them
+/// 33 ms or more, which is all the time there is. A guess until `encoder_tools` has run on
+/// the Pi.
+const MOST_KBPS: u64 = 5_500;
 
-/// The bitrate for a picture of this size: each pixel gets the same share. Never less
-/// than what is configured.
+/// The bitrate for a picture of this size: each pixel gets the same share, up to
+/// [`MOST_KBPS`]. Never less than what is configured.
 fn bitrate_for(configured: u32, width: u32, height: u32) -> u32 {
     let pixels = u64::from(width) * u64::from(height);
     let scaled = (u64::from(configured) * pixels / BITRATE_PIXELS).min(MOST_KBPS);
@@ -98,6 +103,7 @@ impl EncoderSettings {
             bitrate_kbps: bitrate_for(video.bitrate_kbps, width, height),
             keyframe_interval: video.keyframe_interval,
             threads: cfg.media.encoder_threads.max(1),
+            max_qp: cfg.media.encoder_max_qp.min(51),
         }
     }
 }
@@ -246,15 +252,20 @@ mod tests {
     #[test]
     fn a_larger_picture_gets_more_bits() {
         assert_eq!(bitrate_for(4000, 1280, 720), 4000);
-        assert_eq!(bitrate_for(4000, 1920, 886), 7383);
+        assert_eq!(bitrate_for(4000, 1920, 886), 5500);
         assert_eq!(bitrate_for(4000, 800, 480), 4000, "never less");
-        assert_eq!(bitrate_for(9000, 1920, 1080), 12_000);
-        assert_eq!(bitrate_for(20_000, 1920, 1080), 20_000, "the owner's word");
+        assert_eq!(bitrate_for(4000, 1334, 882), 5106);
+        assert_eq!(bitrate_for(9000, 1920, 1080), 9000, "the owner's word");
         // Level 4.0 allows 245760 macroblocks a second and 20 Mbit/s.
         let blocks = 1920u32.div_ceil(16) * 886u32.div_ceil(16);
         assert!(blocks * 30 <= 245_760 && blocks <= 8192);
         let s = EncoderSettings::for_display(&Config::default(), DisplayInfo::new(1920, 886, 30));
-        assert_eq!(s.bitrate_kbps, 7383);
+        assert_eq!((s.bitrate_kbps, s.max_qp), (5500, 42));
+        // The owner can take the limit away without a new build.
+        let mut cfg = Config::default();
+        cfg.media.encoder_max_qp = 51;
+        let s = EncoderSettings::for_display(&cfg, DisplayInfo::new(1920, 886, 30));
+        assert_eq!(s.max_qp, 51);
     }
 
     #[test]
@@ -276,6 +287,7 @@ mod tests {
             bitrate_kbps: 4000,
             keyframe_interval: 0,
             threads: 1,
+            max_qp: 42,
         };
         assert!(validate_settings(&base).is_ok());
         assert!(

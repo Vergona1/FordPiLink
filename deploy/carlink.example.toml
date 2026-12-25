@@ -203,6 +203,7 @@ wayland_display = "wayland-carlink"
 capture = "auto"
 encoder = "auto"
 encoder_threads = 1
+encoder_max_qp = 42
 ffmpeg_path = "ffmpeg"
 x264_preset = "superfast"
 output_name = "HEADLESS-1"
@@ -252,7 +253,7 @@ car_position_delay_ms = 800
 render_scale_pct = 80
 render_scale_wide_pct = 70
 quiet_apps = true
-redraw_after_resize = true
+redraw_after_resize = false
 
 [apps.youtube]
 enabled = true

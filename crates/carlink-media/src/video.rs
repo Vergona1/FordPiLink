@@ -1660,6 +1660,7 @@ mod tests {
             bitrate_kbps: 1000,
             keyframe_interval: 0,
             threads: 1,
+            max_qp: 42,
         }
     }
 

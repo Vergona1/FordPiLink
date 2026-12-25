@@ -53,10 +53,16 @@ fn start(config: EncoderConfig) -> Result<Encoder, MediaError> {
         .map_err(|e| MediaError::NoEncoder(format!("OpenH264 start failed: {e:?}")))
 }
 
-/// The coarsest step of the quantiser. Without a limit a turning map becomes a blur until
-/// it stands still again; with it such pictures take more bits than the target for a
-/// while. The finest one is what the encoder takes by itself.
-const QP: QpRange = QpRange::new(12, 36);
+/// The finest step of the quantiser: what the encoder takes by itself.
+const FINEST_QP: u8 = 12;
+
+/// The steps of the quantiser. With a low limit for the coarsest one a turning map stays
+/// clearer, and its pictures take more bits than the target. Nothing else bounds them: the
+/// crate passes the target as the maximum bitrate too, but OpenH264 keeps to that only by
+/// skipping pictures, which is off here.
+fn quantiser(s: &EncoderSettings) -> QpRange {
+    QpRange::new(FINEST_QP, s.max_qp.clamp(FINEST_QP, 51))
+}
 
 fn config(s: &EncoderSettings) -> EncoderConfig {
     let level = if u64::from(s.width) * u64::from(s.height) <= 1280 * 720 && s.fps <= 30 {
@@ -74,7 +80,7 @@ fn config(s: &EncoderSettings) -> EncoderConfig {
         .max_frame_rate(FrameRate::from_hz(s.fps as f32))
         .usage_type(UsageType::CameraVideoRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
-        .qp(QP)
+        .qp(quantiser(s))
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .profile(Profile::Baseline)
         .level(level)
@@ -176,6 +182,7 @@ mod tests {
             bitrate_kbps: 1000,
             keyframe_interval: 0,
             threads: 1,
+            max_qp: 42,
         };
         let mut enc = OpenH264Encoder::new(settings).unwrap();
         let data = gray_frame(64, 64);
@@ -203,6 +210,7 @@ mod tests {
             bitrate_kbps: 100,
             keyframe_interval: 0,
             threads: 1,
+            max_qp: 42,
         };
         let mut enc = OpenH264Encoder::new(settings).unwrap();
         let mut data = gray_frame(w, h);
@@ -234,6 +242,7 @@ mod tests {
             bitrate_kbps: 1000,
             keyframe_interval: 0,
             threads: 1,
+            max_qp: 42,
         };
         let mut enc = OpenH264Encoder::new(settings).unwrap();
         let data = gray_frame(64, 64);
@@ -325,7 +334,7 @@ mod tests {
                     .bitrate(BitRate::from_bps(4_000_000))
             }),
             ("quantiser to 32", |c| c.qp(QpRange::new(12, 32))),
-            ("quantiser to 40", |c| c.qp(QpRange::new(12, 40))),
+            ("quantiser to 36", |c| c.qp(QpRange::new(12, 36))),
             ("no adaptive quantisation", |c| {
                 c.adaptive_quantization(false)
             }),
@@ -342,9 +351,10 @@ mod tests {
                 width: w as u32,
                 height: h as u32,
                 fps: 30,
-                bitrate_kbps: 7383,
+                bitrate_kbps: 5500,
                 keyframe_interval: 0,
                 threads: 1,
+                max_qp: 42,
             };
             // Another app comes to the front half way.
             let pictures: Vec<Vec<u8>> = (0..FRAMES)

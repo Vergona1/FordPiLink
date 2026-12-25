@@ -55,11 +55,14 @@ Encoder choice (`media.encoder`): `auto` (OpenH264 if compiled in, else ffmpeg),
 - `encoder_threads` (ffmpeg only; OpenH264 always runs one thread). Every picture is one slice
   whatever the value, as ARCHITECTURE section 5.4 requires, so more threads are x264 frame
   threads and each one holds back one more picture. Keep 1.
+- `encoder_max_qp` (OpenH264 only): the coarsest quantiser, 26 to 51. As no picture is skipped, this and
+  not the bitrate bounds the size of a picture that moves a lot. 42 is chosen, not measured: try it on the Pi with
+  the ignored test `encoder_tools`.
 - `touch_device_name`, `touch_max_contacts`.
 - `pw_cat_path`, `pw_link_path`, `pw_cli_path`, sink and source names, `audio_block_ms`
   (clamped to 5..=100), `silence_gate_ms`.
 - `[carplay.video]`: `force_width/height`, `max_fps` (capped by the display), `bitrate_kbps`
-  (for 1280x720; a larger picture gets more by its size, up to 12 Mbit/s: 7383 for 1920x886),
+  (for 1280x720; a larger picture gets more by its size, up to 5.5 Mbit/s, as for 1920x886),
   `keyframe_interval` (0 = only on request).
 
 ## Behaviour notes

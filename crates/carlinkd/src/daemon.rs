@@ -50,6 +50,8 @@ pub struct Options {
     pub simulate_for: Option<Duration>,
     /// Screen of the made-up car, pixels.
     pub simulate_size: (u32, u32),
+    /// The way the made-up car drives.
+    pub simulate_drive: Option<std::path::PathBuf>,
     /// What `settings::overlay` applied to the configuration.
     pub saved: BTreeMap<String, serde_json::Value>,
     /// Parts of the configuration file could not be used; the log names them.
@@ -210,7 +212,11 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         None
     };
     let usb = if options.simulate {
-        tokio::spawn(simulate::usb(sessions_tx, shutdown.clone()))
+        let drive = match &options.simulate_drive {
+            Some(path) => simulate::read_drive(path)?,
+            None => Default::default(),
+        };
+        tokio::spawn(simulate::usb(sessions_tx, drive, shutdown.clone()))
     } else {
         let usb = UsbLink::new(cfg.clone(), events.clone()).run(sessions_tx, shutdown.clone());
         if cfg!(target_os = "linux") {

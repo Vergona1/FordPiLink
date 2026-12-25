@@ -23,11 +23,11 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use carlink_core::config::{Config, ThemeMode};
 use carlink_core::ipc::PairingCommand;
-use carlink_core::ipc::ShellEvent;
+use carlink_core::ipc::{SettingsSnapshot, ShellEvent};
 use carlink_core::nav::Guidance;
 use carlink_core::{
     AppId, CallState, CallStatus, Destination, DestinationSource, GeoPoint, ShellCommand,
-    WaitingCall,
+    ToastLevel, WaitingCall,
 };
 use carlink_shell::app::{UiAction, demo_app};
 use carlink_shell::args::Options;
@@ -173,6 +173,16 @@ fn main() -> anyhow::Result<()> {
             if let Some(event) = over_home(screen)? {
                 app.show_event(event);
             }
+            if screen == "toast-app" {
+                app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+            }
+            if screen == "unsure" {
+                app.show_event(ShellEvent::Settings(SettingsSnapshot {
+                    online: Some(false),
+                    clock_unsure: true,
+                    ..SettingsSnapshot::default()
+                }));
+            }
             if screen == "no-signal" {
                 // Another phone, so that nothing is left of the first one's signal.
                 app.show_event(ShellEvent::Call(CallState::default()));
@@ -204,6 +214,21 @@ fn main() -> anyhow::Result<()> {
                 phone_connected: true,
                 ..CallState::default()
             }));
+        }
+        if i == 12 && screen.starts_with("toast") {
+            let words = [
+                "No route in Google Maps. Choose the destination again",
+                "Phone connected",
+            ];
+            for text in words
+                .into_iter()
+                .take(if screen == "toast" { 2 } else { 1 })
+            {
+                app.show_event(ShellEvent::Toast {
+                    level: ToastLevel::Warning,
+                    text: text.into(),
+                });
+            }
         }
         if i == 3 && screen.ends_with("-phone") {
             let now = serde_json::json!({
@@ -389,7 +414,15 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 }
 
 /// The pages that `ShellApp::show_page` knows.
-const PAGES: [&str; 16] = [
+/// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
+/// internet) are made here.
+const PAGES: [&str; 22] = [
+    "cover",
+    "layout-reset",
+    "forget-asks",
+    "toast",
+    "toast-app",
+    "unsure",
     "side-bar",
     "iphone",
     "iphone-no-contacts",

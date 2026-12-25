@@ -948,6 +948,8 @@ fn names_on_home(b: &mut Bench) -> Vec<String> {
 }
 
 fn ring(b: &mut Bench) -> crate::ui::overlay::CallCard {
+    // A new call, not the one that was answered.
+    b.app.guard = crate::ui::guard::Guard::default();
     b.app.state.call.status = CallStatus::Incoming;
     b.app.state.call.name = Some("Alex Demo".into());
     b.draw();

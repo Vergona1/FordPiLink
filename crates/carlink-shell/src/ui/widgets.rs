@@ -876,6 +876,24 @@ pub fn last_lines(
     all[all.len() - count..].to_vec()
 }
 
+/// The first `count` lines of a text that is wrapped at `width`. What is left out ends
+/// in an ellipsis.
+pub fn first_lines(
+    painter: &Painter,
+    value: &str,
+    size: f32,
+    width: f32,
+    count: usize,
+) -> Vec<String> {
+    let font = FontId::proportional(size.max(1.0));
+    let words = drawable(painter, value, &font);
+    let mut job = egui::text::LayoutJob::simple(words, font, Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.max_rows = count.max(1);
+    let galley = painter.layout_job(job);
+    let rows = galley.rows.iter();
+    rows.map(|row| row.text().trim().to_owned()).collect()
+}
+
 /// Draws wrapped text inside `rect`, top-down, at most as many lines as fit.
 pub fn paragraph(painter: &Painter, rect: Rect, s: &str, size: f32, color: Color32) {
     let words = s.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -152,12 +152,12 @@ async fn follow(
                 } else if !anew {
                     // Without an app in front it may only take a new size.
                     told = true;
-                    events.toast(ToastLevel::Info, "Android is starting again");
+                    events.toast(ToastLevel::Info, "Apps are starting again");
                 }
             }
             Phase::GaveUp => events.toast(
                 ToastLevel::Warning,
-                "Android does not start. Tap an app to try again",
+                "Apps can't start. Tap one to try again",
             ),
             _ => {}
         }

@@ -500,17 +500,17 @@ async fn an_app_of_android_comes_back_and_nothing_covers_it() {
         b.log().is_empty(),
         "the first seconds belong to the picture"
     );
-    pass(30).await;
+    pass(8).await;
     assert_eq!(b.log(), ["start com.waze", "front Waze"]);
     // Trusted only after a while.
     assert_eq!(b.saved().trying, [AppId::Waze]);
-    pass(70).await;
+    pass(30).await;
     assert!(b.saved().trying.is_empty());
     assert_eq!(b.saved().front, AppId::Waze);
 }
 
 #[tokio::test(start_paused = true)]
-async fn behind_our_own_screens_waze_and_spotify_are_only_started() {
+async fn behind_our_own_screens_only_waze_is_started() {
     let b = Bench::new();
     b.save(&last(AppId::Spotify));
     let (_stop, _task) = b.start();
@@ -518,10 +518,8 @@ async fn behind_our_own_screens_waze_and_spotify_are_only_started() {
     pass(5).await;
     assert_eq!(b.log(), ["front Spotify"]);
     pass(30).await;
-    assert_eq!(
-        b.log()[1..],
-        ["behind com.waze", "behind com.spotify.music"]
-    );
+    // The built-in player is used: the Spotify app in Android stays off.
+    assert_eq!(b.log()[1..], ["behind com.waze"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -597,11 +595,37 @@ async fn one_start_that_broke_off_loses_nothing() {
     });
     let (_stop, _task) = b.start();
     b.streams(true);
-    pass(40).await;
+    pass(20).await;
     assert_eq!(b.log(), ["start com.waze", "card", "front Waze"]);
     assert_eq!(b.saved().breaks, 1);
     pass(70).await;
     assert_eq!(b.saved().breaks, 0, "this one went well");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_drive_that_ends_while_android_starts_is_no_crash() {
+    let b = Bench::new();
+    b.save(&last(AppId::Waze));
+    b.android.ready.store(false, Ordering::SeqCst);
+    b.android.broken.store(true, Ordering::SeqCst);
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    for _ in 0..30 {
+        pass(1).await;
+        assert!(b.saved().trying.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaks_with_a_good_start_in_between_are_not_in_a_row() {
+    let b = Bench::new();
+    b.save(&Saved {
+        breaks: 1,
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    pass(1).await;
+    assert_eq!(b.saved().breaks, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -617,10 +641,11 @@ async fn after_two_the_apps_are_left_out_once_and_their_state_is_kept() {
     let (stop, task) = b.start();
     b.streams(true);
     pass(150).await;
-    assert!(b.log().is_empty(), "no card for it either: {:?}", b.log());
+    // The card starts nothing by itself.
+    assert_eq!(b.log(), ["card"]);
     let kept = b.saved();
     assert!(kept.trying.is_empty() && kept.breaks == 0);
-    assert!(kept.front == AppId::Waze && kept.route.is_some());
+    assert!(kept.front == AppId::Waze);
     assert!(kept.music.unwrap().playing);
     stop.trigger();
     task.await.unwrap();
@@ -628,7 +653,7 @@ async fn after_two_the_apps_are_left_out_once_and_their_state_is_kept() {
     b.boot = "newer".into();
     let (_stop, _task) = b.start();
     pass(60).await;
-    assert!(b.said("front Waze") && b.said("card") && b.said("play key"));
+    assert!(b.said("front Waze") && b.said("play key"));
 }
 
 #[tokio::test(start_paused = true)]

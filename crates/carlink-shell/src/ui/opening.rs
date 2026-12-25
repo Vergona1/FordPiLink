@@ -68,10 +68,8 @@ pub(crate) enum Says {
     Nothing,
     /// The app opens.
     Opens,
-    /// Android starts first, or `again`.
-    AndroidStarts {
-        again: bool,
-    },
+    /// Android starts first.
+    AndroidStarts,
     /// Something is wrong: a way out is offered.
     AppIsSlow,
     AndroidIsSlow,
@@ -153,8 +151,7 @@ impl Opening {
                     if now_ms >= slow {
                         return (Says::AndroidIsSlow, None);
                     }
-                    let again = phase == AndroidPhase::Restarting;
-                    return (Says::AndroidStarts { again }, Some(slow));
+                    return (Says::AndroidStarts, Some(slow));
                 }
                 AndroidPhase::Up => ready = ready.max(since),
                 AndroidPhase::Off => {}
@@ -220,7 +217,7 @@ impl ShellApp {
             // Over another app the daemon says it.
             if self.centre_is_ours() && starts && self.noted.as_ref() != Some(&app) {
                 self.noted = Some(app);
-                let text = "Android is starting. The app opens by itself".to_owned();
+                let text = "The app is getting ready. It opens by itself".to_owned();
                 self.state.push_toast(ToastLevel::Info, text, now_ms);
             }
             return;
@@ -264,21 +261,21 @@ impl ShellApp {
         let tile = tiles.iter().find(|tile| tile.id == opening.app);
         let kind = tile.map_or(IconKind::App, |tile| tile.icon);
         paint_app(&painter, &opening.app, kind, icon, 1.0);
-        let title = tile.map(|tile| tile.title.as_str());
+        let title = tile.map_or("The app", |tile| tile.title.as_str());
         let says = opening.says(&self.state, now_ms).0;
         let text = match says {
             Says::Nothing => {
                 motion::shift(ui, mark, Vec2::ZERO, share);
                 return;
             }
-            Says::Opens => format!("Opening {}", title.unwrap_or("the app")),
-            Says::AndroidStarts { again: false } => "Android is starting".to_owned(),
-            Says::AndroidStarts { again: true } => "Android is starting again".to_owned(),
-            Says::AppIsSlow => {
-                format!("{} is taking longer than usual", title.unwrap_or("The app"))
+            Says::Opens if tile.is_none() => "Opening the app".to_owned(),
+            Says::Opens => format!("Opening {title}"),
+            // The driver waits for the app. What it needs is nothing to him.
+            Says::AndroidStarts => format!("{title} is getting ready"),
+            Says::AppIsSlow | Says::AndroidIsSlow => {
+                format!("{title} is taking longer than usual")
             }
-            Says::AndroidIsSlow => "Android is taking longer than usual".to_owned(),
-            Says::AndroidIsStuck => "Android does not start".to_owned(),
+            Says::AndroidIsStuck => format!("{title} can't open right now"),
         };
         let room = area.width() - l.px(80.0);
         let line = |text: &str, below: f32, height: f32, colour: Color32| {
@@ -293,9 +290,8 @@ impl ShellApp {
             );
         };
         line(&text, 70.0, sizes::HEADING, p.text);
-        if matches!(says, Says::AndroidStarts { .. }) {
-            let text = format!("{} opens by itself", title.unwrap_or("The app"));
-            line(&text, 124.0, sizes::BODY, p.text_dim);
+        if says == Says::AndroidStarts {
+            line("It opens by itself", 124.0, sizes::BODY, p.text_dim);
         }
         // The words come in with the picture.
         motion::shift(ui, mark, Vec2::ZERO, share);
@@ -342,7 +338,7 @@ mod tests {
 
     #[test]
     fn the_start_of_android_is_no_reason_to_try_again() {
-        let starts = Says::AndroidStarts { again: false };
+        let starts = Says::AndroidStarts;
         let s = state(AndroidPhase::Starting, 500);
         let waze = asked(AppId::Waze, &s);
         // At once, and for long.
@@ -350,7 +346,7 @@ mod tests {
         assert_eq!(waze.says(&s, 100_499).0, starts);
         assert_eq!(waze.says(&s, 100_500), (Says::AndroidIsSlow, None));
         let s = state(AndroidPhase::Restarting, 500);
-        assert_eq!(waze.says(&s, 1_000).0, Says::AndroidStarts { again: true });
+        assert_eq!(waze.says(&s, 1_000).0, starts);
         // The time of the app begins when Android is there.
         let s = state(AndroidPhase::Up, 40_000);
         assert_eq!(waze.says(&s, 40_000), (Says::Opens, Some(48_000)));

@@ -111,6 +111,8 @@ pub enum IconKind {
     Shuffle,
     /// Arrows that go round: repeat.
     Repeat,
+    /// An arrow up and one down: the other one of two calls.
+    Swap,
     /// Books on a shelf: the library.
     Library,
     /// A mast with waves: a radio made from an artist or a song.
@@ -175,6 +177,7 @@ impl IconKind {
         Self::Refresh,
         Self::Shuffle,
         Self::Repeat,
+        Self::Swap,
         Self::Library,
         Self::Radio,
         Self::Artist,
@@ -231,6 +234,7 @@ impl IconKind {
             Self::App => "app",
             Self::Shuffle => "shuffle",
             Self::Repeat => "repeat",
+            Self::Swap => "swap",
             Self::Library => "library",
             Self::Radio => "radio",
             Self::Artist => "artist",
@@ -866,6 +870,17 @@ fn sign(kind: IconKind) -> Drawing {
             }
             d
         }
+        IconKind::Swap => {
+            for s in [-1.0, 1.0] {
+                let at = |x: f32, y: f32| (MID + s * x, MID + s * y);
+                d = d.line(&[at(4.8, -8.4), at(4.8, 8.4)]).line(&[
+                    at(0.6, 4.4),
+                    at(4.8, 8.6),
+                    at(9.0, 4.4),
+                ]);
+            }
+            d
+        }
         IconKind::Library => d
             .line(&[(4.2, 4.0), (4.2, 20.0)])
             .line(&[(9.6, 4.0), (9.6, 20.0)])
@@ -1481,7 +1496,7 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 52);
+        assert_eq!(total, 53);
     }
 
     /// The apps with a tile of our own drawing.

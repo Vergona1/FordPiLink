@@ -220,10 +220,6 @@ impl Assistant {
         let a = &self.cfg.assistant;
         if a.backend == AssistantBackend::Realtime {
             tracing::warn!("assistant.backend = realtime is not implemented; using the pipeline");
-            self.deps.events.toast(
-                ToastLevel::Warning,
-                "The realtime assistant backend is not available; using the pipeline",
-            );
         }
         if !a.half_duplex && a.backend != AssistantBackend::Live {
             tracing::warn!(

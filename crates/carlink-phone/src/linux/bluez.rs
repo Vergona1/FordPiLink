@@ -827,10 +827,7 @@ impl Actor<'_> {
                 tracing::warn!("a phone no longer accepts the pairing; it has to be paired again");
                 self.events.toast(
                     ToastLevel::Warning,
-                    format!(
-                        "{} no longer knows this car. Remove it here and on the phone, and pair again.",
-                        phone.name
-                    ),
+                    format!("Pair {} again in Settings", phone.name),
                 );
             }
         }

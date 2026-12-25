@@ -72,6 +72,8 @@ const LOWER_STEP: f32 = 190.0;
 /// [`playing::SKIP_WIDTH`]; the same for the play sign and the height of the pause.
 const SKIP_SIDE: f32 = playing::SKIP_WIDTH * 1.3;
 const PLAY_SIDE: f32 = playing::PAUSE.y * 1.55;
+/// How far from the progress bar a finger that began on it still moves it.
+const SEEK_ROOM: f32 = 160.0;
 /// The knob on the progress bar.
 const KNOB: Vec2 = vec2(18.0, 42.0);
 /// Between the bar and the times at its ends.
@@ -819,6 +821,18 @@ impl ShellApp {
         if duration == 0 {
             return;
         }
+        // The finger on the bar, as a part of the song. Far above or below it, it has
+        // left it.
+        let finger = seek.interact_pointer_pos().filter(|_| !phone).map(|at| {
+            let (bar, room) = (pen.g.rect(bar), pen.g.px(SEEK_ROOM));
+            let share = ((at.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+            (share, (at.y - bar.center().y).abs() <= room)
+        });
+        let held = finger.filter(|(_, near)| *near && (seek.dragged() || seek.drag_stopped()));
+        let position = match held {
+            Some((share, _)) => (f64::from(share) * duration as f64) as u64,
+            None => position,
+        };
         let share = (position as f32 / duration as f32).clamp(0.0, 1.0);
         // The filled part is never shorter than its round ends.
         let done = (width * share).max(thick);
@@ -843,12 +857,10 @@ impl ShellApp {
         ] {
             pen.figures(x, s.bar_cy, align, &time, playing::TIME, p.text);
         }
-        if seek.clicked()
-            && !phone
-            && let Some(at) = seek.interact_pointer_pos()
+        // One command, where the finger is lifted.
+        if (seek.clicked() || seek.drag_stopped())
+            && let Some((share, true)) = finger
         {
-            let bar = pen.g.rect(bar);
-            let share = ((at.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
             let seconds = f64::from(share) * duration as f64 / 1000.0;
             a.push(send(MusicCommand::Seek {
                 to: SeekTo::Absolute { seconds },

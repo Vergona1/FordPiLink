@@ -3,7 +3,7 @@
 //! The car cuts the power without warning, so nothing can be saved at the end.
 //! Instead a small file (`<data_dir>/last_drive.json`) follows what goes on:
 //! the app in front, the music and the active route.
-//! After the next start the app comes back, Waze and Spotify are started
+//! After the next start the app comes back, Waze is started
 //! behind the screen, the music goes on, and one card asks about the route.
 //!
 //! What the driver does always comes first: after the first touch nothing here
@@ -122,8 +122,9 @@ const BREAKS: u32 = 2;
 /// Two clocks that are right may differ by this much, ms.
 const CLOCK_SLACK_MS: u64 = 60_000;
 
-/// An app that came back is trusted after running well for this long.
-const HEALTHY: Duration = Duration::from_secs(60);
+/// An app that came back is trusted after running well for this long. What is too
+/// much for the Pi shows while an app starts; a short drive must not count as that.
+const HEALTHY: Duration = Duration::from_secs(20);
 
 /// systemd makes this file once the network has set the clock.
 const CLOCK_IS_SET: &str = "/run/systemd/timesync/synchronized";
@@ -600,7 +601,7 @@ impl Resume {
                                 at_unix_ms: clock,
                             });
                         }
-                        None if asked && !saved.route_is_of(&skipped) => saved.route = None,
+                        None if asked => saved.route = None,
                         // The old one is still asked about. It keeps its age.
                         None => {}
                     }
@@ -667,6 +668,7 @@ impl Resume {
                 skip.clone_from(&last.trying);
                 tracing::warn!(apps = ?skip, "left out this time: the last starts with them broke off");
             }
+            // The card about the route starts nothing by itself. It always comes.
             lock(&self.skipped).clone_from(&skip);
             self.store
                 .change(|s| {
@@ -674,6 +676,9 @@ impl Resume {
                     s.breaks = if skip.is_empty() { breaks } else { 0 };
                 })
                 .await;
+        } else if last.breaks > 0 {
+            // The last start did not break off: they are no longer in a row.
+            self.store.change(|s| s.breaks = 0).await;
         }
         while !self.d.car.streams() {
             sleep(Duration::from_millis(250)).await;
@@ -705,9 +710,7 @@ impl Resume {
         };
         let route = async {
             let route = last.route.filter(|_| !same_boot);
-            if let Some(route) = route
-                && !skip.contains(&AppId::from_nav_app(route.app))
-            {
+            if let Some(route) = route {
                 self.ask_about(route, start).await;
             }
             self.asked.store(true, Ordering::SeqCst);
@@ -716,7 +719,8 @@ impl Resume {
     }
 
     /// Brings the app of the last drive to the front. Behind our own screens Waze
-    /// and Spotify are started too.
+    /// is started too. The Spotify app in Android only comes back when it played: the
+    /// built-in player needs no start.
     ///
     /// All of Android has one window: what is opened last is what it shows. So
     /// nothing is started behind an app of Android, and Spotify comes before it
@@ -753,7 +757,7 @@ impl Resume {
         let package = package_of(front);
         let behind = match (package, plays) {
             (None, true) => vec![spotify, AppId::Waze],
-            (None, false) => vec![AppId::Waze, spotify],
+            (None, false) => vec![AppId::Waze],
             (Some(_), true) => vec![spotify],
             (Some(_), false) => Vec::new(),
         };
@@ -820,7 +824,6 @@ impl Resume {
     /// Only for the one that comes to the `front` when it is there the car screen has
     /// its opening picture, for as long as that is still so.
     async fn start_app(&self, app: &AppId, package: &str, front: Option<Instant>) -> Start {
-        self.mark(app).await;
         let shown = async {
             let start = front?;
             tokio::select! {
@@ -828,14 +831,35 @@ impl Resume {
                 () = self.front_is_off(start) => None,
             }
         };
-        let started = match shown.await {
-            Some(started) => started,
-            // Under an app of Android, or a route, it would come over that.
-            None if front.is_some() && (self.is_leaving() || !self.front().is_shell_screen()) => {
-                Err(ServiceError::denied("something else is in front"))
+        let started = async {
+            match shown.await {
+                Some(started) => started,
+                // Under an app of Android, or a route, it would come over that.
+                None if front.is_some()
+                    && (self.is_leaving() || !self.front().is_shell_screen()) =>
+                {
+                    Err(ServiceError::denied("something else is in front"))
+                }
+                None => self.d.android.launch_behind(package).await,
             }
-            None => self.d.android.launch_behind(package).await,
         };
+        // While Android itself starts, a start that breaks off says nothing about the
+        // app: the engine was perhaps only turned off again.
+        let mark = async {
+            while !self.d.android.is_ready().await {
+                sleep(Duration::from_millis(250)).await;
+            }
+            self.mark(app).await;
+            std::future::pending::<()>().await;
+        };
+        let started = tokio::select! {
+            biased;
+            () = mark => return Start::Later,
+            started = started => started,
+        };
+        if started.is_ok() {
+            self.mark(app).await;
+        }
         self.give_back_front(package).await;
         if let Err(e) = started {
             // It was only refused. That is no crash.
@@ -1074,11 +1098,6 @@ impl Saved {
     fn went_well(&mut self) {
         self.trying.clear();
         self.breaks = 0;
-    }
-
-    fn route_is_of(&self, apps: &[AppId]) -> bool {
-        let app = self.route.as_ref().map(|r| AppId::from_nav_app(r.app));
-        app.is_some_and(|app| apps.contains(&app))
     }
 
     fn see_front(&mut self, app: &AppId) {

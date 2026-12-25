@@ -31,6 +31,10 @@ const FIRST: f32 = frame::TOP;
 const INSET: f32 = 30.0;
 /// How large Android apps can draw, per cent.
 const APP_SIZES: [u16; 3] = [100, 125, 150];
+/// How long a button to forget a device asks for a second tap, and how soon after the
+/// first one that counts, ms.
+pub(crate) const FORGET_ASKS_MS: u64 = 5_000;
+const FORGET_SOON_MS: u64 = 400;
 /// Paired phones shown of each kind.
 const MAX_DEVICES: usize = 3;
 
@@ -45,6 +49,8 @@ enum End<'a> {
     Trouble(&'a str),
     /// A value, and a tap leads to a page of its own.
     Leads(&'a str),
+    /// Words of what a tap does at once.
+    Action(&'a str),
 }
 
 /// A group of rows below the title, and which of them come next.
@@ -135,7 +141,7 @@ impl Group {
                 pen.fill(knob, radius, ink);
                 right = track.left();
             }
-            End::Value(value) | End::Leads(value) => {
+            End::Value(value) | End::Leads(value) | End::Action(value) => {
                 if matches!(end, End::Leads(_)) {
                     pen.leads_on(right - 8.0, cy, quiet);
                     right -= 36.0;
@@ -150,7 +156,11 @@ impl Group {
         let room = right - 24.0 - x;
         // Only a switch that cannot be used is greyed out; a value is there to read.
         let off = !enabled && matches!(end, End::Switch(_));
-        let ink = if off { quiet } else { p.text };
+        let ink = match end {
+            _ if off => quiet,
+            End::Action(_) => p.accent,
+            _ => p.text,
+        };
         match hint {
             Some(hint) => {
                 pen.text(x, cy - 20.0, left, name, NAME, ink, room);
@@ -283,7 +293,11 @@ impl ShellApp {
             ),
             (
                 "About",
-                if s.online { "" } else { "No internet" },
+                if self.state.offline() {
+                    "No internet"
+                } else {
+                    ""
+                },
                 Some(SettingsPage::About),
                 None,
             ),
@@ -411,7 +425,12 @@ impl ShellApp {
             ("Wi-Fi", or(&s.wifi_ssid, "Not connected")),
             (
                 "Internet",
-                if s.online { "Reachable" } else { "Offline" }.to_owned(),
+                match s.online {
+                    Some(true) => "Reachable",
+                    Some(false) => "Offline",
+                    None => "Not known yet",
+                }
+                .to_owned(),
             ),
             (
                 "Assistant",
@@ -546,6 +565,7 @@ impl ShellApp {
         // Contacts of an earlier drive are there before the first read.
         let some = !self.state.contacts.is_empty();
         let at = self.state.call.contacts_at_unix_ms;
+        let at = at.filter(|_| self.state.clock_known());
         let at = at.map(|at| format::call_time(at, now_ms, self.imperial()));
         let mut awaited = self.lists_awaited(self.now_ms()).into_iter();
         let [contacts, favourites, recents] = self.lists().map(|(name, read)| {
@@ -688,10 +708,46 @@ impl ShellApp {
         if apps.row(pen, "Side bar", None, End::Leads("Choose the apps"), true) {
             a.push(UiAction::Open(Screen::SideBar));
         }
-        let end = End::Value("Back to the original order");
-        if apps.row(pen, "Reset app layout", None, end, true) {
-            a.push(set("shell.home", json!(HomeLayout::default())));
+        if let Some(before) = self.layout_before.clone() {
+            let end = End::Action("The layout is reset");
+            if apps.row(pen, "Undo reset", None, end, true) {
+                self.layout_before = None;
+                self.save_home(before);
+            }
+        } else {
+            let end = End::Action("Back to the original order");
+            if apps.row(pen, "Reset app layout", None, end, true) {
+                self.layout_before = Some(look.home);
+                self.save_home(HomeLayout::default());
+            }
         }
+    }
+
+    /// Whether the button of this device was tapped for the second time. The first tap
+    /// only asks, because the way back is to pair again.
+    fn forget(&mut self, pen: &Pen<'_>, r: Rect, verb: &str, name: &str, id: &str) -> bool {
+        let now_ms = self.now_ms();
+        let since = self.forgets.as_ref().filter(|(of, _)| of == id);
+        let since = since.map(|(_, since)| *since);
+        let asked = since.is_some_and(|since| now_ms.saturating_sub(since) < FORGET_ASKS_MS);
+        let label = format!("{verb} {name}");
+        let tapped = if asked {
+            let label = format!("Tap again to {}", verb.to_lowercase());
+            pen.button(r, &label, None, Look::Danger, true)
+        } else {
+            pen.button(r, &label, None, Look::Normal, true)
+        };
+        if !tapped {
+            return false;
+        }
+        // Two taps in a row are one that was meant for something else.
+        let sure = asked && since.is_some_and(|s| now_ms.saturating_sub(s) >= FORGET_SOON_MS);
+        if sure {
+            self.forgets = None;
+        } else if !asked {
+            self.forgets = Some((id.to_owned(), now_ms));
+        }
+        sure
     }
 
     /// Pairing: HTTP code for "send from iPhone", Bluetooth discoverability and passkey.
@@ -760,8 +816,7 @@ impl ShellApp {
             if r.bottom() > bottom {
                 break;
             }
-            let label = format!("Remove {}", device.name);
-            if pen.button(r, &label, None, Look::Normal, true) {
+            if self.forget(pen, r, "Remove", &device.name, &device.device_id) {
                 let device_id = device.device_id.clone();
                 a.push(send(PairingCommand::RevokeHttpDevice { device_id }));
             }
@@ -810,8 +865,7 @@ impl ShellApp {
             if r.bottom() > bottom {
                 break;
             }
-            let label = format!("Forget {name}");
-            if pen.button(r, &label, None, Look::Normal, true) {
+            if self.forget(pen, r, "Forget", name, address) {
                 let address = address.clone();
                 a.push(send(PairingCommand::ForgetBluetoothDevice { address }));
             }
@@ -1071,9 +1125,57 @@ mod tests {
             assert_eq!(tap_row(&mut app, size, "Side bar"), side_bar);
             tap_row(&mut app, size, "back-circle");
             assert_eq!(app.stack.current(), Screen::Display);
-            let reset = set_to("shell.home", json!(HomeLayout::default()));
-            assert_eq!(tap_row(&mut app, size, "Reset"), reset);
+            let before = app.look().home;
+            tap_row(&mut app, size, "Reset");
+            assert_eq!(app.look().home, HomeLayout::default());
+            // The next row is the way back, once.
+            tap_row(&mut app, size, "Undo reset");
+            assert_eq!(app.look().home, before);
+            tap_row(&mut app, size, "Reset");
+            app.apply(UiAction::Home);
+            app.pump(0);
+            assert_eq!(app.layout_before, None);
         }
+    }
+
+    #[test]
+    fn a_phone_is_forgotten_with_a_second_tap_only() {
+        let mut app = demo();
+        app.open(Screen::Pairing);
+        app.state.pairing.bluetooth_devices = vec![
+            ("aa".into(), "Phone one".into()),
+            ("bb".into(), "Two".into()),
+        ];
+        let gone = |address: &str| {
+            let address = address.to_owned();
+            [UiAction::Send(ShellCommand::Pairing(
+                PairingCommand::ForgetBluetoothDevice { address },
+            ))]
+        };
+        let size = SIZES[2];
+        let mut tap = |ms, what| {
+            app.set_clock(ms);
+            app.pump(ms);
+            let l = app.layout(size.0, size.1);
+            let palette = app.palette();
+            let mut draw = |at| {
+                take_targets();
+                tap(&l, at, |ui, a| app.draw_pairing(ui, &l, &palette, a))
+            };
+            draw(egui::pos2(-9.0, -9.0));
+            let all = take_targets();
+            let found = all.iter().find(|(_, name)| name.contains(what));
+            let at = found.unwrap_or_else(|| panic!("no {what} in {all:?}")).0;
+            draw(at.center())
+        };
+        assert!(tap(1_000, "Forget Phone one").is_empty());
+        assert!(tap(1_200, "Tap again").is_empty(), "too soon to be meant");
+        // Another phone asks for itself.
+        assert!(tap(2_000, "Forget Two").is_empty());
+        assert_eq!(tap(3_000, "Tap again"), gone("bb"));
+        // The question does not wait for ever.
+        assert!(tap(4_000, "Forget Two").is_empty());
+        assert!(tap(4_000 + FORGET_ASKS_MS, "Forget Two").is_empty());
     }
 
     #[test]

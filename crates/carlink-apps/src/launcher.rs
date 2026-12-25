@@ -167,10 +167,13 @@ impl Launcher {
             && self.other_app_in_front()
             && !self.waydroid.is_ready().await
         {
-            self.events.toast(
-                ToastLevel::Info,
-                "Android is starting. The app opens by itself",
-            );
+            // A warning, because only those are shown over an app.
+            let name = [NavApp::Waze, NavApp::GoogleMaps]
+                .into_iter()
+                .find(|app| app.package() == package)
+                .map_or("The app", |app| app.display_name());
+            let text = format!("{name} is getting ready. It opens by itself");
+            self.events.toast(ToastLevel::Warning, text);
         }
         match self.waydroid.launch(package).await {
             Err(ServiceError::NotFound(why)) if package != STORE_PACKAGE => {

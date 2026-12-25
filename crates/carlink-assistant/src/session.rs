@@ -678,10 +678,8 @@ impl Runtime {
                 return Err(failure.error);
             }
             if failure.rejected {
-                self.deps.events.toast(
-                    ToastLevel::Warning,
-                    "GPT-Live refused the session; using the standard voice route",
-                );
+                // The answer comes the other way; the driver has nothing to do.
+                tracing::warn!("the live voice refused the session; the standard route answers");
             }
             if let Some(live) = live.take() {
                 let (closing, meter) = (live.into_closing(), self.openai.meter().clone());

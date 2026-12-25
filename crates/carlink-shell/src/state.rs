@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use carlink_core::ipc::{PairingState, SettingsSnapshot};
+use carlink_core::ipc::{MusicCommand, PairingState, SettingsSnapshot};
 use carlink_core::nav::Guidance;
 use carlink_core::vehicle::{MotionState, VehicleState};
 use carlink_core::{
@@ -17,6 +17,8 @@ use carlink_core::{
     NavOutcome, NavStatus, NowPlaying, PhoneLists, Place, PlaceSuggestion, ServiceError,
     ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem, VideoStatus,
 };
+
+use crate::wish::{self, Wishes};
 
 /// Toasts stay this long, ms.
 pub const TOAST_TTL_MS: u64 = (crate::sizes::card::MESSAGE_S * 1_000.0) as u64;
@@ -219,6 +221,10 @@ pub struct ShellState {
     pub android_since: u64,
     /// `launch` commands that failed.
     pub launch_failures: u64,
+    /// The same for calls that were not placed.
+    pub dial_failures: u64,
+    /// How often the list of the contacts became another one.
+    pub contacts_changed: u64,
     /// The daemon sent a `Foreground` on this connection (its replay after `Hello`).
     pub foreground_known: bool,
     /// Why the link last went down, for the "connecting" cover. Cleared by `Hello`.
@@ -257,6 +263,9 @@ pub struct ShellState {
     pub open_again: Option<AppId>,
     /// Now playing.
     pub now_playing: Option<NowPlaying>,
+    /// The same as the daemon said it last, without what was tapped since.
+    told_playing: Option<NowPlaying>,
+    pub(crate) wishes: Wishes,
     /// Latest Spotify search results.
     pub music_results: Vec<MusicItem>,
     /// Pages of the music screen by URI, the newest last.
@@ -318,6 +327,8 @@ impl Default for ShellState {
             android: AndroidStatus::default(),
             android_since: 0,
             launch_failures: 0,
+            dial_failures: 0,
+            contacts_changed: 0,
             foreground_known: false,
             last_disconnect: None,
             link: LinkStatus::default(),
@@ -337,6 +348,8 @@ impl Default for ShellState {
             arrival: None,
             open_again: None,
             now_playing: None,
+            told_playing: None,
+            wishes: Wishes::default(),
             music_results: Vec::new(),
             music_pages: Vec::new(),
             pages_asked: Vec::new(),
@@ -484,7 +497,10 @@ impl ShellState {
                     again: true,
                 });
             }
-            ShellEvent::NowPlaying { now } => self.now_playing = now,
+            ShellEvent::NowPlaying { now } => {
+                self.told_playing = now;
+                self.show_playing(true, now_ms);
+            }
             ShellEvent::MusicResults { request_id, items } => {
                 if self.expected.music == Some(request_id) {
                     self.expected.music = None;
@@ -510,6 +526,10 @@ impl ShellState {
                 if self.expected.contacts == Some(request_id) {
                     self.expected.contacts = None;
                     self.no_contacts = items.is_empty();
+                    // A list in place of nothing is under no finger.
+                    if !self.contacts.is_empty() && self.contacts != items {
+                        self.contacts_changed += 1;
+                    }
                     self.contacts = items;
                 }
             }
@@ -527,12 +547,17 @@ impl ShellState {
             ShellEvent::Settings(snapshot) => self.settings = Some(snapshot),
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
+                if command.starts_with("music") {
+                    self.wishes = Wishes::default();
+                    self.show_playing(false, now_ms);
+                }
                 self.launch_failures += u64::from(command == "launch");
+                self.dial_failures += u64::from(command == "call.dial" || command == "call");
                 if command == "call.read_lists" {
                     self.asked = Asked::default();
                 }
                 tracing::warn!(command, error = error.message(), "a command failed");
-                self.push_toast(ToastLevel::Error, sentence(error.message()), now_ms);
+                self.push_toast(ToastLevel::Error, crate::words::failure(&error), now_ms);
             }
             ShellEvent::Pong => {}
         }
@@ -594,7 +619,7 @@ impl ShellState {
                 number: None,
                 incoming: call.incoming || call.status == CallStatus::Incoming,
                 missed: false,
-                at_unix_ms: Some(crate::app::unix_ms()),
+                at_unix_ms: self.clock_known().then(crate::app::unix_ms),
             });
         }
         if let Some(last) = self.recent_calls.front_mut() {
@@ -747,15 +772,48 @@ impl ShellState {
     /// Playback position of the now-playing record, ms, extrapolated with the
     /// wall clock (`unix_now_ms`) while playing.
     pub fn now_position_ms(&self, unix_now_ms: u64) -> Option<u64> {
-        let np = self.now_playing.as_ref()?;
-        let base = np.position_ms?;
-        if np.playing && np.updated_unix_ms > 0 {
-            let elapsed = unix_now_ms.saturating_sub(np.updated_unix_ms);
-            let total = base.saturating_add(elapsed);
-            Some(np.duration_ms.map_or(total, |d| total.min(d)))
-        } else {
-            Some(base)
+        wish::position(self.now_playing.as_ref()?, unix_now_ms)
+    }
+
+    /// Shows what was asked of the player as if it were done already.
+    pub(crate) fn wish(&mut self, command: &MusicCommand, now_ms: u64) {
+        let Some(shown) = &self.now_playing else {
+            return;
+        };
+        if self.told_playing.is_none() {
+            self.told_playing = Some(shown.clone());
         }
+        let unix_ms = crate::app::unix_ms();
+        if self.wishes.note(command, shown, now_ms, unix_ms) {
+            self.show_playing(false, now_ms);
+        }
+    }
+
+    /// Works out what the player shows. `new`: the daemon has just said something.
+    fn show_playing(&mut self, new: bool, now_ms: u64) {
+        let unix_ms = crate::app::unix_ms();
+        let shown = self.now_playing.take();
+        let told = self.told_playing.as_ref();
+        self.now_playing =
+            told.map(|told| self.wishes.show(told, shown.as_ref(), new, now_ms, unix_ms));
+    }
+
+    /// Ends the wishes that nothing was heard of.
+    pub(crate) fn end_wishes(&mut self, now_ms: u64) {
+        if self.wishes.wait(now_ms) == Some(1) {
+            self.show_playing(false, now_ms);
+        }
+    }
+
+    /// Whether the clock can be shown.
+    pub(crate) fn clock_known(&self) -> bool {
+        self.settings.as_ref().is_none_or(|s| !s.clock_unsure)
+    }
+
+    /// Whether it is known that there is no internet.
+    pub(crate) fn offline(&self) -> bool {
+        let settings = self.settings.as_ref();
+        settings.is_some_and(|s| s.online == Some(false))
     }
 
     /// Phone is in a call of any kind.
@@ -1185,7 +1243,10 @@ mod tests {
             100,
         );
         assert_eq!(s.toasts.len(), 1);
-        assert_eq!(s.toasts[0].text, "No premium account");
+        assert_eq!(
+            s.toasts[0].text,
+            "That did not work. It needs Spotify Premium"
+        );
         assert_eq!(s.toasts[0].level, ToastLevel::Error);
     }
 

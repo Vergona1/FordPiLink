@@ -63,6 +63,11 @@ pub(crate) const OPENING_HOLD_MS: u64 = 250;
 /// The picture of an app that opens is not shown when the app is in front within this
 /// time of the tap, ms.
 pub(crate) const OPENING_WAIT_MS: u64 = 150;
+/// How long an app that was asked for beside another one is marked, ms, when nobody
+/// says any more that it opens.
+const WANTED_MS: u64 = 12_000;
+/// The cover says that it takes a while after this time, ms.
+const COVER_SLOW_MS: u64 = 10_000;
 /// How long the arrows wait for the car to give the picture another size, ms.
 const SIZE_SWITCH_MS: u64 = 2_000;
 /// How long the dock stays over a fullscreen video, ms.
@@ -232,6 +237,14 @@ pub struct ShellApp {
     pub(crate) announced: Option<AppId>,
     /// The same, once a note has said that Android starts for it.
     pub(crate) noted: Option<AppId>,
+    /// What changed its place or its meaning a moment ago and takes no taps.
+    pub(crate) guard: crate::ui::guard::Guard,
+    /// The app that was asked for beside another one, when, and
+    /// `ShellState::launch_failures` then. It is marked in the side bar until it is
+    /// there.
+    pub(crate) wanted: Option<(AppId, u64, u64)>,
+    /// Since when the cover is there, ms.
+    covered_ms: Option<u64>,
     /// An external app showed through as of the last pump.
     seen_uncovered: bool,
     /// Our notice was there in place of a video as of the last pump.
@@ -240,6 +253,10 @@ pub struct ShellApp {
     see_through: bool,
     /// The place of the side bar that is chosen in the settings.
     pub(crate) bar_place: usize,
+    /// The arrangement before it was put back in the settings, while its page is open.
+    pub(crate) layout_before: Option<carlink_core::HomeLayout>,
+    /// The device whose button was tapped once to forget it, and when, ms.
+    pub(crate) forgets: Option<(String, u64)>,
     /// The finger on Home.
     pub(crate) home_press: HomePress,
     /// The next turn, while the map is not in front.
@@ -330,10 +347,15 @@ impl ShellApp {
             opening: None,
             announced: None,
             noted: None,
+            guard: crate::ui::guard::Guard::default(),
+            wanted: None,
+            covered_ms: None,
             seen_uncovered: false,
             seen_gate: false,
             see_through: true,
             bar_place: 0,
+            layout_before: None,
+            forgets: None,
             home_press: HomePress::Up,
             turn: crate::ui::turn::TurnWatch::default(),
             fade: (Palette::DARK, Palette::DARK, 0),
@@ -579,7 +601,8 @@ impl ShellApp {
             page,
             part: if setup { "setup".into() } else { part },
             tabs: tabs && !setup,
-            call: screen == Screen::Phone && self.state.call.status != CallStatus::Idle,
+            call: screen == Screen::Phone
+                && (self.state.call.status != CallStatus::Idle || self.guard.dialled().is_some()),
         })
     }
 
@@ -599,8 +622,11 @@ impl ShellApp {
                 if self.state.foreground.as_ref() == Some(&app) {
                     return;
                 }
-                if self.centre_is_ours() {
-                    let now = self.now_ms();
+                let now = self.now_ms();
+                if !self.centre_is_ours() {
+                    let failures = self.state.launch_failures;
+                    self.wanted = Some((app.clone(), now, failures));
+                } else {
                     // The picture of an app that is there already stays, for another try
                     // or for the next app.
                     let before = self.opening.take();
@@ -648,6 +674,23 @@ impl ShellApp {
         });
         if over {
             self.opening = None;
+        }
+    }
+
+    /// The mark of an app that was asked for beside another one goes when the app is
+    /// there, or will not come.
+    fn watch_wanted(&mut self, now_ms: u64) {
+        let Some((app, since, failures)) = &self.wanted else {
+            return;
+        };
+        // While Android starts the daemon still opens it.
+        let waits = self.state.android.opening.as_ref() == Some(app);
+        if self.centre_is_ours()
+            || self.state.foreground.as_ref() == Some(app)
+            || self.state.launch_failures != *failures
+            || (!waits && now_ms.saturating_sub(*since) >= WANTED_MS)
+        {
+            self.wanted = None;
         }
     }
 
@@ -720,9 +763,27 @@ impl ShellApp {
         self.transport.send(command);
     }
 
-    /// Records the request id of a list request, so only its answer is kept, and a
-    /// call that is declined.
+    /// The cover has been there for long.
+    fn cover_is_slow(&mut self, now_ms: u64) -> bool {
+        let since = *self.covered_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= COVER_SLOW_MS
+    }
+
+    /// Records the request id of a list request, so only its answer is kept, a call
+    /// that is declined, and what the player shall do.
     fn note_expected(&mut self, command: &ShellCommand) {
+        if let ShellCommand::Music(command) = command {
+            self.state.wish(command, self.motion.now());
+        }
+        if matches!(
+            command,
+            ShellCommand::Call(
+                CallCommand::Answer | CallCommand::HangUp | CallCommand::RejectWaiting
+            )
+        ) && ringing_call(&self.state.call).is_some()
+        {
+            self.guard.note_answered(self.motion.now());
+        }
         match command {
             ShellCommand::Call(CallCommand::HangUp)
                 if self.state.call.status == CallStatus::Incoming =>
@@ -1059,7 +1120,9 @@ impl ShellApp {
                 self.state.push_toast(level, text, now_ms);
             }
             Err(error) => {
-                let text = error.message().to_owned();
+                tracing::warn!(error = error.message(), "a navigation request failed");
+                let error = error.context("Could not start the navigation");
+                let text = crate::words::failure(&error);
                 self.state.push_toast(ToastLevel::Error, text, now_ms);
             }
         }
@@ -1093,6 +1156,7 @@ impl ShellApp {
         }
         self.ask_covers(now_ms);
         self.state.prune_toasts(now_ms);
+        self.state.end_wishes(now_ms);
         // An arrival whose countdown ran out is dropped without an answer.
         if self.state.arrival.is_some() && self.state.arrival_remaining_s(now_ms).is_none() {
             self.state.arrival = None;
@@ -1107,7 +1171,17 @@ impl ShellApp {
         }
         self.watch_announced(now_ms);
         self.watch_opening(now_ms);
+        self.watch_wanted(now_ms);
+        self.watch_guard(now_ms);
         self.watch_missed_calls();
+        if self.stack.current() != Screen::Display || !self.centre_is_ours() {
+            self.layout_before = None;
+        }
+        let over = |since: u64| now_ms >= since + crate::ui::settings::FORGET_ASKS_MS;
+        let asks = matches!(self.stack.current(), Screen::Bluetooth | Screen::Pairing);
+        if !asks || self.forgets.as_ref().is_some_and(|(_, s)| over(*s)) {
+            self.forgets = None;
+        }
         self.watch_arranging(now_ms);
         self.watch_page_field();
         self.watch_dictation(now_ms);
@@ -1469,6 +1543,16 @@ impl ShellApp {
                 self.open(Screen::Settings);
                 self.stack.open_page(page);
             }
+            (None, "cover") => self.state.connected = false,
+            (None, "layout-reset") => {
+                self.open(Screen::Display);
+                self.layout_before = Some(self.look().home);
+            }
+            (None, "forget-asks") => {
+                self.open(Screen::Pairing);
+                let first = self.state.pairing.bluetooth_devices.first();
+                self.forgets = first.map(|(id, _)| (id.clone(), self.now_ms()));
+            }
             (None, "iphone") => self.open(Screen::Bluetooth),
             (None, "iphone-no-contacts") => {
                 self.open(Screen::Bluetooth);
@@ -1593,6 +1677,17 @@ impl ShellApp {
         }
         if let Some(left) = self.turn.wait(now_ms) {
             wait = wait.min(left);
+        }
+        if let Some(left) = self.state.wishes.wait(now_ms) {
+            wait = wait.min(left);
+        }
+        if let Some((_, since)) = &self.forgets {
+            let left = (since + crate::ui::settings::FORGET_ASKS_MS).saturating_sub(now_ms);
+            wait = wait.min(left.max(1));
+        }
+        if let Some((_, since, _)) = &self.wanted {
+            let left = (since + WANTED_MS).saturating_sub(now_ms);
+            wait = wait.min(left.max(IDLE_REPAINT_MS));
         }
         if let Some(left) = self.dock_until.and_then(|t| t.checked_sub(now_ms)) {
             wait = wait.min(left.max(1));
@@ -1745,11 +1840,16 @@ impl eframe::App for ShellApp {
             let size_wait = self.hold_window_size(&ctx, now);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(palette.background))
-                .show(ui, |ui| self.draw_connecting(ui, &layout, &palette));
+                .show(ui, |ui| {
+                    let slow = self.cover_is_slow(now);
+                    self.draw_connecting(ui, &layout, &palette, slow);
+                });
             let idle = Duration::from_millis(IDLE_REPAINT_MS);
             ctx.request_repaint_after(size_wait.map_or(idle, |wait| wait.min(idle)));
             return;
         }
+
+        self.covered_ms = None;
 
         // Two separate questions: does the window need its full size (an overlay or
         // one of our screens is drawn), and is the centre ours to paint (opaque) or
@@ -2248,7 +2348,7 @@ mod tests {
                         app.draw_dock(ui, &layout, &palette, a);
                         app.draw_screen(ui, &layout, &palette, a, 0);
                         app.draw_overlays(ui, &layout, &palette, a, 0);
-                        app.draw_connecting(ui, &layout, &palette);
+                        app.draw_connecting(ui, &layout, &palette, false);
                     });
                 }
             }
@@ -2605,7 +2705,7 @@ mod tests {
         };
         let notes = |app: &ShellApp| {
             let toasts = app.state.toasts.iter();
-            toasts.filter(|t| t.text.contains("Android")).count()
+            toasts.filter(|t| t.text.contains("getting ready")).count()
         };
         inject(&mut app, ShellEvent::Android(starts));
         app.pump(4_000);

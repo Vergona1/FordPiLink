@@ -44,8 +44,7 @@ impl NavigationService {
         if let Some(to) = route.to {
             self.offer_again(to, route.app).await;
         } else {
-            let name = route.app.display_name();
-            let text = format!("The route in {name} has ended. Choose the destination again");
+            let text = "The route has ended. Choose the destination again";
             self.events.toast(ToastLevel::Warning, text);
         }
     }

@@ -517,18 +517,16 @@ fn next_change(reel: &Reel) -> Option<u64> {
 }
 
 #[test]
-fn the_opening_picture_says_calmly_that_android_starts() {
-    for (page, words) in [
-        ("opening-start", "Android is starting"),
-        ("opening-restart", "Android is starting again"),
-    ] {
+fn the_opening_picture_says_calmly_that_the_app_gets_ready() {
+    let words = "Waze is getting ready";
+    for page in ["opening-start", "opening-restart"] {
         let mut reel = Reel::new();
         reel.app.show_page(page);
         // The words come in with the picture, and stay.
         for ms in [300, 8_000, 80_000] {
             reel.draw(ms, vec![]);
             assert_eq!(reel.find(words).map(|w| w.1), Some(1.0), "{words}");
-            assert!(reel.find("Waze opens by itself").is_some());
+            assert!(reel.find("It opens by itself").is_some());
             assert!(reel.find("Try again").is_none());
         }
         assert!(reel.wait > STEP * 2, "nothing moves");
@@ -536,7 +534,7 @@ fn the_opening_picture_says_calmly_that_android_starts() {
     let mut reel = Reel::new();
     reel.app.show_page("opening-stuck");
     reel.draw(300, vec![]);
-    assert!(reel.find("Android does not start").is_some());
+    assert!(reel.find("Waze can't open right now").is_some());
     assert!(reel.find("Try again").is_some());
 }
 

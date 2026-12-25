@@ -138,6 +138,10 @@ turn, End or Back comes or goes, nothing else moves.
 - Holding Home over an app opens the sheet to type into it.
 - The bar stands on the picture of the home screen or of the song, else on the plain ground.
 
+An app that is tapped beside another one has its mark at once. End and Back share a place: it takes no tap for
+0.6 s after it changed from one to the other. The clock shows "--:--" until the car or the network has set it, and
+Wi-Fi is crossed out only when it is known that there is no internet.
+
 ### Next turn
 
 It shows only what the navigation app tells, while that app is not in front. Beside every other app it is
@@ -193,16 +197,17 @@ there, together with Back, and beside the other map app too.
 - Outside arrange mode a drag on the side bar does nothing, and a tap opens at once.
 - A call drops nothing: what was done until then is saved. The assistant leaves the icon in the hand.
 - A top bar shows Undo and Done. 20 s without a touch end the mode and save, a call as well.
-- Settings and Phone can be moved but not hidden. Settings has "Reset app layout".
+- Settings and Phone can be moved but not hidden. Settings has "Reset app layout"; until its page is left the same
+  row takes that back with "Undo reset".
 
 **While an app opens** our screen stays at first and takes no more taps. If the app is not in front after
 150 ms, a picture fades in: its icon, 170 px, in the middle, on the colour of the app, 85 % of the way to
 `#0B0B14`. It is dark by day too, like the strip beside it. After 2 s it says "Opening Waze", after 8 s
-"Waze is taking longer than usual", with Try again and Home. While Android starts it says so at once,
-"Android is starting" (or "starting again") and below it "Waze opens by itself", without buttons; the 8 s
+"Waze is taking longer than usual", with Try again and Home. While Android starts it says at once
+"Waze is getting ready" and below it "It opens by itself", without buttons; the 8 s
 begin when Android is there. Only after 100 s, or when Android gives up, come Try again and Home. The
 picture is the same when the assistant, the phone page or the last drive opens the app, but it never
-covers a call: then a note says that Android starts, and the picture comes when the call is over. An app that starts
+covers a call: then a note says that the app is getting ready, and the picture comes when the call is over. An app that starts
 behind our screens has none. Home, or opening another screen, calls the app off. Once the app is in front, what is shown stays
 for another 250 ms, until the compositor has changed the windows. An app that had to start from nothing
 keeps the picture until it has drawn, for about 25 s at most; one that is ready is never held back.
@@ -240,6 +245,13 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   Work; recent destinations are rows with a clock.
 - **Set up with your phone**: title and code in the frame of every screen, the steps beside the code. What
   went wrong and the button that helps stand in the place of the code.
+- **What was just tapped shows at once**: pause, like, shuffle and repeat, before the player has answered; after
+  4 s without an answer the truth is back. A finger on the time bar moves the knob, and the song goes there once,
+  where the finger is lifted. 160 px above or below the bar nothing happens.
+- **Buttons of a call** take no tap for 0.6 s after they changed their meaning, and one tap on Answer or Decline is
+  enough. "Calling" is there with the tap, and nobody else can be called until it began or failed. A single call on
+  hold says "Resume it on your iPhone" and has no Mute.
+- To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.
 
 ## 8. Cards
@@ -253,7 +265,8 @@ of the home screen that a card touches is left out with its name.
   Close. A long answer shows its end, after an ellipsis. Over the buttons of a call it has two lines.
 - **Incoming call, arrival**: at the top, with buttons of the full width. They may cover an app until
   they are answered.
-- **Message**: one line, 4 s, three at most. Over an app only when it is a warning or an error. On the phone
+- **Message**: two lines and two messages at most, 4 s, to the right margin; 620 px over an app, and there only
+  when it is a warning or an error. It says what happened and what helps, never why in the words of a program. On the phone
   screen with a call only one, and never over its buttons.
 
 ## 9. YouTube
@@ -294,7 +307,8 @@ front with its plain map.
 ## 12. Words
 
 Plain, short, sentence case. Say what happened and what to do: "No internet. Starlink may still be
-starting." Never show codes; put them in Settings, under Details. Buttons keep one name throughout:
+starting." Never show codes; put them in Settings, under Details. "Android", "daemon" and "backend"
+are not words for the driver: an app is getting ready. Buttons keep one name throughout:
 Go, Search, Done, Not now, Undo, Close, End call. The key that confirms says what it does: Go for a
 destination and for text typed into an app, Search for music and videos, Done for a name.
 

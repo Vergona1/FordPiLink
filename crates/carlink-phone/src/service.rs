@@ -692,7 +692,7 @@ impl Actor {
                 self.tell_backend(|b| async move { b.refuse_audio(false).await });
                 self.events.toast(
                     ToastLevel::Warning,
-                    "The call audio is still in the car, move it on the phone",
+                    "The call is still in the car. Move it on the phone",
                 );
             }
         }

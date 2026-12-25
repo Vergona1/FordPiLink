@@ -28,7 +28,9 @@ use crate::ui::search::rows;
 use crate::ui::widgets::{self, Look};
 
 /// Most messages drawn at once.
-pub const TOASTS_SHOWN: usize = 3;
+pub const TOASTS_SHOWN: usize = 2;
+/// Most lines of a message.
+const TOAST_LINES: usize = 2;
 /// Most lines of the assistant's card, and of the one over the buttons of a call.
 const ASSISTANT_LINES: usize = 3;
 const ASSISTANT_LINES_IN_CALL: usize = 2;
@@ -36,6 +38,8 @@ const ASSISTANT_LINES_IN_CALL: usize = 2;
 const LINE_HEIGHT: f32 = 1.3;
 /// From the left edge of a card to its words.
 const CARD_INSET: f32 = 32.0;
+/// Edge of the sign of a message that warns.
+const TOAST_SIGN: f32 = 52.0;
 
 impl ShellApp {
     /// Draws everything that sits above the current screen (not the cover).
@@ -85,43 +89,23 @@ impl ShellApp {
         self.motion.end_cards(ui, leaving, still);
     }
 
-    /// The cover drawn instead of the whole UI while the daemon is away.
-    pub(crate) fn draw_connecting(&self, ui: &Ui, l: &Layout, p: &Palette) {
+    /// The cover drawn instead of the whole UI while the daemon is away: our picture
+    /// and one calm line, and a second one when it takes long (`slow`).
+    pub(crate) fn draw_connecting(&mut self, ui: &Ui, l: &Layout, p: &Palette, slow: bool) {
         let screen = l.screen();
         let painter = ui.painter();
-        painter.rect_filled(screen, egui::CornerRadius::ZERO, p.background);
-        widgets::text(
-            painter,
-            screen.center() - vec2(0.0, l.body_text + l.title_text * 1.6),
-            Align2::CENTER_CENTER,
-            &self.config.shell.title,
-            l.title_text,
-            p.accent,
-        );
-        widgets::text(
-            painter,
-            screen.center() - vec2(0.0, l.body_text),
-            Align2::CENTER_CENTER,
-            "Connecting to the car service",
-            l.title_text * 0.8,
-            p.text,
-        );
-        // Second line: what the daemon last said about the car link, else why our
-        // own link to the daemon went down (for example a protocol mismatch).
-        let (note, colour) = connecting_note(
-            self.state.link.detail.as_deref(),
-            self.state.last_disconnect.as_deref(),
-        );
-        let colour = if colour { p.warning } else { p.text_dim };
-        let chars = (screen.width() / (l.body_text * 0.85 * 0.55)).max(16.0) as usize;
-        widgets::text(
-            painter,
-            screen.center() + vec2(0.0, l.body_text),
-            Align2::CENTER_CENTER,
-            &widgets::truncate(note, chars),
-            l.body_text * 0.85,
-            colour,
-        );
+        self.home.wallpaper.paint(painter, screen, p);
+        let (words, below) = cover_words(self.state.last_disconnect.as_deref(), slow);
+        let room = screen.width() - l.px(120.0);
+        let line = |text: &str, down: f32, size: f32, ink: Color32| {
+            let text = widgets::fit_text(painter, text, size, room);
+            let at = screen.center() + vec2(0.0, l.px(down));
+            widgets::text(painter, at, Align2::CENTER_CENTER, &text, size, ink);
+        };
+        line(words, -28.0, l.text(sizes::HEADING), p.text);
+        if let Some(below) = below {
+            line(below, 28.0, l.text(sizes::BODY), p.text_dim);
+        }
     }
 
     /// The assistant's card while it is up: the last words, on a few lines.
@@ -252,11 +236,13 @@ impl ShellApp {
         let (answer, decline) = (card.answer, card.decline);
         let size = l.text(sizes::CONTROL);
         let icon = Some(IconKind::Phone);
-        if widgets::pill(ui, answer, "Answer", icon, Look::Ok, p, size) {
+        // One answer is enough, however long the phone takes.
+        let open = !self.guard.answered(self.motion.now());
+        if widgets::pill(ui, answer, "Answer", icon, Look::Ok, p, size) && open {
             a.push(UiAction::Send(ShellCommand::Call(CallCommand::Answer)));
         }
         let icon = Some(IconKind::HangUp);
-        if widgets::pill(ui, decline, "Decline", icon, Look::Danger, p, size) {
+        if widgets::pill(ui, decline, "Decline", icon, Look::Danger, p, size) && open {
             // HangUp would end the call that is up, not the one that waits.
             let command = if second {
                 CallCommand::RejectWaiting
@@ -364,7 +350,7 @@ impl ShellApp {
         }
     }
 
-    /// Short messages: the newest three, newest lowest, above the assistant's card
+    /// Short messages: the newest two, newest lowest, above the assistant's card
     /// and away from the keyboard. A tap dismisses one. The phone screen with a call
     /// has its buttons there: one message then, and above it all when the assistant
     /// has the lower edge.
@@ -377,6 +363,12 @@ impl ShellApp {
         let above = self.keyboard_shown() || (call && card.is_some());
         let most = if call { 1 } else { TOASTS_SHOWN };
         let mut place = Toasts::new(l, card, above, self.question_height(l));
+        // Over an app they stay small, for the map.
+        let right = if news {
+            content_right(l)
+        } else {
+            card_left(l) + card_width(l)
+        };
         let edge = if above { Edge::Top } else { Edge::Bottom };
         let mut dismissed = None;
         let toasts = &self.state.toasts;
@@ -387,7 +379,18 @@ impl ShellApp {
             .filter(|(_, toast)| news || toast.level != ToastLevel::Info)
             .take(most)
         {
-            let rect = place.next(l);
+            let sign = match toast.level {
+                ToastLevel::Info => None,
+                ToastLevel::Warning => Some(p.warning),
+                ToastLevel::Error => Some(p.danger),
+            };
+            let side = l.px(TOAST_SIGN);
+            let sign_left = card_left(l) + l.px(CARD_INSET);
+            let left = sign_left + sign.map_or(0.0, |_| side + l.px(16.0));
+            let size = l.text(card::TEXT);
+            let room = right - l.px(28.0) - left;
+            let lines = widgets::first_lines(painter, &toast.text, size, room, TOAST_LINES);
+            let rect = place.next(l, right, lines.len());
             let mark = motion::mark(ui);
             // The id counts from the oldest toast, so it stays with its toast when a
             // newer one arrives.
@@ -395,24 +398,17 @@ impl ShellApp {
                 dismissed = Some(index);
             }
             paint_card(painter, rect, l, p);
-            let mut left = rect.left() + l.px(32.0);
-            let sign = match toast.level {
-                ToastLevel::Info => None,
-                ToastLevel::Warning => Some(p.warning),
-                ToastLevel::Error => Some(p.danger),
-            };
             if let Some(colour) = sign {
-                let side = l.px(52.0);
-                let at = pos2(left + side / 2.0, rect.center().y);
+                let at = pos2(sign_left + side / 2.0, rect.center().y);
                 let sign = Rect::from_center_size(at, vec2(side, side));
                 icons::paint(painter, IconKind::Warning, sign, colour);
-                left = sign.right() + l.px(16.0);
             }
-            let size = l.text(card::TEXT);
-            let room = rect.right() - l.px(28.0) - left;
-            let line = widgets::fit_text(painter, &toast.text, size, room);
-            let at = pos2(left, rect.center().y);
-            widgets::text(painter, at, Align2::LEFT_CENTER, &line, size, p.text);
+            let line_h = size * LINE_HEIGHT;
+            let top = rect.center().y - line_h * (lines.len() as f32 - 1.0) / 2.0;
+            for (i, line) in lines.iter().enumerate() {
+                let at = pos2(left, top + line_h * i as f32);
+                widgets::text(painter, at, Align2::LEFT_CENTER, line, size, p.text);
+            }
             let peers = toasts.iter().take(index);
             let same = peers.filter(|t| t.at_ms == toast.at_ms).count();
             let key = CardKey::Toast(toast.at_ms, same);
@@ -692,15 +688,17 @@ impl Toasts {
         }
     }
 
-    fn next(&mut self, l: &Layout) -> Rect {
-        let height = l.touch(sizes::MIN_TOUCH);
+    /// The place of a message of so many lines, up to `right`.
+    fn next(&mut self, l: &Layout, right: f32, lines: usize) -> Rect {
+        let words = l.text(card::TEXT) * LINE_HEIGHT * lines as f32 + l.px(36.0);
+        let height = l.touch(sizes::MIN_TOUCH).max(words);
         let top = if self.way > 0.0 {
             self.next
         } else {
             self.next - height
         };
         self.next += self.way * (height + l.px(12.0));
-        Rect::from_min_size(pos2(card_left(l), top), vec2(card_width(l), height))
+        Rect::from_min_max(pos2(card_left(l), top), pos2(right, top + height))
     }
 }
 
@@ -733,22 +731,16 @@ pub(crate) fn assistant_active(phase: AssistantPhase) -> bool {
     !matches!(phase, AssistantPhase::Idle | AssistantPhase::Error)
 }
 
-/// The second line of the "connecting" cover and whether it is a warning: the
-/// daemon's link detail when it sent one, else a plain waiting note. Why the link to
-/// the daemon went down is in the log; only two versions that cannot talk to each
-/// other need the owner.
-pub fn connecting_note<'a>(
-    link_detail: Option<&'a str>,
-    last_disconnect: Option<&'a str>,
-) -> (&'a str, bool) {
-    match (link_detail, last_disconnect) {
-        (Some(detail), _) => (detail, true),
-        (None, Some(reason)) if reason.contains("protocol") => (
-            "The car software is only half updated. Restart the Pi.",
-            true,
-        ),
-        (None, _) => ("Starting up. This can take a minute.", false),
+/// The words of the cover. Why the link to the daemon went down is in the log; only
+/// two versions that cannot talk to each other need the owner.
+fn cover_words(last_disconnect: Option<&str>, slow: bool) -> (&'static str, Option<&'static str>) {
+    if last_disconnect.is_some_and(|reason| reason.contains("protocol")) {
+        return (
+            "The car software is only half updated",
+            Some("Restart the Pi"),
+        );
     }
+    ("Starting up", slow.then_some("This can take a minute"))
 }
 
 #[cfg(test)]
@@ -830,7 +822,8 @@ mod tests {
         };
         let toast: Cover = |app, l| {
             app.state.push_toast(ToastLevel::Info, "x".into(), 0);
-            Toasts::new(l, None, false, 0.0).next(l).center()
+            let right = content_right(l);
+            Toasts::new(l, None, false, 0.0).next(l, right, 1).center()
         };
         let arrival: Cover = |app, l| {
             app.state.arrival = Some(crate::state::Arrival {
@@ -893,7 +886,7 @@ mod tests {
                     others.push(Question::new(&l, 2).rect);
                 }
                 for slot in 0..TOASTS_SHOWN {
-                    let rect = place.next(&l);
+                    let rect = place.next(&l, content_right(&l), TOAST_LINES);
                     assert!(l.beside_dock().contains_rect(rect), "{w}x{h} {slot}");
                     if typing && slot == 0 {
                         assert!(rect.bottom() < keyboard.top());
@@ -1072,22 +1065,80 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_shows_why_the_link_is_down() {
-        assert_eq!(
-            connecting_note(None, None),
-            ("Starting up. This can take a minute.", false)
-        );
-        assert_eq!(
-            connecting_note(None, Some("carlinkd speaks protocol 9, shell speaks 1")),
-            (
-                "The car software is only half updated. Restart the Pi.",
-                true
-            )
-        );
-        assert_eq!(
-            connecting_note(Some("waiting for the car"), Some("closed by daemon")),
-            ("waiting for the car", true)
-        );
+    fn the_cover_is_calm_and_says_only_what_the_owner_can_help() {
+        let starting = |below| ("Starting up", below);
+        assert_eq!(cover_words(None, false), starting(None));
+        let slow = starting(Some("This can take a minute"));
+        assert_eq!(cover_words(Some("closed by daemon"), true), slow);
+        let update = cover_words(Some("carlinkd speaks protocol 9, shell speaks 1"), false);
+        assert_eq!(update.1, Some("Restart the Pi"));
+        // What the daemon last said about the car is never on it.
+        let mut app = demo_sized("1334x882");
+        app.state.link.detail = Some("usb.power.supply".into());
+        let l = app.layout(1334, 882);
+        let palette = app.palette();
+        let words = words_of(|ui| app.draw_connecting(ui, &l, &palette, true));
+        assert_eq!(words, ["Starting up", "This can take a minute"]);
+    }
+
+    /// The words that `draw` puts on the screen.
+    fn words_of(mut draw: impl FnMut(&mut Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui));
+        out.textures_delta.clear();
+        let words = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        words.collect()
+    }
+
+    fn message(w: u32, over_app: bool, level: ToastLevel, text: &str) -> String {
+        let mut app = demo_sized(&format!("{w}x882"));
+        if over_app {
+            app.state.foreground = Some(carlink_core::AppId::Waze);
+        }
+        app.state.push_toast(level, text.to_owned(), 0);
+        let l = app.layout(w, 882);
+        let palette = app.palette();
+        words_of(|ui| app.draw_toasts(ui, &l, &palette, None, true)).join(" ")
+    }
+
+    #[test]
+    fn every_message_of_the_daemon_is_there_as_a_whole() {
+        // Those that may lie over an app have the least room.
+        let over_an_app = [
+            "Apps can't start. Tap one to try again",
+            "Waze is getting ready. It opens by itself",
+            "No route in Google Maps. Choose the destination again",
+            "The route has ended. Choose the destination again",
+            "Google Maps did not take the destination",
+            "Waze may ask about the new route",
+            "The call is still in the car. Move it on the phone",
+            "The car took the call audio",
+            "Car power dropped. Reconnecting",
+            "Spotify sign-in could not be saved",
+            "Spotify needs Premium. The sign-in was not kept",
+            "Spotify is not signed in: open Settings",
+            "Too little power. Use a stronger 5 V supply",
+            "Pair Demo iPhone again in Settings",
+            "The memory card is almost full. Remove downloads",
+            "The call came first. Ask again for the rest",
+            "Could not open the app. It is still getting ready",
+            "Could not start the navigation. Try again",
+            "Could not type the text. Tap a text field first",
+            "Could not change the size. Try again in a moment",
+        ];
+        for w in [1334, 1920] {
+            for text in over_an_app {
+                assert_eq!(message(w, true, ToastLevel::Warning, text), text, "{w}");
+            }
+            let text = "Spotify: open the Spotify app on your phone and pick \"Bronco\" as \
+                        the device";
+            assert_eq!(message(w, false, ToastLevel::Info, text), text);
+            let cut = message(w, true, ToastLevel::Error, &"Lakeside Park ".repeat(20));
+            assert!(cut.ends_with('…'), "{cut}");
+        }
     }
 
     #[test]

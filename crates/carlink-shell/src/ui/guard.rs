@@ -1,0 +1,359 @@
+//! Taps that were meant for something else. A call begins, ends or gets other buttons
+//! without the driver: a finger on its way down then lands on what has just come under
+//! it. For a moment that shows the press, and does nothing.
+
+use carlink_core::{CallState, CallStatus};
+
+use crate::app::ShellApp;
+use crate::ui::dock::Slot;
+
+/// How long what has just come takes no taps, ms.
+const NEW_MS: u64 = 600;
+/// How long the phone is given to say what became of a number or an answer, ms.
+const PHONE_MS: u64 = 8_000;
+
+/// What decides which buttons a call has, and where.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shape {
+    status: CallStatus,
+    waits: bool,
+    second: bool,
+    sound: bool,
+    can_hold: bool,
+}
+
+impl Shape {
+    fn of(call: &CallState) -> Self {
+        Self {
+            status: call.status,
+            waits: call.waiting.is_some(),
+            second: call.held.is_some(),
+            sound: call.audio_in_car.is_some(),
+            can_hold: call.can_hold,
+        }
+    }
+}
+
+/// A number that was just dialled here.
+#[derive(Debug, Clone)]
+struct Dialled {
+    call: CallState,
+    since_ms: u64,
+    /// `ShellState::dial_failures` then.
+    failures: u64,
+}
+
+/// What changed a moment ago.
+#[derive(Debug, Default)]
+pub(crate) struct Guard {
+    call: Option<Shape>,
+    call_ms: Option<u64>,
+    contacts: u64,
+    contacts_ms: Option<u64>,
+    slot: Option<Slot>,
+    slot_ms: Option<u64>,
+    dialled: Option<Dialled>,
+    answered_ms: Option<u64>,
+}
+
+fn is_new(since: Option<u64>, now_ms: u64, ms: u64) -> bool {
+    since.is_some_and(|since| now_ms.saturating_sub(since) < ms)
+}
+
+impl Guard {
+    /// The buttons of the call are new, or it has just ended.
+    pub(crate) fn call_is_new(&self, now_ms: u64) -> bool {
+        is_new(self.call_ms, now_ms, NEW_MS)
+    }
+
+    /// The place above Home had the other button a moment ago.
+    pub(crate) fn slot_is_new(&self, now_ms: u64) -> bool {
+        is_new(self.slot_ms, now_ms, NEW_MS)
+    }
+
+    /// The call that rings was answered or declined here, and the phone has not said
+    /// what became of it.
+    pub(crate) fn answered(&self, now_ms: u64) -> bool {
+        is_new(self.answered_ms, now_ms, PHONE_MS)
+    }
+
+    pub(crate) fn note_answered(&mut self, now_ms: u64) {
+        self.answered_ms = Some(now_ms);
+    }
+
+    /// A number may be dialled.
+    pub(crate) fn may_dial(&self, now_ms: u64) -> bool {
+        !self.call_is_new(now_ms)
+            && !is_new(self.contacts_ms, now_ms, NEW_MS)
+            && self.dialled.is_none()
+    }
+
+    pub(crate) fn note_dialled(
+        &mut self,
+        number: &str,
+        name: Option<String>,
+        failures: u64,
+        now_ms: u64,
+    ) {
+        self.dialled = Some(Dialled {
+            call: CallState {
+                status: CallStatus::Dialing,
+                number: Some(number.to_owned()),
+                name,
+                ..CallState::default()
+            },
+            since_ms: now_ms,
+            failures,
+        });
+    }
+
+    /// The call that was dialled here, until the phone reports one.
+    pub(crate) fn dialled(&self) -> Option<&CallState> {
+        self.dialled.as_ref().map(|d| &d.call)
+    }
+}
+
+impl ShellApp {
+    /// Follows what a tap could mean, before a picture is drawn.
+    pub(crate) fn watch_guard(&mut self, now_ms: u64) {
+        let slot = self.dock_slot();
+        let (state, guard) = (&self.state, &mut self.guard);
+        let call = Shape::of(&state.call);
+        let was = guard.call.replace(call);
+        if was.is_some_and(|was| was != call) {
+            guard.call_ms = Some(now_ms);
+            guard.answered_ms = None;
+        }
+        if std::mem::replace(&mut guard.contacts, state.contacts_changed) != state.contacts_changed
+        {
+            guard.contacts_ms = Some(now_ms);
+        }
+        let before = std::mem::replace(&mut guard.slot, slot);
+        if before.is_some() && slot.is_some() && before != slot {
+            guard.slot_ms = Some(now_ms);
+        }
+        let over = |d: &Dialled| {
+            call.status != CallStatus::Idle
+                || !state.call.phone_connected
+                || state.dial_failures != d.failures
+                || now_ms.saturating_sub(d.since_ms) >= PHONE_MS
+        };
+        if guard.dialled.as_ref().is_some_and(over) {
+            guard.dialled = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use carlink_core::ipc::CallCommand;
+    use carlink_core::{AppId, Contact, PhoneNumber, ServiceError, ShellCommand, ShellEvent};
+    use eframe::App as _;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    use super::*;
+    use crate::screen::{PhoneTab, Screen};
+    use crate::ui::testing::{demo_sized, take_targets};
+
+    /// The whole shell with a clock and a finger of its own.
+    struct Car {
+        app: ShellApp,
+        ctx: egui::Context,
+        now: u64,
+        width: f32,
+    }
+
+    impl Car {
+        fn new(width: u32) -> Self {
+            let mut car = Self {
+                app: demo_sized(&format!("{width}x882")),
+                ctx: egui::Context::default(),
+                now: 10_000,
+                width: width as f32,
+            };
+            car.app.state.call.phone_connected = true;
+            car.pass(33);
+            car
+        }
+
+        fn draw(&mut self, ms: u64, events: Vec<Event>) {
+            self.now += ms;
+            self.app.set_clock(self.now);
+            let size = vec2(self.width, 882.0);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(self.now as f64 / 1_000.0),
+                events,
+                ..RawInput::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+        }
+
+        fn pass(&mut self, ms: u64) {
+            self.draw(ms, vec![]);
+        }
+
+        /// A tap of 66 ms. Returns what it sent.
+        fn tap(&mut self, pos: Pos2) -> Vec<ShellCommand> {
+            let before = self.app.sent.len();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.draw(33, vec![Event::PointerMoved(pos), button(true)]);
+            self.draw(33, vec![button(false), Event::PointerGone]);
+            self.app.sent[before..].to_vec()
+        }
+
+        /// The middle of what takes taps by this name.
+        fn place(&mut self, what: &str) -> Pos2 {
+            take_targets();
+            self.pass(1);
+            let all = take_targets();
+            let found = all.iter().find(|(_, name)| name.contains(what));
+            found
+                .unwrap_or_else(|| panic!("{what}: {all:?}"))
+                .0
+                .center()
+        }
+
+        fn call(&mut self, status: CallStatus) {
+            let call = CallState {
+                status,
+                name: Some("Alex Demo".into()),
+                phone_connected: true,
+                ..CallState::default()
+            };
+            self.app.show_event(ShellEvent::Call(call));
+        }
+    }
+
+    fn dials(sent: &[ShellCommand]) -> usize {
+        let dial = |c: &&ShellCommand| matches!(c, ShellCommand::Call(CallCommand::Dial { .. }));
+        sent.iter().filter(dial).count()
+    }
+
+    fn contacts(count: usize) -> Vec<Contact> {
+        let contact = |n| Contact {
+            name: format!("Demo {n}"),
+            numbers: vec![PhoneNumber {
+                label: "mobile".into(),
+                number: format!("51255501{n:02}"),
+            }],
+            address: None,
+        };
+        (0..count).map(contact).collect()
+    }
+
+    #[test]
+    fn a_second_tap_on_end_calls_nobody() {
+        for width in [1334, 1920] {
+            for tab in [PhoneTab::Contacts, PhoneTab::Calls, PhoneTab::Keypad] {
+                let mut car = Car::new(width);
+                car.app.open(Screen::Phone);
+                car.app.stack.phone = tab;
+                car.app.phone_digits = "5125550123".into();
+                car.app.state.contacts = contacts(40);
+                car.call(CallStatus::Active);
+                car.pass(2_000);
+                // The other side hangs up just before the finger is there.
+                car.call(CallStatus::Idle);
+                car.pass(33);
+                for x in (190..width).step_by(60) {
+                    for y in [560.0, 620.0, 680.0] {
+                        car.now -= 66;
+                        let sent = car.tap(pos2(x as f32, y));
+                        assert_eq!(dials(&sent), 0, "{width} {tab:?} {x} {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_contact_can_be_called_again_soon_after_a_call() {
+        let mut car = Car::new(1334);
+        car.app.open(Screen::Phone);
+        car.app.stack.phone = PhoneTab::Contacts;
+        car.app.state.contacts = contacts(40);
+        car.call(CallStatus::Active);
+        car.pass(2_000);
+        car.call(CallStatus::Idle);
+        car.pass(33);
+        let row = car.place("\"row\"");
+        assert_eq!(dials(&car.tap(row)), 0);
+        car.pass(NEW_MS);
+        assert_eq!(dials(&car.tap(row)), 1);
+        // The screen of the call is there at once, and the next tap dials no second one.
+        assert!(car.app.guard.dialled().is_some());
+        assert_eq!(dials(&car.tap(row)), 0);
+    }
+
+    #[test]
+    fn a_number_that_was_dialled_ends_with_the_phone_a_failure_or_time() {
+        let dial = || {
+            let mut car = Car::new(1334);
+            car.app.dial("5125550123".into(), &mut Vec::new());
+            car.pass(1_000);
+            assert!(car.app.guard.dialled().is_some());
+            car
+        };
+        let mut car = dial();
+        car.call(CallStatus::Dialing);
+        car.pass(33);
+        assert!(car.app.guard.dialled().is_none());
+        let mut car = dial();
+        car.app.show_event(ShellEvent::CommandFailed {
+            command: "call.dial".into(),
+            error: ServiceError::timeout("Could not place the call: no answer"),
+        });
+        car.pass(33);
+        assert!(car.app.guard.dialled().is_none());
+        let mut car = dial();
+        car.pass(PHONE_MS);
+        assert!(car.app.guard.dialled().is_none());
+    }
+
+    #[test]
+    fn a_second_tap_on_answer_does_not_mute_the_call() {
+        let mut car = Car::new(1334);
+        car.app.open(Screen::Phone);
+        car.call(CallStatus::Incoming);
+        car.pass(1_000);
+        let answer = car.place("Answer");
+        assert_eq!(car.tap(answer), [ShellCommand::Call(CallCommand::Answer)]);
+        assert_eq!(car.tap(answer), [], "it is answered");
+        // Connected: other buttons lie there now.
+        car.call(CallStatus::Active);
+        car.pass(33);
+        for x in [-100.0, 0.0, 100.0] {
+            car.now -= 66;
+            assert_eq!(car.tap(answer + vec2(x, 0.0)), []);
+        }
+        // Ending is always possible.
+        let end = car.place("End call");
+        assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+    }
+
+    #[test]
+    fn a_second_tap_on_end_beside_an_app_does_not_leave_the_app() {
+        let mut car = Car::new(1334);
+        car.app
+            .show_event(ShellEvent::Foreground { app: AppId::Waze });
+        car.call(CallStatus::Active);
+        car.pass(2_000);
+        let end = car.place("dock-end");
+        assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+        car.call(CallStatus::Idle);
+        car.pass(33);
+        assert_eq!(car.place("dock-back"), end);
+        assert_eq!(car.tap(end), []);
+        car.pass(NEW_MS);
+        assert_eq!(car.tap(end), [ShellCommand::GoHome]);
+    }
+}

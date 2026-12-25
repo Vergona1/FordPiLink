@@ -20,6 +20,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::hub::{Hub, Snapshot};
 use crate::network;
+use crate::resume::Clock;
 use crate::settings::Settings;
 use crate::setup;
 
@@ -37,8 +38,11 @@ const NETWORK_EVERY: Duration = Duration::from_secs(15);
 /// two seconds.
 const POWER_EVERY: Duration = Duration::from_secs(1);
 
+/// How often it is looked whether the clock is set.
+const CLOCK_EVERY: Duration = Duration::from_secs(1);
+
 /// Said once after each start.
-const LOW_POWER: &str = "The Pi gets too little power and slows down. It needs a stronger 5 V supply or a shorter cable.";
+const LOW_POWER: &str = "Too little power. Use a stronger 5 V supply";
 
 /// What the tasks read.
 pub struct Sources {
@@ -54,6 +58,7 @@ pub struct Sources {
     pub telephony: Arc<dyn Telephony>,
     pub vehicle: VehicleBus,
     pub carplay: carlink_airplay::CarPlayHandle,
+    pub clock: Arc<dyn Clock>,
 }
 
 /// Feeds the hub from the bus. `rx` must have been subscribed before anything
@@ -293,18 +298,30 @@ fn join_pairing(http: &PairingState, bluetooth: &PairingState) -> PairingState {
 
 /// Keeps the settings summary current.
 pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
-    let mut net = network::Status::default();
+    let mut net = network::Follow::default();
     let mut tick = tokio::time::interval(NETWORK_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Only the Pi may have no battery for its clock.
+    let unsure = || cfg!(target_os = "linux") && src.clock.now().is_none();
+    let set = async {
+        while unsure() {
+            tokio::time::sleep(CLOCK_EVERY).await;
+        }
+    };
+    tokio::pin!(set);
+    let mut clock_unsure = unsure();
     loop {
         // Everything but the network is there at once: the first screen must
         // not wait for it.
-        src.hub
-            .show(ShellEvent::Settings(summary(&src, &net).await));
+        src.hub.show(ShellEvent::Settings(SettingsSnapshot {
+            clock_unsure,
+            ..summary(&src, net.now()).await
+        }));
         tokio::select! {
             () = shutdown.wait() => return,
             () = src.refresh.notified() => {}
-            _ = tick.tick() => net = network::status().await,
+            _ = tick.tick() => net.take(network::status().await),
+            () = &mut set, if clock_unsure => clock_unsure = false,
         }
     }
 }
@@ -380,6 +397,7 @@ async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
         spotify_account: Some(src.hub.read(|s| spotify_text(&s.spotify)).to_owned()),
         wifi_ssid: net.ssid.clone(),
         online: net.online,
+        clock_unsure: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pick_up: cfg.general.pick_up,
         look: cfg.shell.look(),

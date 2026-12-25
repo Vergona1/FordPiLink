@@ -36,8 +36,7 @@ pub fn not_signed_in_toast(device_name: &str) -> String {
 }
 
 /// Toast shown after a sign-in that ended the daemon.
-pub const NOT_PREMIUM_TOAST: &str =
-    "The last Spotify sign-in was not kept: the player needs Spotify Premium";
+pub const NOT_PREMIUM_TOAST: &str = "Spotify needs Premium. The sign-in was not kept";
 
 /// A session that stayed up this long resets the reconnect schedule.
 pub const STABLE_SESSION: Duration = Duration::from_secs(60);

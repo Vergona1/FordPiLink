@@ -464,7 +464,12 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
 
     // The car screen's state and its connection.
     let refresh = Arc::new(Notify::new());
+    let clock: Arc<dyn resume::Clock> = Arc::new(resume::CarClock::new(
+        vehicle_bus.clone(),
+        cfg.vehicle.max_age_ms,
+    ));
     let sources = Arc::new(Sources {
+        clock: clock.clone(),
         hub: hub.clone(),
         events: events.clone(),
         settings: settings.clone(),
@@ -549,10 +554,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         android: apps.android.clone(),
         routes: Arc::new(apps.router.clone()),
         car: Arc::new(carplay.clone()),
-        clock: Arc::new(resume::CarClock::new(
-            vehicle_bus.clone(),
-            cfg.vehicle.max_age_ms,
-        )),
+        clock,
         sounds: media_sounds,
         boot: resume::boot_id(),
     });

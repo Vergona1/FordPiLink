@@ -104,6 +104,8 @@ impl Stage {
         for _ in 0..3 {
             stage.draw(vec![]);
         }
+        // It has been so for a while.
+        stage.app.guard = crate::ui::guard::Guard::default();
         stage
     }
 
@@ -1095,8 +1097,59 @@ fn fuel_stops_show_the_distance_and_when_they_came() {
         // The list stays without internet, and says so.
         let rows = stage.targets().len();
         assert!(rows > 1 && !stage.has("Refresh"));
-        stage.app.state.settings.as_mut().expect("settings").online = false;
+        stage.app.state.settings.as_mut().expect("settings").online = Some(false);
         assert!(stage.says("No internet · Updated just now"));
         assert_eq!(stage.targets().len(), rows);
+    }
+}
+
+#[test]
+fn the_time_bar_follows_the_finger_and_goes_there_once() {
+    for width in WIDTHS {
+        let mut stage = Stage::new(width, |app| app.open(Screen::NowPlaying));
+        let end = stage.app.state.now_playing.as_ref().expect("a song");
+        let end = end.duration_ms.expect("a length") as f32;
+        let bar = stage.target("seek-bar");
+        let seek = |c: &ShellCommand| matches!(c, ShellCommand::Music(MusicCommand::Seek { .. }));
+        let at = |share: f32| pos2(bar.left() + bar.width() * share, bar.center().y);
+        let drag = |stage: &mut Stage, last: Pos2| {
+            stage.draw(vec![Event::PointerMoved(at(0.2)), button(at(0.2), true)]);
+            for share in [0.3, 0.5, 0.6] {
+                stage.draw(vec![Event::PointerMoved(at(share))]);
+            }
+            stage.draw(vec![Event::PointerMoved(last)]);
+            assert_eq!(stage.sent(seek), 0);
+        };
+        // Pulled away from the bar: nothing.
+        let away = at(0.7) - vec2(0.0, 400.0);
+        drag(&mut stage, away);
+        stage.draw(vec![button(away, false), Event::PointerGone]);
+        assert_eq!(stage.sent(seek), 0);
+
+        drag(&mut stage, at(0.75));
+        let shown = crate::format::duration_ms((end * 0.75) as u64);
+        assert!(stage.says(&shown), "{shown}");
+        stage.draw(vec![button(at(0.75), false), Event::PointerGone]);
+        stage.draw(vec![]);
+        assert_eq!(stage.sent(seek), 1);
+    }
+}
+
+#[test]
+fn a_second_tap_on_the_heart_takes_the_first_back() {
+    let mut stage = Stage::new(1334, |app| app.open(Screen::NowPlaying));
+    let liked = |stage: &Stage| {
+        let track = stage.app.state.now_playing.as_ref().expect("a song");
+        track.liked == Some(true)
+    };
+    let first = liked(&stage);
+    let at = stage.target("Heart").center();
+    stage.tap(at);
+    assert_eq!(liked(&stage), !first);
+    stage.tap(at);
+    assert_eq!(liked(&stage), first);
+    for liked in [!first, first] {
+        let like = ShellCommand::Music(MusicCommand::SetLiked { liked });
+        assert_eq!(stage.sent(|c| *c == like), 1);
     }
 }

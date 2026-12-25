@@ -209,7 +209,7 @@ impl SetupHost for Host {
                     .phone_connected
                     .then(|| now.call.phone_name.clone().unwrap_or("connected".into())),
                 wifi: settings.wifi_ssid,
-                online: settings.online,
+                online: settings.online != Some(false),
                 version: settings.version,
                 temperature_c,
                 low_voltage,

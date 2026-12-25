@@ -302,7 +302,7 @@ fn trouble(name: &str) -> &'static str {
     match name {
         "launch" => "Could not open the app",
         "zoom" => "Could not change the size of the apps",
-        "switch_screen_size" => "Could not change the size of the picture",
+        "switch_screen_size" => "Could not change the size",
         "go_home" => "Could not go to the home screen",
         "suggest" => "Could not look up places",
         "cancel_navigation" => "Could not stop the navigation",

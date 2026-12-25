@@ -292,6 +292,8 @@ mod screens {
             for _ in 0..3 {
                 stage.draw(vec![]);
             }
+            // It has been so for a while.
+            stage.app.guard = crate::ui::guard::Guard::default();
             stage
         }
 
@@ -339,7 +341,7 @@ mod screens {
             let app = &self.app;
             let field = (&app.music_query, &app.video_query, &app.contact_filter);
             format!(
-                "{:?} {:?} {:?} {:?} {} {} {} {} {} {:?} {}",
+                "{:?} {:?} {:?} {:?} {} {} {} {} {} {:?} {} {}",
                 app.sent.len(),
                 app.stack,
                 app.music.spot(),
@@ -351,6 +353,7 @@ mod screens {
                 app.search.text(),
                 app.keyboard,
                 app.setup.is_some(),
+                app.forgets.is_some(),
             )
         }
     }

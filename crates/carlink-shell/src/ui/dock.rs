@@ -188,7 +188,12 @@ impl ShellApp {
             let place = Rect::from_center_size(pill.center(), vec2(side, side));
             icons::paint(painter, IconKind::Mic, place, Color32::BLACK);
         } else {
-            let clock = format::dock_clock(crate::app::unix_ms(), self.imperial());
+            // After a start without a battery the clock is wrong until it is set.
+            let clock = if self.state.clock_known() {
+                format::dock_clock(crate::app::unix_ms(), self.imperial())
+            } else {
+                "--:--".to_owned()
+            };
             let mut font = widgets::bold_font(painter, l.text(bar::CLOCK_TEXT));
             let wide = widgets::figures_width(painter, &clock, &font) / l.px(bar::CLOCK_ROOM);
             font.size /= wide.max(1.0);
@@ -214,7 +219,7 @@ impl ShellApp {
         if let Some(ms) = again {
             ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
-        let online = self.state.settings.as_ref().map(|s| s.online);
+        let online = self.state.settings.as_ref().and_then(|s| s.online);
 
         let half = vec2(row.width() * 0.46, row.height());
         let places = if phone == PhoneSign::Unknown || online.is_none() {
@@ -317,7 +322,8 @@ impl ShellApp {
         let side = place.height() * if slot == Slot::End { 0.86 } else { 0.7 };
         let sign = Rect::from_center_size(place.center(), vec2(side, side));
         icons::paint(painter, icon, sign, ink);
-        if response.clicked() {
+        // It was the other one a moment ago: this tap was meant for that.
+        if response.clicked() && !self.guard.slot_is_new(self.motion.now()) {
             a.push(action);
         }
     }
@@ -400,7 +406,7 @@ mod tests {
         app.state.call.phone_connected = phone;
         app.state.call.signal = signal;
         match online {
-            Some(online) => app.state.settings.as_mut().expect("settings").online = online,
+            Some(_) => app.state.settings.as_mut().expect("settings").online = online,
             None => app.state.settings = None,
         }
         let l = app.layout(1334, 882);
@@ -437,6 +443,28 @@ mod tests {
         assert_eq!(signs(false, Some(4), Some(true)).1, 1, "no phone");
         assert_eq!(signs(true, Some(4), Some(false)).1, 1, "no internet");
         assert_eq!(signs(true, Some(4), None).1, 0, "nothing told yet");
+    }
+
+    #[test]
+    fn a_clock_that_nobody_has_set_shows_no_time() {
+        let mut app = demo_sized("1334x882");
+        let clock = |app: &mut ShellApp| {
+            let l = app.layout(1334, 882);
+            let ctx = egui::Context::default();
+            let p = Palette::DARK;
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_dock(ui, &l, &p, &mut Vec::new());
+            });
+            full.textures_delta.clear();
+            let digits = full.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.pos.y < 110.0 => Some(t.galley.text().to_owned()),
+                _ => None,
+            });
+            digits.collect::<String>()
+        };
+        assert!(clock(&mut app).contains(|c: char| c.is_ascii_digit()));
+        app.state.settings.as_mut().expect("settings").clock_unsure = true;
+        assert_eq!(clock(&mut app), "--:--");
     }
 
     #[test]

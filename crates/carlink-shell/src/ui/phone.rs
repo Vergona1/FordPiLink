@@ -20,8 +20,9 @@ use crate::screen::grid::{EDGE, Pen, area, around, letters};
 use crate::screen::{PhoneTab, Screen};
 use crate::sizes::phone::{ANSWER, DIGIT, KEY, LEFT, ROW};
 use crate::sizes::search::{FIELD_HEIGHT, ROW as FILTER_ROW};
-use crate::sizes::{CONTROL, SMALL_TEXT, TOUCH_GAP, frame};
+use crate::sizes::{CONTROL, HERO, SMALL_TEXT, TOUCH_GAP, frame};
 use crate::theme::Palette;
+use crate::ui::calls;
 use crate::ui::search::rows::{self, Columns, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
@@ -122,6 +123,11 @@ impl ShellApp {
         if in_call {
             self.contact_shown = None;
             return self.draw_call(pen, a, &call);
+        }
+        if let Some(call) = self.guard.dialled() {
+            // The phone has not said yet that it calls.
+            let side = area(LEFT, 0.0, rows::right(&pen.g) - LEFT, pen.g.height);
+            return draw_party(pen, side, call);
         }
         if let Some(contact) = self.contact_shown.clone() {
             return self.draw_numbers(pen, a, &contact);
@@ -381,6 +387,8 @@ impl ShellApp {
 
         if call.status == CallStatus::Incoming {
             let (cx, cy, size) = (side.center().x, CALL_CY, ANSWER);
+            // One answer is enough, however long the phone takes.
+            let waits = !self.guard.answered(self.motion.now());
             for (at, label, icon, look, answer) in [
                 (
                     -1.0,
@@ -398,7 +406,7 @@ impl ShellApp {
                 ),
             ] {
                 let r = around(cx + at * (size.x / 2.0 + 30.0), cy, size.x, size.y);
-                if pen.button(r, label, Some(icon), look, true) {
+                if pen.button(r, label, Some(icon), look, waits) {
                     a.push(command(answer));
                 }
             }
@@ -407,10 +415,16 @@ impl ShellApp {
 
         // From the left: mute, keypad, hold, sound, and red at the end.
         let muted = call.muted;
+        // Nobody hears a call on hold, and only the phone can go on with this one.
+        let mute = !held_on_phone(call);
+        // The buttons have just come under the finger, or moved. Only ending is never
+        // wrong.
+        let settled = !self.guard.call_is_new(self.motion.now());
         let hold = hold_label(call).filter(|_| !open);
         let audio = call.audio_in_car.filter(|_| tones && !open);
         let two = call.held.is_some();
-        let count = 2
+        let count = 1
+            + usize::from(mute)
             + usize::from(keys)
             + usize::from(hold.is_some())
             + usize::from(audio.is_some())
@@ -433,7 +447,7 @@ impl ShellApp {
         }
         // Mute follows the daemon's state, so it stays right after a reconnect.
         let label = if muted { "Unmute" } else { "Mute" };
-        if round(0, label, IconKind::Mic, toggle(muted)) {
+        if mute && round(0, label, IconKind::Mic, toggle(muted)) && settled {
             a.push(command(CallCommand::SetMuted { muted: !muted }));
         }
         let mut next = 1;
@@ -444,12 +458,13 @@ impl ShellApp {
         let mut keypad = self.call_keypad;
         if keys {
             let look = toggle(keypad);
-            if round(place_next(), "Keypad", IconKind::Keyboard, look) {
+            if round(place_next(), "Keypad", IconKind::Keyboard, look) && settled {
                 keypad = !keypad;
             }
         }
-        if let Some(label) = hold
-            && round(place_next(), label, IconKind::Pause, Look::Normal)
+        if let Some((label, icon)) = hold
+            && round(place_next(), label, icon, Look::Normal)
+            && settled
         {
             a.push(command(CallCommand::Swap));
         }
@@ -460,7 +475,7 @@ impl ShellApp {
             } else {
                 ("To car", IconKind::Volume)
             };
-            if round(place_next(), label, icon, Look::Normal) {
+            if round(place_next(), label, icon, Look::Normal) && settled {
                 a.push(command(CallCommand::SetAudio { in_car: !in_car }));
             }
         }
@@ -561,14 +576,40 @@ impl ShellApp {
 
     /// Dials a number as it is. The daemon cleans it: what was left out here, as a
     /// pause or a letter, would make another number of it.
+    ///
+    /// Nobody is called while the page has only just taken the place of a call, or
+    /// while the phone still works on the last number.
     pub(super) fn dial(&mut self, number: String, a: &mut Vec<UiAction>) {
-        if format::phone_digits(&number).is_empty() {
+        let now_ms = self.motion.now();
+        if format::phone_digits(&number).is_empty() || !self.guard.may_dial(now_ms) {
             return;
         }
+        let name = self.name_of(&number);
+        self.guard
+            .note_dialled(&number, name, self.state.dial_failures, now_ms);
         a.push(UiAction::Send(ShellCommand::Call(CallCommand::Dial {
             number,
         })));
     }
+}
+
+impl ShellApp {
+    /// Who has this number, as far as it is known here.
+    fn name_of(&self, number: &str) -> Option<String> {
+        let lists = &self.state.phone_lists;
+        let known = contact_of(&self.state.contacts, number);
+        let known = known.or_else(|| contact_of(&lists.favourites, number));
+        known.map(|c| c.name.clone()).or_else(|| {
+            let calls = self.state.calls();
+            let call = calls.iter().find(|c| c.number.as_deref() == Some(number));
+            call.and_then(|c| c.name.clone())
+        })
+    }
+}
+
+/// A single call on hold that only the phone can go on with.
+fn held_on_phone(call: &CallState) -> bool {
+    call.status == CallStatus::Held && call.held.is_none() && !call.can_hold
 }
 
 /// Centre of a column of keys.
@@ -648,7 +689,11 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
     // The card of a call that waits lies there.
     if call.waiting.is_none() {
         pen.fill(around(cx, 170.0, 170.0, 170.0), 85.0, p.raised);
-        pen.icon(IconKind::Artist, cx, 170.0, 90.0, p.text);
+        let letters = call.name.as_deref().map(calls::initials);
+        match letters.filter(|letters| !letters.is_empty()) {
+            Some(letters) => pen.bold(cx, 170.0, middle, &letters, HERO, p.text, 150.0),
+            None => pen.icon(IconKind::Artist, cx, 170.0, 90.0, p.text),
+        }
     }
     let name = who(
         call.name.as_deref(),
@@ -667,6 +712,9 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
         let (name, number) = (held.name.as_deref(), held.number.as_deref());
         let text = format!("{} is on hold", who(name, number, "Unknown number"));
         pen.text(cx, cy + 50.0, middle, &text, SMALL_TEXT, p.text_dim, room);
+    } else if held_on_phone(call) {
+        let text = "Resume it on your iPhone";
+        pen.text(cx, cy + 50.0, middle, text, SMALL_TEXT, p.text, room);
     }
 }
 
@@ -756,14 +804,16 @@ pub(crate) fn running_time(call: &CallState) -> Option<String> {
 }
 
 /// The button that sends `Swap`: with two calls it changes over, with one it holds
-/// or resumes it where the phone link can do that.
-pub fn hold_label(call: &CallState) -> Option<&'static str> {
+/// or resumes it where the phone link can do that. With the sign of what it does.
+pub fn hold_label(call: &CallState) -> Option<(&'static str, IconKind)> {
     match call.status {
         // A swap would answer the call that waits.
         _ if call.waiting.is_some() => None,
-        CallStatus::Active | CallStatus::Held if call.held.is_some() => Some("Swap"),
-        CallStatus::Active if call.can_hold => Some("Hold"),
-        CallStatus::Held if call.can_hold => Some("Resume"),
+        CallStatus::Active | CallStatus::Held if call.held.is_some() => {
+            Some(("Swap", IconKind::Swap))
+        }
+        CallStatus::Active if call.can_hold => Some(("Hold", IconKind::Pause)),
+        CallStatus::Held if call.can_hold => Some(("Resume", IconKind::Play)),
         _ => None,
     }
 }
@@ -813,7 +863,7 @@ mod tests {
                 waiting: waits.then(WaitingCall::default),
                 ..CallState::default()
             };
-            assert_eq!(hold_label(&call), label, "{call:?}");
+            assert_eq!(hold_label(&call).map(|(l, _)| l), label, "{call:?}");
         }
     }
 
@@ -865,7 +915,8 @@ mod tests {
             (CallStatus::Dialing, false, vec![HangUp, mute.clone()]),
             (CallStatus::Alerting, false, vec![HangUp, mute.clone()]),
             (CallStatus::Active, false, vec![HangUp, mute.clone()]),
-            (CallStatus::Held, false, vec![HangUp, mute.clone()]),
+            // Only the phone can go on with it.
+            (CallStatus::Held, false, vec![HangUp]),
             (
                 CallStatus::Active,
                 true,

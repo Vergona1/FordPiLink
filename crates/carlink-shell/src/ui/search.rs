@@ -243,7 +243,7 @@ impl ShellApp {
         // Rows: the choices of an ambiguous navigation first, then autocomplete for
         // typed text, and recents when the field is empty.
         let mut place = geometry.suggestions;
-        let offline = self.state.settings.as_ref().is_some_and(|s| !s.online);
+        let offline = self.state.offline();
         let shows = result_rows(
             !self.nav_choices.is_empty(),
             text.trim().is_empty(),
@@ -383,7 +383,7 @@ impl ShellApp {
         if pen.back_circle() {
             a.push(UiAction::Back);
         }
-        let offline = self.state.settings.as_ref().is_some_and(|s| !s.online);
+        let offline = self.state.offline();
         let mut about = Vec::new();
         if offline && !page.places.is_empty() {
             about.push("No internet".to_owned());

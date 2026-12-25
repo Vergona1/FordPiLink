@@ -482,8 +482,11 @@ pub struct SettingsSnapshot {
     pub spotify_account: Option<String>,
     /// Wi-Fi network name when connected.
     pub wifi_ssid: Option<String>,
-    /// Internet reachable.
-    pub online: bool,
+    /// Internet reachable; `None` while that is not known.
+    pub online: Option<bool>,
+    /// Nothing has set the clock since the start of the Pi: it goes on from the last
+    /// stop, and what it shows is wrong.
+    pub clock_unsure: bool,
     /// Software version.
     pub version: String,
     /// `general.pick_up`.

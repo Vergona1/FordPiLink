@@ -80,10 +80,10 @@ impl TurnView {
         match now.state {
             GuidanceState::Active => {}
             GuidanceState::Rerouting => {
-                return Some(state(IconKind::Refresh, "Route", "Finding a new route"));
+                return Some(state(IconKind::Pin, "Route", "Finding a new route"));
             }
             GuidanceState::Loading => {
-                return Some(state(IconKind::Refresh, "Route", "Loading the route"));
+                return Some(state(IconKind::Pin, "Route", "Loading the route"));
             }
             GuidanceState::Locating => {
                 return Some(state(IconKind::Pin, "GPS", "Looking for GPS"));

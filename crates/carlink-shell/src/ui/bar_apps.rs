@@ -92,9 +92,14 @@ impl ShellApp {
     /// The app in front, if it is one that can have an icon: the one that is opening,
     /// an external one, or the one our screen belongs to.
     pub(crate) fn front_app(&self) -> Option<AppId> {
-        let app = if let Some(opening) = &self.opening {
+        let wanted = self.wanted.as_ref();
+        let external = self.state.external_foreground();
+        let app = if let Some((app, ..)) = wanted.filter(|_| external) {
+            // One that was tapped is marked at once.
+            Some(app.clone())
+        } else if let Some(opening) = &self.opening {
             Some(opening.app.clone())
-        } else if self.state.external_foreground() {
+        } else if external {
             self.state.foreground.clone()
         } else {
             match self.stack.current() {
@@ -213,5 +218,42 @@ impl ShellApp {
         let on_app = from.is_some_and(|at| bar.under(at, &apps).is_some());
         bar.down = on_app && response.is_pointer_button_down_on();
         bar.tapped = on_app && response.clicked();
+    }
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use crate::app::{ShellApp, UiAction};
+    use crate::ui::testing::demo_sized;
+    use carlink_core::{AppId, ShellEvent};
+
+    fn tapped() -> (ShellApp, AppId) {
+        let mut app = demo_sized("1334x882");
+        app.set_clock(1_000);
+        app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+        app.pump(1_000);
+        assert_eq!(app.front_app(), Some(AppId::Waze));
+        let maps = AppId::GoogleMaps;
+        app.apply(UiAction::OpenApp(maps.clone()));
+        assert_eq!(app.front_app(), Some(maps.clone()), "marked with the tap");
+        (app, maps)
+    }
+
+    #[test]
+    fn a_tapped_app_is_marked_at_once_and_not_for_ever() {
+        let (mut app, maps) = tapped();
+        app.show_event(ShellEvent::Foreground { app: maps.clone() });
+        app.pump(1_500);
+        assert_eq!(app.front_app(), Some(maps));
+        assert!(app.wanted.is_none());
+
+        let (mut app, _) = tapped();
+        app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+        app.show_event(ShellEvent::CommandFailed {
+            command: "launch".into(),
+            error: carlink_core::ServiceError::unavailable("no"),
+        });
+        app.pump(1_600);
+        assert_eq!(app.front_app(), Some(AppId::Waze), "it did not open");
     }
 }

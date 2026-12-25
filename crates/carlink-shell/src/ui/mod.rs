@@ -5,6 +5,7 @@
 pub(crate) mod bar_apps;
 mod calls;
 pub mod dock;
+pub(crate) mod guard;
 pub mod home;
 pub mod media;
 pub(crate) mod music;

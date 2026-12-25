@@ -119,7 +119,7 @@ fn who_is_where(people: &[(String, PhoneNumber)], calls: &[RecentCall]) -> u64 {
 }
 
 /// The first letters of the first and the last word of a name.
-fn initials(name: &str) -> String {
+pub(super) fn initials(name: &str) -> String {
     let mut words = name.split(|c: char| !c.is_alphanumeric());
     let mut letters = words.by_ref().filter_map(|w| w.chars().next());
     let first = letters.next();
@@ -316,7 +316,8 @@ impl ShellApp {
         } else {
             (pen.p.text, None)
         };
-        let when = call.at_unix_ms;
+        // "Today" is not known while the clock is wrong.
+        let when = call.at_unix_ms.filter(|_| self.state.clock_known());
         let when = when.map(|at| format::call_time(at, now, self.imperial()));
         if number.is_none() {
             // Nobody to call back.
@@ -640,6 +641,7 @@ mod tests {
         let at = page.target("(\"favourite\", 0,").expect("a tile").center();
         let mut finger = crate::ui::music::frame_tests::Finger::default();
         let mut tap = |app: &mut ShellApp, at, now| {
+            app.guard = crate::ui::guard::Guard::default();
             finger.tap(&l, at, |ui, a| app.draw_phone(ui, &l, &palette, a, now))
         };
         tap(&mut page.app, pos2(-9.0, -9.0), 1_000);
@@ -665,6 +667,7 @@ mod tests {
             // `true`: another person is there when the finger is lifted.
             for (round, swapped) in [(1, false), (2, true)] {
                 let start = round * 10_000;
+                page.app.guard = crate::ui::guard::Guard::default();
                 let mut actions = Vec::new();
                 for (step, event) in [
                     egui::Event::PointerMoved(at),

@@ -6,7 +6,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub ssid: Option<String>,
-    pub online: bool,
+    /// `None` when nobody could tell.
+    pub online: Option<bool>,
 }
 
 /// Asks `nmcli`. Everything is unknown where there is none.
@@ -29,7 +30,44 @@ pub async fn status() -> Status {
     );
     Status {
         ssid: wifi.as_deref().and_then(active_ssid),
-        online: connectivity.is_some_and(|text| text.trim() == "full"),
+        online: connectivity.as_deref().and_then(online),
+    }
+}
+
+/// How often in a row nothing may be heard before the last answer is given up.
+const SILENT: u32 = 2;
+
+/// Joins the answers, so that one that failed does not say "No internet".
+#[derive(Debug, Default)]
+pub struct Follow {
+    now: Status,
+    silent: u32,
+}
+
+impl Follow {
+    pub fn now(&self) -> &Status {
+        &self.now
+    }
+
+    pub fn take(&mut self, next: Status) {
+        self.silent = if next.online.is_some() {
+            0
+        } else {
+            self.silent + 1
+        };
+        if (1..=SILENT).contains(&self.silent) {
+            return;
+        }
+        self.now = next;
+    }
+}
+
+/// `nmcli` says "unknown" before it has looked.
+fn online(said: &str) -> Option<bool> {
+    match said.trim() {
+        "full" => Some(true),
+        "none" | "limited" | "portal" => Some(false),
+        _ => None,
     }
 }
 
@@ -67,6 +105,26 @@ fn active_ssid(listing: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_without_an_answer_is_not_no_internet() {
+        assert_eq!(online("full\n"), Some(true));
+        assert_eq!(online("limited\n"), Some(false));
+        assert_eq!(online("unknown\n"), None);
+        let mut follow = Follow::default();
+        assert_eq!(follow.now().online, None);
+        let told = |online| Status {
+            ssid: Some("Truck".into()),
+            online,
+        };
+        follow.take(told(Some(true)));
+        for left in [Some(true), Some(true), None] {
+            follow.take(Status::default());
+            assert_eq!(follow.now().online, left);
+        }
+        follow.take(told(Some(false)));
+        assert_eq!(follow.now(), &told(Some(false)));
+    }
 
     #[test]
     fn the_connected_network_is_found_and_unescaped() {

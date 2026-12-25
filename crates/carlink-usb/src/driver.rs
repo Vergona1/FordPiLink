@@ -284,10 +284,7 @@ pub async fn run(
                 );
                 tracing::error!("usb: brown-out loop: {text}");
                 publish(&events, LinkPhase::Backoff, Some(text), attempt);
-                events.toast(
-                    ToastLevel::Error,
-                    "Car cut USB power at the role switch: hold-up hardware or a separate 5 V feed is needed",
-                );
+                events.toast(ToastLevel::Error, "Car power dropped. Reconnecting");
                 // Never give up, nobody is there to press a button. The pause
                 // keeps the Pi from doing nothing but losing power, and leaves
                 // time to log in.

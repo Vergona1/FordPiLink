@@ -289,6 +289,14 @@ impl ShellApp {
         let hit = l.bar_hit(bar::SLOT_CY, bar::SLOT.y);
         let place = l.bar_place(bar::SLOT_CY, bar::END);
         let (salt, icon, fill, ink, action) = match slot {
+            // Out of reach: it can be taken off the screen, not ended.
+            Slot::End if self.state.call.link_lost => (
+                "dock-end",
+                IconKind::Close,
+                Color32::TRANSPARENT,
+                p.text,
+                UiAction::Send(ShellCommand::Call(CallCommand::HangUp)),
+            ),
             Slot::End => (
                 "dock-end",
                 IconKind::HangUp,

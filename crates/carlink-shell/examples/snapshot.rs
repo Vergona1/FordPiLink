@@ -256,12 +256,20 @@ fn main() -> anyhow::Result<()> {
                 "No route in Google Maps. Choose the destination again",
                 "Phone connected",
             ];
+            let truck = "Your iPhone may be on the truck's own Bluetooth. See Settings, iPhone";
+            let words = match screen == "toast-truck" {
+                true => [truck, ""],
+                false => words,
+            };
             for text in words
                 .into_iter()
                 .take(if screen == "toast" { 2 } else { 1 })
             {
                 app.show_event(ShellEvent::Toast {
-                    level: ToastLevel::Warning,
+                    level: match screen == "toast-truck" {
+                        true => ToastLevel::Info,
+                        false => ToastLevel::Warning,
+                    },
                     text: text.into(),
                 });
             }
@@ -461,15 +469,17 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 33] = [
+const PAGES: [&str; 35] = [
     "cover",
     "layout-reset",
     "forget-asks",
     "toast",
     "toast-app",
+    "toast-truck",
     "unsure",
     "side-bar",
     "iphone",
+    "iphone-turned-down",
     "iphone-no-contacts",
     "videos",
     "phone-numbers",
@@ -548,13 +558,16 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
         "incoming" | "incoming-map" | "ring" => CallStatus::Incoming,
         "held" => CallStatus::Held,
         "active" | "muted" | "long" | "unknown" | "keypad" | "add" | "home" | "two" | "waiting"
-        | "three" | "map" | "waiting-map" => CallStatus::Active,
+        | "three" | "map" | "waiting-map" | "phone" | "two-phone" | "lost" | "lost-map" => {
+            CallStatus::Active
+        }
         _ => return None,
     };
     let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
     let connected = matches!(status, CallStatus::Active | CallStatus::Held);
     let call = CallState {
-        phone_connected: true,
+        phone_connected: !word.starts_with("lost"),
+        link_lost: word.starts_with("lost"),
         status,
         name: match word {
             "unknown" => None,
@@ -562,9 +575,10 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
             _ => Some("Alex Demo".into()),
         },
         muted: word == "muted",
-        audio_in_car: (status == CallStatus::Active).then_some(word != "muted"),
+        audio_in_car: (status == CallStatus::Active)
+            .then_some(!word.ends_with("phone") && word != "muted"),
         active_since_unix_ms: connected.then_some(since),
-        held: matches!(word, "two" | "second" | "three")
+        held: matches!(word, "two" | "two-phone" | "second" | "three")
             .then(|| party("Sam Sample"))
             .flatten(),
         waiting: match word {

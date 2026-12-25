@@ -922,6 +922,16 @@ finds its own record of the same call in the history. The phone may be in anothe
 two clocks count only when at least two calls agree on them. `CallState::phone` changes when another phone
 connects; the shell then drops the calls it has seen itself.
 
+Nothing of ours ends a call. While one runs, Bluetooth stays on whatever the car link does (and at a start of the
+daemon while a phone is connected), and no list, profile or other phone is asked for. A call that is missing in one
+answer of the telephony service is looked up again before it counts as over. When the phone is out of reach the call stays with
+`CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. A lost audio link is
+asked for again; when it is taken away again right after that, the driver chose the phone. While the car
+plays no call audio the phone gets it. Each call ends with one line "call over" in the log: who ended it, how
+long it was, and how often the links were lost. Lines with "call state", "call audio link", "audio link of the phone" (with
+the codec), "car link during a call" and "a phone disconnected" (with the reason of BlueZ) tell the rest. None has a
+name or a number.
+
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.
 

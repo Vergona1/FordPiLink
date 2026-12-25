@@ -29,6 +29,7 @@ pub struct PairingMachine {
     open_until_ms: Option<u64>,
     passkey: Option<PendingPasskey>,
     devices: Vec<(String, String)>,
+    turned_down: bool,
 }
 
 impl PairingMachine {
@@ -95,6 +96,11 @@ impl PairingMachine {
         self.devices = devices;
     }
 
+    /// Whether a phone keeps turning the hands-free link down. `true` when that is new.
+    pub fn set_turned_down(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.turned_down, on) != on
+    }
+
     /// The known phones.
     pub fn devices(&self) -> &[(String, String)] {
         &self.devices
@@ -107,6 +113,7 @@ impl PairingMachine {
             bluetooth_passkey: self.passkey.as_ref().map(|p| p.code.clone()),
             bluetooth_candidate: self.passkey.as_ref().map(|p| p.device.clone()),
             bluetooth_devices: self.devices.clone(),
+            bluetooth_turned_down: self.turned_down,
             ..PairingState::default()
         }
     }

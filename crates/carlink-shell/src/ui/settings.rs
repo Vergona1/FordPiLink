@@ -505,7 +505,12 @@ impl ShellApp {
         if group.row(pen, "Bluetooth", None, end, true) {
             a.push(UiAction::Open(Screen::BluetoothSwitches));
         }
-        if let Some(hint) = self.lists_hint().filter(|_| connected) {
+        let hint = if connected {
+            self.lists_hint()
+        } else {
+            self.is_turned_down().then_some(TRUCK_HINT)
+        };
+        if let Some(hint) = hint {
             let top = FIRST + ROW * (rows.len() + 1) as f32 + 16.0;
             let words = area(r.left() + INSET, top, r.width() - INSET * 2.0, 100.0);
             pen.paragraph(words, hint, SMALL_TEXT, pen.p.text_dim);
@@ -541,6 +546,12 @@ impl ShellApp {
         }
         let off = reads.into_iter().any(calls::switch_may_be_off);
         off.then_some(SWITCH_HINT)
+    }
+
+    /// The iPhone is near and does not want to be connected here.
+    fn is_turned_down(&self) -> bool {
+        let on = self.state.settings.as_ref().is_none_or(|s| s.bluetooth);
+        on && self.state.pairing.bluetooth_turned_down && !self.state.call.phone_connected
     }
 
     /// The lines of the iPhone's page. Only what the shell was told.
@@ -606,14 +617,15 @@ impl ShellApp {
                 ..plain(name, value)
             }
         });
-        let ready = link.unwrap_or("Ready");
-        [
-            plain("Calls", ready),
-            plain("Music", music),
-            contacts,
-            favourites,
-            recents,
-        ]
+        let calls = if self.is_turned_down() {
+            PhoneRow {
+                trouble: true,
+                ..plain("Calls", "Refused by your iPhone")
+            }
+        } else {
+            plain("Calls", link.unwrap_or("Ready"))
+        };
+        [calls, plain("Music", music), contacts, favourites, recents]
     }
 
     /// Bluetooth itself, and what it does with the phone.
@@ -906,6 +918,10 @@ const ASK_WIDTH: f32 = 260.0;
 /// The way to the switches when a list is missing.
 const SWITCH_HINT: &str = "On the iPhone open Settings > Bluetooth, tap (i) next to the car's name \
                            and turn on what is missing.";
+
+/// What may help when the iPhone turns the link for calls down.
+const TRUCK_HINT: &str = "The truck's own Bluetooth may hold your iPhone. Disconnect it on the \
+                          truck's phone page. It comes back here by itself.";
 
 /// What may help when the iPhone turns the link for its contacts down.
 const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
@@ -1288,8 +1304,15 @@ mod tests {
                 }
             }
         }
+        app.state.pairing.bluetooth_turned_down = true;
+        assert_eq!(known(&app)[0], "Ready", "it is connected after all");
         app.state.call.phone_connected = false;
+        let turned_down = "Refused by your iPhone";
+        assert_eq!(known(&app)[..2], [turned_down, "Not connected"]);
+        assert!(value_colour(&mut app, TRUCK_HINT).is_some());
+        app.state.pairing.bluetooth_turned_down = false;
         assert_eq!(known(&app)[..2], ["Not connected"; 2]);
+        assert!(value_colour(&mut app, TRUCK_HINT).is_none());
         app.state.settings.as_mut().unwrap().bluetooth = false;
         assert_eq!(known(&app)[..2], ["Bluetooth is off"; 2]);
     }

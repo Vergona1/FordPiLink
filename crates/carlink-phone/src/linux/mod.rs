@@ -29,9 +29,10 @@ use carlink_core::patience::{Patience, Say};
 use carlink_core::task::keep_running;
 use carlink_core::{Config, ServiceError, ServiceResult, Shutdown};
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
-use crate::hfp::{HfpEvent, HfpSnapshot, diff};
+use crate::hfp::{HfpEvent, HfpSnapshot};
+use crate::line::{LOOK_AGAIN, Line};
 use crate::music::{KeyPress, PhoneMusicState};
 use crate::once::Outage;
 use crate::pbap::Reader;
@@ -44,6 +45,8 @@ const PATIENCE: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_secs(2);
 /// Pause before reconnecting to a telephony service that went away.
 const RETRY: Duration = Duration::from_secs(3);
+/// The same during a call.
+const RETRY_IN_CALL: Duration = Duration::from_secs(1);
 
 /// The Hands-Free service UUID of the Audio Gateway (remote phone side).
 pub const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
@@ -103,6 +106,9 @@ pub(crate) struct HfpLink {
     pub up: bool,
     /// Its address, when known.
     pub address: Option<String>,
+    /// It is in a call, or was when the link was lost a moment ago. Then Bluetooth
+    /// stays as it is, and only a lost link is connected again.
+    pub in_call: bool,
 }
 
 /// The Linux call backend: picks a telephony service, keeps the session up
@@ -143,8 +149,37 @@ impl DbusBackend {
 
     /// The telephony service is gone or stopped: no session, no hands-free link.
     fn go_down(&self) {
+        self.lose_link(false);
+    }
+
+    fn lose_link(&self, in_call: bool) {
         self.set_session(None);
-        self.link.send_replace(HfpLink::default());
+        self.link.send_replace(HfpLink {
+            in_call,
+            ..HfpLink::default()
+        });
+    }
+
+    /// The service does not answer. A call is kept for a while; then it goes, and the
+    /// phone with it. `false` when nobody listens any more, or on shutdown.
+    async fn outlast(
+        &self,
+        line: &mut Line,
+        busy: &watch::Sender<bool>,
+        phone_book: &mut Reader,
+        events: &mpsc::Sender<HfpEvent>,
+        shutdown: &mut Shutdown,
+    ) -> bool {
+        let now = Instant::now();
+        let Some(news) = line.service_is_gone(now) else {
+            // Nobody can press a button now, but the call is still there.
+            self.set_session(None);
+            return pause(RETRY_IN_CALL, shutdown).await;
+        };
+        self.lose_link(line.in_call(now));
+        busy.send_replace(false);
+        phone_book.stop();
+        tell(events, news).await && pause(RETRY, shutdown).await
     }
 
     /// Finds the telephony service the configuration asks for.
@@ -172,7 +207,8 @@ impl DbusBackend {
     async fn run_loop(&self, events: mpsc::Sender<HfpEvent>, mut shutdown: Shutdown) {
         // A run before this one may have ended in a panic.
         self.go_down();
-        let mut last = HfpSnapshot::default();
+        let mut line = Line::default();
+        let mut heard = None;
         let mut phone_book = Reader::new(self.cfg.phone.contacts_refresh_min);
         if self.cfg.phone.pbap_enabled {
             tokio::spawn(obex::start_service(shutdown.clone()));
@@ -203,7 +239,10 @@ impl DbusBackend {
                         _ => "the telephony service did not answer in time".to_owned(),
                     };
                     report_connect_failure(&mut outage, &mut patience, &reason);
-                    if !pause(RETRY, &mut shutdown).await {
+                    if !self
+                        .outlast(&mut line, &busy_tx, &mut phone_book, &events, &mut shutdown)
+                        .await
+                    {
                         self.go_down();
                         return;
                     }
@@ -235,21 +274,32 @@ impl DbusBackend {
                         break;
                     }
                 };
-                busy_tx.send_replace(!snap.calls.is_empty());
-                for ev in diff(&last, &snap) {
-                    if events.send(ev).await.is_err() {
+                note_audio(&mut heard, &snap);
+                let (phone, calls) = (snap.phone.clone(), !snap.calls.is_empty());
+                let now = Instant::now();
+                let Some(news) = line.read(snap, now) else {
+                    tracing::info!("the call is not listed any more; looking again");
+                    if !pause(LOOK_AGAIN, &mut shutdown).await {
                         self.go_down();
                         return;
                     }
-                }
-                let phone = snap.phone.as_ref();
+                    continue;
+                };
+                busy_tx.send_replace(calls);
+                let phone = phone.as_ref();
+                // Before the events: a lost link is connected again at once.
                 self.link.send_replace(HfpLink {
                     up: phone.is_some(),
                     address: phone.and_then(|p| p.address.clone()),
+                    in_call: line.in_call(now),
                 });
+                if !tell(&events, news).await {
+                    self.go_down();
+                    return;
+                }
                 if self.cfg.phone.pbap_enabled {
                     let address = phone.and_then(|p| p.address.as_deref());
-                    phone_book.poll(address, !snap.calls.is_empty(), |address, order| {
+                    phone_book.poll(address, calls, |address, order| {
                         obex::sync_phonebook(
                             address,
                             self.cfg.general.runtime_dir.clone(),
@@ -260,7 +310,6 @@ impl DbusBackend {
                         )
                     });
                 }
-                last = snap;
                 tokio::select! {
                     r = session.changed(POLL) => {
                         if r.is_err() {
@@ -275,19 +324,40 @@ impl DbusBackend {
                 }
             }
 
-            // The service went away: its calls and the phone with them.
-            self.go_down();
-            busy_tx.send_replace(false);
-            phone_book.stop();
-            for ev in diff(&last, &HfpSnapshot::default()) {
-                if events.send(ev).await.is_err() {
-                    return;
-                }
-            }
-            last = HfpSnapshot::default();
-            if !pause(RETRY, &mut shutdown).await {
+            if !self
+                .outlast(&mut line, &busy_tx, &mut phone_book, &events, &mut shutdown)
+                .await
+            {
+                self.go_down();
                 return;
             }
+        }
+    }
+}
+
+/// Sends the news of one look in one piece. `false` when nobody listens any more.
+async fn tell(events: &mpsc::Sender<HfpEvent>, mut news: Vec<HfpEvent>) -> bool {
+    let news = match news.len() {
+        0 => return true,
+        1 => news.remove(0),
+        _ => HfpEvent::Together(news),
+    };
+    events.send(news).await.is_ok()
+}
+
+/// Logs the audio link and its codec when they change: a dropped call is to explain
+/// itself. 1 is CVSD, 2 is mSBC, 3 is LC3.
+fn note_audio(heard: &mut Option<(bool, Option<u8>)>, snap: &HfpSnapshot) {
+    let now = snap.audio.map(|up| (up, snap.codec));
+    if *heard != now {
+        *heard = now;
+        if let Some((up, codec)) = now {
+            tracing::info!(
+                up,
+                codec,
+                calls = snap.calls.len(),
+                "audio link of the phone"
+            );
         }
     }
 }

@@ -38,6 +38,8 @@ pub struct CallTracker {
     phone: Option<PhoneLink>,
     levels: PhoneLevels,
     calls: BTreeMap<String, TrackedCall>,
+    /// Calls that were on when the link to the phone was lost. They may go on there.
+    away: Vec<TrackedCall>,
     muted: bool,
 }
 
@@ -60,7 +62,32 @@ impl CallTracker {
             HfpEvent::PhoneDisconnected => {
                 self.phone = None;
                 self.levels = PhoneLevels::default();
-                self.calls.clear();
+                let calls = std::mem::take(&mut self.calls);
+                // One that only rang goes on ringing at the phone.
+                let on: Vec<TrackedCall> = calls
+                    .into_values()
+                    .filter(|c| !rings_here(c.state) && c.state != RemoteState::Disconnected)
+                    .collect();
+                if !on.is_empty() {
+                    self.away = on;
+                }
+            }
+            HfpEvent::Together(events) => {
+                let before = self.calls.clone();
+                for event in events {
+                    self.apply(event, now_unix_ms);
+                }
+                // A call the service lists under another name is still the same call.
+                let gone: Vec<TrackedCall> = before
+                    .iter()
+                    .filter(|(id, _)| !self.calls.contains_key(*id))
+                    .map(|(_, call)| call.clone())
+                    .collect();
+                for (id, call) in &mut self.calls {
+                    if !before.contains_key(id) {
+                        call.go_on_from(&gone);
+                    }
+                }
             }
             HfpEvent::Levels(levels) => self.levels = *levels,
             HfpEvent::CallAdded {
@@ -70,16 +97,16 @@ impl CallTracker {
                 name,
             } => {
                 let active_since = (*state == RemoteState::Active).then_some(now_unix_ms);
-                self.calls.insert(
-                    id.clone(),
-                    TrackedCall {
-                        state: *state,
-                        number: number.clone(),
-                        name: name.clone(),
-                        incoming: rings_here(*state),
-                        active_since_unix_ms: active_since,
-                    },
-                );
+                let mut call = TrackedCall {
+                    state: *state,
+                    number: number.clone(),
+                    name: name.clone(),
+                    incoming: rings_here(*state),
+                    active_since_unix_ms: active_since,
+                };
+                // The phone is back and says what became of the call.
+                call.go_on_from(&std::mem::take(&mut self.away));
+                self.calls.insert(id.clone(), call);
             }
             HfpEvent::CallChanged {
                 id,
@@ -125,6 +152,17 @@ impl CallTracker {
             | HfpEvent::Calls(_)
             | HfpEvent::AudioLink(_) => {}
         }
+    }
+
+    /// The link to the phone was lost in a call, and the phone has not said yet what
+    /// became of it.
+    pub fn is_away(&self) -> bool {
+        self.calls.is_empty() && !self.away.is_empty()
+    }
+
+    /// Nothing more is expected of the calls that were lost with the link.
+    pub fn drop_away(&mut self) {
+        self.away.clear();
     }
 
     /// Records a name found in the phone book for a call.
@@ -259,8 +297,23 @@ impl CallTracker {
                 incoming: c.incoming,
             })
         };
-        let primary = call(self.primary_id());
+        let lost = self.is_away();
+        let (primary, behind) = if lost {
+            // The one that was talking first.
+            let first = self.away.iter().position(|c| c.state != RemoteState::Held);
+            let first = first.unwrap_or(0);
+            let mut rest = self.away.iter().enumerate();
+            let behind = rest.find(|(i, _)| *i != first).map(|(_, c)| WaitingCall {
+                number: c.number.clone(),
+                name: c.name.clone(),
+                incoming: c.incoming,
+            });
+            (self.away.get(first), behind)
+        } else {
+            (call(self.primary_id()), other(self.behind_id()))
+        };
         CallState {
+            link_lost: lost,
             phone_connected: self.phone.is_some(),
             phone: 0,
             phone_name: self.phone.as_ref().and_then(|p| p.name.clone()),
@@ -273,7 +326,7 @@ impl CallTracker {
             signal: self.levels.signal,
             battery: self.levels.battery,
             waiting: other(self.waiting_id()),
-            held: other(self.behind_id()),
+            held: behind,
             // The backend knows this, not the calls.
             can_hold: false,
             can_add: false,
@@ -297,6 +350,28 @@ impl CallTracker {
     /// `true` when a call is connected (active or on hold).
     pub fn has_active_or_held(&self) -> bool {
         self.first_in(RemoteState::Active).is_some() || self.first_in(RemoteState::Held).is_some()
+    }
+}
+
+impl TrackedCall {
+    /// Takes over what is known of the call among `earlier` that this one is.
+    fn go_on_from(&mut self, earlier: &[Self]) {
+        let connected = matches!(self.state, RemoteState::Active | RemoteState::Held);
+        let same = |c: &&Self| match (&c.number, &self.number) {
+            (Some(a), Some(b)) => a == b,
+            _ => earlier.len() == 1,
+        };
+        let Some(before) = earlier.iter().find(same).filter(|_| connected) else {
+            return;
+        };
+        self.active_since_unix_ms = before.active_since_unix_ms.or(self.active_since_unix_ms);
+        self.incoming |= before.incoming;
+        if self.number.is_none() {
+            self.number.clone_from(&before.number);
+        }
+        if self.name.is_none() {
+            self.name.clone_from(&before.name);
+        }
     }
 }
 
@@ -380,6 +455,82 @@ mod tests {
         let s = t.snapshot();
         assert_eq!(s.status, CallStatus::Active);
         assert_eq!(s.active_since_unix_ms, Some(2_000));
+    }
+
+    #[test]
+    fn a_call_outlives_the_link_to_its_phone() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Incoming, Some("1"));
+        set(&mut t, "a", RemoteState::Active, 2_000);
+        t.apply(&HfpEvent::PhoneDisconnected, 9_000);
+        let s = t.snapshot();
+        assert!(s.link_lost && !s.phone_connected);
+        assert_eq!(
+            (s.status, s.active_since_unix_ms),
+            (CallStatus::Active, Some(2_000))
+        );
+        assert!(
+            !t.has_calls() && !t.audio_wanted(),
+            "there is no sound to bring"
+        );
+        // A second loss on the way back changes nothing.
+        connect(&mut t);
+        assert!(t.snapshot().link_lost);
+        t.apply(&HfpEvent::PhoneDisconnected, 10_000);
+        connect(&mut t);
+        // The phone tells of it, under another name.
+        add(&mut t, "b", RemoteState::Active, None);
+        let s = t.snapshot();
+        assert!(!s.link_lost && s.incoming);
+        assert_eq!(
+            (s.status, s.active_since_unix_ms),
+            (CallStatus::Active, Some(2_000))
+        );
+
+        t.apply(&HfpEvent::PhoneDisconnected, 11_000);
+        t.drop_away();
+        assert_eq!(t.snapshot().status, CallStatus::Idle);
+    }
+
+    #[test]
+    fn what_only_rang_is_gone_with_the_phone() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Incoming, Some("1"));
+        t.apply(&HfpEvent::PhoneDisconnected, NOW);
+        assert_eq!(t.snapshot().status, CallStatus::Idle);
+        assert!(!t.snapshot().link_lost);
+    }
+
+    #[test]
+    fn a_call_listed_under_another_name_keeps_its_time() {
+        let mut t = CallTracker::new();
+        connect(&mut t);
+        add(&mut t, "a", RemoteState::Active, Some("1"));
+        let moved = HfpEvent::Together(vec![
+            HfpEvent::CallRemoved { id: "a".into() },
+            HfpEvent::CallAdded {
+                id: "b".into(),
+                state: RemoteState::Active,
+                number: Some("1".into()),
+                name: None,
+            },
+        ]);
+        t.apply(&moved, 60_000);
+        assert_eq!(t.snapshot().active_since_unix_ms, Some(NOW));
+        // Another call is another call.
+        let next = HfpEvent::Together(vec![
+            HfpEvent::CallRemoved { id: "b".into() },
+            HfpEvent::CallAdded {
+                id: "c".into(),
+                state: RemoteState::Active,
+                number: Some("2".into()),
+                name: None,
+            },
+        ]);
+        t.apply(&next, 90_000);
+        assert_eq!(t.snapshot().active_since_unix_ms, Some(90_000));
     }
 
     #[test]

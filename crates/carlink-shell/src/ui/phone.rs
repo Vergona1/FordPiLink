@@ -369,6 +369,11 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
     let on = |on| if on { Style::On } else { Style::Plain };
     let active = call.status == CallStatus::Active;
     let end = CallCommand::HangUp;
+    if call.link_lost {
+        // The call is out of reach. This only takes it off the screen, so it is not red.
+        let close = CallButton::send("Close", IconKind::Close, Style::Plain, end);
+        return (vec![close.only_if(live)], Vec::new());
+    }
     let mut row = vec![CallButton::send("End", IconKind::HangUp, Style::End, end).only_if(live)];
     // Mute follows the daemon's state, so it stays right after a reconnect. Nobody hears
     // a call on hold, and only the phone can go on with this one.
@@ -504,8 +509,40 @@ fn quiet_button(pen: &Pen<'_>, right: f32, button: &CallButton) -> (f32, bool) {
     (left, button.enabled && response.clicked())
 }
 
+/// How long a call is connected before it is said that its sound is on the iPhone: at
+/// first it is still on its way to the car.
+const SOUND_COMES_MS: u64 = 3_000;
+
+/// What stands below the time of a call, line by line.
+fn beside_time(call: &CallState) -> Vec<String> {
+    if call.link_lost {
+        return vec!["The call may continue on your iPhone".to_owned()];
+    }
+    let mut lines = Vec::new();
+    if call.status == CallStatus::Active && call.audio_in_car == Some(false) {
+        let since = call.active_since_unix_ms;
+        let ran = |at: u64| crate::app::unix_ms().saturating_sub(at) >= SOUND_COMES_MS;
+        if since.is_none_or(ran) {
+            lines.push("The sound is on your iPhone".to_owned());
+        }
+    }
+    if let Some(held) = &call.held {
+        let (name, number) = (held.name.as_deref(), held.number.as_deref());
+        lines.push(format!(
+            "{} is on hold",
+            who(name, number, "Unknown number")
+        ));
+    } else if held_on_phone(call) {
+        lines.push("Resume it on your iPhone".to_owned());
+    }
+    lines
+}
+
 /// How the call stands: how long it has run, else a word.
 fn standing(call: &CallState) -> String {
+    if call.link_lost {
+        return "Connecting again…".to_owned();
+    }
     let runs = call.status == CallStatus::Active;
     let time = runs.then(|| running_time(call)).flatten();
     time.unwrap_or_else(|| status_word(call.status).to_owned())
@@ -531,14 +568,15 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
     }
     let cy = if two { 404.0 } else { 380.0 };
     pen.figures(cx, cy, middle, &standing(call), CALL_TIME, p.text);
-    let cy = cy + 56.0;
-    if let Some(held) = &call.held {
-        let (name, number) = (held.name.as_deref(), held.number.as_deref());
-        let text = format!("{} is on hold", who(name, number, "Unknown number"));
+    let mut lines = beside_time(call);
+    if two && lines.len() > 1 {
+        // There is room for one. The button above speaks of the sound.
+        lines.remove(0);
+    }
+    let mut cy = cy + if lines.len() > 1 { 50.0 } else { 56.0 };
+    for text in lines {
         pen.text(cx, cy, middle, &text, CONTROL, p.text_dim, room);
-    } else if held_on_phone(call) {
-        let text = "Resume it on your iPhone";
-        pen.text(cx, cy, middle, text, CONTROL, p.text_dim, room);
+        cy += 42.0;
     }
 }
 
@@ -619,7 +657,7 @@ pub fn hold_label(call: &CallState) -> Option<(&'static str, IconKind)> {
 /// Another number can be called now, while this call goes on hold.
 fn may_add(call: &CallState) -> bool {
     let alone = call.waiting.is_none() && call.held.is_none();
-    call.can_add && call.status == CallStatus::Active && alone
+    call.can_add && !call.link_lost && call.status == CallStatus::Active && alone
 }
 
 /// A `+` may only start a number (the international prefix).
@@ -807,6 +845,54 @@ mod tests {
             call.status = status;
             assert!(standing(&call).starts_with(says), "{status:?}");
         }
+    }
+
+    #[test]
+    fn it_is_said_where_the_sound_is_when_it_is_not_in_the_car() {
+        let now = crate::app::unix_ms();
+        let mut call = CallState {
+            status: CallStatus::Active,
+            active_since_unix_ms: Some(now - 60_000),
+            audio_in_car: Some(false),
+            ..CallState::default()
+        };
+        let words = "The sound is on your iPhone";
+        assert_eq!(beside_time(&call), [words]);
+        let (_, quiet) = call_row(&call, false, true);
+        assert_eq!(quiet[0].label, "Sound to car");
+        call.held = Some(WaitingCall {
+            name: Some("Sam".into()),
+            ..WaitingCall::default()
+        });
+        assert_eq!(beside_time(&call), [words, "Sam is on hold"]);
+        call.held = None;
+        // It is on its way as a call begins.
+        call.active_since_unix_ms = Some(now - 500);
+        assert!(beside_time(&call).is_empty());
+        for other in [None, Some(true)] {
+            call.active_since_unix_ms = None;
+            call.audio_in_car = other;
+            assert!(beside_time(&call).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_call_out_of_reach_stays_and_can_only_be_closed() {
+        let mut app = crate::ui::testing::demo();
+        app.open(crate::screen::Screen::Phone);
+        app.state.call = CallState {
+            status: CallStatus::Active,
+            link_lost: true,
+            can_add: true,
+            active_since_unix_ms: Some(1),
+            ..CallState::default()
+        };
+        assert_eq!(standing(&app.state.call), "Connecting again…");
+        assert!(!may_add(&app.state.call));
+        let (row, quiet) = call_row(&app.state.call, false, true);
+        assert_eq!((row.len(), row[0].label, quiet.len()), (1, "Close", 0));
+        assert!(matches!(row[0].style, Style::Plain));
+        assert_eq!(commands(&mut app, false), [CallCommand::HangUp]);
     }
 
     #[test]

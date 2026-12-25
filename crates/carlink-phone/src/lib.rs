@@ -22,9 +22,12 @@
 
 pub mod audio;
 pub mod call;
+mod call_log;
 pub mod contacts;
 pub mod error;
 pub mod hfp;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod line;
 pub mod music;
 pub mod number;
 pub mod once;

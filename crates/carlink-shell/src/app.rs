@@ -440,6 +440,15 @@ impl ShellApp {
         self.clock = Some(ms);
     }
 
+    /// Nothing happens in the demo by itself. It runs by the real time, and a test on
+    /// a busy PC would get its call or its drive in the middle.
+    #[cfg(test)]
+    pub(crate) fn still_demo(&mut self) {
+        if let Transport::Demo { last_tick, .. } = &mut self.transport {
+            *last_tick = Instant::now() + Duration::from_secs(86_400);
+        }
+    }
+
     /// The layout for a window of `window_w` x `window_h` pixels. The car's safe
     /// area, when it reported one, limits the layout.
     pub fn layout(&self, window_w: u32, window_h: u32) -> Layout {
@@ -1666,6 +1675,11 @@ impl ShellApp {
                 });
             }
             (None, "iphone") => self.open(Screen::Bluetooth),
+            (None, "iphone-turned-down") => {
+                self.open(Screen::Bluetooth);
+                self.state.call.phone_connected = false;
+                self.state.pairing.bluetooth_turned_down = true;
+            }
             (None, "iphone-no-contacts") => {
                 self.open(Screen::Bluetooth);
                 // The newest answer counts, and nobody has this name.

@@ -9,6 +9,9 @@
 //!
 //! A phone that its owner disconnected is left alone until the car starts
 //! again, unless it comes back by itself.
+//!
+//! A phone that is near and turns the link down again and again is asked less and
+//! less often: something else may have its calls, and may have one right now.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +34,16 @@ const REFUSALS: u32 = 2;
 /// Such a phone is asked again only after this long; each request may show a
 /// question on it.
 const REFUSED_PAUSE: Duration = Duration::from_secs(300);
+/// Turned down this often in a row, a phone is asked less often, and its owner is
+/// told once.
+const TURNED_DOWN: u32 = 5;
+/// The pauses from then on; the last one stays.
+const TURNED_DOWN_PAUSES: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
 /// Attempts for a phone that is connected without hands-free, before the
 /// others get their turn again.
 const CONNECTED_TRIES: u32 = 3;
@@ -53,6 +66,17 @@ pub enum Outcome {
     Away,
     /// The phone does not accept our key: its owner deleted the pairing.
     Refused,
+    /// The phone is near and answers, but does not want this link.
+    TurnedDown,
+}
+
+/// What the owner is to be told, once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tell {
+    /// The phone has to be paired again.
+    PairAgain,
+    /// The phone keeps turning the link down.
+    TurnedDown,
 }
 
 /// Reads the answer of BlueZ to a failed connect request.
@@ -64,6 +88,8 @@ pub fn outcome_of(error_name: &str, message: &str) -> Outcome {
         _ if message.contains("key-missing") || message.contains("authentication") => {
             Outcome::Refused
         }
+        // A phone that is away reads differently.
+        _ if message.contains("refused") => Outcome::TurnedDown,
         _ => Outcome::Away,
     }
 }
@@ -82,6 +108,8 @@ pub struct Reconnect {
     connected_tries: u32,
     /// Refusals in a row, and when the phone may be asked again.
     refused: BTreeMap<String, (u32, Instant)>,
+    /// The same for links that were turned down.
+    turned_down: BTreeMap<String, (u32, Instant)>,
     /// Phones that were disconnected on purpose.
     held: BTreeSet<String>,
 }
@@ -98,6 +126,7 @@ impl Reconnect {
             tried: Vec::new(),
             connected_tries: 0,
             refused: BTreeMap::new(),
+            turned_down: BTreeMap::new(),
             held: BTreeSet::new(),
         }
     }
@@ -114,6 +143,7 @@ impl Reconnect {
     /// again, at once.
     pub fn start_over(&mut self) {
         self.held.clear();
+        self.turned_down.clear();
         self.restart();
     }
 
@@ -129,6 +159,7 @@ impl Reconnect {
         let Some(address) = address else {
             return false;
         };
+        self.turned_down.remove(address);
         self.refused.remove(address);
         self.held.remove(address);
         if self.last.as_deref() == Some(address) {
@@ -140,9 +171,17 @@ impl Reconnect {
 
     /// The owner removed this phone. `true` when it was the last one connected.
     pub fn forget(&mut self, address: &str) -> bool {
+        self.turned_down.remove(address);
         self.refused.remove(address);
         self.held.remove(address);
         self.last.take_if(|last| last == address).is_some()
+    }
+
+    /// A phone keeps turning the link down.
+    pub fn is_turned_down(&self) -> bool {
+        self.turned_down
+            .values()
+            .any(|(times, _)| *times >= TURNED_DOWN)
     }
 
     /// It is time for an attempt.
@@ -158,6 +197,8 @@ impl Reconnect {
 
         self.refused
             .retain(|address, _| phones.iter().any(|p| p.address == *address));
+        self.turned_down
+            .retain(|address, _| phones.iter().any(|p| p.address == *address));
         let mut turn: Vec<&KnownPhone> = phones
             .iter()
             .filter(|p| !self.held.contains(&p.address))
@@ -165,6 +206,11 @@ impl Reconnect {
                 self.refused
                     .get(&p.address)
                     .is_none_or(|(times, again)| *times < REFUSALS || now >= *again)
+            })
+            .filter(|p| {
+                self.turned_down
+                    .get(&p.address)
+                    .is_none_or(|(_, again)| now >= *again)
             })
             .collect();
         turn.sort_by_key(|p| (self.last.as_ref() != Some(&p.address), &p.address));
@@ -191,22 +237,33 @@ impl Reconnect {
         Some(address)
     }
 
-    /// An attempt is over. `true` when the owner is to be told that this phone
-    /// has to be paired again; that is said once.
-    pub fn ended(&mut self, address: &str, outcome: Outcome, now: Instant) -> bool {
+    /// An attempt is over. Returns what the owner is to be told; that is said once.
+    pub fn ended(&mut self, address: &str, outcome: Outcome, now: Instant) -> Option<Tell> {
         let rested = now + REST;
         self.next = self.next.map(|next| next.max(rested));
         match outcome {
             Outcome::Reached => {
                 self.refused.remove(address);
-                false
+                None
             }
-            Outcome::Away => false,
+            Outcome::Away => None,
+            Outcome::TurnedDown => {
+                let (times, again) = self
+                    .turned_down
+                    .entry(address.to_owned())
+                    .or_insert((0, now));
+                *times = times.saturating_add(1);
+                if let Some(more) = times.checked_sub(TURNED_DOWN) {
+                    let pause = usize::try_from(more).unwrap_or(usize::MAX);
+                    *again = now + TURNED_DOWN_PAUSES[pause.min(TURNED_DOWN_PAUSES.len() - 1)];
+                }
+                (*times == TURNED_DOWN).then_some(Tell::TurnedDown)
+            }
             Outcome::Refused => {
                 let entry = self.refused.entry(address.to_owned()).or_insert((0, now));
                 entry.0 = entry.0.saturating_add(1);
                 entry.1 = now + REFUSED_PAUSE;
-                entry.0 == REFUSALS
+                (entry.0 == REFUSALS).then_some(Tell::PairAgain)
             }
         }
     }
@@ -244,14 +301,35 @@ pub fn save_last(path: &Path, address: Option<&str>) {
 /// A car that was away for less than this only lost the link for a moment.
 const CAR_AWAY: Duration = Duration::from_secs(60);
 
-/// Tells a start of the car from a short loss of its link.
+/// Bluetooth stays on for this long after the last sign of a call: another one may
+/// follow, and a link that was lost may come back.
+const AFTER_CALL: Duration = Duration::from_secs(30);
+
+/// Tells a start of the car from a short loss of its link, and whether there is a
+/// reason to keep the phone.
 #[derive(Debug, Default)]
 pub struct CarWatch {
     up: bool,
     down_since: Option<Instant>,
+    call_until: Option<Instant>,
 }
 
 impl CarWatch {
+    /// A phone is connected although the car said nothing yet: this program was
+    /// started anew in the middle of a drive.
+    pub fn phone_is_here(&mut self, now: Instant) {
+        if !self.up {
+            self.down_since.get_or_insert(now);
+        }
+    }
+
+    /// Called regularly; a call must not end because the car went away.
+    pub fn note_call(&mut self, in_call: bool, now: Instant) {
+        if in_call {
+            self.call_until = Some(now + AFTER_CALL);
+        }
+    }
+
     /// `true` when the car was started.
     pub fn started(&mut self, up: bool, now: Instant) -> bool {
         if std::mem::replace(&mut self.up, up) == up {
@@ -264,9 +342,11 @@ impl CarWatch {
         self.down_since.take().is_none_or(|at| now >= at + CAR_AWAY)
     }
 
-    /// CarPlay runs, or its link was lost only a moment ago.
+    /// CarPlay runs, its link was lost only a moment ago, or there is a call.
     pub fn is_near(&self, now: Instant) -> bool {
-        self.up || self.down_since.is_some_and(|at| now < at + CAR_AWAY)
+        self.up
+            || self.down_since.is_some_and(|at| now < at + CAR_AWAY)
+            || self.call_until.is_some_and(|until| now < until)
     }
 }
 
@@ -377,9 +457,9 @@ mod tests {
     fn a_deleted_pairing_is_told_once_and_does_not_hold_up_the_others() {
         let mut r = Reconnect::new(10, Some(A.into()));
         let t = Instant::now();
-        assert!(!r.ended(A, Outcome::Refused, t), "once may be a mishap");
-        assert!(r.ended(A, Outcome::Refused, t));
-        assert!(!r.ended(A, Outcome::Refused, t));
+        assert_eq!(r.ended(A, Outcome::Refused, t), None, "may be a mishap");
+        assert_eq!(r.ended(A, Outcome::Refused, t), Some(Tell::PairAgain));
+        assert_eq!(r.ended(A, Outcome::Refused, t), None);
         let known = phones(&[A, B]);
         for at in [0, 3, 6] {
             assert_eq!(r.pick(t + s(at), &known).as_deref(), Some(B));
@@ -388,7 +468,37 @@ mod tests {
         r.tried = vec![B.into()];
         assert_eq!(r.pick(t + REFUSED_PAUSE, &known).as_deref(), Some(A));
         r.link_up(Some(A));
-        assert!(!r.ended(A, Outcome::Refused, t), "counted from the start");
+        assert_eq!(r.ended(A, Outcome::Refused, t), None, "from the start");
+    }
+
+    #[test]
+    fn a_phone_that_turns_the_link_down_is_asked_less_and_less() {
+        let mut r = Reconnect::new(10, Some(A.into()));
+        let answer = |_: &str| Outcome::TurnedDown;
+        let made = times(&play(&mut r, &phones(&[A]), 1_200, 1, answer));
+        assert_eq!(made[..5], [0, 3, 6, 9, 12]);
+        let gaps: Vec<u64> = made[4..].windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, pause) in gaps.iter().zip([30, 60, 120, 300, 300]) {
+            assert!((pause..pause + 14).contains(gap), "{gaps:?}");
+        }
+        assert!(gaps.len() >= 4 && r.is_turned_down());
+        // The next start of the car asks at once.
+        r.start_over();
+        assert!(!r.is_turned_down());
+        assert_eq!(r.pick(Instant::now(), &phones(&[A])).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn a_link_turned_down_is_told_once_and_the_others_get_their_turn() {
+        let mut r = Reconnect::new(10, Some(A.into()));
+        let t = Instant::now();
+        let told: Vec<_> = (0..20)
+            .filter_map(|_| r.ended(A, Outcome::TurnedDown, t))
+            .collect();
+        assert_eq!(told, [Tell::TurnedDown]);
+        assert_eq!(r.pick(t, &phones(&[A, B])).as_deref(), Some(B));
+        r.link_up(Some(A));
+        assert!(!r.is_turned_down());
     }
 
     #[test]
@@ -440,6 +550,16 @@ mod tests {
                 Outcome::Away,
             ),
             ("org.bluez.Error.Failed", "Host is down", Outcome::Away),
+            (
+                "org.bluez.Error.Failed",
+                "br-connection-refused",
+                Outcome::TurnedDown,
+            ),
+            (
+                "org.bluez.Error.Failed",
+                "Connection refused",
+                Outcome::TurnedDown,
+            ),
             ("org.bluez.Error.NotAvailable", "", Outcome::Away),
             ("", "", Outcome::Away),
         ] {
@@ -499,8 +619,33 @@ mod tests {
             "a short loss of the link must not end a call"
         );
         assert!(!wants_bluetooth(&cfg, &car, false, s(660)));
+        // A call keeps it, however long the car is away, and a moment longer.
+        for at in 600..2_000 {
+            car.note_call(true, s(at));
+            assert!(wants_bluetooth(&cfg, &car, false, s(at)));
+        }
+        car.note_call(false, s(2_000));
+        assert!(wants_bluetooth(&cfg, &car, false, s(2_020)));
+        assert!(!wants_bluetooth(&cfg, &car, false, s(2_030)));
         cfg.bluetooth = false;
-        car.started(true, s(700));
-        assert!(!wants_bluetooth(&cfg, &car, true, s(700)), "switched off");
+        car.started(true, s(2_100));
+        assert!(!wants_bluetooth(&cfg, &car, true, s(2_100)), "switched off");
+    }
+
+    #[test]
+    fn a_start_in_the_middle_of_a_drive_keeps_the_phone() {
+        let start = Instant::now();
+        let s = |s: u64| start + Duration::from_secs(s);
+        let cfg = PhoneConfig {
+            bluetooth_with_car: true,
+            ..PhoneConfig::default()
+        };
+        let mut car = CarWatch::default();
+        car.phone_is_here(s(0));
+        assert!(wants_bluetooth(&cfg, &car, false, s(59)));
+        assert!(!wants_bluetooth(&cfg, &car, false, s(60)), "no car came");
+        car.started(true, s(61));
+        car.phone_is_here(s(62));
+        assert!(wants_bluetooth(&cfg, &car, false, s(900)));
     }
 }

@@ -268,6 +268,10 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   has Hold, or is not there. They have
   a thin line of 2.5 and no fill; one that is switched on is filled with `text`, its sign in the colour of the ground.
   One that does nothing now stays in its place at 35 %.
+- **Below the time of a call** at most two quiet lines (34, `text dim`): "The sound is on your iPhone" once that lasts
+  3 s, and who is on hold. The filled pill "Sound to car" brings it back.
+- **A call whose phone is out of reach** stays, up to a minute: "Connecting again…" in the place of the time, "The call
+  may continue on your iPhone", and one plain button, Close, here and in the side bar. It is not red: it ends nothing on the phone.
 - **What a call needs less often** stands as thin pills at the top right: where the sound goes, End all,
   and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
@@ -301,6 +305,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   moved them, as on Keypad, none does. One tap on Answer or Decline is
   enough. "Calling" is there with the tap, and nobody else can be called until it began or failed. A single call on
   hold says "Resume it on your iPhone", and its Mute is off.
+- When the iPhone keeps refusing the link for calls, one calm note says where to look, once. The page of the iPhone
+  has "Refused by your iPhone" and, below the list, that the truck's own Bluetooth may hold it and what to do.
+- Driving has "Play music at startup" below "Pick up where I left off". Neither needs the other.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.
 

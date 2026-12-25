@@ -80,7 +80,7 @@ Section `[phone]` of the carlink configuration:
 | `pairing_timeout_s` | `180` | How long the pairing window stays open. |
 | `auto_accept_pairing` | `false` | Accepts the passkey without a press on the screen. Use only for bench tests. |
 | `bluetooth` | `true` | The adapter is on. Can be changed in Settings. |
-| `bluetooth_with_car` | `false` | Bluetooth is on only while CarPlay runs, for a minute after, and while a phone is being paired. |
+| `bluetooth_with_car` | `false` | Bluetooth is on only while CarPlay runs, for a minute after, during a call, and while a phone is being paired. |
 | `auto_connect` | `true` | Connects the paired phones, the last one connected first. Can be changed in Settings. |
 | `play_audio` | `true` | The phone may play its music and videos here (A2DP). Off drops only that profile. Can be changed in Settings. |
 | `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
@@ -104,7 +104,9 @@ connecting gets 20 s; only one request is in flight, with a pause of at least
 1 s after it, because paging shares the antenna with Wi-Fi. Nothing is
 attempted while pairing is open or another phone has hands-free. A phone that
 refuses our key twice (its owner deleted the pairing) gives one toast and is
-asked only every 5 minutes. The schedule starts over when the car starts (the
+asked only every 5 minutes. One that is near and refuses the link five times in a
+row (perhaps the truck's own Bluetooth has it) is asked after 30, 60, 120 and then
+every 300 s, and one note on the screen says so. The schedule starts over when the car starts (the
 CarPlay session comes up after at least a minute without one). A phone that its
 owner disconnected is left alone until then, unless it comes back by itself. A
 newer BlueZ gives the reason; with 5.82 the phone is called back once, and left

@@ -142,6 +142,12 @@ fn audio_link(managed: &Managed, gateway: &str) -> Option<bool> {
     Some(matches!(state.as_str(), "pending" | "active"))
 }
 
+/// The number of the codec of `gateway`'s audio link.
+fn audio_codec(managed: &Managed, gateway: &str) -> Option<u8> {
+    let (_, ifaces) = managed.iter().find(|(path, _)| path.as_str() == gateway)?;
+    u8::try_from(ifaces.get(TRANSPORT)?.get("Codec")?).ok()
+}
+
 /// `true` when `gateway` has a call on hold.
 fn has_held_call(managed: &Managed, gateway: &str) -> bool {
     let prefix = format!("{gateway}/");
@@ -335,6 +341,7 @@ impl Session for PipewireSession {
         let phone = self.phone().await;
         Ok(HfpSnapshot {
             audio: audio_link(&managed, &gateway),
+            codec: audio_codec(&managed, &gateway),
             // This service reports no signal strength.
             levels: PhoneLevels {
                 signal: None,

@@ -161,7 +161,21 @@ pub(crate) struct ProfileKeeper {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl ProfileKeeper {
     /// `Some(true)` asks the phone for its music, `Some(false)` sends it back.
-    pub fn step(&mut self, now: Instant, wanted: bool, link: bool, music: bool) -> Option<bool> {
+    /// Nothing is asked for during a call: a phone may answer by letting go of both.
+    pub fn step(
+        &mut self,
+        now: Instant,
+        wanted: bool,
+        link: bool,
+        music: bool,
+        in_call: bool,
+    ) -> Option<bool> {
+        if in_call {
+            if !link {
+                (self.asked, self.link_since) = (0, None);
+            }
+            return None;
+        }
         if !link || wanted != self.wanted {
             self.asked = 0;
         }
@@ -237,9 +251,23 @@ mod tests {
 
     #[test]
     fn the_music_profile_follows_the_setting() {
-        let mut keeper = ProfileKeeper::default();
+        let mut kept = ProfileKeeper::default();
         let start = Instant::now();
         let s = |s: u64| start + Duration::from_secs(s);
+        // During a call nothing is touched, whatever is switched; after it, at once.
+        assert_eq!(kept.step(s(0), true, true, true, false), None);
+        for t in 1..60 {
+            assert_eq!(kept.step(s(t), false, true, true, true), None);
+        }
+        assert_eq!(kept.step(s(60), false, true, true, false), Some(false));
+
+        struct Free(ProfileKeeper);
+        impl Free {
+            fn step(&mut self, now: Instant, on: bool, link: bool, music: bool) -> Option<bool> {
+                self.0.step(now, on, link, music, false)
+            }
+        }
+        let mut keeper = Free(ProfileKeeper::default());
         // The phone comes without music: asked three times, not for ever.
         let asked: Vec<u64> = (100..300)
             .filter(|t| keeper.step(s(*t), true, *t >= 101, false) == Some(true))

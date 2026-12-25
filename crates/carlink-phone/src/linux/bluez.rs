@@ -33,7 +33,7 @@ use crate::PairingCommand;
 use crate::once::Outage;
 use crate::pairing::PairingMachine;
 use crate::reconnect::{
-    self, CarWatch, KnownPhone, Outcome, Reconnect, outcome_of, wants_bluetooth,
+    self, CarWatch, KnownPhone, Outcome, Reconnect, Tell, outcome_of, wants_bluetooth,
 };
 use crate::service::COMMAND_TIMEOUT;
 
@@ -78,6 +78,9 @@ const CALLED_BACK: Duration = Duration::from_secs(30);
 const UNWANTED: Duration = Duration::from_secs(60);
 /// The answer to pairing while Bluetooth is switched off.
 const SWITCHED_OFF: &str = "Bluetooth is switched off in Settings";
+/// Said once when the phone keeps turning us down. That it is the truck is likely, not
+/// known.
+const TURNED_DOWN: &str = "Your iPhone may be on the truck's own Bluetooth. See Settings, iPhone";
 
 /// Requests from BlueZ to the actor.
 enum AgentRequest {
@@ -276,13 +279,12 @@ async fn run(
         if shutdown.is_triggered() {
             return;
         }
-        let on = wants_bluetooth(&settings.get().phone, &car, false, Instant::now());
         let ready = tokio::select! {
-            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg, on)) => r,
+            r = bounded(SETUP_TIMEOUT, WHAT, setup(&cfg, &settings, &mut car, &link)) => r,
             _ = shutdown.wait() => return,
         };
         match ready {
-            Ok((conn, owner, agent_rx, goodbyes)) => {
+            Ok((on, conn, owner, agent_rx, goodbyes)) => {
                 outage.clear();
                 patience.over();
                 let now = settings.get();
@@ -369,11 +371,15 @@ fn refuse(cmd: PairingCommand) {
 }
 
 /// Connects to BlueZ, exports the agent and registers it as the default. Also
-/// returns the unique bus name of the daemon that holds the registration.
+/// returns whether Bluetooth is on now, and the unique bus name of the daemon that
+/// holds the registration.
 async fn setup(
     cfg: &PhoneConfig,
-    powered: bool,
+    settings: &CurrentConfig,
+    car: &mut CarWatch,
+    link: &watch::Receiver<HfpLink>,
 ) -> ServiceResult<(
+    bool,
     Connection,
     String,
     mpsc::Receiver<AgentRequest>,
@@ -389,7 +395,14 @@ async fn setup(
     // The first call may start bluetoothd through the bus; asking for the owner
     // of a name does not. The owner is read before anything is registered, so a
     // restart in between shows up as a difference later.
-    let _ = managed_devices(&conn, BLUEZ_ROOT).await?;
+    let devices = managed_devices(&conn, BLUEZ_ROOT).await?;
+    let now = Instant::now();
+    if devices.iter().any(|d| d.connected && d.paired) {
+        // Started anew during a drive: switching off would end a call.
+        car.phone_is_here(now);
+    }
+    car.note_call(link.borrow().in_call, now);
+    let powered = wants_bluetooth(&settings.get().phone, car, false, now);
     let owner = name_owner(&conn, BLUEZ).await?;
 
     let manager = Proxy::new(&conn, BLUEZ, BLUEZ_ROOT, AGENT_MANAGER_IFACE)
@@ -441,7 +454,7 @@ async fn setup(
         OwnedVariant::from(false),
     )
     .await?;
-    Ok((conn, owner, agent_rx, goodbyes))
+    Ok((powered, conn, owner, agent_rx, goodbyes))
 }
 
 async fn set_power(conn: &Connection, adapter: &str, on: bool) -> ServiceResult<()> {
@@ -515,6 +528,9 @@ impl Actor<'_> {
                 event = self.car_events.recv() => match event {
                     Ok(CoreEvent::Link(link)) => {
                         let up = link.phase.is_session_up();
+                        if self.link.borrow().in_call {
+                            tracing::info!(phase = ?link.phase, "car link during a call");
+                        }
                         if self.car.started(up, Instant::now()) {
                             tracing::info!("the car is there; calling the phones");
                             self.reconnect.start_over();
@@ -560,7 +576,12 @@ impl Actor<'_> {
         else {
             return;
         };
-        tracing::info!(reason = %reason, "a phone disconnected");
+        let in_call = self.link.borrow().in_call;
+        tracing::info!(reason = %reason, in_call, "a phone disconnected");
+        if in_call {
+            // Nobody disconnects a phone in the middle of a call.
+            return;
+        }
         let worked = self
             .last_link
             .as_ref()
@@ -575,6 +596,8 @@ impl Actor<'_> {
     async fn follow_settings(&mut self, now: Instant) {
         let cfg = self.settings.get();
         let pairing = self.machine.is_open(mono_ms());
+        let in_call = self.link.borrow().in_call;
+        self.car.note_call(in_call, now);
         let on = wants_bluetooth(&cfg.phone, self.car, pairing, now);
         if self.bluetooth != on {
             self.bluetooth = on;
@@ -817,13 +840,31 @@ impl Actor<'_> {
             let Ok((phone, outcome)) = ended else {
                 continue;
             };
-            if self.reconnect.ended(&phone.address, outcome, now) {
-                tracing::warn!("a phone no longer accepts the pairing; it has to be paired again");
-                self.events.toast(
-                    ToastLevel::Warning,
-                    format!("Pair {} again in Settings", phone.name),
-                );
+            match self.reconnect.ended(&phone.address, outcome, now) {
+                Some(Tell::PairAgain) => {
+                    tracing::warn!(
+                        "a phone no longer accepts the pairing; it has to be paired again"
+                    );
+                    self.events.toast(
+                        ToastLevel::Warning,
+                        format!("Pair {} again in Settings", phone.name),
+                    );
+                }
+                Some(Tell::TurnedDown) => {
+                    tracing::warn!(
+                        "a phone that is near keeps turning the hands-free link down; it is \
+                         asked less often now. Another car kit may have its calls"
+                    );
+                    self.events.toast(ToastLevel::Info, TURNED_DOWN);
+                }
+                None => {}
             }
+        }
+        if self
+            .machine
+            .set_turned_down(self.reconnect.is_turned_down())
+        {
+            self.publish();
         }
         // Reconnects are driven by the hands-free link, not by BlueZ's
         // "Connected" flag: a phone connected only for PBAP never gets HFP.
@@ -834,7 +875,7 @@ impl Actor<'_> {
             if self.reconnect.link_up(link.address.as_deref()) {
                 self.remember(link.address).await;
             }
-        } else if self.auto_connect
+        } else if (self.auto_connect || link.in_call)
             && self.bluetooth
             && self.attempts.is_empty()
             && !self.machine.is_open(now_ms)
@@ -855,7 +896,7 @@ impl Actor<'_> {
             (Some(last), None) => {
                 if last.ended.is_none() {
                     last.ended = Some(now);
-                    if last.unwanted() {
+                    if last.unwanted() && !link.in_call {
                         tracing::info!(
                             "a phone was disconnected twice; not called until the car starts"
                         );
@@ -983,8 +1024,10 @@ async fn attempt(conn: &Connection, phone: &DeviceInfo, link: watch::Receiver<Hf
                 return Outcome::Reached;
             }
             Err(zbus::Error::MethodError(name, message, _)) => {
-                tracing::debug!(error = %name.as_str(), "hands-free connect failed");
-                return outcome_of(name.as_str(), message.as_deref().unwrap_or_default());
+                let message = message.as_deref().unwrap_or_default();
+                let outcome = outcome_of(name.as_str(), message);
+                tracing::debug!(error = %name.as_str(), message, ?outcome, "hands-free connect failed");
+                return outcome;
             }
             Err(e) => {
                 tracing::debug!(error = %e, "hands-free connect failed");

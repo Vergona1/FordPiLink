@@ -110,6 +110,8 @@ pub struct HfpSnapshot {
     /// The call audio link to the phone is up. `None` when the service does not
     /// report it.
     pub audio: Option<bool>,
+    /// The codec of that link, by its number. For the log.
+    pub codec: Option<u8>,
 }
 
 /// A change reported by a backend.
@@ -122,8 +124,10 @@ pub enum HfpEvent {
         /// Bluetooth name when known.
         name: Option<String>,
     },
-    /// The phone went away; all its calls are gone.
+    /// The phone went away, and took its calls along. They may go on there.
     PhoneDisconnected,
+    /// Changes of one moment. Nobody is to see what is between them.
+    Together(Vec<HfpEvent>),
     /// The phone's signal or battery level changed.
     Levels(PhoneLevels),
     /// The call audio link went up or down.
@@ -168,8 +172,8 @@ pub enum HfpEvent {
 }
 
 /// The events that turn snapshot `old` into snapshot `new`, in an order that
-/// keeps the tracker consistent: calls end before the phone disconnects and
-/// the phone connects before its calls appear.
+/// keeps the tracker consistent: the phone connects before its calls appear. When
+/// the phone goes away nothing is said about its calls, because nobody knows.
 ///
 /// A call in state [`RemoteState::Disconnected`] counts as absent.
 pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
@@ -179,12 +183,7 @@ pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
         new.calls.iter().filter(|(_, c)| live(c)).collect();
 
     match (&old.phone, &new.phone) {
-        (Some(_), None) => {
-            for id in old.calls.keys() {
-                out.push(HfpEvent::CallRemoved { id: id.clone() });
-            }
-            out.push(HfpEvent::PhoneDisconnected);
-        }
+        (Some(_), None) => out.push(HfpEvent::PhoneDisconnected),
         (old_phone, Some(phone)) if old_phone.as_ref() != Some(phone) => {
             out.push(HfpEvent::PhoneConnected {
                 address: phone.address.clone(),
@@ -270,6 +269,7 @@ mod tests {
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         new.calls.insert(
             "/c/0".into(),
@@ -285,23 +285,18 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_ends_calls_before_the_phone() {
+    fn a_phone_that_goes_away_does_not_say_that_its_call_ended() {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
         let ev = diff(&old, &HfpSnapshot::default());
-        assert_eq!(
-            ev,
-            vec![
-                HfpEvent::CallRemoved { id: "/c/0".into() },
-                HfpEvent::PhoneDisconnected
-            ]
-        );
+        assert_eq!(ev, vec![HfpEvent::PhoneDisconnected]);
     }
 
     #[test]
@@ -325,6 +320,7 @@ mod tests {
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Dialing, Some("1")));
@@ -349,6 +345,7 @@ mod tests {
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -368,6 +365,7 @@ mod tests {
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Incoming, Some("9")));
@@ -433,6 +431,7 @@ mod tests {
             calls: BTreeMap::new(),
             levels: PhoneLevels::default(),
             audio: None,
+            codec: None,
         };
         assert!(diff(&s, &s.clone()).is_empty());
     }

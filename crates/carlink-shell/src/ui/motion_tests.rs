@@ -49,6 +49,7 @@ impl Reel {
             size: SIZE,
         };
         reel.app.motion.set_instant(false);
+        reel.app.still_demo();
         reel.rest();
         reel
     }

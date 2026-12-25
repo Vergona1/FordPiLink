@@ -451,6 +451,9 @@ pub struct PairingState {
     pub bluetooth_candidate: Option<String>,
     /// Paired Bluetooth phones as `(address, name)`.
     pub bluetooth_devices: Vec<(String, String)>,
+    /// A phone that is near keeps turning the hands-free link down: something else,
+    /// such as the truck's own Bluetooth, may have its calls.
+    pub bluetooth_turned_down: bool,
 }
 
 /// Read-only settings summary. Never contains a secret.

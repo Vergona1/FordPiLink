@@ -1083,7 +1083,7 @@ impl ShellApp {
     }
 
     /// Reacts to the answer of a navigation request.
-    fn on_nav_result(&mut self, result: Result<NavOutcome, ServiceError>, now_ms: u64) {
+    pub(crate) fn on_nav_result(&mut self, result: Result<NavOutcome, ServiceError>, now_ms: u64) {
         match result {
             Ok(outcome) => {
                 let app = outcome.app.display_name();
@@ -1095,7 +1095,11 @@ impl ShellApp {
                 if !choices.is_empty() && self.stack.current() != Screen::Search {
                     self.open(Screen::Search);
                 }
-                self.list = List::default();
+                // Only a list whose rows change goes back to its top.
+                let search = self.stack.current() == Screen::Search;
+                if search && !(choices.is_empty() && self.nav_choices.is_empty()) {
+                    self.list = List::default();
+                }
                 self.nav_choices = choices;
                 let (level, text) = match outcome.status {
                     NavDelivery::Started => {
@@ -1129,6 +1133,9 @@ impl ShellApp {
                     ),
                 };
                 if matches!(outcome.status, NavDelivery::Started | NavDelivery::Saved) {
+                    if self.stack.current() == Screen::Search && !self.search.text().is_empty() {
+                        self.list = List::default();
+                    }
                     self.search.clear(now_ms);
                 }
                 self.state.push_toast(level, text, now_ms);

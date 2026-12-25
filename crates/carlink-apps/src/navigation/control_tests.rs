@@ -1107,6 +1107,85 @@ async fn a_route_started_by_hand_is_known_answered_and_ended() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_destination_that_waited_for_the_tap_is_kept_when_its_route_starts() {
+    let (b, _turns, signs) = guided();
+    b.car.state().driving = false;
+    let start = Instant::now();
+    let after = |s: u64| start + Duration::from_secs(s);
+    let known = || {
+        let s = lock(&b.nav.status).clone();
+        (s.app, s.navigating, s.destination.map(|d| d.label))
+    };
+    let waze = Some(NavApp::Waze);
+    let place = || Some("66 Acacia Avenue".to_owned());
+    let out = b.drive(NavApp::Waze, text("66 Acacia Avenue")).await;
+    assert_eq!(out.status, NavDelivery::NeedsTap);
+    b.nav.follow_signs(start);
+    assert_eq!(known(), (waze, false, place()));
+    signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+    b.nav.follow_signs(after(5));
+    assert_eq!(known(), (waze, true, place()));
+    // It is ours: no sign for a while does not end it.
+    signs.send_replace(Signs::default());
+    b.nav.follow_signs(after(10));
+    b.nav.follow_signs(after(100));
+    assert_eq!(known(), (waze, true, place()));
+
+    // The guidance of ours was not confirmed, and comes after all.
+    b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+    lock(&b.nav.status).navigating = false;
+    signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+    b.nav.follow_signs(after(110));
+    assert_eq!(known(), (waze, true, Some("Lake".into())));
+
+    // Another app, or a trip that has ended: the destination is not of this route.
+    b.drive(NavApp::Waze, text("66 Acacia Avenue")).await;
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Fresh));
+    b.nav.follow_signs(after(120));
+    assert_eq!(known(), (Some(NavApp::GoogleMaps), true, None));
+    signs.send_replace(Signs::default());
+    b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+    b.nav.note_app_closed(NavApp::Waze);
+    signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+    b.nav.follow_signs(after(130));
+    assert_eq!(known(), (waze, true, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_route_before_is_not_the_one_to_a_destination_that_waits() {
+    let start = Instant::now();
+    let after = |s: u64| start + Duration::from_secs(s);
+    // The new route follows at once, or long after the old one ended.
+    for gone in [10, 60] {
+        let (b, _turns, signs) = guided();
+        let known = || {
+            let s = lock(&b.nav.status).clone();
+            (s.navigating, s.destination.map(|d| d.label))
+        };
+        let place = || Some("66 Acacia Avenue".to_owned());
+        signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+        b.nav.follow_signs(start);
+        assert_eq!(known(), (true, None));
+        let out = b.drive(NavApp::Waze, text("66 Acacia Avenue")).await;
+        assert_eq!(out.status, NavDelivery::NeedsTap);
+        // The old guidance goes on: where to is not known.
+        for now in [Sign::Fresh, Sign::Old, Sign::Fresh] {
+            signs.send_replace(sign(NavApp::Waze, now));
+            b.nav.follow_signs(after(100));
+            assert_eq!(known(), (true, None));
+        }
+        signs.send_replace(Signs::default());
+        b.nav.follow_signs(after(105));
+        b.nav.follow_signs(after(100 + gone));
+        let over = gone >= GONE_FOR.as_secs();
+        assert_eq!(known(), (!over, over.then(place).flatten()));
+        signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+        b.nav.follow_signs(after(101 + gone));
+        assert_eq!(known(), (true, place()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_end_of_the_guidance_ends_a_route_started_by_hand_only() {
     let (b, _turns, signs) = guided();
     let start = Instant::now();

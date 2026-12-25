@@ -41,6 +41,8 @@ pub(crate) struct Rolling<K> {
     moving: Option<(K, By)>,
     /// The finger that is down stopped a roll: it taps nothing.
     caught: bool,
+    /// The finger that is down came down on a card over the lists.
+    on_card: bool,
 }
 
 impl<K> Default for Rolling<K> {
@@ -48,19 +50,22 @@ impl<K> Default for Rolling<K> {
         Self {
             moving: None,
             caught: false,
+            on_card: false,
         }
     }
 }
 
 /// Where a finger moves something.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Ground {
+pub(crate) struct Ground<'a> {
     /// In design pixels.
     pub list: Rect,
     /// From here on it is no tap, in window pixels.
     pub slop: f32,
     /// Something lies over the lists and has the finger.
     pub covered: bool,
+    /// The cards over the lists in the last picture, in window pixels.
+    pub cards: &'a [Rect],
 }
 
 impl<K: Copy + PartialEq> Rolling<K> {
@@ -85,7 +90,7 @@ impl<K: Copy + PartialEq> Rolling<K> {
         &mut self,
         pen: &Pen<'_>,
         motion: &mut Motion,
-        ground: Ground,
+        ground: Ground<'_>,
         lists: &mut L,
         which: impl Fn(Pos2, Vec2) -> K,
     ) {
@@ -97,8 +102,14 @@ impl<K: Copy + PartialEq> Rolling<K> {
             (pressed, p.primary_down(), released, origin, at)
         });
         let list = pen.g.rect(ground.list);
+        let on = |r: &Rect| origin.is_some_and(|origin| r.contains(origin));
+        if pressed {
+            // It stays so when the card goes or another one comes.
+            self.on_card = ground.cards.iter().any(on);
+        }
+        let covered = ground.covered || self.on_card;
         // A finger beside the list does not stop it.
-        let on_list = origin.is_some_and(|origin| list.contains(origin));
+        let on_list = !covered && on(&list);
         if pressed {
             self.caught = on_list && self.rolls();
         } else if self.caught && !down {
@@ -106,7 +117,7 @@ impl<K: Copy + PartialEq> Rolling<K> {
             self.caught = released;
             pen.ui.ctx().request_repaint();
         }
-        let held = down && !ground.covered && (on_list || !self.rolls());
+        let held = down && !covered && (on_list || !self.rolls());
         if let (true, Some(origin), Some(at)) = (held, origin, at) {
             let moved = at - origin;
             match &mut self.moving {
@@ -162,6 +173,9 @@ impl<K: Copy + PartialEq> Rolling<K> {
 pub(crate) struct List {
     y: f32,
     rolling: Rolling<()>,
+    /// How far it could be moved in the last picture, and where one saw it.
+    #[cfg(test)]
+    last: Option<(f32, Rect)>,
 }
 
 /// A list alone.
@@ -192,6 +206,16 @@ impl List {
     #[cfg(test)]
     pub(crate) fn rolls(&self) -> bool {
         self.rolling.rolls()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn most(&self) -> f32 {
+        self.last.expect("it was drawn").0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seen(&self) -> Rect {
+        self.last.expect("it was drawn").1
     }
 }
 
@@ -338,8 +362,13 @@ impl ShellApp {
             // Whatever moves the list is no tap for egui.
             slop: pen.ui.ctx().options(|o| o.input_options.max_click_dist),
             covered: self.lists_are_covered(),
+            cards: &self.card_rects,
         };
-        let List { y, rolling } = &mut self.list;
+        #[cfg(test)]
+        {
+            self.list.last = Some((most, seen));
+        }
+        let List { y, rolling, .. } = &mut self.list;
         rolling.follow(pen, &mut self.motion, ground, y, |_, _| ());
         rolling.hold((), y, most);
         if long {

@@ -122,7 +122,9 @@ impl ShellApp {
             return self.draw_contact_filter(pen, l, a, in_call, now_ms);
         }
         if in_call {
-            self.contact_shown = None;
+            if self.contact_shown.take().is_some() {
+                self.list = List::at(self.contacts_at);
+            }
             return self.draw_call(pen, a, &call);
         }
         if let Some(call) = self.guard.dialled() {

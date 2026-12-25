@@ -69,7 +69,8 @@ Apple's icons, fonts and wallpapers are not used.
 - Glass is a flat, see-through fill with a thin light edge. There is no live blur.
 - Status is never colour alone. Day and night cross over once, in 400 ms: the grounds fade, and words and
   signs change in one picture, when the new colour is the clearer one.
-- `shell.theme = auto` follows the car's night signal.
+- Night is the default (`shell.theme = dark`), for the Android apps as well. Day, and Auto, which follows the
+  car's night signal, are choices in Settings > Display. What the owner chose there stays.
 
 ### Under the finger
 

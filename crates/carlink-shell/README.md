@@ -47,7 +47,7 @@ Keys read from the shared TOML file (see `carlink_core::config`):
   - `ipc_addr`: daemon address (default `127.0.0.1:8790`), read here and by `carlinkd`. Must be loopback.
   - `spawn`, `command`: read by `carlinkd`, which starts this shell. The shell does not read them.
   - `dev_width`, `dev_height`: window size without `--size` until a daemon is connected. The daemon has its standby size from the same keys until a car was there (default 1280x720; each side is kept within 320 to 4096).
-  - `theme`: `auto`, `light` or `dark`. `auto` follows the car's night signal.
+  - `theme`: `dark` (default), `light` or `auto`; a choice in Settings > Display comes before it. `auto` follows the car's night signal.
   - `scale`: optional UI scale factor.
   - `min_touch_target_mm`: smallest touch target in millimetres (default 12).
   - `arrival_banner_s`: read by `carlinkd`, not by the shell. The daemon sends it as `timeout_s` in `ShellEvent::Arrival`, and the shell uses the value of the event.
@@ -348,7 +348,7 @@ list below.
 8. Incoming call card: shows over Waze and over the launcher; Answer and Decline work; the card goes when the call stops ringing. The same with a second call during a call, then Swap, End and End all (each depends on what the phone link supports).
 9. Type-into-app sheet: holding Home over an app opens it; it types into a Waze or Maps text field, and into the fields of a Spotify sign-in page; Go clears the field; nothing is logged.
 10. "Set up with your phone": an iPhone reads the QR code from the seat, by day and by night. Pairing: the six-digit code and the URL are readable at arm's length; Bluetooth passkey confirmation works with a real phone and opens the pairing screen by itself.
-11. Theme: `auto` follows night mode from the car; light palette is readable in daylight.
+11. Theme: dark from the first start, Waze and Google Maps too; `auto` follows night mode from the car; light palette is readable in daylight.
 12. Glyphs: the drawn icons are recognisable at the sizes used in the side bar and in tiles.
 13. Wayland/labwc: `--fullscreen` works; the window is not decorated; the app id is `carlink-shell`; the window is not blocked by vsync (vsync is off on purpose).
 14. Clock: correct local time (chrono uses the system zone; check the Pi's timezone).

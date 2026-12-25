@@ -853,7 +853,7 @@ app has drawn, has ended or shows a question of another app. An older helper doe
 the shell does not wait for the app.
 
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
-`shell.theme`, which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
+`shell.theme` (dark by default), which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
 car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s without change and once after
 each start of Android, never before the car has said it, and never while a route may run
 (`NavigationService::may_have_route`): an app that has run counts as one until it is in front with its plain map.

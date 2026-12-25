@@ -3731,11 +3731,30 @@ mod tests {
         assert!(app.sheet_takes_speech());
     }
 
+    /// The owner chose the colours the car asks for.
+    fn follow_the_car(app: &mut ShellApp) {
+        let settings = app.state.settings.as_mut().expect("the demo has some");
+        settings.look.theme = carlink_core::config::ThemeMode::Auto;
+    }
+
+    #[test]
+    fn the_colours_are_dark_by_day_too_until_the_owner_chooses_others() {
+        let mut app = demo();
+        app.state.night = false;
+        assert_eq!(app.palette(), Palette::DARK, "before the daemon says more");
+        app.pump(0);
+        app.state.night = false;
+        assert_eq!(app.palette(), Palette::DARK);
+        follow_the_car(&mut app);
+        assert_eq!(app.palette(), Palette::LIGHT);
+    }
+
     #[test]
     fn the_first_colours_are_there_at_once_and_the_next_ones_fade_in() {
         for first in [true, false] {
             let mut app = demo();
             app.pump(0);
+            follow_the_car(&mut app);
             app.state.night = first;
             let from = app.palette();
             assert_eq!(app.faded_palette(0), from);
@@ -3751,6 +3770,7 @@ mod tests {
     fn by_day_only_the_player_is_dark_and_it_changes_at_once() {
         let mut app = demo();
         app.pump(0);
+        follow_the_car(&mut app);
         app.state.night = false;
         let day = app.faded_palette(1);
         assert_ne!(day, Palette::DARK);
@@ -3993,6 +4013,7 @@ mod tests {
     fn day_turns_into_night_in_steps_of_a_thirtieth_of_a_second() {
         let mut app = demo();
         app.pump(0);
+        follow_the_car(&mut app);
         app.state.night = false;
         app.faded_palette(1);
         app.state.night = true;

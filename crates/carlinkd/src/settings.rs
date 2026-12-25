@@ -183,6 +183,22 @@ mod tests {
     }
 
     #[test]
+    fn it_is_dark_until_the_owner_chooses_another_look() {
+        use carlink_core::config::ThemeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        overlay(&mut cfg);
+        assert_eq!(cfg.shell.theme, ThemeMode::Dark);
+        for (saved, theme) in [("auto", ThemeMode::Auto), ("light", ThemeMode::Light)] {
+            let mut cfg = config(dir.path());
+            let text = json!({ "shell.theme": saved }).to_string();
+            std::fs::write(path_of(&cfg), text).unwrap();
+            overlay(&mut cfg);
+            assert_eq!(cfg.shell.theme, theme);
+        }
+    }
+
+    #[test]
     fn the_side_bar_of_an_older_version_becomes_the_usual_four() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());

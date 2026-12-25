@@ -453,7 +453,7 @@ struct State {
     map_apps: Vec<NavApp>,
     /// How large Android draws, per cent; `None` until the owner chose.
     zoom: Option<u16>,
-    /// The colours the owner chose; `None` counts as [`ThemeMode::Auto`].
+    /// The colours the owner chose; `None` counts as the default.
     theme: Option<ThemeMode>,
     /// What the car said last. The car screen is dark until then; Android keeps what
     /// it has.
@@ -964,7 +964,7 @@ impl Waydroid {
     }
 
     fn note_night(&self, st: &State) {
-        let night = match st.theme.unwrap_or(ThemeMode::Auto) {
+        let night = match st.theme.unwrap_or_default() {
             ThemeMode::Auto => st.car_night,
             ThemeMode::Light => Some(false),
             ThemeMode::Dark => Some(true),
@@ -2482,6 +2482,8 @@ pub(crate) mod tests {
     fn android_has_the_colours_of_the_screen() {
         let android = Waydroid::new(WaydroidConfig::default(), ChildEnv::inherit());
         let mut night = android.night();
+        android.set_theme(carlink_core::Config::default().shell.theme);
+        assert_eq!(*night.borrow(), Some(true), "dark by default");
         android.set_theme(ThemeMode::Auto);
         assert_eq!(*night.borrow(), None, "the car has not said it yet");
         android.set_car_night(true);

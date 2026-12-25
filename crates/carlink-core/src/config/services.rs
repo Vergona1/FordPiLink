@@ -133,7 +133,7 @@ pub struct ShellConfig {
     pub dev_width: u32,
     /// See `dev_width`.
     pub dev_height: u32,
-    /// Theme selection.
+    /// Theme selection: dark until the owner chooses another.
     pub theme: ThemeMode,
     /// UI scale factor; derived from the display's physical size when `None`.
     pub scale: Option<f32>,
@@ -196,7 +196,7 @@ impl Default for ShellConfig {
             command: PathBuf::from("/usr/local/bin/carlink-shell"),
             dev_width: 1280,
             dev_height: 720,
-            theme: ThemeMode::Auto,
+            theme: ThemeMode::default(),
             scale: None,
             min_touch_target_mm: 12.0,
             arrival_banner_s: 20,
@@ -209,7 +209,7 @@ impl Default for ShellConfig {
 }
 
 /// Light/dark selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     /// Follow the car's night mode.
@@ -217,6 +217,7 @@ pub enum ThemeMode {
     /// Always light.
     Light,
     /// Always dark.
+    #[default]
     Dark,
 }
 

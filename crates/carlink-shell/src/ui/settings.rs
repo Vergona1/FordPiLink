@@ -1119,8 +1119,10 @@ mod tests {
             let video = set_to("safety.allow_video_in_motion", json!(video));
             assert_eq!(tap_row(&mut app, size, "Video while"), video);
             app.open(Screen::Display);
-            let night = set_to("shell.theme", json!("dark"));
-            assert_eq!(tap_row(&mut app, size, "Night"), night);
+            for (name, theme) in [("Auto", "auto"), ("Day", "light"), ("Night", "dark")] {
+                let chosen = set_to("shell.theme", json!(theme));
+                assert_eq!(tap_row(&mut app, size, name), chosen);
+            }
             let side_bar = [UiAction::Open(Screen::SideBar)];
             assert_eq!(tap_row(&mut app, size, "Side bar"), side_bar);
             tap_row(&mut app, size, "back-circle");

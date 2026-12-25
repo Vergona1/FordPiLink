@@ -19,6 +19,7 @@ use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
 use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::nav::Guidance;
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::task::keep_running;
 use carlink_core::vehicle::VehicleBus;
@@ -62,6 +63,7 @@ pub mod store;
 pub mod tailnet;
 #[cfg(test)]
 mod testkit;
+pub mod turns;
 pub mod uri;
 pub mod waydroid;
 pub mod waze;
@@ -78,6 +80,7 @@ use nav_control::NavControl;
 use process::ChildEnv;
 use setup::Setup;
 use spotify::SpotifyPlayer;
+use turns::Turns;
 use waydroid::{AndroidHost, Waydroid};
 use waze::WazeOptions;
 use youtube::YouTubePlayer;
@@ -142,6 +145,9 @@ pub struct Apps {
     pub wishes: Wishes,
     /// The setup page; the daemon attaches what it knows of the car.
     pub setup: Setup,
+    /// The next turn, sent again each second while there is one; `None` unless
+    /// `nav.control.turns` is on. See [`turns::Turns::watch`].
+    pub turns: Option<watch::Receiver<Option<Guidance>>>,
 }
 
 impl std::fmt::Debug for Apps {
@@ -323,7 +329,7 @@ pub async fn start(
         &cfg.nav.geocoder.language,
     ));
 
-    let link = link_to_android(&cfg, &shutdown);
+    let (link, turns) = link_to_android(&cfg, &deps.vehicle, &shutdown);
     let mut nav = navigation::NavigationService::new(
         cfg.clone(),
         deps.vehicle.clone(),
@@ -336,6 +342,10 @@ pub async fn start(
         nav = nav.with_control(NavControl::new(link.clone(), waze_options(&cfg)));
     }
     let nav = Arc::new(nav);
+    let turns = turns.map(|turns| {
+        turns.follow_route(nav.route_app());
+        turns.watch()
+    });
     let router = DestinationRouter::new(
         cfg.clone(),
         nav.clone(),
@@ -423,7 +433,17 @@ pub async fn start(
             },
         ));
         spawn_window_mover(&waydroid, windows, shutdown.clone());
-        spawn_container_tasks(&cfg, &waydroid, &host, &nav, &deps, link, shutdown.clone());
+        let right = TurnRight::new(host.clone(), turns.is_some());
+        spawn_container_tasks(
+            &cfg,
+            &waydroid,
+            &host,
+            &nav,
+            &deps,
+            link,
+            right,
+            shutdown.clone(),
+        );
     }
     #[cfg(feature = "librespot")]
     let mut device_stored = None;
@@ -564,26 +584,38 @@ pub async fn start(
         android: host,
         wishes,
         setup,
+        turns,
     })
 }
 
 /// The link that reads and presses the navigation apps. The app gets its token
-/// when it is started for the position, so without that there is no link.
-fn link_to_android(cfg: &Config, shutdown: &Shutdown) -> Option<Arc<AppLink>> {
+/// when it is started for the position, so without that there is no link, and
+/// without a link there are no turns.
+fn link_to_android(
+    cfg: &Config,
+    vehicle: &VehicleBus,
+    shutdown: &Shutdown,
+) -> (Option<Arc<AppLink>>, Option<Arc<Turns>>) {
     let android = &cfg.apps.waydroid;
     if !cfg.nav.control.enabled || !android.enabled {
-        return None;
+        return (None, None);
     }
     if !android.mock_location || android.mock_location_method == MockLocationMethod::Shell {
         tracing::info!("voice control of the navigation apps needs the Android location helper");
-        return None;
+        return (None, None);
     }
-    let lookup = location_feed::bridge_address;
-    Some(AppLink::spawn(
-        lookup,
+    let control = &cfg.nav.control;
+    let turns = control.turns.then(|| {
+        let dir = &cfg.general.data_dir;
+        Turns::spawn(dir, control.diagnostic, vehicle.clone(), shutdown.clone())
+    });
+    let link = AppLink::spawn(
+        location_feed::bridge_address,
         app_link::LINK_PORT,
+        turns.clone(),
         shutdown.clone(),
-    ))
+    );
+    (Some(link), turns)
 }
 
 fn waze_options(cfg: &Config) -> WazeOptions {
@@ -696,6 +728,61 @@ impl Unlink {
     }
 }
 
+/// Gives our app in Android the right to read notifications, or takes it away,
+/// once for each start of Android: the switch may have changed since the last.
+struct TurnRight {
+    host: Arc<dyn AndroidHost>,
+    on: bool,
+    /// How many more heartbeats may try it.
+    tries: u32,
+}
+
+impl TurnRight {
+    /// An Android that refuses is not asked for ever.
+    const TRIES: u32 = 5;
+
+    const fn new(host: Arc<dyn AndroidHost>, on: bool) -> Self {
+        Self {
+            host,
+            on,
+            tries: Self::TRIES,
+        }
+    }
+
+    async fn beat(&mut self, ready: bool) {
+        if !ready {
+            self.tries = Self::TRIES;
+        }
+        if !ready || self.tries == 0 {
+            return;
+        }
+        let allowed = match self.host.companion_installed().await {
+            Ok(true) => self.host.allow_turns(self.on).await,
+            Ok(false) => Ok(false),
+            // Android still starts: that is not a refusal.
+            Err(_) => return,
+        };
+        match allowed {
+            Ok(done) => {
+                self.tries = 0;
+                if self.on && !done {
+                    tracing::warn!("the next turn needs version 4 of the Android helper app");
+                }
+            }
+            Err(e) => {
+                self.tries -= 1;
+                if self.tries == 0 {
+                    tracing::warn!(
+                        on = self.on,
+                        detail = e.message(),
+                        "the right to read turns"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Starts the container at boot. The session bus and the compositor may come
 /// later than the daemon, so a failed start is tried again until one works.
 async fn until_started<F>(start: impl Fn() -> F, mut stop: Shutdown)
@@ -787,6 +874,7 @@ fn follow_display(android: Arc<Waydroid>, events: EventBus, stop: Shutdown) {
 
 /// Background work for the container: readiness heartbeat, the boot start and
 /// the mock GPS feed.
+#[allow(clippy::too_many_arguments)]
 fn spawn_container_tasks(
     cfg: &Arc<Config>,
     waydroid: &Arc<Waydroid>,
@@ -794,6 +882,7 @@ fn spawn_container_tasks(
     nav: &Arc<navigation::NavigationService>,
     deps: &AppsDeps,
     link: Option<Arc<AppLink>>,
+    right: TurnRight,
     shutdown: Shutdown,
 ) {
     waydroid.keep_tiles_in(cfg.general.data_dir.join("android_apps.json"));
@@ -808,6 +897,7 @@ fn spawn_container_tasks(
             let (beat, waiting) = (beat.clone(), waiting.clone());
             let mut heart_stop = heart_stop.clone();
             let mut unlink = Unlink::new(unlink.clone());
+            let mut right = TurnRight::new(right.host.clone(), right.on);
             async move {
                 let mut tick = tokio::time::interval(CONTAINER_HEARTBEAT);
                 let mut was_ready = false;
@@ -826,6 +916,7 @@ fn spawn_container_tasks(
                                 }
                             }
                             unlink.beat(ready).await;
+                            right.beat(ready).await;
                             beat.keep_apps().await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
@@ -1303,12 +1394,20 @@ mod tests {
         cfg.apps.waydroid.enabled = true;
         cfg.apps.waydroid.mock_location = true;
         cfg.apps.waydroid.mock_location_method = MockLocationMethod::Auto;
-        assert!(link_to_android(&cfg, &stop).is_some());
+        let vehicle = VehicleBus::new(5_000);
+        let parts = |cfg: &Config| {
+            let (link, turns) = link_to_android(cfg, &vehicle, &stop);
+            (link.is_some(), turns.is_some())
+        };
+        // Turns are read only when that is asked for.
+        assert_eq!(parts(&cfg), (true, false));
+        cfg.nav.control.turns = true;
+        assert_eq!(parts(&cfg), (true, true));
         cfg.apps.waydroid.mock_location_method = MockLocationMethod::Shell;
-        assert!(link_to_android(&cfg, &stop).is_none());
+        assert_eq!(parts(&cfg), (false, false));
         cfg.apps.waydroid.mock_location_method = MockLocationMethod::Auto;
         cfg.nav.control.enabled = false;
-        assert!(link_to_android(&cfg, &stop).is_none());
+        assert_eq!(parts(&cfg), (false, false));
 
         assert_eq!(waze_options(&cfg).diagnostic, None);
         cfg.nav.control.diagnostic = true;
@@ -1336,6 +1435,29 @@ mod tests {
         Unlink::new(Some(none.clone())).beat(true).await;
         assert_eq!(none.unlinked(), 0);
         Unlink::new(None).beat(true).await;
+    }
+
+    #[tokio::test]
+    async fn the_right_to_read_turns_follows_the_switch() {
+        for on in [true, false] {
+            let app = Arc::new(testkit::RecordingHost::with_companion());
+            app.fail_app_list(1);
+            let mut right = TurnRight::new(app.clone(), on);
+            for (ready, times) in [(false, 0), (true, 0), (true, 1), (true, 1), (false, 1)] {
+                right.beat(ready).await;
+                assert_eq!(app.turn_rights(), vec![on; times]);
+            }
+            // At the next start of Android, and not without end.
+            app.turn_failures
+                .store(100, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..10 {
+                right.beat(true).await;
+            }
+            assert_eq!(app.turn_rights().len(), 1 + TurnRight::TRIES as usize);
+        }
+        let none = Arc::new(testkit::RecordingHost::ready());
+        TurnRight::new(none.clone(), true).beat(true).await;
+        assert!(none.turn_rights().is_empty());
     }
 
     #[test]

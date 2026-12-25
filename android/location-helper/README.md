@@ -8,7 +8,8 @@ L1 of `docs/spec/06-apps-phone.md` section 1.3.7 and the one part of the project
 that is not Rust. It is original code without third-party dependencies.
 
 It also reads and presses the screens of Waze and Google Maps for the voice
-assistant, see "Screen link".
+assistant, see "Screen link", and if the owner switches it on their notifications for the
+next turn, see "Next turn".
 
 **State: the position part runs on the Pi (Waydroid, Android 13); the screen link
 has not run on Android yet.** With a simulated drive at 2 Hz the
@@ -43,6 +44,8 @@ its sending. See "What was checked".
 | `ControlRequests`, `ControlClient`, `ControlTarget` | the protocol and its connection |
 | `Settle`, `Guidance` | waiting for a quiet screen; notification texts |
 | `AndroidElement`, `ScreenService`, `ControlLink` | the Android side of the screen link |
+| `TurnFeed`, `TurnReport` | which notifications are told, and what of them |
+| `TurnListener` | the Android side of that |
 
 ## Screen link
 
@@ -122,6 +125,42 @@ The start extras are `--es control_token <64 hex digits> --ei control_port 2948`
 app takes them only with a private IPv4 address as `host`, and keeps them in its private
 storage, so that the link comes back when Android restarts the app.
 
+## Next turn
+
+`TurnListener` is a notification listener. **It is off by default.** The daemon gives it its
+right only with `nav.control.turns = true`, and takes the right away without it. Reading Waze
+this way probably conflicts with Waze's terms: that is the owner's choice.
+
+Android gives a listener the notifications of **every** app. `TurnFeed` compares the package
+name first and drops all but `com.waze` and `com.google.android.apps.maps` before anything
+else is read. Of these two nothing is read either until the daemon has asked, and nothing any
+more once its connection has ended.
+
+It uses the connection of the screen link, so that has to be on. The daemon asks once for
+each connection; then lines without an `id` come by themselves, on a thread of their own that
+does not wait for a look at a screen:
+
+    daemon: {"id":7,"op":"turns","on":true}
+    app:    {"id":7,"ok":{}}
+    app:    {"turns":{"listening":true}}
+    app:    {"turns":{"app":"com.waze","key":"<hash>","ongoing":true,"category":"...","channel":"...",
+             "texts":[["title","..."]],"kinds":[["user","Person"]],"icons":[["large","<hash>"]],"age_ms":3}}
+    app:    {"turns":{"app":"com.waze","key":"<hash>","gone":true,"age_ms":0}}
+
+- After the request, and when the listener comes back, all notifications that are there are told.
+- Of each notification only the newest state waits for sending. `age_ms` counts from its posting.
+- `listening` false: Android took the right away or stopped the listener. All that was told is void.
+- `texts` has texts, numbers and switches by field name, at most 60 of 200 characters; `kinds`
+  only the type of any other value. A layout of the app's own gives `view.<resource name>`.
+- An icon is only a hash of 16 digits, of the icon drawn in 32 x 32 with 4 steps for each
+  colour. The picture never leaves the app.
+- Nothing of a notification is logged.
+
+By hand, on and off:
+
+    sudo waydroid shell -- cmd notification allow_listener org.fordpilink.location/org.fordpilink.location.TurnListener
+    sudo waydroid shell -- cmd notification disallow_listener org.fordpilink.location/org.fordpilink.location.TurnListener
+
 ## Build
 
 On the Pi (Debian 13), in this directory:
@@ -179,6 +218,7 @@ Requirements on the Pi:
 |---|---|
 | `Sending the car's position` | working |
 | `Connected to gpsd, no current position` | gpsd has no fix, or no source |
+| `Turns: notifications can be read` | Android has given the right for the next turn |
 | `Screen link: connected` | the daemon can read Waze and Google Maps |
 | `Screen link: no connection (...)` | the daemon does not listen, or took a newer token |
 | `No connection to gpsd at ...` | gpsd does not listen on the bridge, or the address differs |
@@ -203,6 +243,10 @@ screens) and both connections (against local fake servers). It needs only a JDK 
   `android.jar` of API 35, every Android member it names exists since API 23 or
   earlier by the SDK's own list, and `aapt` packs the manifest and resources. No
   complete APK of version 3 was built.
+- For version 4, on Windows: the tests pass, the app compiles against the `android.jar` of
+  API 35, and `aapt` packs the manifest. It was not compiled against API 23 and no APK was built.
+- **UNCONFIRMED on a real Waydroid:** the whole of "Next turn": the `cmd notification`
+  commands, the listener, and what the notifications of the two apps contain.
 - **UNCONFIRMED on a real Waydroid:** the whole screen link, and how much Waze and
   Google Maps show to an accessibility service.
 - **Not run:** `build.sh` with the Debian packages, because Docker was not running.

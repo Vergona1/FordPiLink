@@ -1,5 +1,7 @@
 //! Destinations, places and navigation requests.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -437,6 +439,130 @@ pub struct RouteProgress {
     pub next_turn_distance: Option<String>,
 }
 
+/// What the driver does at a turn. Whoever reads the route never guesses: a
+/// direction that is not certain is [`TurnKind::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnKind {
+    /// Not known. It is shown without an arrow.
+    #[default]
+    Unknown,
+    /// Stay on the road.
+    Straight,
+    /// Left, about 90 degrees.
+    Left,
+    /// Right, about 90 degrees.
+    Right,
+    /// A slight left onto another road.
+    SlightLeft,
+    /// A slight right onto another road.
+    SlightRight,
+    /// A sharp left.
+    SharpLeft,
+    /// A sharp right.
+    SharpRight,
+    /// Turn around.
+    UTurn,
+    /// Leave the highway on the left.
+    ExitLeft,
+    /// Leave the highway on the right.
+    ExitRight,
+    /// Through a roundabout.
+    Roundabout {
+        /// Which exit to take, from 1; 0 when it is not known.
+        exit: u8,
+    },
+    /// The destination.
+    Arrive,
+}
+
+/// One turn of the route.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Turn {
+    /// What to do.
+    pub kind: TurnKind,
+    /// The road after the turn.
+    pub road: Option<String>,
+    /// Length of the stretch that ends at this turn, metres. It stays the same
+    /// while the car drives; [`Guidance::metres_to_turn`] counts down.
+    pub metres: Option<u32>,
+}
+
+/// How the route stands. No route at all is no [`Guidance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidanceState {
+    /// The turns are valid.
+    #[default]
+    Active,
+    /// At the destination.
+    Arrived,
+    /// The route is being loaded.
+    Loading,
+    /// The app does not know where the car is.
+    Locating,
+    /// The app looks for a new route.
+    Rerouting,
+}
+
+/// The next turns, for the car's own displays. A field that is not known is
+/// `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Guidance {
+    /// How the route stands.
+    pub state: GuidanceState,
+    /// The road the car is on.
+    pub road: Option<String>,
+    /// Name of the destination.
+    pub destination: Option<String>,
+    /// The turns ahead, the next one first.
+    pub turns: Vec<Turn>,
+    /// Metres to the first of `turns`.
+    pub metres_to_turn: Option<u32>,
+    /// Metres to the destination.
+    pub metres_left: Option<u32>,
+    /// Seconds to the destination.
+    pub seconds_left: Option<u64>,
+    /// Time of arrival, seconds since the Unix epoch.
+    pub arrival: Option<u64>,
+}
+
+impl Guidance {
+    /// A reading is shown as it is for this long.
+    pub const FRESH: Duration = Duration::from_secs(3);
+    /// After [`FRESH`](Self::FRESH) the distance may be counted down for this
+    /// much longer.
+    pub const COUNT_DOWN: Duration = Duration::from_secs(5);
+    /// The car has passed a turn when it drove this much further than the
+    /// distance to it, metres.
+    pub const PASSED_M: f64 = 15.0;
+
+    /// What may still be shown of a reading of this `age`. `driven_m` is the
+    /// way since the reading by the wheel speed; without it nothing is shown
+    /// once the reading is no longer fresh. After the turn nothing is shown.
+    pub fn counted_down(&self, age: Duration, driven_m: Option<f64>) -> Option<Self> {
+        let driven = driven_m.filter(|m| m.is_finite() && *m >= 0.0);
+        let passed = driven
+            .zip(self.metres_to_turn)
+            .is_some_and(|(driven, turn)| driven > f64::from(turn) + Self::PASSED_M);
+        if passed || age > Self::FRESH + Self::COUNT_DOWN {
+            return None;
+        }
+        if age <= Self::FRESH {
+            return Some(self.clone());
+        }
+        let driven = driven? as u32;
+        let less = |metres: Option<u32>| metres.map(|m| m.saturating_sub(driven));
+        Some(Self {
+            metres_to_turn: less(self.metres_to_turn),
+            metres_left: less(self.metres_left),
+            ..self.clone()
+        })
+    }
+}
+
 /// Navigation status for the shell, the HTTP API and the assistant.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -465,6 +591,28 @@ mod tests {
         assert!((b - 17.5).abs() < 2.0, "{b}");
         assert!(austin.distance_m(&austin) < 1e-6);
         assert_eq!(austin.to_uri_pair(), "30.267200,-97.743100");
+    }
+
+    #[test]
+    fn an_old_reading_counts_down_for_a_while_and_then_goes() {
+        let read = Guidance {
+            metres_to_turn: Some(100),
+            metres_left: Some(1_000),
+            ..Guidance::default()
+        };
+        let at = |s: f64, driven| read.counted_down(Duration::from_secs_f64(s), driven);
+        assert_eq!(at(3.0, Some(45.0)), Some(read.clone()));
+        let later = at(4.0, Some(60.5)).unwrap();
+        assert_eq!(later.metres_to_turn, Some(40));
+        assert_eq!(later.metres_left, Some(940));
+        assert_eq!(at(8.0, Some(115.0)).unwrap().metres_to_turn, Some(0));
+        assert_eq!(at(8.1, Some(60.0)), None);
+        // The turn is behind the car, also soon after the reading.
+        assert_eq!(at(8.0, Some(116.0)), None);
+        assert_eq!(at(1.5, Some(116.0)), None);
+        // The way is not known without a speed.
+        assert_eq!(at(3.1, None), None);
+        assert_eq!(at(3.1, Some(f64::NAN)), None);
     }
 
     #[test]

@@ -72,6 +72,10 @@ pub struct RecordingHost {
     companion_is_old: AtomicBool,
     /// How often the link of the app was switched off.
     unlinked: AtomicUsize,
+    /// Each time the right to read notifications was given or taken away.
+    turn_rights: Mutex<Vec<bool>>,
+    /// How many more times that fails.
+    pub turn_failures: AtomicUsize,
     /// How many more starts of the app fail.
     companion_failures: AtomicUsize,
     /// The Spotify app plays.
@@ -122,6 +126,14 @@ impl RecordingHost {
     /// How often the link of our location app was switched off.
     pub fn unlinked(&self) -> usize {
         self.unlinked.load(Ordering::SeqCst)
+    }
+
+    /// Each try to give (`true`) or take away the right to read notifications.
+    pub fn turn_rights(&self) -> Vec<bool> {
+        self.turn_rights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Feed addresses the location app was started with, in order.
@@ -278,6 +290,18 @@ impl AndroidHost for RecordingHost {
     async fn unlink_companion(&self) -> Result<(), ServiceError> {
         self.unlinked.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn allow_turns(&self, on: bool) -> Result<bool, ServiceError> {
+        self.turn_rights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(on);
+        if self.turn_failures.load(Ordering::SeqCst) > 0 {
+            self.turn_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ServiceError::unavailable("Android is starting"));
+        }
+        Ok(!self.companion_is_old.load(Ordering::SeqCst))
     }
 }
 

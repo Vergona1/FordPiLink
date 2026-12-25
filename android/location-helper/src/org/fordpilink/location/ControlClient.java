@@ -7,12 +7,27 @@ import java.net.Socket;
 
 /**
  * Keeps a connection to the daemon and answers its requests one after the
- * other. Has no Android dependency, like {@link GpsdClient}.
+ * other; news go out beside them. Has no Android dependency, like {@link GpsdClient}.
  */
 final class ControlClient implements Runnable {
     interface Handler {
         /** The answer to one line, or null for none. */
         String handle(String line);
+    }
+
+    /** Lines the app sends without a request. */
+    interface News {
+        /** A new connection: what was left of the old one is void. */
+        void begin(Object connection);
+
+        /** It ended. Does nothing when a newer one has begun. */
+        void end(Object connection);
+
+        /**
+         * The next line, waiting for one; null when this connection is over.
+         * Called on a thread of its own.
+         */
+        String next(Object connection) throws InterruptedException;
     }
 
     /** Receives events on the client's thread. */
@@ -37,18 +52,23 @@ final class ControlClient implements Runnable {
     private final int port;
     private final String token;
     private final Handler handler;
+    private final News news;
     private final Listener listener;
 
     private final Object lock = new Object();
     private boolean closed;
     private boolean awake;
     private Socket socket;
+    /** The connection that has the news. */
+    private Session telling;
 
-    ControlClient(String host, int port, String token, Handler handler, Listener listener) {
+    ControlClient(String host, int port, String token, Handler handler, News news,
+            Listener listener) {
         this.host = host;
         this.port = port;
         this.token = token;
         this.handler = handler;
+        this.news = news;
         this.listener = listener;
     }
 
@@ -66,11 +86,12 @@ final class ControlClient implements Runnable {
         }
     }
 
-    /** Makes {@link #run} return soon. */
+    /** Makes {@link #run} return soon. The news end at once. */
     void close() {
         synchronized (lock) {
             closed = true;
             closeSocket();
+            endNews();
             lock.notifyAll();
         }
     }
@@ -90,6 +111,14 @@ final class ControlClient implements Runnable {
                 // Nothing is left to release.
             }
             socket = null;
+        }
+    }
+
+    /** Call with the lock held. */
+    private void endNews() {
+        if (telling != null) {
+            news.end(telling);
+            telling = null;
         }
     }
 
@@ -172,19 +201,73 @@ final class ControlClient implements Runnable {
             connected = true;
             connectedAt = System.nanoTime();
             listener.onConnected();
-            LineReader lines = new LineReader(s.getInputStream(), MAX_LINE);
-            String line;
-            // Nothing is pressed any more for a link that was switched off.
-            while ((line = lines.readLine()) != null && !isClosed()) {
-                String answer = handler.handle(line);
-                if (answer != null) {
-                    send(out, answer);
-                    served = true;
+            synchronized (lock) {
+                // A newer client may have the news already.
+                if (closed) {
+                    return;
+                }
+                telling = this;
+                news.begin(this);
+            }
+            Thread teller = new Thread(new Teller(s, out), "control-news");
+            teller.start();
+            try {
+                LineReader lines = new LineReader(s.getInputStream(), MAX_LINE);
+                String line;
+                // Nothing is pressed any more for a link that was switched off.
+                while ((line = lines.readLine()) != null && !isClosed()) {
+                    String answer = handler.handle(line);
+                    if (answer != null) {
+                        send(out, answer);
+                        served = true;
+                    }
+                }
+            } finally {
+                // Without a connection nobody asks for the news.
+                synchronized (lock) {
+                    endNews();
+                }
+                s.close();
+                teller.interrupt();
+                try {
+                    teller.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
             }
         }
 
-        private void send(OutputStream out, String line) throws IOException {
+        /** Sends the news, also while a request is being worked on. */
+        private final class Teller implements Runnable {
+            private final Socket socket;
+            private final OutputStream out;
+
+            Teller(Socket socket, OutputStream out) {
+                this.socket = socket;
+                this.out = out;
+            }
+
+            @Override
+            public void run() {
+                try {
+                    String line;
+                    while ((line = news.next(Session.this)) != null) {
+                        send(out, line);
+                    }
+                } catch (InterruptedException e) {
+                    // The connection ended.
+                } catch (IOException e) {
+                    try {
+                        socket.close();
+                    } catch (IOException ignored) {
+                        // Nothing is left to release.
+                    }
+                }
+            }
+        }
+
+        /** One line at a time, whoever sends it. */
+        private synchronized void send(OutputStream out, String line) throws IOException {
             out.write((line + "\n").getBytes("UTF-8"));
             out.flush();
         }

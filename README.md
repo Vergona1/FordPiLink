@@ -13,4 +13,6 @@ A Raspberry Pi 5 device, written in Rust, that presents itself to a Ford SYNC 4 
 | `deploy/` | Installer, services, USB overlay, SD card and Wi-Fi setup scripts |
 | `android/` | Location helper for the Android apps |
 
+**Reading Waze's next turn is off by default** (`nav.control.turns = false`). When switched on, a helper app inside Android reads the notifications of Waze and Google Maps to show the next turn elsewhere. This probably conflicts with Waze's terms, which forbid automated access to its content. Whoever switches it on decides that for themselves.
+
 This is an unofficial hobby project, not affiliated with or endorsed by Apple or Ford.

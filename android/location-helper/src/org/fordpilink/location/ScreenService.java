@@ -47,6 +47,7 @@ public final class ScreenService extends AccessibilityService {
                         return guidance.lines(app, SystemClock.elapsedRealtime());
                     }
                 },
+                ControlLink.TURNS,
                 new ControlRequests.Journal() {
                     @Override
                     public void done(String op, String result, long tookMs) {

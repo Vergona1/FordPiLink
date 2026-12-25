@@ -17,11 +17,14 @@ final class ControlRequests implements ControlClient.Handler {
 
     private final ScreenControl screen;
     private final GuidanceSource guidance;
+    private final TurnFeed turns;
     private final Journal journal;
 
-    ControlRequests(ScreenControl screen, GuidanceSource guidance, Journal journal) {
+    ControlRequests(ScreenControl screen, GuidanceSource guidance, TurnFeed turns,
+            Journal journal) {
         this.screen = screen;
         this.guidance = guidance;
+        this.turns = turns;
         this.journal = journal;
     }
 
@@ -56,6 +59,13 @@ final class ControlRequests implements ControlClient.Handler {
             } else if ("guidance".equals(wanted)) {
                 op = "guidance";
                 append(ok, guidance.lines(app(request)));
+            } else if ("turns".equals(wanted)) {
+                op = "turns";
+                Object on = request.get("on");
+                if (!(on instanceof Boolean)) {
+                    throw new Refusal(Refusal.INVALID, "on is missing");
+                }
+                turns.follow((Boolean) on);
             } else {
                 throw new Refusal(Refusal.INVALID, "unknown op");
             }

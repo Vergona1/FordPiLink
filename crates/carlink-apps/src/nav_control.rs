@@ -111,7 +111,7 @@ pub fn read_screen(screen: &Screen) -> Option<RouteProgress> {
     (trip.arrival.is_some() && sure).then_some(trip)
 }
 
-fn read_trip(lines: &[String]) -> RouteProgress {
+pub(crate) fn read_trip(lines: &[String]) -> RouteProgress {
     let trip: Vec<&str> = lines
         .iter()
         .filter(|l| is_trip(l))
@@ -130,7 +130,7 @@ fn read_trip(lines: &[String]) -> RouteProgress {
 }
 
 /// Android puts narrow and fixed spaces into times.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -140,7 +140,7 @@ fn pieces(line: &str) -> impl Iterator<Item = &str> {
 }
 
 /// It speaks of the whole drive, not of the next turn.
-fn is_trip(line: &str) -> bool {
+pub(crate) fn is_trip(line: &str) -> bool {
     pieces(line).any(|p| clock(p).is_some() || minutes(p).is_some())
 }
 

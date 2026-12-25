@@ -198,6 +198,7 @@ final class ControlTests {
                         return Arrays.asList("Turn \"right\"", "0.4 mi");
                     }
                 },
+                new TurnFeed(),
                 new ControlRequests.Journal() {
                     @Override
                     public void done(String op, String result, long tookMs) {}
@@ -421,7 +422,7 @@ final class ControlTests {
             public void settle() {}
         };
         final List<String> journal = new ArrayList<String>();
-        ControlRequests r = new ControlRequests(new ScreenControl(broken, 0), null,
+        ControlRequests r = new ControlRequests(new ScreenControl(broken, 0), null, null,
                 new ControlRequests.Journal() {
                     @Override
                     public void done(String op, String result, long tookMs) {
@@ -542,7 +543,7 @@ final class ControlTests {
         Events events = new Events();
         ControlClient client = new ControlClient(
                 server.getInetAddress().getHostAddress(), server.getLocalPort(), TOKEN,
-                requests(new FakeDevice(new Fake("caf\u00e9"))), events);
+                requests(new FakeDevice(new Fake("caf\u00e9"))), new TurnFeed(), events);
         Thread thread = new Thread(client, "control-test");
         thread.setDaemon(true);
         thread.start();

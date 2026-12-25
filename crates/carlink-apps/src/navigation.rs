@@ -321,6 +321,11 @@ impl Drop for Unfinished<'_> {
     }
 }
 
+fn guiding(status: &Mutex<NavStatus>) -> Option<NavApp> {
+    let s = lock(status);
+    s.app.filter(|_| s.navigating)
+}
+
 impl std::fmt::Debug for NavigationService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NavigationService")
@@ -788,8 +793,14 @@ impl NavigationService {
 
     /// The app that guides now, as far as is known.
     fn guiding_app(&self) -> Option<NavApp> {
-        let s = lock(&self.status);
-        s.app.filter(|_| s.navigating)
+        guiding(&self.status)
+    }
+
+    /// The same for one who asks again and again, see
+    /// [`crate::turns::Turns::follow_route`].
+    pub fn route_app(&self) -> impl Fn() -> Option<NavApp> + Send + Sync + use<> {
+        let status = self.status.clone();
+        move || guiding(&status)
     }
 
     /// The app a request without a name means.
@@ -2504,6 +2515,8 @@ mod tests {
             s.app = Some(NavApp::Waze);
             s.navigating = true;
         }
+        let route = nav.route_app();
+        assert_eq!(route(), Some(NavApp::Waze));
         nav.note_app_closed(NavApp::GoogleMaps);
         assert!(nav.is_navigating());
         nav.note_app_closed(NavApp::Waze);

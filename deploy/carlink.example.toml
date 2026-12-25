@@ -328,6 +328,7 @@ max_body_bytes = 65536
 enabled = true
 waze_labels = "/etc/carlink/waze-labels.toml"
 diagnostic = false
+turns = false
 
 [http]
 enabled = true

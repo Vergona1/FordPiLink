@@ -487,8 +487,13 @@ pub struct NavControlConfig {
     pub waze_labels: PathBuf,
     /// Write what an unknown screen of Waze is made of to `waze-screen.txt` in
     /// `general.data_dir`: names, classes and flags, no addresses. For
-    /// correcting the labels.
+    /// correcting the labels. With `turns` also `turn-shapes.txt`: what the
+    /// notifications are made of, without their text.
     pub diagnostic: bool,
+    /// Read the next turn from the notifications of Waze and Google Maps. Off,
+    /// because it probably conflicts with Waze's terms: the choice is the
+    /// owner's. Needs `enabled`.
+    pub turns: bool,
 }
 
 impl Default for NavControlConfig {
@@ -497,6 +502,7 @@ impl Default for NavControlConfig {
             enabled: true,
             waze_labels: PathBuf::from("/etc/carlink/waze-labels.toml"),
             diagnostic: false,
+            turns: false,
         }
     }
 }

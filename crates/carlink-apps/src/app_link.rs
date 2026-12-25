@@ -11,6 +11,8 @@
 //! app:    {"id":7,"ok":{"look":3,"nodes":[...]}}
 //! ```
 //!
+//! With [`Turns`] the app also sends lines of its own, between the answers.
+//!
 //! One request is on its way at a time, and one connection is used: the newest
 //! with the right token. The token is new at each start of the daemon and
 //! reaches the app through the root helper (see [`crate::location`]).
@@ -41,12 +43,16 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::app_screen::{Action, AppScreen, Node, Screen};
 use crate::encode::random_bytes;
 use crate::location_feed::{Port, Serving, put, serve};
+use crate::turns::Turns;
 
 /// The port our app connects to.
 pub const LINK_PORT: u16 = 2948;
 
 /// Longest line of the app, bytes.
 const MAX_LINE: usize = 512 * 1024;
+
+/// How a line begins that is no answer, see [`crate::turns`].
+const NEWS: &[u8] = b"{\"turns\":";
 
 /// Longest first line, bytes.
 const MAX_HELLO: usize = 1024;
@@ -147,6 +153,8 @@ pub struct AppLink {
     /// Numbers requests and connections; none is used twice.
     numbers: AtomicU64,
     refusal_logged: AtomicBool,
+    /// Who hears of the notifications; without it the app is not asked for them.
+    turns: Option<Arc<Turns>>,
 }
 
 impl fmt::Debug for AppLink {
@@ -161,19 +169,22 @@ impl fmt::Debug for AppLink {
 impl AppLink {
     /// Starts the server for the address `lookup` reports (address and netmask
     /// of the bridge, see [`crate::location_feed::bridge_address`]), with a new
-    /// token. It stops at shutdown.
+    /// token. It stops at shutdown. With `turns` the app is asked for the
+    /// notifications of the navigation apps.
     pub fn spawn(
         lookup: impl Fn() -> Option<(Ipv4Addr, Ipv4Addr)> + Send + Sync + 'static,
         port: u16,
+        turns: Option<Arc<Turns>>,
         stop: Shutdown,
     ) -> Arc<Self> {
-        Self::spawn_with(lookup, port, LIMITS, stop)
+        Self::spawn_with(lookup, port, LIMITS, turns, stop)
     }
 
     fn spawn_with(
         lookup: impl Fn() -> Option<(Ipv4Addr, Ipv4Addr)> + Send + Sync + 'static,
         port: u16,
         limits: Limits,
+        turns: Option<Arc<Turns>>,
         stop: Shutdown,
     ) -> Arc<Self> {
         let (serving_tx, serving) = watch::channel(Serving::Down);
@@ -185,6 +196,7 @@ impl AppLink {
             turn: AsyncMutex::new(()),
             numbers: AtomicU64::new(1),
             refusal_logged: AtomicBool::new(false),
+            turns,
         });
         let port = Port {
             number: port,
@@ -249,6 +261,19 @@ impl AppLink {
         tracing::info!("the app in Android is linked");
 
         let mut waiting: Option<Waiting> = None;
+        if let Some(turns) = &self.turns {
+            turns.forget();
+            let id = self.number();
+            waiting = Some(Waiting {
+                id,
+                until: Instant::now() + self.limits.answer,
+                reply: None,
+            });
+            let ask = json!({"id": id, "op": "turns", "on": true});
+            if !put(&mut output, &format!("{ask}\n")).await {
+                return;
+            }
+        }
         let mut test_at = Instant::now() + self.limits.quiet;
         let mut strays = 0;
         loop {
@@ -257,6 +282,15 @@ impl AppLink {
                 _ = &mut gone => return,
                 line = lines.next() => {
                     let Some(line) = line else { return };
+                    if let Some(turns) = &self.turns
+                        && line.starts_with(NEWS)
+                    {
+                        // An older connection has nothing to say any more.
+                        if self.is_current(serial) && !turns.hear(&line) {
+                            tracing::warn!(bytes = line.len(), "a notification was unreadable");
+                        }
+                        continue;
+                    }
                     let Some(answer) = answer(&line) else {
                         tracing::warn!(bytes = line.len(), "the app sent something unreadable");
                         return;
@@ -266,6 +300,9 @@ impl AppLink {
                         test_at = Instant::now() + self.limits.quiet;
                         if let Some(reply) = asked.reply {
                             let _ = reply.send(answer.result);
+                        } else if answer.result.is_err() {
+                            // It takes every ping.
+                            tracing::warn!("the helper app is too old to read the next turn");
                         }
                     } else {
                         strays += 1;
@@ -309,6 +346,10 @@ impl AppLink {
                 return;
             }
         }
+    }
+
+    fn is_current(&self, serial: u64) -> bool {
+        self.session().as_ref().is_some_and(|s| s.serial == serial)
     }
 
     fn is_ours(&self, line: &[u8]) -> bool {
@@ -382,7 +423,8 @@ impl AppScreen for AppLink {
     }
 }
 
-/// The request that is out; without `reply` it is a test of the connection.
+/// The request that is out; without `reply` it is one of the link itself: a test
+/// of the connection, or the wish for notifications.
 struct Waiting {
     id: u64,
     until: Instant,
@@ -400,6 +442,9 @@ impl Drop for Registered<'_> {
         let mut session = self.link.session();
         if session.as_ref().is_some_and(|s| s.serial == self.serial) {
             *session = None;
+            if let Some(turns) = &self.link.turns {
+                turns.forget();
+            }
             tracing::info!("the link to the app in Android ended");
         }
     }
@@ -585,12 +630,21 @@ mod tests {
 
     async fn link_with(limits: Limits) -> (Arc<AppLink>, SocketAddr, ShutdownHandle) {
         let (handle, stop) = ShutdownHandle::new();
-        let link = AppLink::spawn_with(|| Some(LOOPBACK), 0, limits, stop);
+        let (link, addr) = listening(limits, None, stop).await;
+        (link, addr, handle)
+    }
+
+    async fn listening(
+        limits: Limits,
+        turns: Option<Arc<Turns>>,
+        stop: Shutdown,
+    ) -> (Arc<AppLink>, SocketAddr) {
+        let link = AppLink::spawn_with(|| Some(LOOPBACK), 0, limits, turns, stop);
         until("the server listens", || link.serving() != Serving::Down).await;
         let Serving::On(addr) = link.serving() else {
             panic!("not listening");
         };
-        (link, addr, handle)
+        (link, addr)
     }
 
     /// The app's end.
@@ -850,7 +904,7 @@ mod tests {
         let bridge = up.clone();
         let (_handle, stop) = ShutdownHandle::new();
         let lookup = move || bridge.load(Ordering::SeqCst).then_some(LOOPBACK);
-        let link = AppLink::spawn_with(lookup, 0, PATIENT, stop);
+        let link = AppLink::spawn_with(lookup, 0, PATIENT, None, stop);
         until("the server listens", || link.serving() != Serving::Down).await;
         let Serving::On(addr) = link.serving() else {
             panic!("not listening");
@@ -863,6 +917,54 @@ mod tests {
         drop(app);
         up.store(true, Ordering::SeqCst);
         until("the server is back", || link.serving() != Serving::Down).await;
+    }
+
+    #[tokio::test]
+    async fn turns_come_beside_a_request_and_end_with_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, stop) = ShutdownHandle::new();
+        let vehicle = carlink_core::vehicle::VehicleBus::new(5_000);
+        let turns = Turns::spawn(dir.path(), false, vehicle, stop.clone());
+        let guidance = turns.watch();
+        let there = || guidance.borrow().is_some();
+        let (link, addr) = listening(PATIENT, Some(turns), stop).await;
+        let mut old = FakeApp::linked(&link, addr).await;
+        let wish = old.request().await;
+        assert_eq!((&wish["op"], &wish["on"]), (&json!("turns"), &json!(true)));
+        old.send(&json!({"id": wish["id"], "ok": {}}).to_string())
+            .await;
+        old.send(r#"{"turns":{"listening":true}}"#).await;
+        let turn = r#"{"turns":{"app":"com.waze","key":"1","ongoing":true,"age_ms":0,
+            "texts":[["title","0.4 mi"],["text","Turn right"]]}}"#
+            .replace('\n', "");
+        // More of them than stray answers are allowed, while a look goes on.
+        let looking = look(&link);
+        let id = old.request().await["id"].clone();
+        for _ in 0..=2 * MAX_STRAYS {
+            old.send(&turn).await;
+        }
+        until("the turn is read", there).await;
+        old.send(r#"{"turns":{"key":"1"}}"#).await;
+        until("a damaged report ends the turn", || !there()).await;
+        let ok = json!({"id": id, "ok": {"look": 1, "nodes": []}});
+        old.send(&ok.to_string()).await;
+        assert!(looking.await.unwrap().is_ok());
+        old.send(&turn).await;
+        until("the turn is read", there).await;
+
+        // A new connection begins without a turn, and its end is one too.
+        let mut new = FakeApp::connect(addr).await;
+        new.hello(link.token().reveal()).await;
+        // An app from before the notifications stays linked all the same.
+        let wish = new.request().await;
+        assert!(!there());
+        let refused = json!({"id": wish["id"], "error": {"kind": "invalid", "message": ""}});
+        new.send(&refused.to_string()).await;
+        new.send(&turn).await;
+        until("the turn is read", there).await;
+        assert!(link.is_ready());
+        drop(new);
+        until("the turn is gone", || !there()).await;
     }
 
     #[tokio::test]

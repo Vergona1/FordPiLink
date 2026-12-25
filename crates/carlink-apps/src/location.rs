@@ -954,7 +954,7 @@ mod tests {
         let mask = Ipv4Addr::new(255, 0, 0, 0);
         let bridge = move || Some((Ipv4Addr::LOCALHOST, mask));
         // The app has its position, but it never links.
-        let link = AppLink::spawn(bridge, 0, link_stop);
+        let link = AppLink::spawn(bridge, 0, None, link_stop);
         let (feed, _handle) = loopback_feed();
         until("the server listens", || feed.serving() != Serving::Down).await;
         let Serving::On(addr) = feed.serving() else {
@@ -996,7 +996,7 @@ mod tests {
     async fn an_app_that_cannot_link_is_not_asked_again() {
         let (_handle, stop) = ShutdownHandle::new();
         let mask = Ipv4Addr::new(255, 0, 0, 0);
-        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, stop);
+        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, None, stop);
         let host = Arc::new(RecordingHost::with_companion());
         host.old_companion();
         let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), Some(link));
@@ -1076,7 +1076,7 @@ mod tests {
     async fn an_app_that_has_its_position_still_gets_the_token() {
         let (_handle, stop) = ShutdownHandle::new();
         let mask = Ipv4Addr::new(255, 0, 0, 0);
-        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, stop);
+        let link = AppLink::spawn(move || Some((Ipv4Addr::LOCALHOST, mask)), 0, None, stop);
         until("the link listens", || link.serving() != Serving::Down).await;
         let host = Arc::new(RecordingHost::with_companion());
         let mut app = Companion::new(MockLocationMethod::Auto, host.clone(), Some(link.clone()));

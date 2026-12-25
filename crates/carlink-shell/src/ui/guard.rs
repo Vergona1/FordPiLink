@@ -58,7 +58,7 @@ struct Dialled {
 pub(crate) struct Guard {
     call: Option<Shape>,
     call_ms: Option<u64>,
-    contacts: u64,
+    contacts: Option<u64>,
     contacts_ms: Option<u64>,
     slot: Option<Slot>,
     slot_ms: Option<u64>,
@@ -69,6 +69,8 @@ pub(crate) struct Guard {
     /// A call went away, and another one stayed.
     lost_ms: Option<u64>,
     moved_ms: Option<u64>,
+    /// Another page of people has just come.
+    page_ms: Option<u64>,
     /// `ShellState::call_failures` at the last picture.
     failures: u64,
 }
@@ -95,6 +97,12 @@ impl Guard {
 
     pub(crate) fn note_moved(&mut self, now_ms: u64) {
         self.moved_ms = Some(now_ms);
+    }
+
+    /// A page has come where somebody is one tap from a call: the second tap of this
+    /// finger must call nobody. The buttons of a call are not meant.
+    pub(crate) fn note_page(&mut self, now_ms: u64) {
+        self.page_ms = Some(now_ms);
     }
 
     /// The call that rings was answered or declined here, and the phone has not said
@@ -126,6 +134,7 @@ impl Guard {
     pub(crate) fn may_dial(&self, now_ms: u64) -> bool {
         !self.call_is_new(now_ms)
             && !self.has_moved(now_ms)
+            && !is_new(self.page_ms, now_ms, NEW_MS)
             && !is_new(self.contacts_ms, now_ms, NEW_MS)
             && self.dialled.is_none()
     }
@@ -184,8 +193,8 @@ impl ShellApp {
             guard.answered_ms = None;
             guard.ended_ms = None;
         }
-        if std::mem::replace(&mut guard.contacts, state.contacts_changed) != state.contacts_changed
-        {
+        let was = guard.contacts.replace(state.contacts_changed);
+        if was.is_some_and(|was| was != state.contacts_changed) {
             guard.contacts_ms = Some(now_ms);
         }
         let before = std::mem::replace(&mut guard.slot, slot);
@@ -319,7 +328,12 @@ mod tests {
     #[test]
     fn a_second_tap_on_end_calls_nobody() {
         for width in [1334, 1920] {
-            for tab in [PhoneTab::Contacts, PhoneTab::Recents, PhoneTab::Keypad] {
+            for tab in [
+                PhoneTab::Favourites,
+                PhoneTab::Recents,
+                PhoneTab::Contacts,
+                PhoneTab::Keypad,
+            ] {
                 let mut car = Car::new(width);
                 car.app.open(Screen::Phone);
                 car.app.stack.phone = tab;
@@ -330,14 +344,148 @@ mod tests {
                 // The other side hangs up just before the finger is there.
                 car.call(CallStatus::Idle);
                 car.pass(33);
-                for x in (190..width).step_by(60) {
-                    for y in [560.0, 620.0, 680.0] {
-                        car.now -= 66;
-                        let sent = car.tap(pos2(x as f32, y));
-                        assert_eq!(dials(&sent), 0, "{width} {tab:?} {x} {y}");
-                    }
+                let places = (190..width).step_by(60);
+                let places = places.flat_map(|x| [560.0, 620.0].map(|y| pos2(x as f32, y)));
+                for at in places.clone() {
+                    car.now -= 66;
+                    assert_eq!(dials(&car.tap(at)), 0, "{width} {tab:?} {at}");
                 }
+                // The same taps call somebody a moment later: they do hit something.
+                car.pass(NEW_MS);
+                let calls = |at| dials(&car.tap(at)) == 1;
+                assert!(places.into_iter().any(calls), "{width} {tab:?}");
             }
+        }
+    }
+
+    /// The contacts, after the page has been there for a while.
+    fn phone_book(width: u32) -> Car {
+        let mut car = Car::new(width);
+        car.app.open(Screen::Phone);
+        car.app.stack.phone = PhoneTab::Contacts;
+        // The people of the demo: they do not change with an answer to a question.
+        car.pass(33);
+        car.pass(1_000);
+        car
+    }
+
+    /// Taps `at` again at once and then after a moment: only that one calls.
+    fn only_a_later_tap_calls(car: &mut Car, at: Pos2, what: &str) {
+        for _ in 0..3 {
+            car.now -= 40;
+            assert_eq!(dials(&car.tap(at)), 0, "{what}");
+        }
+        car.pass(NEW_MS);
+        assert_eq!(dials(&car.tap(at)), 1, "{what}: a name is there");
+    }
+
+    #[test]
+    fn a_second_tap_on_the_search_field_calls_nobody() {
+        for width in [1334, 1920] {
+            let mut car = phone_book(width);
+            // Where the first name of the next page lies.
+            let field = car.place("contact-filter") + vec2(0.0, 10.0);
+            car.tap(field);
+            assert!(car.app.contact_filter_open);
+            only_a_later_tap_calls(&mut car, field, "search");
+        }
+    }
+
+    #[test]
+    fn a_second_tap_on_done_calls_nobody() {
+        for width in [1334, 1920] {
+            let mut car = phone_book(width);
+            car.app.contact_filter_open = true;
+            car.pass(33);
+            // On the key, and on the name that comes there.
+            let done = pos2(width as f32 - 175.0, 800.0);
+            car.tap(done);
+            assert!(!car.app.contact_filter_open);
+            only_a_later_tap_calls(&mut car, done, "done");
+        }
+    }
+
+    #[test]
+    fn a_second_tap_on_a_contact_calls_none_of_its_numbers() {
+        for width in [1334, 1920] {
+            let mut car = phone_book(width);
+            for contact in &mut car.app.state.contacts {
+                contact.numbers = ["1", "2", "3"]
+                    .map(|n| PhoneNumber {
+                        label: "home".into(),
+                        number: format!("512555010{n}"),
+                    })
+                    .into();
+            }
+            car.pass(NEW_MS);
+            let row = pos2(width as f32 * 0.6, 460.0);
+            car.tap(row);
+            assert!(car.app.contact_shown.is_some());
+            only_a_later_tap_calls(&mut car, row, "the numbers");
+        }
+    }
+
+    #[test]
+    fn a_second_tap_on_the_phone_calls_no_favourite() {
+        for width in [1334, 1920] {
+            let mut car = Car::new(width);
+            car.app.open(Screen::Phone);
+            car.pass(33);
+            let face = car.place("(\"favourite\", 1");
+            car.app.apply(crate::app::UiAction::Home);
+            car.pass(1_000);
+            car.app.open(Screen::Phone);
+            car.pass(33);
+            only_a_later_tap_calls(&mut car, face, "a favourite");
+        }
+    }
+
+    #[test]
+    fn contacts_that_come_where_a_button_was_take_no_tap_at_first() {
+        let mut car = phone_book(1334);
+        car.app.state.contacts.clear();
+        car.pass(33);
+        car.pass(1_000);
+        let request_id = car.app.request_id();
+        car.app.state.expected.contacts = Some(request_id);
+        let items = contacts(40);
+        car.app
+            .show_event(ShellEvent::Contacts { request_id, items });
+        car.pass(33);
+        only_a_later_tap_calls(&mut car, pos2(700.0, 620.0), "they came");
+    }
+
+    #[test]
+    fn the_phone_opens_without_the_search_of_the_last_time() {
+        let mut car = phone_book(1334);
+        let field = car.place("contact-filter");
+        car.tap(field);
+        assert!(car.app.contact_filter_open);
+        car.app.apply(crate::app::UiAction::Home);
+        car.pass(1_000);
+        car.app.open(Screen::Phone);
+        assert!(!car.app.contact_filter_open);
+        car.place("(\"tab\", \"Favorites\")");
+    }
+
+    #[test]
+    fn a_missed_call_is_at_the_top_of_the_recents() {
+        for open in [false, true] {
+            let mut car = phone_book(1334);
+            car.app.list.put(900.0);
+            car.app.contact_filter = "demo".into();
+            car.app.contact_filter_open = open;
+            car.pass(33);
+            car.app.state.missed_calls = 1;
+            car.pass(33);
+            assert_eq!(car.app.stack.phone, PhoneTab::Recents);
+            assert_eq!(car.app.list.y(), 0.0);
+            assert!(car.app.contact_filter.is_empty() && !car.app.contact_filter_open);
+            let all = car.app.sent.iter().rev().find_map(|c| match c {
+                ShellCommand::Call(CallCommand::FindContacts { query, .. }) => Some(query),
+                _ => None,
+            });
+            assert_eq!(all.map(String::as_str), Some(""), "everybody is asked for");
         }
     }
 

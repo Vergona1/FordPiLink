@@ -329,8 +329,9 @@ impl Book {
     }
 }
 
-/// The letters of the strip beside a long phone book, and their places on it. All of
-/// them would be too small to read: a dot stands for those between two.
+/// The letters of the strip beside a long phone book, and their places among `A` to
+/// `Z` and `#`. All of them would be too small to read: a dot stands for those between
+/// two. The letters are equally far from each other.
 pub(super) const STRIP: [(char, usize); 10] = [
     ('A', 0),
     ('D', 3),
@@ -343,16 +344,30 @@ pub(super) const STRIP: [(char, usize); 10] = [
     ('Y', 24),
     ('#', 26),
 ];
-/// `A` to `Z` and `#`.
-pub(super) const STRIP_PLACES: usize = 27;
 
 /// The letter at a share of the height of the strip.
 pub(super) fn strip_letter(share: f32) -> char {
-    let last = STRIP_PLACES as f32 - 1.0;
-    match (share * STRIP_PLACES as f32).clamp(0.0, last) as u8 {
+    let last = STRIP.len() - 1;
+    let at = (share * STRIP.len() as f32 - 0.5).clamp(0.0, last as f32);
+    let before = (at as usize).min(last - 1);
+    let [from, to] = [STRIP[before].1 as f32, STRIP[before + 1].1 as f32];
+    let place = from + (to - from) * (at - before as f32);
+    match place.round() as u8 {
         place @ 0..26 => char::from(b'A' + place),
         _ => '#',
     }
+}
+
+/// What the strip lights for a letter: the sign with this index (`true`), or the dot
+/// after it.
+pub(super) fn strip_mark(letter: char) -> (usize, bool) {
+    let place = match letter {
+        'A'..='Z' => letter as usize - 'A' as usize,
+        _ => STRIP[STRIP.len() - 1].1,
+    };
+    let after = STRIP.partition_point(|(_, at)| *at <= place);
+    let index = after.saturating_sub(1);
+    (index, STRIP[index].1 == place)
 }
 
 #[cfg(test)]
@@ -454,9 +469,16 @@ mod tests {
     fn the_strip_goes_from_the_first_letter_to_the_last() {
         assert_eq!(strip_letter(-1.0), 'A');
         assert_eq!(strip_letter(2.0), '#');
-        for (letter, place) in STRIP {
-            let share = (place as f32 + 0.5) / STRIP_PLACES as f32;
+        for (index, (letter, _)) in STRIP.into_iter().enumerate() {
+            let share = (index as f32 + 0.5) / STRIP.len() as f32;
             assert_eq!(strip_letter(share), letter);
+            assert_eq!(strip_mark(letter), (index, true));
         }
+        // Every letter can be reached, one after the other.
+        let mut all: Vec<char> = (0..=1_000).map(|n| strip_letter(n as f32 / 1e3)).collect();
+        all.dedup();
+        assert_eq!(String::from_iter(all), "ABCDEFGHIJKLMNOPQRSTUVWXYZ#");
+        assert_eq!(strip_mark('K'), (3, false));
+        assert_eq!(strip_mark('Z'), (8, false));
     }
 }

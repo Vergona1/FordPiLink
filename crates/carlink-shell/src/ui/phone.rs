@@ -14,7 +14,7 @@ use crate::layout::Layout;
 use crate::screen::PhoneTab;
 use crate::screen::grid::{Pen, area, around};
 use crate::sizes::phone::{CALL_TIME, CALLER, DIGIT, KEY, LEFT, QUIET_HEIGHT, ROUND};
-use crate::sizes::{CONTROL, HERO_TWO_LINES, MAIN_TOUCH, TOUCH_GAP, bar, frame};
+use crate::sizes::{CONTROL, HERO_TWO_LINES, TOUCH_GAP, bar, frame, lists};
 use crate::theme::{self, Palette};
 use crate::ui::pages;
 use crate::ui::roll::List;
@@ -31,8 +31,8 @@ const KEYPAD: [[&str; 3]; 4] = [
 
 /// From one key to the next.
 const KEY_PITCH: Vec2 = vec2(170.0, 150.0);
-/// Width of the way back to the call.
-const BACK_TO_CALL: f32 = 322.0;
+/// Between the way back to the call and the tabs.
+const BESIDE_TABS: f32 = 24.0;
 /// Centre of the first row of keys during a call.
 const CALL_KEYS_TOP: f32 = 216.0;
 /// Where the keys end.
@@ -79,33 +79,36 @@ impl ShellApp {
             return self.draw_numbers(pen, a, &contact);
         }
         // Every tab has its place, also without a call: nothing moves under a finger.
-        let mut width = rows::right(&pen.g) - LEFT;
+        let mut left = LEFT;
         if self.adding_call {
-            width -= BACK_TO_CALL + 12.0;
-        }
-        let before = self.stack.phone;
-        if let Some(tapped) = pages::tabs(pen, &mut self.motion, before, width) {
-            self.stack.phone = tapped;
-            self.phone_tab_chosen = true;
-            self.list = List::default();
-            if before == PhoneTab::Contacts && tapped != before {
-                self.clear_filter(a);
-            }
-        }
-        if self.adding_call {
-            let (width, right) = (BACK_TO_CALL, rows::right(&pen.g));
-            let r = around(right - width / 2.0, frame::TITLE_CY, width, MAIN_TOUCH);
-            let back = Some(IconKind::Back);
-            if pen.button(r, "Back to call", back, Look::Primary, true) {
+            // As high as the tabs, and round, so that they keep their signs.
+            let side = lists::TABS_HEIGHT;
+            left += side + BESIDE_TABS;
+            if back_to_call(pen, around(LEFT + side / 2.0, frame::TITLE_CY, side, side)) {
                 self.phone_back();
                 return;
             }
+        }
+        let width = rows::right(&pen.g) - left;
+        let before = self.stack.phone;
+        if let Some(tapped) = pages::tabs(pen, &mut self.motion, before, [left, width]) {
+            self.phone_tab_chosen = true;
+            self.show_phone_tab(tapped, a);
         }
         match self.stack.phone {
             PhoneTab::Contacts => self.draw_contacts(pen, a, now_ms),
             PhoneTab::Favourites => self.draw_favourites(pen, a, now_ms),
             PhoneTab::Recents => self.draw_recents(pen, a, now_ms),
             PhoneTab::Keypad => self.draw_dial_pad(pen, a),
+        }
+    }
+
+    /// Shows a tab from its top. Who leaves the contacts leaves the search as well.
+    pub(crate) fn show_phone_tab(&mut self, tab: PhoneTab, a: &mut Vec<UiAction>) {
+        let before = std::mem::replace(&mut self.stack.phone, tab);
+        self.list = List::default();
+        if before == PhoneTab::Contacts && tab != before {
+            self.clear_filter(a);
         }
     }
 
@@ -265,6 +268,17 @@ impl ShellApp {
             call.and_then(|c| c.name.clone())
         })
     }
+}
+
+/// The round button that leads from the pages of the phone to the call that is up.
+fn back_to_call(pen: &Pen<'_>, r: Rect) -> bool {
+    let response = pen.hit(r, "Back to call");
+    let radius = r.height() / 2.0;
+    let (ground, ink) = widgets::colours(Look::Primary, &pen.p);
+    pen.fill(r, radius, ground);
+    pen.press_on(r, radius, &response, ground);
+    pen.icon(IconKind::Back, r.center().x, r.center().y, 56.0, ink);
+    response.clicked()
 }
 
 /// A single call on hold that only the phone can go on with.
@@ -926,6 +940,8 @@ mod tests {
                     number,
                 }))]
             };
+            // It has been there for a while, and so has the page of the numbers below.
+            app.guard = crate::ui::guard::Guard::default();
             let first = touch(&mut app, "\"row\"");
             if count == 1 {
                 assert_eq!(first, call("+1 512-555-0123"));
@@ -933,6 +949,7 @@ mod tests {
                 continue;
             }
             assert!(first.is_empty() && app.contact_shown.is_some());
+            app.guard = crate::ui::guard::Guard::default();
             assert_eq!(touch(&mut app, "(\"number\", 1)"), call("5125550124"));
             app.apply(UiAction::Back);
             assert!(app.contact_shown.is_none());

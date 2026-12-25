@@ -232,7 +232,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   to the top. Only the pages of the phone have none: a bar of 6 px at the right edge shows how much there is, while
   the list moves and for 0.9 s after that. A finger that moved a list or stopped one taps nothing, and neither does a row of which less
   than 90 px are seen. Back from the numbers the contacts are where they were left.
-- **Phone**: four tabs over the width of the content, each with its sign: Favorites, Recents, Contacts, Keypad.
+- **Phone**: four tabs over the width of the content, each with its sign and with the same room around its words: Favorites, Recents, Contacts, Keypad.
   It opens on Favorites, on Recents when the iPhone has no favorites or a call was missed, and else on the tab that was
   tapped last. Nothing stands in boxes: people on the plain ground, one below the other.
 - **People** are a round picture with the first letters of the first and the last name, white and bold on one of
@@ -240,23 +240,26 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   the green of Answer, and white has at least 4.5:1 on all. A number, "Office" and other places have a grey picture
   with a person. There are no photos: they make the read of the phone slow.
 - **Favorites**: pictures of 160, three beside each other and five in the wide picture, 320 from row to row. Below
-  each the name (38) and which phone rings (34, `text dim`). One tap calls.
+  each the name (38), on two lines if it is long, and which phone rings (34, `text dim`). Those that fit in one row have
+  pictures of 210. One row and two stand in the middle of the page, more begin at y 180. One tap calls.
 - **Recents**: one column, rows of 100 with a picture of 76, the name, and below it the sign for the way of the
-  call and which phone it was, or "Missed", "Incoming", "Outgoing" when that is not known. A missed call has name and
-  sign in red. At the right the time, "Yesterday", the day of the week, or the date after a week. Calls with the same
+  call (36, a line of 4) and which phone it was, or "Incoming", "Outgoing" when that is not known. A missed call has name
+  and sign in red, and always says so: "Missed, Home". At the right the time, "Yesterday", the day of the week, or the date after a week. Calls with the same
   person after each other are one row: "Mom (3)". Lines begin where the names do.
-- **Contacts**: a round field to search, then the names under their letters. The letter of the names at the top stays
+- **Contacts**: a round field to search, the same while one types, then with a cursor; then the names under their letters. The letter of the names at the top stays
   in sight until the next one pushes it away; it takes no tap for the name below it. The strip at the right edge is
-  110 wide for the finger: a letter for every third, with dots between. The finger slides over it, the list follows
-  at once, and a circle of 150 beside it shows the letter. It never calls. One number is called at once; "2 numbers"
+  110 wide for the finger: a letter for every third, all equally far, with a dot between. The finger slides over it, the list follows
+  at once, and a circle of 150 in the colour of `text` beside it shows the letter. The strip lights that letter, or the
+  dot where it would be. It never calls. One number is called at once; "2 numbers"
   leads to a page with the picture (220) and the name at the left and the numbers at the right.
-- **Keypad**: in the middle, round keys of 110 with their letters, the green key below them. The number (52) and who has
-  it above; the key that takes a digit away is there only with a number, and goes on while it is held. 0 becomes a plus
-  after 0.5 s, only as the first sign.
+- **Keypad**: round `key`s of 130 with their letters in the left half, 170 x 150 from one to the next. In the right half
+  the number (52), who has it, the green key (150) and, only with a number, the key (110) that takes a digit away and goes
+  on while it is held. 0 becomes a plus after 0.5 s, only as the first sign.
 - **Nobody to show**: a sign of 108, a title, one sentence, and one button if something helps, in the middle of the page.
-  Pale shapes keep the places while the iPhone is asked, 30 s at most, and what comes stands where they were. For half a second after a page moved by itself, or
+  Pale shapes keep the places while the iPhone is asked, 30 s at most, and what comes stands where they were. For half a second after a page came by a tap, moved by itself, or
   shows somebody else in the same place, a tap calls nobody. After "Ask again" it says "Asking your iPhone" until the
-  answer is there, 45 s at most. A list that the iPhone does not share says the way to its switch.
+  answer is there, 45 s at most. The title is what is known: "Recents are not shared", "Your iPhone sent no recent calls", or, when the
+  list was read, "No recent calls". The sentence names the switch, and the way to it is in Settings > iPhone.
 - **Call**: a plain ground, the name large in the middle, below it only the running time ("00:10"), or a word
   while it does not run ("Calling…", "Ringing…", "On hold", "Incoming call"). No picture, no circle with letters.
   Below that one row of round buttons of 150 with their names (38), at most 300 apart: End first, filled red, then
@@ -268,8 +271,8 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
   they are in the row then, the sound as "To phone" or "To car", and the keypad is not there.
-- **Add Call** opens the pages of the phone while the call goes on. "Back to call", in the
-  accent colour, is at the top right, and End is in the side bar. Whoever is chosen is called at once, and the first
+- **Add Call** opens the pages of the phone while the call goes on. The way back to it is a round button in the
+  accent colour at the left of the tabs, as high as they are, and End is in the side bar. Whoever is chosen is called at once, and the first
   call goes on hold. Until the phone has begun with the new one all buttons are off: End could mean the first.
   A call that rings, and the end of the first one, close these pages.
 - **A call that rings**: Decline in red at the left, where End is later, and Answer in green at the right, in

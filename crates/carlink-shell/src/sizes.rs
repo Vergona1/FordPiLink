@@ -314,8 +314,9 @@ pub mod phone {
     pub const LEFT: f32 = frame::LEFT;
     /// Height of a row.
     pub const ROW: f32 = 110.0;
-    /// The round picture of a favourite.
+    /// The round picture of a favourite, and the one where all stand in one row.
     pub const FACE: f32 = 160.0;
+    pub const FACE_ALONE: f32 = 210.0;
     /// The least width of a favourite, and from one row of them to the next.
     pub const FACE_CELL: Vec2 = vec2(344.0, 320.0);
     /// Height of somebody in the lists of calls and contacts.
@@ -331,7 +332,7 @@ pub mod phone {
     /// Diameter of a key beside a call.
     pub const KEY: f32 = 130.0;
     /// Diameter of a key of the dial pad.
-    pub const PAD_KEY: f32 = 110.0;
+    pub const PAD_KEY: f32 = 130.0;
     /// Text size of a digit.
     pub const DIGIT: f32 = 52.0;
     /// Diameter of a round button of the call screen.

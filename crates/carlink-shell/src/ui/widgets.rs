@@ -551,7 +551,7 @@ pub fn bold_lines(painter: &Painter, rect: Rect, value: &str, size: f32, color: 
 }
 
 /// The end of `value` that is no wider than `max_w`.
-fn fit_tail(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
+pub(crate) fn fit_tail(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
     let count = value.chars().count().min(MAX_LINE);
     let line = one_line(tail_chars(value, count).chars());
     let tail = |keep: usize| tail_chars(&line, keep);

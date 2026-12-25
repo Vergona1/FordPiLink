@@ -531,8 +531,9 @@ impl ShellState {
                 if self.expected.contacts == Some(request_id) {
                     self.expected.contacts = None;
                     self.no_contacts = items.is_empty();
-                    // A list in place of nothing is under no finger.
-                    if !self.contacts.is_empty() && self.contacts != items {
+                    // Also in place of nothing: the finger may be on the button of the
+                    // empty page.
+                    if self.contacts != items {
                         self.contacts_changed += 1;
                     }
                     self.contacts = items;

@@ -997,11 +997,13 @@ fn recent_calls_tell_who_and_when_and_missed_ones_are_red() {
         }
         // Which phone it was, when that is known, else a word for the call.
         let count = |text: &str| words.iter().filter(|w| w.text == text).count();
-        assert_eq!((count("Mobile"), count("Missed")), (1, 2));
+        assert_eq!((count("Missed, Mobile"), count("Missed")), (1, 2));
         // A tap calls back, and a call without a number is no button.
         let all = stage.targets();
         let rows = all.iter().filter(|(_, w)| w.contains("(\"call\""));
         assert_eq!(rows.count(), 2);
+        // The page has been there for a while.
+        stage.app.guard = crate::ui::guard::Guard::default();
         let at = stage.target("(\"call\", 0,").center();
         stage.tap(at);
         let dial = ShellCommand::Call(CallCommand::Dial {

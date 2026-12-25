@@ -725,7 +725,15 @@ impl ShellApp {
     fn watch_missed_calls(&mut self) {
         let phone = self.stack.current() == Screen::Phone && !self.state.external_foreground();
         if phone && std::mem::take(&mut self.state.missed_calls) > 0 {
-            self.stack.phone = PhoneTab::Recents;
+            let mut actions = Vec::new();
+            self.show_phone_tab(PhoneTab::Recents, &mut actions);
+            self.contact_filter_open = false;
+            self.repeat.release();
+            self.contact_shown = None;
+            self.guard.note_page(self.motion.now());
+            for action in actions {
+                self.apply(action);
+            }
         }
     }
 
@@ -864,6 +872,9 @@ impl ShellApp {
         if screen == Screen::Phone && self.stack.current() != screen {
             // The whole phone book is asked for, not what was searched last.
             self.contact_filter.clear();
+            self.contact_filter_open = false;
+            self.repeat.release();
+            self.guard.note_page(self.motion.now());
         }
         self.entry_commands(screen);
         if screen == Screen::NowPlaying && self.stack.current() != screen {

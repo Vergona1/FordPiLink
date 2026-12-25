@@ -2,7 +2,7 @@
 //! and a strip of letters that a finger slides over; and the page of a contact that
 //! has several numbers.
 
-use egui::{Align2, Color32, Rect, pos2};
+use egui::{Align2, Rect, Response, pos2};
 
 use carlink_core::ipc::CallCommand;
 use carlink_core::{Contact, ContactsRead, ShellCommand};
@@ -15,10 +15,9 @@ use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::screen::grid::{EDGE, Pen, area, around, letters};
 use crate::sizes::phone::{LEFT, LETTER_HIGH, PERSON_ROW, PORTRAIT, STRIP as STRIP_WIDE};
-use crate::sizes::search::ROW as FILTER_ROW;
 use crate::sizes::{CONTROL, MIN_TOUCH, SMALL_TEXT, TITLE, TOUCH_GAP, frame};
 use crate::ui::pages::{self, Blank, Person};
-use crate::ui::people::{self, Book, STRIP, STRIP_PLACES};
+use crate::ui::people::{self, Book, STRIP};
 use crate::ui::phone::{first_large, numbers_of, who};
 use crate::ui::roll::{Frame, List};
 use crate::ui::search::rows::{self, Wait};
@@ -29,7 +28,9 @@ const FIELD_HIGH: f32 = 78.0;
 /// Where the names go out of sight, below the field.
 const UNDER: f32 = frame::TOP + MIN_TOUCH + 8.0;
 /// Middle of the letters of the strip.
-const STRIP_RIGHT: f32 = 55.0;
+const STRIP_RIGHT: f32 = frame::RIGHT + STRIP_PILL / 2.0;
+/// Width of its ground under the finger, up to the right margin.
+const STRIP_PILL: f32 = 58.0;
 /// Between its ends and the first and the last letter.
 const STRIP_END: f32 = 14.0;
 /// The bubble that shows the letter under the finger.
@@ -134,26 +135,15 @@ impl ShellApp {
     /// The field in the look of a button: a tap on it brings the keyboard.
     fn draw_field(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let p = &pen.p;
-        let whole = area(LEFT, frame::TOP, rows::right(&pen.g) - LEFT, MIN_TOUCH);
-        let shown = whole.shrink2(egui::vec2(0.0, (MIN_TOUCH - FIELD_HIGH) / 2.0));
+        let whole = field_place(pen);
         let typed = self.contact_filter.trim().to_owned();
         let mut hit = whole;
         if !typed.is_empty() {
             hit.max.x -= MIN_TOUCH;
         }
         let response = pen.hit(hit, "contact-filter");
-        let (radius, cy) = (FIELD_HIGH / 2.0, whole.center().y);
-        pen.fill(shown, radius, p.raised);
-        pen.press(shown, radius, &response);
-        pen.icon(IconKind::Search, LEFT + 46.0, cy, 38.0, p.text_dim);
-        let (text, ink) = if typed.is_empty() {
-            ("Search", p.text_dim)
-        } else {
-            (typed.as_str(), p.text)
-        };
-        let x = LEFT + 80.0;
-        let room = hit.right() - 24.0 - x;
-        pen.text(x, cy, Align2::LEFT_CENTER, text, CONTROL, ink, room);
+        let cy = whole.center().y;
+        search_field(pen, whole, hit.right(), &typed, Some(&response), false);
         if !typed.is_empty() {
             let r = area(hit.right(), whole.top(), MIN_TOUCH, MIN_TOUCH);
             let response = pen.hit(r, "contact-clear");
@@ -166,6 +156,8 @@ impl ShellApp {
         }
         if response.clicked() {
             self.contact_filter_open = true;
+            // A name comes where the field was.
+            self.guard.note_page(self.motion.now());
             if !typed.is_empty() {
                 // The list has only what was found last; other names are typed now.
                 self.ask_for_contacts(String::new(), a);
@@ -195,11 +187,11 @@ impl ShellApp {
         let strip = lettered && book.sections.len() > 3 && frame.is_long();
         let mut frame = frame;
         let mut right = rows::right(&pen.g);
-        let mut under = None;
+        let mut held = None;
         if strip {
             frame.seen.max.x = pen.g.width - STRIP_WIDE;
             right = frame.seen.right() - EDGE;
-            under = self.follow_strip(pen, book);
+            held = self.follow_strip(pen, book);
         }
         let list = self.roll_page(pen, frame, !strip);
         let ink = &pen.clipped(list.seen);
@@ -229,14 +221,16 @@ impl ShellApp {
             draw_letters(ink, book, list.top, list.seen, right);
         }
         if strip {
-            draw_strip(pen, book, list.top, list.seen, under);
+            let top = book.section_at(list.seen.top() - list.top + 1.0);
+            draw_strip(pen, book, top, held);
         }
         tapped
     }
 
     /// A finger on the strip brings its letter to the top. It never calls anybody.
-    /// Returns where the finger is, if it is there.
-    fn follow_strip(&mut self, pen: &Pen<'_>, book: &Book) -> Option<f32> {
+    /// Returns the section it chose and where the finger is, if it is there. Near the
+    /// end the list cannot go as far: that section is not the one at its top then.
+    fn follow_strip(&mut self, pen: &Pen<'_>, book: &Book) -> Option<(usize, f32)> {
         let r = strip_place(pen);
         // It is a target like others, so that nothing below it takes the tap.
         let _ = pen.hit(r, "list-letters");
@@ -255,7 +249,7 @@ impl ShellApp {
         let share = (y - r.top() - STRIP_END) / (r.height() - STRIP_END * 2.0);
         let section = book.section_of(people::strip_letter(share));
         self.list.put(book.sections.get(section)?.top);
-        Some(y.clamp(r.top(), r.bottom()))
+        Some((section, y.clamp(r.top(), r.bottom())))
     }
 
     /// Calls a contact with one number; one with more has a page to pick from.
@@ -270,6 +264,8 @@ impl ShellApp {
                 self.contact_shown = Some(contact.clone());
                 self.contacts_at = self.list.y();
                 self.list = List::default();
+                // Its numbers come under the finger.
+                self.guard.note_page(self.motion.now());
             }
         }
     }
@@ -393,12 +389,15 @@ impl ShellApp {
                 return;
             }
         }
-        match Wait::follow(pen.ui.ctx(), now_ms.saturating_sub(page.empty_ms)) {
+        let wait = Wait::follow(pen.ui.ctx(), now_ms.saturating_sub(page.empty_ms));
+        if wait != Wait::Button && self.contact_filter.trim().is_empty() {
+            // The field is there from the start, and takes no taps yet.
+            let whole = field_place(pen);
+            search_field(pen, whole, whole.right(), "", None, false);
+        }
+        match wait {
             Wait::Nothing => {}
             Wait::Shapes | Wait::Words => {
-                let field = area(LEFT, frame::TOP, rows::right(&pen.g) - LEFT, MIN_TOUCH);
-                let field = field.shrink2(egui::vec2(0.0, (MIN_TOUCH - FIELD_HIGH) / 2.0));
-                rows::shapes(pen, [field], FIELD_HIGH / 2.0);
                 pages::row_shapes(pen, UNDER + LETTER_HIGH, false);
             }
             Wait::Button => {
@@ -449,8 +448,10 @@ impl ShellApp {
             let target = Target::Contacts;
             self.draw_mic(pen.ui, l, p, &mut input, target, &filter, now_ms);
         }
-        let (typed, size) = (&self.contact_filter, pen.g.text(CONTROL));
-        widgets::text_field(&pen.painter, input, typed, "Search", p, size, true);
+        // The field that was tapped, now with a cursor.
+        let place = pen.g.back(input);
+        let end = place.right();
+        search_field(pen, place, end, &self.contact_filter, None, true);
 
         // The contacts already on screen, narrowed as the name is typed.
         self.follow_book();
@@ -461,13 +462,15 @@ impl ShellApp {
         );
         let matches = self.book.matches(&self.contact_filter).to_vec();
         let seen = room.expand2(egui::vec2(EDGE, 0.0));
-        let frame = Frame::within(seen).of(FILTER_ROW, matches.len());
+        // Whole rows only: a name cut by the keys looks like a fault.
+        let row = room.height() / (room.height() / PERSON_ROW).floor().max(1.0);
+        let frame = Frame::within(seen).of(row, matches.len());
         let rolled = self.roll_page(pen, frame, true);
         let ink = &pen.clipped(rolled.seen);
         let mut tapped = None;
         for slot in rolled.shown() {
-            let y = rolled.first() + FILTER_ROW * slot as f32;
-            let r = area(room.left(), y, room.width(), FILTER_ROW);
+            let y = rolled.first() + row * slot as f32;
+            let r = area(room.left(), y, room.width(), row);
             let who = matches[slot];
             let contact = &self.state.contacts[who];
             if draw_contact(ink, r, rolled.reach(r), slot > 0, contact, slot) {
@@ -476,7 +479,8 @@ impl ShellApp {
         }
         if let Some(who) = tapped {
             self.choose_contact(who, a);
-            close = true;
+            // A tap that came too early changes nothing.
+            close |= self.contact_shown.is_some() || self.guard.dialled().is_some();
         }
 
         let mut text = self.contact_filter.clone();
@@ -515,11 +519,56 @@ impl ShellApp {
     /// Hides the filter keyboard and asks for the filtered list.
     pub(super) fn close_contact_filter(&mut self, a: &mut Vec<UiAction>) {
         self.contact_filter_open = false;
+        // Names come where the keys were.
+        self.guard.note_page(self.motion.now());
         self.list = List::default();
         self.contacts_at = 0.0;
         self.repeat.release();
         self.state.no_contacts = false;
         self.search_contacts(a);
+    }
+}
+
+/// Where the field takes taps while the keyboard is away.
+fn field_place(pen: &Pen<'_>) -> Rect {
+    area(LEFT, frame::TOP, rows::right(&pen.g) - LEFT, MIN_TOUCH)
+}
+
+/// The round field to search, in the middle of `whole`, with `typed` in it up to `end`.
+/// It is the same with the keyboard and without; only then it has a cursor.
+fn search_field(
+    pen: &Pen<'_>,
+    whole: Rect,
+    end: f32,
+    typed: &str,
+    response: Option<&Response>,
+    cursor: bool,
+) {
+    let p = &pen.p;
+    let (cy, radius) = (whole.center().y, FIELD_HIGH / 2.0);
+    let shown = around(whole.center().x, cy, whole.width(), FIELD_HIGH);
+    pen.fill(shown, radius, p.raised);
+    pen.edge(shown, radius);
+    if let Some(response) = response {
+        pen.press(shown, radius, response);
+    }
+    pen.icon(IconKind::Search, whole.left() + 46.0, cy, 38.0, p.text_dim);
+    let (x, start) = (whole.left() + 80.0, Align2::LEFT_CENTER);
+    let room = end - 24.0 - x;
+    // While one types, the end of a long text stays in sight.
+    let size = pen.g.text(CONTROL);
+    let tail = widgets::fit_tail(&pen.painter, typed, size, pen.g.px(room));
+    let text = if cursor { tail.as_str() } else { typed };
+    let mut after = 0.0;
+    if text.is_empty() {
+        let x = if cursor { x + 8.0 } else { x };
+        pen.text(x, cy, start, "Search", CONTROL, p.text_dim, room);
+    } else {
+        pen.text(x, cy, start, text, CONTROL, p.text, room + 2.0);
+        after = pen.width(text, CONTROL) + 4.0;
+    }
+    if cursor {
+        pen.fill(around(x + after, cy, 3.0, 44.0), 1.5, p.accent);
     }
 }
 
@@ -584,50 +633,49 @@ fn strip_place(pen: &Pen<'_>) -> Rect {
     area(pen.g.width - STRIP_WIDE, UNDER, STRIP_WIDE, bottom - UNDER)
 }
 
-/// The strip of letters, with a bubble beside the finger.
-fn draw_strip(pen: &Pen<'_>, book: &Book, top: f32, seen: Rect, under: Option<f32>) {
+/// The strip of letters. It lights the section at the `top` of the list, or the one
+/// the finger chose (`held`), which a bubble beside the finger shows.
+fn draw_strip(pen: &Pen<'_>, book: &Book, top: usize, held: Option<(usize, f32)>) {
     let p = &pen.p;
     let r = strip_place(pen);
     let cx = pen.g.width - STRIP_RIGHT;
     let middle = Align2::CENTER_CENTER;
-    let each = (r.height() - STRIP_END * 2.0) / STRIP_PLACES as f32;
+    let each = (r.height() - STRIP_END * 2.0) / STRIP.len() as f32;
     let cy = |place: f32| r.top() + STRIP_END + each * (place + 0.5);
-    if under.is_some() {
-        pen.fill(around(cx, r.center().y, 58.0, r.height()), 29.0, p.raised);
+    if held.is_some() {
+        let ground = around(cx, r.center().y, STRIP_PILL, r.height());
+        pen.fill(ground, STRIP_PILL / 2.0, p.raised);
     }
-    let here = book.sections.get(book.section_at(seen.top() - top + 1.0));
-    let ink = |on: bool| if on { p.text } else { p.text_dim };
-    for (n, (letter, place)) in STRIP.iter().enumerate() {
-        let next = STRIP.get(n + 1).map_or(STRIP_PLACES, |(_, place)| *place);
-        let on = here.is_some_and(|s| {
-            let at = match s.letter {
-                '#' => STRIP_PLACES - 1,
-                letter => (letter as usize).saturating_sub('A' as usize),
+    let chosen = held.map_or(top, |(section, _)| section);
+    let Some(section) = book.sections.get(chosen) else {
+        return;
+    };
+    let (marked, whole) = people::strip_mark(section.letter);
+    for (n, (letter, _)) in STRIP.iter().enumerate() {
+        let on = n == marked;
+        let ink = if on && whole { p.text } else { p.text_dim };
+        let letter = letter.to_string();
+        pen.text(cx, cy(n as f32), middle, &letter, SMALL_TEXT, ink, 60.0);
+        if n + 1 < STRIP.len() {
+            // A letter between two lights their dot.
+            let (across, ink) = if on && !whole {
+                (12.0, p.text)
+            } else {
+                (6.0, p.text_dim.gamma_multiply(0.7))
             };
-            (*place..next).contains(&at)
-        });
-        let (y, letter) = (cy(*place as f32), letter.to_string());
-        pen.text(cx, y, middle, &letter, SMALL_TEXT, ink(on), 60.0);
-        if next - place > 2 {
-            dot(pen, cx, cy(*place as f32 + 1.5), p.text_dim);
+            let at = pen.g.at(cx, cy(n as f32 + 0.5));
+            pen.painter.circle_filled(at, pen.g.px(across / 2.0), ink);
         }
     }
-    let (Some(y), Some(section)) = (under, here) else {
+    let Some((_, y)) = held else {
         return;
     };
     let cx = r.left() - BUBBLE / 2.0 - 8.0;
     let cy = y.clamp(r.top() + BUBBLE / 2.0, r.bottom() - BUBBLE / 2.0);
-    let ground = around(cx, cy, BUBBLE, BUBBLE);
-    pen.fill(ground, BUBBLE / 2.0, p.surface_hi);
-    pen.edge(ground, BUBBLE / 2.0);
+    // The strongest thing on the page while the finger slides.
+    pen.fill(around(cx, cy, BUBBLE, BUBBLE), BUBBLE / 2.0, p.text);
     let letter = section.letter.to_string();
-    pen.bold(cx, cy, middle, &letter, BUBBLE_TEXT, p.text, BUBBLE);
-}
-
-fn dot(pen: &Pen<'_>, cx: f32, cy: f32, ink: Color32) {
-    let ink = ink.gamma_multiply(0.7);
-    pen.painter
-        .circle_filled(pen.g.at(cx, cy), pen.g.px(3.0), ink);
+    pen.bold(cx, cy, middle, &letter, BUBBLE_TEXT, p.background, BUBBLE);
 }
 
 #[cfg(test)]

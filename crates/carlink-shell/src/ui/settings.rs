@@ -534,8 +534,8 @@ impl ShellApp {
         if reads.contains(&ContactsRead::LinkTaken) {
             return Some(LINK_HINT);
         }
-        let not_shared = |read| calls::missing(read) == Some(calls::Missing::NotShared);
-        reads.into_iter().any(not_shared).then_some(SWITCH_HINT)
+        let off = reads.into_iter().any(calls::switch_may_be_off);
+        off.then_some(SWITCH_HINT)
     }
 
     /// The lines of the iPhone's page. Only what the shell was told.
@@ -584,7 +584,7 @@ impl ShellApp {
                 ContactsRead::Timeout => "No answer",
                 ContactsRead::NotReady | ContactsRead::Failed => "Failed",
             };
-            let hint = if calls::missing(read) == Some(calls::Missing::NotShared) {
+            let hint = if calls::switch_may_be_off(read) {
                 let switch = match name {
                     "Contacts" => "Sync Contacts",
                     "Favorites" => "Phone Favorites",

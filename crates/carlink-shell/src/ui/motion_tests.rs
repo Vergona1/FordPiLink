@@ -1115,6 +1115,50 @@ fn a_finger_slides_over_the_letters_and_calls_nobody() {
 }
 
 #[test]
+fn the_bubble_shows_the_letter_under_the_finger_also_at_the_end() {
+    let mut reel = Reel::new();
+    for _ in 0..2 {
+        letters(&mut reel.app);
+        // One name each for the last letters: the list cannot go as far as them.
+        let contacts = &mut reel.app.state.contacts;
+        contacts.truncate(230);
+        for name in ["X. Demo", "Y. Demo", "Z. Demo"] {
+            let mut one = contacts[0].clone();
+            one.name = name.into();
+            contacts.push(one);
+        }
+        reel.rest();
+    }
+    take_targets();
+    reel.step();
+    let all = take_targets();
+    let strip = all.iter().find(|(_, name)| name.contains("list-letters"));
+    let strip = strip.expect("the strip").0;
+    let mut at = strip.center();
+    reel.finger(at, Some(true));
+    // The bubble is the only word of its size.
+    let bubble = |reel: &Reel| -> String {
+        let words = reel.shapes.iter().filter_map(|s| match s {
+            Shape::Text(t) => Some(t),
+            _ => None,
+        });
+        let large = words.filter(|t| t.galley.job.sections[0].format.font_id.size > 80.0);
+        large.map(|t| t.galley.text().to_owned()).collect()
+    };
+    let mut seen = Vec::new();
+    while at.y < strip.bottom() {
+        reel.drag(&mut at, vec2(0.0, 5.0), 1);
+        seen.push(bubble(&reel));
+    }
+    seen.dedup();
+    assert!(
+        seen.ends_with(&["W", "X", "Y", "Z"].map(String::from)),
+        "{seen:?}"
+    );
+    assert_eq!(reel.app.list.y(), reel.app.list.most());
+}
+
+#[test]
 fn the_letter_over_the_names_takes_no_tap_for_them() {
     let mut reel = Reel::new();
     for _ in 0..2 {

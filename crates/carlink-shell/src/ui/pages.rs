@@ -8,7 +8,7 @@ use crate::icons::IconKind;
 use crate::motion::Motion;
 use crate::screen::PhoneTab;
 use crate::screen::grid::{EDGE, Pen, area, around};
-use crate::sizes::phone::{FACE, FACE_CELL, LEFT, PERSON, PERSON_ROW};
+use crate::sizes::phone::{FACE, FACE_ALONE, FACE_CELL, LEFT, PERSON, PERSON_ROW};
 use crate::sizes::{BODY, CONTROL, HEADING, MAIN_TOUCH, SMALL_TEXT, frame, lists};
 use crate::ui::people::monogram;
 use crate::ui::search::rows;
@@ -23,34 +23,49 @@ const TABS: [(PhoneTab, &str, IconKind); 4] = [
 ];
 /// Around the pill of the chosen tab.
 const TAB_EDGE: f32 = (lists::TABS_HEIGHT - lists::TAB.y) / 2.0;
-/// A tab from this width on has its sign.
-const WITH_SIGN: f32 = 240.0;
+/// The sign of a tab, and the room after it.
+const TAB_SIGN: [f32; 2] = [34.0, 12.0];
+/// Least room at both sides of what a tab says. With less the signs go.
+const TAB_PAD: f32 = 20.0;
 
 /// Where the words of a row begin.
 pub(super) const WORDS: f32 = LEFT + PERSON + 24.0;
 /// How far the finger on a row is seen beyond its ends.
 const BEYOND: f32 = EDGE;
+/// The sign for the way of a call: read at arm's length, with a line of 3.
+const WAY: f32 = 36.0;
 /// Corners of a row under the finger.
 const ROW_RADIUS: f32 = 22.0;
 /// The middle of what is said on an empty page.
 const BLANK_CY: f32 = 474.0;
 /// The widest line there.
-const SENTENCE: f32 = 900.0;
+const SENTENCE: f32 = 700.0;
 
-/// The tabs over `width`. Returns the one that was tapped.
+/// The tabs from `left` over `width`. Each is as wide as its words need, with the same
+/// room around them. Returns the one that was tapped.
 pub(super) fn tabs(
     pen: &Pen<'_>,
     motion: &mut Motion,
     chosen: PhoneTab,
-    width: f32,
+    [left, width]: [f32; 2],
 ) -> Option<PhoneTab> {
-    let min = lists::TABS_MIN;
-    let whole = area(min.x, min.y, width, lists::TABS_HEIGHT);
+    let top = lists::TABS_MIN.y;
+    let whole = area(left, top, width, lists::TABS_HEIGHT);
     pen.glass(whole, lists::TABS_HEIGHT / 2.0);
-    let each = (width - TAB_EDGE * 2.0) / TABS.len() as f32;
+    let words = TABS.map(|(_, name, _)| pen.width(name, CONTROL));
+    let count = TABS.len() as f32;
+    let free = width - TAB_EDGE * 2.0 - words.iter().sum::<f32>();
+    let pad = |sign: f32| (free / count - sign) / 2.0;
+    let mut sign = TAB_SIGN;
+    if pad(sign[0] + sign[1]) < TAB_PAD {
+        sign = [0.0; 2];
+    }
+    let [side, gap] = sign;
+    let pad = pad(side + gap);
+    let wide = |n: usize| words[n] + side + gap + pad * 2.0;
     let place = |n: usize| {
-        let x = min.x + TAB_EDGE + each * n as f32;
-        area(x, min.y + TAB_EDGE, each, lists::TAB.y)
+        let x = left + TAB_EDGE + (0..n).map(wide).sum::<f32>();
+        area(x, top + TAB_EDGE, wide(n), lists::TAB.y)
     };
     if let Some(n) = TABS.iter().position(|(tab, ..)| *tab == chosen) {
         let c = place(n).center();
@@ -80,20 +95,13 @@ pub(super) fn tabs(
         } else {
             pen.p.text_dim
         };
-        let (side, gap) = if each >= WITH_SIGN {
-            (36.0, 14.0)
-        } else {
-            (0.0, 0.0)
-        };
-        let (c, room) = (pill.center(), each - side - gap - 12.0);
-        let words = pen.width(name, CONTROL).min(room);
-        let left = c.x - (side + gap + words) / 2.0;
+        let (x, cy) = (pill.left() + pad, pill.center().y);
         if side > 0.0 {
-            pen.icon(sign, left + side / 2.0, c.y, side, ink);
+            pen.icon(sign, x + side / 2.0, cy, side, ink);
         }
-        let (x, align) = (left + side + gap, Align2::LEFT_CENTER);
+        let (x, align) = (x + side + gap, Align2::LEFT_CENTER);
         // The width was measured, so a hair of room keeps its last letter.
-        pen.text(x, c.y, align, name, CONTROL, ink, words + 2.0);
+        pen.text(x, cy, align, name, CONTROL, ink, words[n] + 2.0);
         if response.clicked() {
             tapped = Some(tab);
         }
@@ -192,8 +200,9 @@ pub(super) fn person(
         let mut x = WORDS;
         if let Some(sign) = sign {
             let ink = if who.missed { p.danger } else { p.text_dim };
-            pen.icon(sign, x + 14.0, below_cy, 28.0, ink);
-            x += 38.0;
+            // On the middle of the small letters beside it.
+            pen.icon(sign, x + WAY / 2.0 - 2.0, below_cy + 2.0, WAY, ink);
+            x += WAY + 8.0;
         }
         let room = right - x;
         pen.text(x, below_cy, left, word, SMALL_TEXT, p.text_dim, room);
@@ -302,22 +311,73 @@ pub(super) fn row_shapes(pen: &Pen<'_>, top: f32, two: bool) {
     }
 }
 
-/// The favourites in rows: how many beside each other, and how wide each is.
-pub(super) fn face_columns(pen: &Pen<'_>) -> (usize, f32) {
-    let width = rows::right(&pen.g) - LEFT;
-    let count = (width / FACE_CELL.x).floor().max(1.0);
-    (count as usize, width / count)
+/// Between a picture and the middle of the name, and from line to line.
+const FACE_LINE: f32 = 42.0;
+/// Height of a picture with a name of one line, without the picture.
+const FACE_WORDS: f32 = 102.0;
+/// The middle of the page below the tabs.
+const FACES_CY: f32 = 490.0;
+/// Top of the first pictures where there are more than fit on a page. A third row
+/// shows its upper edge.
+const FACES_TOP: f32 = 180.0;
+/// How many favourites are expected: one row in the wide picture, two in the small.
+const FACES_AWAITED: usize = 5;
+
+/// How the favourites stand on their page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Faces {
+    pub columns: usize,
+    /// Left edge of the first one, and the width of each.
+    pub left: f32,
+    pub wide: f32,
+    /// Top of the first row.
+    pub top: f32,
+    /// The round picture.
+    pub face: f32,
 }
 
-/// Pale shapes in the places of two rows of favourites.
-pub(super) fn face_shapes(pen: &Pen<'_>, top: f32) {
-    let (columns, wide) = face_columns(pen);
-    let grey = grey(pen);
-    for n in 0..columns * 2 {
-        let cx = LEFT + wide * ((n % columns) as f32 + 0.5);
-        let y = top + FACE_CELL.y * (n / columns) as f32;
-        pen.fill(around(cx, y + FACE / 2.0, FACE, FACE), FACE / 2.0, grey);
-        pen.fill(around(cx, y + FACE + 40.0, 180.0, 24.0), 12.0, grey);
-        pen.fill(around(cx, y + FACE + 80.0, 100.0, 18.0), 9.0, grey);
+impl Faces {
+    /// For `count` favourites. Those that fit in one row are larger; one row and two
+    /// stand in the middle of the page.
+    pub(super) fn of(pen: &Pen<'_>, count: usize) -> Self {
+        let whole = rows::right(&pen.g) - LEFT;
+        let most = (whole / FACE_CELL.x).floor().max(1.0);
+        let (columns, wide) = (most as usize, whole / most);
+        let rows = count.div_ceil(columns);
+        let alone = rows == 1;
+        let face = if alone { FACE_ALONE } else { FACE };
+        let high = FACE_CELL.y * rows.saturating_sub(1) as f32 + face + FACE_WORDS;
+        // A lone row stands in the middle from side to side as well.
+        let free = if alone { columns - count } else { 0 };
+        Self {
+            columns,
+            left: LEFT + wide * free as f32 / 2.0,
+            wide,
+            top: if rows > 2 {
+                FACES_TOP
+            } else {
+                FACES_CY - high / 2.0
+            },
+            face,
+        }
+    }
+
+    /// Middle of a line, from 0 on, below the picture that begins at `y`.
+    pub(super) fn line(&self, y: f32, line: usize) -> f32 {
+        y + self.face + FACE_LINE * (line + 1) as f32
+    }
+}
+
+/// Pale shapes in the places of the favourites that are still to come.
+pub(super) fn face_shapes(pen: &Pen<'_>) {
+    let faces = Faces::of(pen, FACES_AWAITED);
+    let (grey, across) = (grey(pen), faces.face);
+    for n in 0..FACES_AWAITED {
+        let cx = faces.left + faces.wide * ((n % faces.columns) as f32 + 0.5);
+        let y = faces.top + FACE_CELL.y * (n / faces.columns) as f32;
+        let face = around(cx, y + across / 2.0, across, across);
+        pen.fill(face, across / 2.0, grey);
+        pen.fill(around(cx, faces.line(y, 0), 180.0, 24.0), 12.0, grey);
+        pen.fill(around(cx, faces.line(y, 1), 100.0, 18.0), 9.0, grey);
     }
 }

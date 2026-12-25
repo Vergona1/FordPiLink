@@ -20,17 +20,15 @@ use crate::screen::{PhoneTab, Screen};
 use crate::sizes::phone::{FACE, FACE_CELL, LEFT, PERSON_ROW};
 use crate::sizes::{CONTROL, SMALL_TEXT, frame};
 use crate::state::RecentCall;
-use crate::ui::pages::{self, Blank, Person};
+use crate::ui::pages::{self, Blank, Faces, Person};
 use crate::ui::people::{Steady, monogram, number_key};
 use crate::ui::phone::{contact_of, first_large, numbers_of, who};
 use crate::ui::roll::{Frame, TOP_BAR};
 use crate::ui::search::rows::{self, Wait};
+use crate::ui::widgets;
 
-/// Height of a picture with its words.
-const FACE_HIGH: f32 = 262.0;
-/// Top of the first pictures, however many there are: they come where the pale shapes
-/// were. A third row shows its upper edge.
-const FACES_TOP: f32 = 180.0;
+/// Between a favourite and the next one below it, for the finger.
+const BELOW_FACE: f32 = 12.0;
 /// Longest the places of a list are kept free for it, ms.
 const KEEP_FREE_MS: u64 = 30_000;
 /// After the page has moved by itself a tap does nothing for this long, ms: the
@@ -52,8 +50,10 @@ struct Memory {
 pub(super) enum Missing {
     /// Nothing is known yet.
     Waiting,
-    /// The phone shares nothing: its switch is off, or the list is empty.
+    /// The phone keeps the list to itself: its switch is off.
     NotShared,
+    /// The phone sent a list without entries. Its switch may be off, or there are none.
+    SentNone,
     /// The phone did not answer.
     NoAnswer,
 }
@@ -64,14 +64,19 @@ pub(super) fn missing(read: ContactsRead) -> Option<Missing> {
         ContactsRead::Read => return None,
         ContactsRead::NotYet => Missing::Waiting,
         // A list that the phone keeps to itself can also end in a plain failure.
-        ContactsRead::Empty
-        | ContactsRead::Refused
-        | ContactsRead::SwitchOff
-        | ContactsRead::Failed => Missing::NotShared,
+        ContactsRead::Refused | ContactsRead::SwitchOff | ContactsRead::Failed => {
+            Missing::NotShared
+        }
+        ContactsRead::Empty => Missing::SentNone,
         ContactsRead::NotReady | ContactsRead::LinkTaken | ContactsRead::Timeout => {
             Missing::NoAnswer
         }
     })
+}
+
+/// A switch on the phone may be why there is nothing.
+pub(super) fn switch_may_be_off(read: ContactsRead) -> bool {
+    matches!(missing(read), Some(Missing::NotShared | Missing::SentNone))
 }
 
 /// The number that a tap on a favourite calls: the mobile phone, else the first.
@@ -173,16 +178,18 @@ impl Empty {
             ),
             None => blank("No recent calls", "Your last calls will be here.", None),
             Some(_) if self.asking => blank("Asking your iPhone", "Keep it unlocked.", None),
-            Some(Missing::NotShared) if stars => blank(
-                "No favorites",
-                "On the iPhone open Settings > Bluetooth, tap (i) next to the car's name and \
-                 turn on Phone Favorites.",
-                ask,
-            ),
-            Some(Missing::NotShared) => blank(
-                "No recent calls",
-                "On the iPhone open Settings > Bluetooth, tap (i) next to the car's name and \
-                 turn on Phone Recents.",
+            Some(why @ (Missing::NotShared | Missing::SentNone)) => blank(
+                match (why, stars) {
+                    (Missing::SentNone, true) => "Your iPhone sent no favorites",
+                    (Missing::SentNone, false) => "Your iPhone sent no recent calls",
+                    (_, true) => "Favorites are not shared",
+                    (_, false) => "Recents are not shared",
+                },
+                if stars {
+                    "Turn on Phone Favorites in your iPhone's Bluetooth settings."
+                } else {
+                    "Turn on Phone Recents in your iPhone's Bluetooth settings."
+                },
                 ask,
             ),
             Some(Missing::NoAnswer | Missing::Waiting) => blank(
@@ -203,30 +210,38 @@ impl ShellApp {
         if people.is_empty() {
             return self.draw_empty(pen, a, PhoneTab::Favourites, now_ms);
         }
-        let (columns, wide) = pages::face_columns(pen);
+        let faces = Faces::of(pen, people.len());
+        let (columns, wide) = (faces.columns, faces.wide);
         let count = people.len().div_ceil(columns);
-        let frame = Frame::down(pen, LEFT, TOP_BAR, FACES_TOP);
+        let frame = Frame::down(pen, LEFT, TOP_BAR, faces.top);
         let list = self.roll_page(pen, frame.of(FACE_CELL.y, count), true);
         let ink = &pen.clipped(list.seen);
         let shown = list.shown();
         let shown = shown.start * columns..(shown.end * columns).min(people.len());
         for index in shown {
             let (name, number) = &people[index];
-            let x = LEFT + wide * (index % columns) as f32;
+            let x = faces.left + wide * (index % columns) as f32;
             let y = list.first() + FACE_CELL.y * (index / columns) as f32;
-            let r = area(x, y, wide, FACE_HIGH);
+            let high = faces.face - FACE + FACE_CELL.y - BELOW_FACE;
+            let r = area(x, y, wide, high);
             // A press that began on somebody else must not end as a call to this one.
             let salt = ("favourite", index, &number.number);
             let response = list.reach(r).map(|part| ink.hit(part, salt));
             let cx = r.center().x;
-            let face = [cx, y + FACE / 2.0, FACE];
+            let face = [cx, y + faces.face / 2.0, faces.face];
             monogram(ink, face, Some(name), response.as_ref());
             let (middle, room) = (Align2::CENTER_CENTER, wide - 32.0);
             let p = &pen.p;
-            let cy = y + FACE + 42.0;
-            ink.text(cx, cy, middle, name, CONTROL, p.text, room);
+            // A long name goes on below: two of one family must not look the same.
+            let name = widgets::one_line(name.chars());
+            let fits = |line: &str| pen.width(line, CONTROL) <= room;
+            let (first, rest) = rows::split_line(&name, fits);
+            for (line, words) in [first, rest].into_iter().enumerate() {
+                let cy = faces.line(y, line);
+                ink.text(cx, cy, middle, words, CONTROL, p.text, room + 2.0);
+            }
             let label = first_large(&number.label);
-            let cy = cy + 42.0;
+            let cy = faces.line(y, if rest.is_empty() { 1 } else { 2 });
             ink.text(cx, cy, middle, &label, SMALL_TEXT, p.text_dim, room);
             if response.is_some_and(|r| r.clicked()) && ready {
                 self.dial(number.number.clone(), a);
@@ -296,7 +311,11 @@ impl ShellApp {
             (_, true) => (Some(IconKind::CallIn), "Incoming"),
             (_, false) => (Some(IconKind::CallOut), "Outgoing"),
         };
-        let word = kind.as_deref().unwrap_or(word);
+        // A missed call always says so: red alone is not enough.
+        let word = match kind.as_deref() {
+            Some(kind) if call.missed && !call.unsure => format!("{word}, {kind}"),
+            kind => kind.unwrap_or(word).to_owned(),
+        };
         // "Today" is not known while the clock is wrong.
         let when = call.at_unix_ms.filter(|_| self.state.clock_known());
         let when = when.map(|at| format::call_day(at, now, self.imperial()));
@@ -305,7 +324,7 @@ impl ShellApp {
             letters,
             count: joined.count,
             missed: call.missed,
-            below: Some((sign, word)),
+            below: Some((sign, &word)),
             end: when.as_deref().unwrap_or_default(),
             leads_on: false,
         };
@@ -362,7 +381,7 @@ impl ShellApp {
                 ctx.request_repaint_after(Duration::from_millis(left));
                 if Wait::follow(ctx, waited) == Wait::Nothing {
                 } else if tab == PhoneTab::Favourites {
-                    pages::face_shapes(pen, FACES_TOP);
+                    pages::face_shapes(pen);
                 } else {
                     pages::row_shapes(pen, frame::TOP, true);
                 }
@@ -425,6 +444,8 @@ mod tests {
             let mut app = demo();
             app.open(Screen::Phone);
             app.pump(0);
+            // It has been open for a while.
+            app.guard = crate::ui::guard::Guard::default();
             Self {
                 app,
                 ctx: egui::Context::default(),
@@ -568,14 +589,15 @@ mod tests {
             page.app.state.recent_calls.clear();
             page.app.state.phone_lists.favourites.clear();
             page.app.state.phone_lists.favourites_read = ContactsRead::Empty;
-            assert!(page.says("No favorites") && page.says("turn on Phone Favorites"));
+            assert!(page.says("sent no favorites") && page.says("Turn on Phone Favorites"));
             assert!(page.target("Ask again").is_some());
             // The calls stay.
             page.app.stack.phone = PhoneTab::Recents;
             assert!(page.says("Mom"));
             page.app.state.phone_lists.calls.clear();
             page.app.state.phone_lists.calls_read = ContactsRead::SwitchOff;
-            assert!(page.says("turn on Phone Recents"));
+            assert!(page.says("Recents are not shared") && page.says("Turn on Phone Recents"));
+            assert!(!page.says("No recent calls"), "nobody knows that");
             page.app.state.phone_lists.calls_read = ContactsRead::Timeout;
             assert!(page.says("Your iPhone did not answer"));
             page.app.state.phone_lists.calls_read = ContactsRead::Read;
@@ -632,6 +654,63 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_call_says_so_in_words() {
+        let mut page = Page::new(1334);
+        page.app.stack.phone = PhoneTab::Recents;
+        let words = page.words();
+        // One of a known kind of number, and one of a caller without a name.
+        for word in ["Missed, Home", "Missed"] {
+            assert!(words.iter().any(|w| w == word), "{word}: {words:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_goes_on_in_a_second_line() {
+        for width in [1334, 1920] {
+            let mut page = Page::new(width);
+            let words = page.words();
+            assert!(words.iter().any(|w| w == "Maximiliana"), "{words:?}");
+            let rest = words.iter().find(|w| w.starts_with("Exampleton"));
+            assert!(rest.is_some_and(|w| w.ends_with('…')), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn favourites_that_fit_in_one_row_stand_in_the_middle() {
+        let faces = |page: &mut Page| -> Vec<Rect> {
+            page.words();
+            let all = take_targets().into_iter();
+            let faces = all.filter(|(_, name)| name.contains("(\"favourite\""));
+            faces.map(|(r, _)| r).collect()
+        };
+        for (width, count) in [(1334, 3), (1334, 1), (1920, 5), (1920, 2)] {
+            let mut page = Page::new(width);
+            page.app.state.phone_lists.favourites.truncate(count);
+            let all = faces(&mut page);
+            assert_eq!(all.len(), count);
+            let whole = all.iter().fold(all[0], |a, b| a.union(*b));
+            let g = crate::screen::grid::Grid::new(&page.app.layout(width, 882));
+            let whole = g.back(whole);
+            let cx = (LEFT + rows::right(&g)) / 2.0;
+            assert!(
+                (whole.center().x - cx).abs() < 1.0,
+                "{width} {count} {all:?}"
+            );
+            assert!((480.0..530.0).contains(&whole.center().y), "{whole:?}");
+            assert!(whole.height() > 340.0, "they are larger");
+        }
+        // Many begin at the top, and nothing of one row lies on the next.
+        let mut page = Page::new(1334);
+        let lists = &mut page.app.state.phone_lists;
+        for n in 0..9 {
+            let more = contact("X", vec![number("", &format!("55501{n:02}"))]);
+            lists.favourites.push(more);
+        }
+        let all = faces(&mut page);
+        assert!(all[0].top() < 200.0 && all[3].top() >= all[0].bottom());
+    }
+
+    #[test]
     fn a_press_on_one_person_does_not_end_on_another() {
         for (what, tab) in [
             ("(\"favourite\", 0,", PhoneTab::Favourites),
@@ -642,40 +721,34 @@ mod tests {
             let (l, palette) = (page.app.layout(1334, 882), page.app.palette());
             let at = page.target(what).expect("a target").center();
             let ctx = egui::Context::default();
-            // `true`: another person is there when the finger is lifted.
+            // `true`: another person comes while the finger rests there.
             for (round, swapped) in [(1, false), (2, true)] {
-                let start = round * 10_000;
                 page.app.guard = crate::ui::guard::Guard::default();
                 let mut actions = Vec::new();
-                for (step, event) in [
-                    egui::Event::PointerMoved(at),
-                    egui::Event::PointerButton {
-                        pos: at,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: at,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    // Well after the page has moved, so that only the press counts.
-                    let now = start + step as u64 * MOVED_MS;
-                    if swapped && step == 2 {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                // The finger is lifted long after the page has moved, so that a tap
+                // counts again and only the press can tell the two apart.
+                for (ms, event) in [
+                    (0, Some(egui::Event::PointerMoved(at))),
+                    (1_000, Some(button(true))),
+                    (1_033, None),
+                    (1_100 + MOVED_MS, Some(button(false))),
+                ] {
+                    if swapped && ms == 1_033 {
                         let lists = &mut page.app.state.phone_lists;
                         lists.favourites[0].numbers[0].number = "5550177".into();
                         lists.calls[0].number = Some("5550177".into());
                         page.app.state.recent_calls.clear();
                     }
+                    let now = round * 10_000 + ms;
                     let input = egui::RawInput {
-                        events: vec![event],
-                        time: Some(now as f64 / 1_000_000.0),
+                        events: event.into_iter().collect(),
+                        time: Some(now as f64 / 1_000.0),
                         ..egui::RawInput::default()
                     };
                     let mut out = ctx.run_ui(input, |ui| {

@@ -271,6 +271,8 @@ impl IconKind {
 const MID: f32 = 12.0;
 /// Width of a stroke on the grid.
 const STROKE: f32 = 2.0;
+/// Of the small arrows beside a call.
+const HEAVY: f32 = 2.7;
 /// Width of the way of a turn: it is read while driving.
 const WAY: f32 = 3.2;
 /// Middle of a roundabout.
@@ -378,6 +380,11 @@ impl Drawing {
 
     fn line(self, points: &[Point]) -> Self {
         self.part(Form::line(points), STROKE / 2.0)
+    }
+
+    /// The same for a sign that is drawn small.
+    fn heavy(self, points: &[Point]) -> Self {
+        self.part(Form::line(points), HEAVY / 2.0)
     }
 
     /// A line whose corners have the radius `r`.
@@ -939,18 +946,18 @@ fn sign(kind: IconKind) -> Drawing {
             .line(&[(12.6, 6.0), (21.0, 6.0)])
             .line(&[(3.0, 13.0), (21.0, 13.0)])
             .line(&[(3.0, 19.4), (21.0, 19.4)]),
-        IconKind::Missed => d.line(&[(3.0, 7.4), (11.2, 15.6), (20.8, 6.0)]).line(&[
-            (14.4, 6.0),
-            (20.8, 6.0),
-            (20.8, 12.4),
+        IconKind::Missed => d.heavy(&[(2.4, 7.8), (11.0, 16.4), (21.4, 6.0)]).heavy(&[
+            (13.4, 6.0),
+            (21.4, 6.0),
+            (21.4, 14.0),
         ]),
         IconKind::CallIn => {
-            d.line(&[(18.8, 5.2), (5.6, 18.4)])
-                .line(&[(5.6, 8.8), (5.6, 18.4), (15.2, 18.4)])
+            d.heavy(&[(20.4, 3.6), (4.0, 20.0)])
+                .heavy(&[(4.0, 8.4), (4.0, 20.0), (15.6, 20.0)])
         }
         IconKind::CallOut => {
-            d.line(&[(5.2, 18.8), (18.4, 5.6)])
-                .line(&[(8.8, 5.6), (18.4, 5.6), (18.4, 15.2)])
+            d.heavy(&[(3.6, 20.4), (20.0, 4.0)])
+                .heavy(&[(8.4, 4.0), (20.0, 4.0), (20.0, 15.6)])
         }
         IconKind::Star => {
             let point = |n: u8| {

@@ -1,19 +1,21 @@
-//! The dial pad: the number, large round keys below it, and the green key that calls.
+//! The dial pad: large round keys at the left, the number and the green key at the
+//! right.
 
 use std::time::Duration;
 
-use egui::{Align2, Response, pos2};
+use egui::{Align2, Rect, Response, Vec2, vec2};
 
 use crate::app::{ShellApp, UiAction};
 use crate::format;
 use crate::icons::IconKind;
 use crate::keyboard::{Key, REPEAT_INTERVAL_MS};
 use crate::screen::grid::{Pen, around};
-use crate::sizes::phone::{DIGIT, LEFT, PAD_KEY};
-use crate::sizes::{self, CONTROL, MIN_TEXT, MIN_TOUCH, frame};
+use crate::sizes::phone::{DIGIT, LEFT, PAD_KEY, ROUND};
+use crate::sizes::{CONTROL, MIN_TEXT};
 use crate::theme;
 use crate::ui::phone::{contact_of, plus_allowed};
 use crate::ui::search::rows;
+use crate::ui::widgets;
 
 /// The keys and the letters that a number can be spelled with.
 const KEYS: [[(&str, &str); 3]; 4] = [
@@ -24,16 +26,24 @@ const KEYS: [[(&str, &str); 3]; 4] = [
 ];
 /// Longest number that is typed.
 const MAX_DIGITS: usize = 24;
-/// Middle of the number, and of the name of who has it.
-const NUMBER_CY: f32 = 174.0;
-const NAME_CY: f32 = 228.0;
-/// Middle of the first keys, and from one row to the next.
-const FIRST_CY: f32 = 332.0;
-const PITCH: f32 = 120.0;
-/// From one column to the next on the smaller and on the wide screen.
-const COLUMN: [f32; 2] = [180.0, 200.0];
-/// From the middle to the key that takes a digit away.
-const DELETE_X: f32 = 330.0;
+/// From one key to the next.
+const PITCH: Vec2 = vec2(170.0, 150.0);
+/// The middle of the page below the tabs.
+const CY: f32 = 490.0;
+/// From the middle of the page to the middle of the keys at the left, and of the number
+/// at the right: this share of the width, and no more than so much.
+const APART: (f32, f32) = (0.24, 330.0);
+/// Widest number.
+const NUMBER_ROOM: f32 = 560.0;
+/// Middle of the number, of the name of who has it, and of the green key, from [`CY`].
+const NUMBER_DY: f32 = -160.0;
+const NAME_DY: f32 = -100.0;
+const CALL_DY: f32 = 60.0;
+/// The key that takes a digit away, and how far it is from the green one.
+const DELETE: f32 = 110.0;
+const DELETE_DX: f32 = 190.0;
+/// How far a digit goes up and its letters go down from the middle of the key.
+const LETTERS_DY: (f32, f32) = (22.0, 21.0);
 /// 0 becomes a plus when the finger rests on it for this long, ms.
 const PLUS_MS: u64 = 500;
 
@@ -41,15 +51,16 @@ const PLUS_MS: u64 = 500;
 type Zero = Option<(u64, bool)>;
 
 impl ShellApp {
-    /// Keys, number and name in the middle of the page.
+    /// The keys in the left half, and the number with the green key in the right one.
     pub(super) fn draw_dial_pad(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let p = &pen.p;
-        let cx = (LEFT + rows::right(&pen.g)) / 2.0;
-        let column = COLUMN[usize::from(pen.g.width >= sizes::WIDE_FROM)];
+        let right = rows::right(&pen.g);
+        let (cx, apart) = ((LEFT + right) / 2.0, half_apart(right - LEFT));
         for (r, row) in KEYS.iter().enumerate() {
             for (c, (digit, letters)) in row.iter().enumerate() {
-                let at = [cx + column * (c as f32 - 1.0), FIRST_CY + PITCH * r as f32];
-                let response = key(pen, at, digit, letters);
+                let x = cx - apart + PITCH.x * (c as f32 - 1.0);
+                let y = CY + PITCH.y * (r as f32 - 1.5);
+                let response = key(pen, [x, y], digit, letters);
                 if *digit == "0" {
                     self.zero(pen, &response);
                 } else if response.clicked() {
@@ -58,33 +69,32 @@ impl ShellApp {
             }
         }
 
+        let cx = cx + apart;
         let digits = self.phone_digits.clone();
         let can_dial = format::phone_digits(&digits).len() >= 3;
-        if call_key(pen, cx, FIRST_CY + PITCH * 4.0, can_dial) {
+        if call_key(pen, cx, CY + CALL_DY, can_dial) {
             self.dial(digits.clone(), a);
         }
+        let (middle, cy) = (Align2::CENTER_CENTER, CY + NUMBER_DY);
+        let room = NUMBER_ROOM.min((right - cx) * 2.0);
         if digits.is_empty() {
+            let ink = p.text_dim;
+            pen.text(cx, cy, middle, "Enter a number", CONTROL, ink, room);
             return;
         }
-        self.delete_key(pen, cx + DELETE_X);
+        self.delete_key(pen, cx + DELETE_DX, CY + CALL_DY);
         // The last digits stay in sight.
-        let room = (DELETE_X - MIN_TOUCH / 2.0 - 12.0) * 2.0;
-        let whole = format::phone_number(&digits);
-        let mut shown = whole.as_str();
-        while pen.width(shown, DIGIT) > room && shown.len() > 1 {
-            let mut rest = shown.chars();
-            rest.next();
-            shown = rest.as_str();
-        }
-        let middle = Align2::CENTER_CENTER;
-        pen.text(cx, NUMBER_CY, middle, shown, DIGIT, p.text, room + 2.0);
+        let shown = format::phone_number(&digits);
+        let size = pen.g.text(DIGIT);
+        let shown = widgets::fit_tail(&pen.painter, &shown, size, pen.g.px(room));
+        pen.text(cx, cy, middle, &shown, DIGIT, p.text, room + 2.0);
         self.follow_book();
         let known = self.book.with_number(&digits);
         let known = known.and_then(|(who, _)| self.state.contacts.get(who));
         let known = known.or_else(|| contact_of(&self.state.phone_lists.favourites, &digits));
         if let Some(contact) = known {
-            let (name, room) = (&contact.name, rows::right(&pen.g) - LEFT);
-            pen.text(cx, NAME_CY, middle, name, CONTROL, p.text_dim, room);
+            let (name, cy) = (&contact.name, CY + NAME_DY);
+            pen.text(cx, cy, middle, name, CONTROL, p.text_dim, room);
         }
     }
 
@@ -135,11 +145,11 @@ impl ShellApp {
     }
 
     /// Takes the last digit away, and goes on while the finger stays.
-    fn delete_key(&mut self, pen: &Pen<'_>, cx: f32) {
-        let r = around(cx, frame::TOP + MIN_TOUCH / 2.0, MIN_TOUCH, MIN_TOUCH);
+    fn delete_key(&mut self, pen: &Pen<'_>, cx: f32, cy: f32) {
+        let r = around(cx, cy, DELETE, DELETE);
         let response = pen.hit(r, ("dial-key", "Delete"));
-        pen.press(around(cx, NUMBER_CY, 80.0, 80.0), 40.0, &response);
-        pen.icon(IconKind::Backspace, cx, NUMBER_CY, 52.0, pen.p.text_dim);
+        key_ground(pen, r, Some(&response));
+        pen.icon(IconKind::Backspace, cx - 3.0, cy, 54.0, pen.p.text);
         let now = self.motion.now();
         let held = self.repeat.held_key() == Some(Key::Backspace);
         let deletes = if response.is_pointer_button_down_on() {
@@ -162,19 +172,33 @@ impl ShellApp {
     }
 }
 
+/// How far the keys and the number are from the middle of a page of this width.
+fn half_apart(width: f32) -> f32 {
+    (width * APART.0).min(APART.1)
+}
+
+/// The ground of a round key, with the edge that every key has.
+fn key_ground(pen: &Pen<'_>, r: Rect, response: Option<&Response>) {
+    let radius = r.height() / 2.0;
+    pen.fill(r, radius, pen.p.key);
+    pen.edge(r, radius);
+    if let Some(response) = response {
+        pen.press_on(r, radius, response, pen.p.key);
+    }
+}
+
 /// A round key: the digit, and its letters below it.
 fn key(pen: &Pen<'_>, [cx, cy]: [f32; 2], digit: &str, letters: &str) -> Response {
     let p = &pen.p;
     let r = around(cx, cy, PAD_KEY, PAD_KEY);
     let response = pen.hit(r, ("dial-key", digit));
-    disc(pen, cx, cy, p.raised);
-    pen.press_on(r, PAD_KEY / 2.0, &response, p.raised);
+    key_ground(pen, r, Some(&response));
     let middle = Align2::CENTER_CENTER;
     // A lone digit stands in the middle, one with letters a little higher.
     let (up, down) = if letters.is_empty() {
         (0.0, 0.0)
     } else {
-        (18.0, 21.0)
+        LETTERS_DY
     };
     // The star of the font hangs at the height of an accent.
     let drop = if digit == "*" { 10.0 } else { 0.0 };
@@ -186,23 +210,53 @@ fn key(pen: &Pen<'_>, [cx, cy]: [f32; 2], digit: &str, letters: &str) -> Respons
 
 /// The green key. It stays in its place, greyed out, while there is no number.
 fn call_key(pen: &Pen<'_>, cx: f32, cy: f32, enabled: bool) -> bool {
-    let r = around(cx, cy, PAD_KEY, PAD_KEY);
+    let r = around(cx, cy, ROUND, ROUND);
     let response = pen.hit(r, ("dial-key", "Call"));
-    let (ground, ink) = if enabled {
-        (theme::ANSWER, egui::Color32::WHITE)
+    let ink = if enabled {
+        pen.fill(r, ROUND / 2.0, theme::ANSWER);
+        pen.press_on(r, ROUND / 2.0, &response, theme::ANSWER);
+        egui::Color32::WHITE
     } else {
-        (pen.p.raised, pen.p.text_dim.gamma_multiply(0.6))
+        key_ground(pen, r, None);
+        pen.p.text_dim.gamma_multiply(0.6)
     };
-    disc(pen, cx, cy, ground);
-    if enabled {
-        pen.press_on(r, PAD_KEY / 2.0, &response, ground);
-    }
-    pen.icon(IconKind::Phone, cx, cy, 58.0, ink);
+    pen.icon(IconKind::Phone, cx, cy, 72.0, ink);
     enabled && response.clicked()
 }
 
-fn disc(pen: &Pen<'_>, cx: f32, cy: f32, ground: egui::Color32) {
-    let c = pen.g.at(cx, cy);
-    let r = pen.g.px(PAD_KEY / 2.0);
-    pen.painter.circle_filled(pos2(c.x, c.y), r, ground);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sizes::TOUCH_GAP;
+
+    #[test]
+    fn the_letters_have_room_inside_the_round_keys() {
+        let app = crate::ui::testing::demo();
+        let (l, palette) = (app.layout(1334, 882), app.palette());
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pen = Pen::new(ui, &l, &palette);
+            for (_, letters) in KEYS.iter().flatten() {
+                // The circle at the feet of the letters.
+                let (radius, low) = (PAD_KEY / 2.0, LETTERS_DY.1 + MIN_TEXT * 0.37);
+                let chord = 2.0 * (radius * radius - low * low).sqrt();
+                let wide = pen.width(letters, MIN_TEXT);
+                assert!(chord - wide >= 20.0, "{letters}: {wide} of {chord}");
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_green_key_is_far_from_the_digits() {
+        for width in [1134.0, 1720.0] {
+            let apart = half_apart(width);
+            let digits = PITCH.x + PAD_KEY / 2.0 - apart;
+            assert!(apart - ROUND / 2.0 - digits >= 100.0, "{width}");
+            assert!(apart + DELETE_DX + DELETE / 2.0 <= width / 2.0, "{width}");
+        }
+        let gap = DELETE_DX - (DELETE + ROUND) / 2.0;
+        let between = (PITCH - Vec2::splat(PAD_KEY)).min_elem();
+        assert!(gap >= TOUCH_GAP && between >= 20.0);
+    }
 }

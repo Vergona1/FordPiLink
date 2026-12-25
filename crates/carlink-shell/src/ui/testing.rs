@@ -403,14 +403,14 @@ mod screens {
                         if smallest < least {
                             say(&format!("is {smallest} px of {least}"));
                         }
-                        // Lists run out below the screen and on a shelf to the right.
+                        // Lists run out above and below, and never to the sides.
                         let list = LISTS.iter().any(|list| name.starts_with(list))
                             && shape.clip_rect.width() < window.width() - l.dock_w - 1.0;
-                        if !list
-                            && !window
-                                .intersect(shape.clip_rect.expand(1.0))
-                                .contains_rect(r)
-                        {
+                        let mut room = window.intersect(shape.clip_rect.expand(1.0));
+                        if list {
+                            (room.min.y, room.max.y) = (f32::MIN, f32::MAX);
+                        }
+                        if !room.contains_rect(r) {
                             say("is cut");
                         }
                     }

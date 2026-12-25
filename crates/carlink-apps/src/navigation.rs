@@ -154,6 +154,11 @@ struct Trip {
     by_hand: Option<Instant>,
     /// The route of this app has ended here, and the app still shows it.
     over: Option<NavApp>,
+    /// This app already showed a route when the last destination was sent, and shows
+    /// it since then: what it shows need not be the way to that destination.
+    earlier: Option<NavApp>,
+    /// That destination, while the app goes on with the earlier route.
+    waits: Option<Destination>,
 }
 
 /// A destination waiting for a tap on screen.
@@ -699,19 +704,35 @@ impl NavigationService {
             let mut s = lock(&self.status);
             let mut trip = lock(&self.trip);
             trip.over = trip.over.filter(|app| signs.of(*app) != Sign::None);
+            trip.earlier = trip.earlier.filter(|app| signs.of(*app) != Sign::None);
             let known = s.app.filter(|_| s.navigating);
             if known.is_some() && s.destination.is_some() {
                 return;
             }
             let leader = signs.leader(known);
             if let Some(app) = leader.filter(|app| trip.over != Some(*app)) {
-                (trip.seen_at, trip.by_hand) = (Some(now), Some(now));
-                if known == Some(app) {
+                // A destination that waited for a tap in this app is under way now,
+                // unless the app only goes on with the route it had before.
+                let sent = s.destination.take().or(trip.waits.take());
+                let sent = sent.filter(|_| s.app == Some(app) && !trip.ended);
+                if trip.earlier == Some(app) {
+                    trip.waits = sent;
+                } else {
+                    s.destination = sent;
+                }
+                let ours = s.destination.is_some();
+                (trip.seen_at, trip.by_hand) = (Some(now), (!ours).then_some(now));
+                if known == Some(app) && !ours {
                     return;
                 }
                 trip.stops.clear();
-                (s.app, s.navigating, s.destination) = (Some(app), true, None);
-                tracing::info!(app = app.display_name(), "a route was started by hand");
+                (s.app, s.navigating) = (Some(app), true);
+                let name = app.display_name();
+                if ours {
+                    tracing::info!(app = name, "the route to the destination was started");
+                } else {
+                    tracing::info!(app = name, "a route was started by hand");
+                }
             } else {
                 let gone = |at: Instant| now.saturating_duration_since(at) >= GONE_FOR;
                 if known.is_none() || !trip.by_hand.is_some_and(gone) {
@@ -719,6 +740,8 @@ impl NavigationService {
                 }
                 trip.by_hand = None;
                 s.navigating = false;
+                // It still waits for the tap.
+                s.destination = trip.waits.take();
                 tracing::info!("the route that was started by hand is over");
             }
         }
@@ -1170,7 +1193,7 @@ impl NavigationService {
         let mut trip = lock(&self.trip);
         trip.stops.clear();
         trip.ended = true;
-        trip.by_hand = None;
+        (trip.by_hand, trip.waits) = (None, None);
         trip.over = app.filter(shows);
     }
 
@@ -1672,6 +1695,8 @@ impl Navigator for NavigationService {
         }
 
         let starts_guidance = uri::starts_guidance(app, &uri_text);
+        let signs = self.signs.as_ref().map(|signs| *signs.borrow());
+        let earlier = signs.is_some_and(|signs| signs.of(app) != Sign::None);
         let (turn, mine) = self.overtake().await;
         let replaces = app == NavApp::Waze && self.guiding_app() == Some(NavApp::Waze);
         let before = match self.control() {
@@ -1717,7 +1742,11 @@ impl Navigator for NavigationService {
             let mut trip = lock(&self.trip);
             trip.stops.clear();
             trip.ended = false;
-            (trip.by_hand, trip.over) = (None, None);
+            (trip.by_hand, trip.waits) = (None, None);
+            trip.earlier = earlier.then_some(app);
+            if navigating {
+                trip.over = None;
+            }
         }
         let opening = sent.fired == Fired::Opening;
         let slow = opening.then(|| sent.clone());

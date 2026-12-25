@@ -129,7 +129,9 @@ impl ShellApp {
             return self.draw_call(pen, a, &call, false);
         }
         if in_call && !self.adding_call {
-            self.contact_shown = None;
+            if self.contact_shown.take().is_some() {
+                self.list = List::at(self.contacts_at);
+            }
             return self.draw_call(pen, a, &call, true);
         }
         if let Some(contact) = self.contact_shown.clone() {

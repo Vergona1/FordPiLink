@@ -1209,6 +1209,7 @@ impl ShellApp {
             list,
             slop: self.tap_slop(l),
             covered: self.lists_are_covered(),
+            cards: &self.card_rects,
         };
         let mut lists = std::mem::take(&mut self.music.lists);
         if let Some(scroll) = self.music.scroll() {

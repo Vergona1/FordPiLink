@@ -15,6 +15,7 @@ use crate::icons::IconKind;
 use crate::layout::Layout;
 use crate::screen::Screen;
 use crate::theme::Palette;
+use crate::ui::roll::List;
 use crate::ui::widgets::{self, Look};
 
 /// How long the daemon may take to say that the microphone is opening, ms.
@@ -98,9 +99,19 @@ impl ShellApp {
     fn write_dictation(&mut self, target: Target, text: String, now_ms: u64) {
         match target {
             Target::Sheet => self.type_sheet = Some(text),
-            Target::Search => self.search.set_text(text, now_ms),
+            Target::Search => {
+                if text != self.search.text() {
+                    self.list = List::default();
+                }
+                self.search.set_text(text, now_ms);
+            }
             Target::Music => self.music_query = text,
-            Target::Contacts => self.contact_filter = text,
+            Target::Contacts => {
+                if text != self.contact_filter {
+                    self.list = List::default();
+                }
+                self.contact_filter = text;
+            }
         }
     }
 

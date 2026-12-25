@@ -42,6 +42,13 @@
 //!   prints `stopped`
 //! - `keep`: lets Waze and Spotify (and no other app) run on while another app is
 //!   in front; prints `kept`
+//! - `heal-files <waze|gmaps>`: checks the known databases of an app that does not run,
+//!   and mends what a power cut has damaged (`files.rs`); prints `<name>=<word>` for each
+//!   with `ok`, `saved` (a good copy was kept), `cured` (a damaged cache is gone),
+//!   `restored` (the good copy is back), `damaged` (nothing could be done), `missing` or
+//!   `unknown`; or only `busy` or `absent`
+//! - `look-files <waze|gmaps>`: checks the caches of an app that may run, and changes
+//!   nothing; prints `ok`, `damaged`, `changing`, `missing` or `unknown` for each
 //! - `night <yes|no>`: dark or light colours for the apps that follow Android
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
@@ -90,6 +97,8 @@ use carlink_core::nav::NavApp;
 
 #[path = "carlink-intent/android.rs"]
 mod android;
+#[path = "carlink-intent/files.rs"]
+mod files;
 
 /// The Waydroid executable. Absolute, because this runs as root.
 const WAYDROID: &str = "/usr/bin/waydroid";
@@ -205,6 +214,8 @@ fn run(args: &[String]) -> Result<Option<String>> {
             android::area([width, height, percent, scale]).map(Some)
         }
         ["keep"] => keep().map(Some),
+        ["heal-files", tag] => files::heal(app_of(tag)?.1).map(Some),
+        ["look-files", tag] => files::look(app_of(tag)?.1).map(Some),
         ["night", dark] => night(dark).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
@@ -213,7 +224,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | heal-files <waze|gmaps> | look-files <waze|gmaps> | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }

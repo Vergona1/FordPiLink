@@ -288,6 +288,16 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
   contacts, the favorites and the recents ended, and names the switch of a missing one. "Ask again" reads them
   at once; until the answers are there it says "Asking" and takes no taps.
+- **Settings > Wi-Fi**: as on the phone. The switch, and below it the network in use with a check mark; then "My
+  networks" and "Other networks", the strongest first; "Other…" is for one that hides its name. A row has a lock,
+  the arcs of the Wi-Fi sign as bars and a chevron. The second line says only what is not as usual: "No internet yet",
+  "Joining…", "Not in range", "Wrong password". A row leads to the page of its network with Join and Forget, which asks
+  for a second tap; a new network with a password leads to the field at once. While the car moves there is Join, but
+  no keyboard: "Stop the car to type the password."
+- **Password**: the field in the bar beside the circle, "Show" next to it, and the words about it below: what is
+  missing, that it is joining, or what went wrong. After a wrong password the typed one stays, to be corrected. It is
+  gone when the page is left. The key that confirms says "Join".
+- The first page of the settings and the list of the networks have no arrows; they move under the finger.
 - **Search**: a field of 100, three suggestions at most, keys at least 87 high. Chips are Fuel, Home and
   Work; recent destinations are rows with a clock.
 - **Set up with your phone**: title and code in the frame of every screen, the steps beside the code. What

@@ -432,6 +432,7 @@ impl ShellApp {
                     Screen::Search | Screen::Video => true,
                     Screen::NowPlaying => self.music.typing(),
                     Screen::Phone => self.contact_filter_open,
+                    Screen::Wifi => self.wifi.typing(),
                     _ => false,
                 })
     }

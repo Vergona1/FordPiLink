@@ -458,6 +458,9 @@ fn situations() -> Vec<Situation> {
         ("side bar", |b| b.app.open(Screen::SideBar)),
         ("iphone", |b| b.app.open(Screen::Bluetooth)),
         ("bluetooth", |b| b.app.open(Screen::BluetoothSwitches)),
+        ("wi-fi", |b| b.app.open(Screen::Wifi)),
+        ("password", |b| assert!(b.app.show_page("wifi-typed"))),
+        ("other network", |b| assert!(b.app.show_page("wifi-other"))),
         ("pairing", |b| b.app.open(Screen::Pairing)),
         ("pairing with codes", |b| {
             b.app.open(Screen::Pairing);
@@ -584,8 +587,16 @@ fn long_names_with_emoji_stay_on_the_screen() {
             }
             let window = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)).expand(1.0);
             for (text, mut rect) in b.draw() {
-                if name == "phone" {
-                    // The calls run out below, but never to the side.
+                if [
+                    "phone",
+                    "phone setup",
+                    "phone setup, expired",
+                    "settings",
+                    "wi-fi",
+                ]
+                .contains(&name)
+                {
+                    // The rows run out below, but never to the side.
                     rect.max.y = rect.max.y.min(window.max.y);
                     rect.min.y = rect.min.y.min(rect.max.y);
                 }

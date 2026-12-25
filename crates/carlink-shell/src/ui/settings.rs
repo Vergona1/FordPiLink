@@ -23,12 +23,15 @@ use crate::sizes::settings::{GROUP_RADIUS, LEFT, NAME, RIGHT, ROW, SWITCH};
 use crate::sizes::{BODY, HEADING, MAIN_TOUCH, MIN_TEXT, SMALL_TEXT, TITLE, frame};
 use crate::theme::Palette;
 use crate::ui::calls;
+use crate::ui::roll::{Frame, Lying, TOP_BAR};
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
-const FIRST: f32 = frame::TOP;
+pub(super) const FIRST: f32 = frame::TOP;
 /// Free space at both ends of a row.
-const INSET: f32 = 30.0;
+pub(super) const INSET: f32 = 30.0;
+/// Rows of the first page.
+const MAIN_ROWS: usize = 8;
 /// How large Android apps can draw, per cent.
 const APP_SIZES: [u16; 3] = [100, 125, 150];
 /// How long a button to forget a device asks for a second tap, and how soon after the
@@ -40,7 +43,7 @@ const MAX_DEVICES: usize = 3;
 
 /// What a row of the settings shows at its right end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End<'a> {
+pub(super) enum End<'a> {
     /// A switch, on or off.
     Switch(bool),
     /// The value that holds now.
@@ -54,7 +57,9 @@ enum End<'a> {
 }
 
 /// A group of rows below the title, and which of them come next.
-struct Group {
+pub(super) struct Group {
+    /// The list they lie in, if they move with one.
+    list: Option<Lying>,
     left: f32,
     width: f32,
     top: f32,
@@ -63,7 +68,7 @@ struct Group {
 
 impl Group {
     /// Draws the ground of `count` rows from `top` on.
-    fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
+    pub(super) fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
         let r = column(pen);
         let group = area(r.left(), top, r.width(), ROW * count as f32);
         pen.fill(group, GROUP_RADIUS, pen.p.raised);
@@ -77,6 +82,7 @@ impl Group {
             pen.fill(line, 0.0, pen.p.edge);
         }
         Self {
+            list: None,
             left: r.left(),
             width: r.width(),
             top,
@@ -84,8 +90,16 @@ impl Group {
         }
     }
 
+    /// The same as a part of a list that a finger moves.
+    pub(super) fn lying(pen: &Pen<'_>, list: Lying, top: f32, count: usize) -> Self {
+        Self {
+            list: Some(list),
+            ..Self::new(pen, top, count)
+        }
+    }
+
     /// The place of the next row.
-    fn place(&mut self) -> Rect {
+    pub(super) fn place(&mut self) -> Rect {
         let top = self.top + ROW * self.next as f32;
         self.next += 1;
         area(self.left, top, self.width, ROW)
@@ -93,7 +107,7 @@ impl Group {
 
     /// The next row: its name, words below it, and what is at its end. All of it
     /// is the target. Returns `true` on the frame it is tapped.
-    fn row(
+    pub(super) fn row(
         &mut self,
         pen: &Pen<'_>,
         name: &str,
@@ -102,9 +116,11 @@ impl Group {
         enabled: bool,
     ) -> bool {
         let (r, p) = (self.place(), &pen.p);
-        let response = pen.hit(r, ("setting", name));
-        if enabled {
-            pen.press(r, GROUP_RADIUS, &response);
+        // Of a row at the edge of a list only the part that one sees takes a tap.
+        let reach = self.list.map_or(Some(r), |list| list.reach(r));
+        let response = reach.map(|reach| pen.hit(reach, ("setting", name)));
+        if let Some(response) = response.as_ref().filter(|_| enabled) {
+            pen.press(r, GROUP_RADIUS, response);
         }
         let (mut right, cy) = (r.right() - INSET, r.center().y);
         let quiet = p.text_dim;
@@ -168,7 +184,7 @@ impl Group {
             }
             None => pen.text(x, cy, left, name, NAME, ink, room),
         }
-        enabled && response.clicked()
+        enabled && response.is_some_and(|r| r.clicked())
     }
 
     /// The next row: its name and pills to choose from. Returns the one that was
@@ -211,7 +227,7 @@ impl Group {
 }
 
 /// The one column of the settings.
-fn column(pen: &Pen<'_>) -> Rect {
+pub(super) fn column(pen: &Pen<'_>) -> Rect {
     let width = pen.g.width - RIGHT - LEFT;
     area(LEFT, FIRST, width, pen.g.height - FIRST)
 }
@@ -255,6 +271,11 @@ impl ShellApp {
 
     fn draw_settings_main(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         pen.title("Settings", false, column(pen).right());
+        let frame = Frame::down(pen, LEFT, TOP_BAR, FIRST).of(ROW, MAIN_ROWS);
+        // One row more than fits: the bar is there once it was moved.
+        let bar = self.list.y() > 0.5;
+        let list = self.roll_page(pen, frame, bar);
+        let pen = &pen.clipped(list.seen);
         let s = self.state.settings.clone().unwrap_or_default();
         let phone = match &self.state.call.phone_name {
             _ if !s.bluetooth => "Off",
@@ -270,8 +291,17 @@ impl ShellApp {
         let ready = spotify.connect_device == SignInState::SignedIn;
         let warm = self.state.vehicle.outside_temp_c.map(|t| t.value);
         let warm = warm.map(|t| format::temperature(t, self.imperial()));
-        let rows = [
+        let wifi = &self.state.wifi;
+        let wifi = match (&wifi.joined, &wifi.joining) {
+            _ if !wifi.available => s.wifi_ssid.as_deref().unwrap_or_default(),
+            _ if !wifi.on => "Off",
+            (_, Some(_)) => "Joining…",
+            (Some(name), _) => name,
+            _ => "Not connected",
+        };
+        let rows: [_; MAIN_ROWS - 1] = [
             ("iPhone", phone, None, Some(Screen::Bluetooth)),
+            ("Wi-Fi", wifi, None, Some(Screen::Wifi)),
             ("Display", theme, None, Some(Screen::Display)),
             (
                 "Driving",
@@ -302,7 +332,7 @@ impl ShellApp {
                 None,
             ),
         ];
-        let mut group = Group::new(pen, FIRST, rows.len() + 1);
+        let mut group = Group::lying(pen, list, list.first(), MAIN_ROWS);
         // The way to everything that is tedious to type in a car comes first.
         let keys = End::Leads("Keys and sign-ins");
         if group.row(pen, "Set up with your phone", None, keys, true) {
@@ -725,7 +755,14 @@ impl ShellApp {
 
     /// Whether the button of this device was tapped for the second time. The first tap
     /// only asks, because the way back is to pair again.
-    fn forget(&mut self, pen: &Pen<'_>, r: Rect, verb: &str, name: &str, id: &str) -> bool {
+    pub(super) fn forget(
+        &mut self,
+        pen: &Pen<'_>,
+        r: Rect,
+        verb: &str,
+        name: &str,
+        id: &str,
+    ) -> bool {
         let now_ms = self.now_ms();
         let since = self.forgets.as_ref().filter(|(of, _)| of == id);
         let since = since.map(|(_, since)| *since);
@@ -984,11 +1021,18 @@ mod tests {
                 Screen::Bluetooth => app.draw_iphone(ui, &l, &palette, a),
                 Screen::BluetoothSwitches => app.draw_bluetooth_switches(ui, &l, &palette, a),
                 Screen::Pairing => app.draw_pairing(ui, &l, &palette, a),
+                Screen::Wifi => app.draw_wifi(ui, &l, &palette, a, 0),
                 _ => app.draw_settings(ui, &l, &palette, a),
             })
         };
         draw(app, egui::pos2(-9.0, -9.0));
-        let all = take_targets();
+        let mut all = take_targets();
+        if !all.iter().any(|(_, name)| name.contains(what)) {
+            // It is further down.
+            app.list.put(9_999.0);
+            draw(app, egui::pos2(-9.0, -9.0));
+            all = take_targets();
+        }
         let found = all.iter().find(|(_, name)| name.contains(what));
         let at = found.unwrap_or_else(|| panic!("no {what} in {all:?}")).0;
         let actions = draw(app, at.center());
@@ -1068,7 +1112,11 @@ mod tests {
                 assert_eq!(app.stack.page(), SettingsPage::Main);
                 assert_eq!(app.stack.current(), Screen::Settings);
             }
-            for (row, screen) in [("iPhone", Screen::Bluetooth), ("Display", Screen::Display)] {
+            for (row, screen) in [
+                ("iPhone", Screen::Bluetooth),
+                ("\"Wi-Fi\"", Screen::Wifi),
+                ("Display", Screen::Display),
+            ] {
                 let mut app = demo();
                 app.open(Screen::Settings);
                 tap_row(&mut app, size, row);

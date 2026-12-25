@@ -23,6 +23,7 @@ mod settings_bar;
 pub(crate) mod setup;
 pub(crate) mod turn;
 pub mod widgets;
+pub(crate) mod wifi;
 
 #[cfg(test)]
 mod motion_tests;
@@ -84,6 +85,7 @@ impl ShellApp {
                 self.draw_bluetooth_switches(ui, layout, palette, actions);
             }
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
+            Screen::Wifi => self.draw_wifi(ui, layout, palette, actions, now_ms),
         }
         // What lies below the setup sheet stays, and the sheet comes in.
         if self.setup.is_none() {

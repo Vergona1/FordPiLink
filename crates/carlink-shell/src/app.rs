@@ -268,6 +268,8 @@ pub struct ShellApp {
     pub(crate) bar_place: usize,
     /// The arrangement before it was put back in the settings, while its page is open.
     pub(crate) layout_before: Option<carlink_core::HomeLayout>,
+    /// The Wi-Fi settings, and what is typed there.
+    pub(crate) wifi: crate::ui::wifi::WifiView,
     /// The device whose button was tapped once to forget it, and when, ms.
     pub(crate) forgets: Option<(String, u64)>,
     /// The finger on Home.
@@ -374,6 +376,7 @@ impl ShellApp {
             touch_area: crate::touch_area::TouchArea::default(),
             bar_place: 0,
             layout_before: None,
+            wifi: crate::ui::wifi::WifiView::default(),
             forgets: None,
             home_press: HomePress::Up,
             turn: crate::ui::turn::TurnWatch::default(),
@@ -595,6 +598,10 @@ impl ShellApp {
         let screen = self.stack.current();
         let (steps, part, tabs) = match screen {
             Screen::NowPlaying => self.music.place(),
+            Screen::Wifi => {
+                let (steps, part) = self.wifi.place();
+                (steps, part, false)
+            }
             Screen::Phone => {
                 let quiet = self.state.call.status == CallStatus::Idle || self.adding_call;
                 let contact = self.contact_shown.as_ref().filter(|_| quiet);
@@ -917,6 +924,8 @@ impl ShellApp {
                 self.send(ShellCommand::GetSettings);
                 self.send(ShellCommand::Spotify(SpotifyCommand::GetStatus));
             }
+            // The daemon hears that its list is open.
+            Screen::Wifi => self.wifi.look_again(),
             Screen::Home
             // They ask for their pages themselves.
             | Screen::Fuel
@@ -975,6 +984,7 @@ impl ShellApp {
                     let inside = match self.stack.current() {
                         Screen::NowPlaying => self.music.back(),
                         Screen::Phone => self.phone_back(),
+                        Screen::Wifi => self.wifi_back(),
                         _ => false,
                     };
                     self.list = List::default();
@@ -1235,12 +1245,14 @@ impl ShellApp {
             self.layout_before = None;
         }
         let over = |since: u64| now_ms >= since + crate::ui::settings::FORGET_ASKS_MS;
-        let asks = matches!(self.stack.current(), Screen::Bluetooth | Screen::Pairing);
+        let current = self.stack.current();
+        let asks = matches!(current, Screen::Bluetooth | Screen::Pairing | Screen::Wifi);
         if !asks || self.forgets.as_ref().is_some_and(|(_, s)| over(*s)) {
             self.forgets = None;
         }
         self.watch_arranging(now_ms);
         self.watch_page_field();
+        self.watch_wifi(now_ms);
         self.watch_dictation(now_ms);
         self.report_screen(now_ms);
     }
@@ -1777,7 +1789,7 @@ impl ShellApp {
                 self.send(ShellCommand::Music(search));
                 self.show_music_results();
             }
-            _ => return false,
+            _ => return self.show_wifi_page(name),
         }
         true
     }
@@ -2547,6 +2559,7 @@ mod tests {
                 Screen::Bluetooth,
                 Screen::BluetoothSwitches,
                 Screen::Pairing,
+                Screen::Wifi,
             ] {
                 for busy in [false, true] {
                     let mut app = demo();
@@ -3103,6 +3116,7 @@ mod tests {
             (Screen::NowPlaying, AppId::Spotify),
             (Screen::Fuel, AppId::Search),
             (Screen::Pairing, AppId::Settings),
+            (Screen::Wifi, AppId::Settings),
         ] {
             app.open(screen);
             app.pump(0);

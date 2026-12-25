@@ -41,8 +41,8 @@ const EARLY_EXIT_WINDOW: Duration = Duration::from_secs(1);
 const PLAYBACK_STALL: Duration = Duration::from_secs(2);
 /// `pw-cat` stderr lines logged per stream.
 const STDERR_LINES_LOGGED: usize = 20;
-/// Dropped capture blocks are counted and logged once per this many.
-const DROP_LOG_EVERY: u64 = 500;
+/// Dropped blocks are logged at most this often.
+const DROP_LOG_PERIOD: Duration = Duration::from_secs(10);
 /// Delays between attempts to create the nodes, in order; the last one repeats.
 const NODE_RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
@@ -589,8 +589,11 @@ impl LocalAudio for AudioGraph {
         let node_name = node.to_owned();
         tokio::spawn(async move {
             let started = Instant::now();
-            let mut dropped = 0u64;
+            let mut drops = DropCounter::new(started);
             loop {
+                if let Some(dropped) = drops.due(Instant::now()) {
+                    tracing::info!(node = %node_name, dropped, "capture is not keeping up; blocks dropped");
+                }
                 tokio::select! {
                     () = tx.closed() => break,
                     status = child.wait() => {
@@ -607,14 +610,9 @@ impl LocalAudio for AudioGraph {
                         }
                         let chunk = PcmChunk::from_le_bytes(format, &block_bytes);
                         match tx.try_send(chunk) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                // Live capture never queues: a late block is worthless.
-                                dropped += 1;
-                                if dropped % DROP_LOG_EVERY == 1 {
-                                    tracing::debug!(node = %node_name, dropped, "capture is not keeping up; blocks dropped");
-                                }
-                            }
+                            Ok(()) => drops.passed(),
+                            // Live capture never queues: a late block is worthless.
+                            Err(mpsc::error::TrySendError::Full(_)) => drops.dropped(),
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
@@ -722,6 +720,45 @@ impl LocalAudio for AudioGraph {
             .await
             .map_err(ServiceError::from)?;
         Ok(parse_nodes_by_property(&listing, key, value))
+    }
+}
+
+/// Counts the blocks that found a queue full, for one log line per period.
+#[derive(Debug)]
+pub struct DropCounter {
+    since: Instant,
+    passed: u64,
+    dropped: u64,
+}
+
+impl DropCounter {
+    /// Starts the first period at `now`.
+    pub fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            passed: 0,
+            dropped: 0,
+        }
+    }
+
+    /// A block got through.
+    pub fn passed(&mut self) {
+        self.passed += 1;
+    }
+
+    /// A block found the queue full.
+    pub fn dropped(&mut self) {
+        self.dropped += 1;
+    }
+
+    /// At the end of a period, the blocks lost in it, if any. When none got
+    /// through nobody was listening (no car), and that is no fault.
+    pub fn due(&mut self, now: Instant) -> Option<u64> {
+        if now.saturating_duration_since(self.since) < DROP_LOG_PERIOD {
+            return None;
+        }
+        let ended = std::mem::replace(self, Self::new(now));
+        (ended.dropped > 0 && ended.passed > 0).then_some(ended.dropped)
     }
 }
 
@@ -1018,6 +1055,22 @@ mod tests {
         assert!(plan_links("", "", "a", "b").is_empty());
         assert!(plan_links("a:monitor_FL\n", "", "a", "b").is_empty());
         assert!(plan_links("other:capture_MONO\n", "b:playback_MONO\n", "a", "b").is_empty());
+    }
+
+    #[test]
+    fn dropped_blocks_are_told_once_per_period() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut drops = DropCounter::new(start);
+        drops.passed();
+        drops.dropped();
+        drops.dropped();
+        assert_eq!(drops.due(at(9)), None, "not yet");
+        assert_eq!(drops.due(at(10)), Some(2));
+        drops.passed();
+        assert_eq!(drops.due(at(20)), None, "nothing was lost");
+        drops.dropped();
+        assert_eq!(drops.due(at(30)), None, "nobody was listening");
     }
 
     #[test]

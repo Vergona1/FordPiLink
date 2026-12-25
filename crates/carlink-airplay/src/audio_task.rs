@@ -29,9 +29,9 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep_unti
 
 use crate::audio::{
     AudioAction, AudioCipher, AudioFormatEntry, AudioSetup, AudioStreamManager, ChosenFormat,
-    FormatRequest, LevelMeter, PlayoutBuffer, ReorderBuffer, RtpDepacketizer, RtpPacketizer,
-    audio_type_name, choose_format, convert_pcm, mix_into, mono_bit_for_rate, parse_setup_reply,
-    setup_body, sync_packet, teardown_body,
+    FormatRequest, LevelMeter, PlayoutBuffer, ReorderBuffer, ReplyTally, RtpDepacketizer,
+    RtpPacketizer, audio_type_name, choose_format, convert_pcm, mix_into, mono_bit_for_rate,
+    parse_setup_reply, setup_body, sync_packet, teardown_body,
 };
 use crate::channel::{Control, command_request, decode_body, plist_request};
 use crate::crypto::random_bytes;
@@ -56,9 +56,16 @@ const ALERT_IDLE: Duration = Duration::from_millis(600);
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 /// Longest wait between such retries (spec 03 §9.4: "wait up to 60 s").
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// Media and prompt buffering: a short lead, half a second at most.
-const MEDIA_TARGET_MS: u32 = 20;
+/// Lead of the music, whose blocks may come up to 100 ms late.
+const MEDIA_TARGET_MS: u32 = 120;
+/// Lead of prompts and the ringtone, which must be heard soon.
+const PROMPT_TARGET_MS: u32 = 20;
+/// The most that is kept of music, prompts and the ringtone each.
 const MEDIA_MAX_MS: u32 = 500;
+/// Playout counters are logged this often, when there is something to tell.
+const STATS_PERIOD: Duration = Duration::from_secs(10);
+/// A packet this late is worth a log line; less is normal timer jitter.
+const LATE_TICK: Duration = Duration::from_millis(30);
 /// Microphone statistics period during a turn (spec 07 §7.7).
 const MIC_LOG_PERIOD: Duration = Duration::from_secs(2);
 /// A pause this long between prompt chunks ends one prompt.
@@ -91,7 +98,7 @@ pub(crate) enum AudioCmd {
         reply: oneshot::Sender<ServiceResult<()>>,
     },
     /// `SpeechControl::flush_playout`.
-    Flush { id: u64 },
+    Flush { id: u64, reply: oneshot::Sender<()> },
     /// `SpeechControl::close`, or the stream was dropped.
     Close {
         id: u64,
@@ -256,17 +263,24 @@ impl OutStream {
         ticker
     }
 
-    /// Sends one packet: `samples` when given, silence otherwise.
-    fn send(&mut self, samples: Option<&[i16]>) {
+    /// Sends one packet: `samples` when given, silence otherwise. `false` when
+    /// the packet was lost here.
+    fn send(&mut self, samples: Option<&[i16]>) -> bool {
         let packet = match samples {
             Some(samples) => self.packetizer.push(samples).into_iter().next(),
             None => self.packetizer.silence(),
         };
-        if let Some(packet) = packet
-            && let Err(error) = self.data.try_send_to(&packet, self.car_data)
-            && error.kind() != std::io::ErrorKind::WouldBlock
-        {
-            tracing::debug!(%error, stream = self.stream_type, "audio RTP send failed");
+        let Some(packet) = packet else {
+            return false;
+        };
+        match self.data.try_send_to(&packet, self.car_data) {
+            Ok(_) => true,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    tracing::debug!(%error, stream = self.stream_type, "audio RTP send failed");
+                }
+                false
+            }
         }
     }
 
@@ -530,7 +544,9 @@ struct Speech {
     speaker_rx: mpsc::Receiver<PcmChunk>,
     speaker_open: bool,
     playout: PlayoutBuffer,
+    /// With this many samples queued, no more are read from the consumer.
     playout_max: usize,
+    tally: ReplyTally,
     queued_ms: Arc<AtomicU32>,
     depack: RtpDepacketizer,
     reorder: Option<ReorderBuffer>,
@@ -568,16 +584,70 @@ impl Speech {
     fn update_queued(&self) {
         let per_ms = (self.format.sample_rate / 1000).max(1) as usize
             * usize::from(self.format.channels.max(1));
-        let ms = self.playout.len() / per_ms;
+        // Rounded up: 0 means that the last sample is on its way.
+        let ms = self.playout.len().div_ceil(per_ms);
         self.queued_ms
             .store(u32::try_from(ms).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
+
+    fn queue(&mut self, chunk: &PcmChunk) {
+        let samples = convert_pcm(&chunk.samples, chunk.format, self.format);
+        self.tally.received += samples.len() as u64;
+        self.playout.push(&samples);
+        self.update_queued();
+    }
+
+    /// Throws away all audio that waits, also what was not read yet.
+    fn flush(&mut self) {
+        while let Ok(chunk) = self.speaker_rx.try_recv() {
+            self.queue(&chunk);
+        }
+        self.tally.flushed += self.playout.len() as u64;
+        self.playout.flush();
+        self.update_queued();
+        self.log_reply();
+    }
+
+    /// Tells what became of the reply that ends now.
+    fn log_reply(&mut self) {
+        let Some(reply) = self.tally.take(self.playout.len()) else {
+            return;
+        };
+        let ms = |samples| samples_to_ms(samples, self.format);
+        let (received_ms, played_ms) = (ms(reply.received), ms(reply.played));
+        let (dropped_ms, flushed_ms) = (ms(reply.dropped), ms(reply.flushed));
+        if reply.dropped > 0 {
+            tracing::warn!(
+                kind = ?self.kind,
+                received_ms,
+                played_ms,
+                dropped_ms,
+                flushed_ms,
+                "speech was lost on its way to the car"
+            );
+        } else {
+            tracing::info!(
+                kind = ?self.kind,
+                received_ms,
+                played_ms,
+                dropped_ms,
+                flushed_ms,
+                "speech played"
+            );
+        }
+    }
+}
+
+fn samples_to_ms(samples: u64, format: AudioFormat) -> u64 {
+    let per_second = u64::from(format.sample_rate) * u64::from(format.channels);
+    samples.saturating_mul(1_000) / per_second.max(1)
 }
 
 impl Drop for Speech {
     fn drop(&mut self) {
         // Whatever ended the task (teardown, abort), the consumer learns it.
         self.close(SpeechCloseReason::SessionLost);
+        self.flush();
     }
 }
 
@@ -615,9 +685,14 @@ impl SpeechControl for SpeechCtl {
     }
 
     async fn flush_playout(&self) -> ServiceResult<()> {
+        // Waits until it is done: what the consumer says next must not be
+        // thrown away with the rest.
+        let (reply, done) = oneshot::channel();
         self.cmds
-            .send(AudioCmd::Flush { id: self.id })
+            .send(AudioCmd::Flush { id: self.id, reply })
             .await
+            .map_err(|_| ServiceError::unavailable("CarPlay session ended"))?;
+        done.await
             .map_err(|_| ServiceError::unavailable("CarPlay session ended"))
     }
 
@@ -705,12 +780,16 @@ struct Engine {
     interrupted: bool,
     next_sync: Instant,
     mic_buf: Vec<u8>,
+    // Counters since the last log line.
+    stats_at: Instant,
+    latest_tick: Duration,
+    unsent_packets: u64,
 }
 
-fn buffer_for(format: Option<ChosenFormat>) -> PlayoutBuffer {
+fn buffer_for(format: Option<ChosenFormat>, target_ms: u32) -> PlayoutBuffer {
     let format = format.map_or(AudioFormat::new(48_000, 2), |f| f.format);
     PlayoutBuffer::new(
-        format.samples_for_ms(MEDIA_TARGET_MS),
+        format.samples_for_ms(target_ms),
         format.samples_for_ms(MEDIA_MAX_MS),
     )
 }
@@ -762,10 +841,10 @@ pub(crate) fn spawn(
             alt_ticker: None,
             alt_busy: None,
             alt_failed: false,
-            media_buf: buffer_for(media_fmt),
-            mix_buf: buffer_for(media_fmt),
-            alert_buf: buffer_for(alert_fmt),
-            alt_buf: buffer_for(alt_fmt),
+            media_buf: buffer_for(media_fmt, MEDIA_TARGET_MS).refilling(),
+            mix_buf: buffer_for(media_fmt, PROMPT_TARGET_MS),
+            alert_buf: buffer_for(alert_fmt, PROMPT_TARGET_MS),
+            alt_buf: buffer_for(alt_fmt, PROMPT_TARGET_MS),
             alert_last: None,
             nav_last: None,
             nav_muted: false,
@@ -775,16 +854,18 @@ pub(crate) fn spawn(
             interrupted: false,
             next_sync: Instant::now() + SYNC_PERIOD,
             mic_buf: vec![0u8; 2048],
+            stats_at: Instant::now() + STATS_PERIOD,
+            latest_tick: Duration::ZERO,
+            unsent_packets: 0,
         };
         engine.run(inputs, cmd_rx).await;
     })
 }
 
-async fn tick(ticker: Option<&mut Interval>) {
+/// Waits for the next packet time and returns how late it is by now.
+async fn tick(ticker: Option<&mut Interval>) -> Duration {
     match ticker {
-        Some(ticker) => {
-            ticker.tick().await;
-        }
+        Some(ticker) => ticker.tick().await.elapsed(),
         None => std::future::pending().await,
     }
 }
@@ -810,6 +891,8 @@ async fn recv_mic(stream: Option<&OutStream>, buf: &mut [u8]) -> usize {
     }
 }
 
+/// The next chunk of speech, once there is room for it. Until then the consumer
+/// waits, so nothing is lost.
 async fn recv_speaker(speech: Option<&mut Speech>) -> Option<PcmChunk> {
     match speech {
         Some(speech) if speech.speaker_open && speech.playout.len() < speech.playout_max => {
@@ -863,8 +946,14 @@ impl Engine {
                     self.alt_busy = None;
                     self.on_alt_outcome(outcome);
                 }
-                () = tick(self.main_ticker.as_mut()) => self.send_main(),
-                () = tick(self.alt_ticker.as_mut()) => self.send_alt(),
+                late = tick(self.main_ticker.as_mut()) => {
+                    self.latest_tick = self.latest_tick.max(late);
+                    self.send_main();
+                }
+                late = tick(self.alt_ticker.as_mut()) => {
+                    self.latest_tick = self.latest_tick.max(late);
+                    self.send_alt();
+                }
                 n = recv_mic(self.main.as_ref(), &mut self.mic_buf) => self.on_mic(n),
                 chunk = recv_speaker(self.speech.as_mut()) => self.on_speaker(chunk),
                 chunk = media.recv(), if media_open => match chunk {
@@ -1101,8 +1190,9 @@ impl Engine {
             mic_queue: VecDeque::new(),
             speaker_rx,
             speaker_open: true,
-            playout: PlayoutBuffer::new(target, max),
+            playout: PlayoutBuffer::lossless(target),
             playout_max: max,
+            tally: ReplyTally::default(),
             queued_ms: Arc::clone(&queued_ms),
             depack: RtpDepacketizer::new(
                 u8::try_from(stream.stream_type).unwrap_or(100),
@@ -1164,12 +1254,11 @@ impl Engine {
                 speaking,
                 reply,
             } => self.on_direction(id, speaking, reply),
-            AudioCmd::Flush { id } => {
+            AudioCmd::Flush { id, reply } => {
                 if let Some(speech) = self.speech.as_mut().filter(|s| s.id == id) {
-                    speech.playout.flush();
-                    while speech.speaker_rx.try_recv().is_ok() {}
-                    speech.update_queued();
+                    speech.flush();
                 }
+                let _ = reply.send(());
             }
             AudioCmd::Close { id, reply } => {
                 if self.speech.as_ref().is_some_and(|s| s.id == id) {
@@ -1271,7 +1360,7 @@ impl Engine {
     }
 
     fn on_direction(&mut self, id: u64, speaking: bool, reply: oneshot::Sender<ServiceResult<()>>) {
-        let Some(speech) = self.speech.as_ref().filter(|s| s.id == id) else {
+        let Some(speech) = self.speech.as_mut().filter(|s| s.id == id) else {
             let _ = reply.send(Err(ServiceError::unavailable(
                 "the speech stream is closed",
             )));
@@ -1281,6 +1370,9 @@ impl Engine {
             // A call has no speaking/listening indication.
             let _ = reply.send(Ok(()));
             return;
+        }
+        if !speaking {
+            speech.log_reply();
         }
         let queued = {
             let mut arbiter = lock_arbiter(&self.ctx.arbiter);
@@ -1379,47 +1471,52 @@ impl Engine {
             return;
         };
         let n = stream.samples_per_packet;
-        match stream.kind {
+        let sent = match stream.kind {
             AudioStreamKind::Media => {
-                if self.media_buf.is_empty() && self.mix_buf.is_empty() {
-                    stream.send(None);
-                } else {
-                    let mut samples = self.media_buf.pull(n);
-                    if !self.mix_buf.is_empty() {
-                        mix_into(&mut samples, &self.mix_buf.pull(n));
-                    }
-                    stream.send(Some(&samples));
+                // Pulled when it is empty too: that is how the refill starts.
+                let mut samples = self.media_buf.pull(n);
+                if !self.mix_buf.is_empty() {
+                    mix_into(&mut samples, &self.mix_buf.pull(n));
                 }
+                stream.send(Some(&samples))
             }
             AudioStreamKind::Alert => {
                 if self.alert_buf.is_empty() {
-                    stream.send(None);
+                    stream.send(None)
                 } else {
-                    let samples = self.alert_buf.pull(n);
-                    stream.send(Some(&samples));
+                    stream.send(Some(&self.alert_buf.pull(n)))
                 }
             }
             _ => match self.speech.as_mut() {
                 Some(speech) if !speech.playout.is_empty() => {
+                    let before = speech.playout.len();
                     let samples = speech.playout.pull(n);
+                    let taken = (before - speech.playout.len()) as u64;
                     speech.update_queued();
-                    stream.send(Some(&samples));
+                    let sent = stream.send(Some(&samples));
+                    if sent {
+                        speech.tally.played += taken;
+                    } else {
+                        speech.tally.dropped += taken;
+                    }
+                    sent
                 }
                 _ => stream.send(None),
             },
-        }
+        };
+        self.unsent_packets += u64::from(!sent);
     }
 
     fn send_alt(&mut self) {
         let Some(stream) = self.alt.as_mut() else {
             return;
         };
-        if self.alt_buf.is_empty() {
-            stream.send(None);
+        let sent = if self.alt_buf.is_empty() {
+            stream.send(None)
         } else {
-            let samples = self.alt_buf.pull(stream.samples_per_packet);
-            stream.send(Some(&samples));
-        }
+            stream.send(Some(&self.alt_buf.pull(stream.samples_per_packet)))
+        };
+        self.unsent_packets += u64::from(!sent);
     }
 
     fn on_media(&mut self, chunk: &PcmChunk) {
@@ -1497,11 +1594,7 @@ impl Engine {
             return;
         };
         match chunk {
-            Some(chunk) => {
-                let samples = convert_pcm(&chunk.samples, chunk.format, speech.format);
-                speech.playout.push(&samples);
-                speech.update_queued();
-            }
+            Some(chunk) => speech.queue(&chunk),
             None => {
                 // The consumer dropped the stream: that closes the session.
                 speech.speaker_open = false;
@@ -1585,7 +1678,7 @@ impl Engine {
             Some(Ok(stream)) => {
                 self.alt_ticker = Some(stream.ticker());
                 self.alt_buf = PlayoutBuffer::new(
-                    stream.format.samples_for_ms(MEDIA_TARGET_MS),
+                    stream.format.samples_for_ms(PROMPT_TARGET_MS),
                     stream.format.samples_for_ms(MEDIA_MAX_MS),
                 );
                 self.alt = Some(stream);
@@ -1612,14 +1705,39 @@ impl Engine {
         let mic_log = self.speech.as_ref().map(|s| s.mic_log_at);
         let sync = (self.ctx.cfg.audio_sync_packets && (self.main.is_some() || self.alt.is_some()))
             .then_some(self.next_sync);
-        [self.retry_at, alert_idle, first_mic, mic_log, sync]
+        let stats = Some(self.stats_at);
+        [self.retry_at, alert_idle, first_mic, mic_log, sync, stats]
             .into_iter()
             .flatten()
             .min()
     }
 
+    /// Says how the playout went, when it did not go smoothly.
+    fn log_stats(&mut self) {
+        let music = self.media_buf.take_stats();
+        let latest_tick = std::mem::take(&mut self.latest_tick);
+        let unsent_packets = std::mem::take(&mut self.unsent_packets);
+        let smooth = music.underruns == 0 && music.dropped == 0 && unsent_packets == 0;
+        if smooth && latest_tick < LATE_TICK {
+            return;
+        }
+        let format = self.media_fmt.map_or(AudioFormat::MEDIA, |f| f.format);
+        tracing::info!(
+            underruns = music.underruns,
+            lowest_fill_ms = ?music.lowest.map(|l| samples_to_ms(l as u64, format)),
+            dropped_ms = samples_to_ms(music.dropped, format),
+            unsent_packets,
+            latest_tick_ms = u64::try_from(latest_tick.as_millis()).unwrap_or(u64::MAX),
+            "audio playout"
+        );
+    }
+
     fn on_timer(&mut self) {
         let now = Instant::now();
+        if self.stats_at <= now {
+            self.stats_at = now + STATS_PERIOD;
+            self.log_stats();
+        }
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
             self.replan();

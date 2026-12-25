@@ -712,27 +712,60 @@ fn seq_before(a: u16, b: u16) -> bool {
     d != 0 && d > 0x8000
 }
 
-/// Bounded FIFO of PCM for playout. Pulls zeros on underrun and drops the
-/// oldest audio when full (spec 07 §7.3, spec 03 §11.2).
+/// What a [`PlayoutBuffer`] went through since the last look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayoutStats {
+    /// Holes in the sound: the buffer ran empty while it played. Sound that
+    /// ended in silence is over; that is no hole.
+    pub underruns: u64,
+    /// The fewest samples left after a packet of sound.
+    pub lowest: Option<usize>,
+    /// Samples dropped because the buffer was full.
+    pub dropped: u64,
+}
+
+/// FIFO of PCM for playout (spec 07 §7.3, spec 03 §11.2). It gathers the target
+/// before it plays, and gives zeros while it has nothing to play.
 #[derive(Debug)]
 pub struct PlayoutBuffer {
     samples: VecDeque<i16>,
     target: usize,
     max: usize,
+    refill: bool,
     primed: bool,
-    underruns: u64,
+    /// Samples pulled while less than the target waited here.
+    waited: usize,
+    last_silent: bool,
+    stats: PlayoutStats,
 }
 
 impl PlayoutBuffer {
-    /// Target and maximum in samples.
+    /// Target and maximum in samples. Above the maximum the oldest audio goes:
+    /// for live sound, where a late block is worthless.
     pub fn new(target: usize, max: usize) -> Self {
         Self {
             samples: VecDeque::new(),
             target,
             max: max.max(target.max(1)),
+            refill: false,
             primed: false,
-            underruns: 0,
+            waited: 0,
+            last_silent: true,
+            stats: PlayoutStats::default(),
         }
+    }
+
+    /// A buffer that never drops audio. The caller stops reading its source
+    /// when enough is queued.
+    pub fn lossless(target: usize) -> Self {
+        Self::new(target, usize::MAX)
+    }
+
+    /// After an underrun, gathers the target again before it plays on: one
+    /// pause instead of a series of holes. For music, not for short sounds.
+    pub fn refilling(mut self) -> Self {
+        self.refill = true;
+        self
     }
 
     /// Buffered samples.
@@ -745,33 +778,50 @@ impl PlayoutBuffer {
         self.samples.is_empty()
     }
 
-    /// Underruns (pulls that found too little audio) so far.
-    pub fn underruns(&self) -> u64 {
-        self.underruns
+    /// The counters since the last call, and starts them over.
+    pub fn take_stats(&mut self) -> PlayoutStats {
+        std::mem::take(&mut self.stats)
     }
 
     /// Appends audio, dropping the oldest samples beyond the maximum.
     pub fn push(&mut self, data: &[i16]) {
         self.samples.extend(data.iter().copied());
-        if self.samples.len() > self.max {
-            let excess = self.samples.len() - self.max;
-            self.samples.drain(..excess);
-        }
+        let excess = self.samples.len().saturating_sub(self.max);
+        self.samples.drain(..excess);
+        self.stats.dropped += excess as u64;
         if !self.primed && self.samples.len() >= self.target {
             self.primed = true;
         }
     }
 
-    /// Takes `n` samples, zero-filled when the buffer cannot supply them.
+    /// Takes `n` samples, zero-filled when the buffer cannot supply them. A
+    /// refilling buffer must be pulled when it is empty too.
     pub fn pull(&mut self, n: usize) -> Vec<i16> {
         if !self.primed {
-            return vec![0; n];
+            if self.samples.is_empty() {
+                return vec![0; n];
+            }
+            // What stays shorter than the target is played too, a little later.
+            self.waited += n;
+            if self.waited <= self.target.saturating_mul(2) {
+                return vec![0; n];
+            }
+            self.primed = true;
         }
+        self.waited = 0;
         let take = n.min(self.samples.len());
-        if take < n {
-            self.underruns += 1;
-        }
         let mut out: Vec<i16> = self.samples.drain(..take).collect();
+        let silent = out.iter().all(|s| *s == 0);
+        if take < n {
+            let over = if take == 0 { self.last_silent } else { silent };
+            self.stats.underruns += u64::from(!over);
+            self.primed = !self.refill;
+        }
+        if !silent {
+            let left = self.samples.len();
+            self.stats.lowest = Some(self.stats.lowest.map_or(left, |l| l.min(left)));
+        }
+        self.last_silent = silent;
         out.resize(n, 0);
         out
     }
@@ -780,6 +830,36 @@ impl PlayoutBuffer {
     pub fn flush(&mut self) {
         self.samples.clear();
         self.primed = false;
+        self.waited = 0;
+        self.last_silent = true;
+    }
+}
+
+/// What became of the audio of one spoken reply, in samples.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReplyTally {
+    /// Came from the assistant or the phone.
+    pub(crate) received: u64,
+    /// Sent to the car.
+    pub(crate) played: u64,
+    /// Lost on our side.
+    pub(crate) dropped: u64,
+    /// Thrown away on purpose (barge-in, end of the stream).
+    pub(crate) flushed: u64,
+}
+
+impl ReplyTally {
+    /// The numbers of the reply that ends now, `None` when there was none.
+    /// `queued` samples still wait and count for the next one.
+    pub(crate) fn take(&mut self, queued: usize) -> Option<Self> {
+        let queued = queued as u64;
+        let next = Self {
+            received: queued,
+            ..Self::default()
+        };
+        let mut reply = std::mem::replace(self, next);
+        reply.received = reply.received.saturating_sub(queued);
+        (reply != Self::default()).then_some(reply)
     }
 }
 
@@ -1117,9 +1197,130 @@ mod tests {
         assert_eq!(pb.pull(2), vec![1, 2]);
         pb.push(&[5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(pb.len(), 8, "bounded: oldest dropped");
+        assert_eq!(pb.take_stats().dropped, 3);
         assert_eq!(pb.pull(3), vec![6, 7, 8]);
         pb.flush();
         assert!(pb.is_empty());
+        assert_eq!(pb.pull(3), vec![0; 3], "silent at once");
+    }
+
+    #[test]
+    fn a_lossless_buffer_keeps_every_sample() {
+        let mut pb = PlayoutBuffer::lossless(4);
+        let sent: Vec<i16> = (1..=30_000).collect();
+        for chunk in sent.chunks(2_400) {
+            pb.push(chunk);
+        }
+        let mut heard = Vec::new();
+        while !pb.is_empty() {
+            heard.extend(pb.pull(352));
+        }
+        heard.truncate(sent.len());
+        assert!(heard == sent);
+        assert_eq!(pb.take_stats().dropped, 0);
+    }
+
+    #[test]
+    fn a_sound_shorter_than_the_target_is_played() {
+        for mut pb in [
+            PlayoutBuffer::lossless(100),
+            PlayoutBuffer::new(100, 500).refilling(),
+        ] {
+            pb.push(&[7; 30]);
+            let heard: Vec<i16> = (0..20).flat_map(|_| pb.pull(20)).collect();
+            assert_eq!(heard.iter().filter(|s| **s == 7).count(), 30);
+            assert_eq!(heard[..200], [0; 200], "it waits for more first");
+        }
+    }
+
+    /// Plays blocks of 480 samples made every 10 ms, which arrive `delay_ms`
+    /// late but in order, in packets of 352 at 48 kHz mono. Returns what is
+    /// heard from the first sound to the last one, and the counters.
+    fn play_late(blocks: u64, delay_ms: impl Fn(u64) -> u64) -> (Vec<i16>, PlayoutStats) {
+        // 120 ms and 500 ms.
+        let mut pb = PlayoutBuffer::new(5_760, 24_000).refilling();
+        let (mut heard, mut next, mut arrives_us) = (Vec::new(), 0u64, delay_ms(0) * 1_000);
+        for tick in 0..blocks * 2 + 200 {
+            let now_us = tick * 352 * 1_000 / 48;
+            while next < blocks && arrives_us <= now_us {
+                pb.push(&[1 + next as i16; 480]);
+                next += 1;
+                arrives_us = arrives_us.max((next * 10 + delay_ms(next)) * 1_000);
+            }
+            heard.extend(pb.pull(352));
+        }
+        let first = heard.iter().position(|s| *s != 0).unwrap();
+        let last = heard.iter().rposition(|s| *s != 0).unwrap();
+        (heard[first..=last].to_vec(), pb.take_stats())
+    }
+
+    #[test]
+    fn music_blocks_up_to_100_ms_late_leave_no_hole() {
+        // Uneven delays, single late blocks, and waves of them.
+        let delays: [fn(u64) -> u64; 3] = [
+            |i| (i * 7_919 + i * i * 31) % 101,
+            |i| if i % 50 == 40 { 100 } else { 0 },
+            |i| if i / 30 % 2 == 1 { 100 } else { 0 },
+        ];
+        for (case, delay) in delays.into_iter().enumerate() {
+            let (heard, stats) = play_late(1_000, delay);
+            assert_eq!(heard.len(), 480_000, "case {case}");
+            assert!(!heard.contains(&0), "case {case}");
+            assert_eq!(stats.dropped, 0, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_longer_gap_in_the_music_is_one_pause() {
+        // After the gap every block is as late as the first one after it, so
+        // only the refill builds a cushion again.
+        let (heard, stats) = play_late(400, |i| match i {
+            0..200 => 0,
+            _ => 300 + i % 3 * 20,
+        });
+        let pauses = heard.windows(2).filter(|w| w[0] != 0 && w[1] == 0);
+        assert_eq!(pauses.count(), 1);
+        let sound = heard.iter().filter(|s| **s != 0).count();
+        assert_eq!(sound, 400 * 480);
+        assert_eq!(stats.underruns, 2, "the gap, and the end of the music");
+    }
+
+    #[test]
+    fn music_that_ran_out_at_a_packet_edge_refills_too() {
+        let mut pb = PlayoutBuffer::new(8, 100).refilling();
+        pb.push(&[1; 8]);
+        assert_eq!(pb.pull(8), vec![1; 8]);
+        assert_eq!(pb.pull(8), vec![0; 8]);
+        pb.push(&[2; 4]);
+        assert_eq!(pb.pull(4), vec![0; 4], "half the target is not enough");
+        pb.push(&[2; 4]);
+        assert_eq!(pb.pull(8), vec![2; 8]);
+        assert_eq!(pb.take_stats().underruns, 1);
+    }
+
+    #[test]
+    fn music_that_ends_in_silence_is_no_underrun() {
+        let mut pb = PlayoutBuffer::new(4, 100).refilling();
+        pb.push(&[1, 1, 1, 1, 0, 0, 0, 0]);
+        for _ in 0..5 {
+            pb.pull(4);
+        }
+        let stats = pb.take_stats();
+        assert_eq!((stats.underruns, stats.lowest), (0, Some(4)));
+    }
+
+    #[test]
+    fn a_reply_is_tallied_once() {
+        let mut tally = ReplyTally::default();
+        assert_eq!(tally.take(0), None, "nothing was said");
+        tally.received = 100;
+        tally.played = 70;
+        let first = tally.take(30).unwrap();
+        assert_eq!((first.received, first.played), (70, 70));
+        tally.flushed = 30;
+        let rest = tally.take(0).unwrap();
+        assert_eq!((rest.received, rest.flushed), (30, 30));
+        assert_eq!(tally.take(0), None);
     }
 
     #[test]

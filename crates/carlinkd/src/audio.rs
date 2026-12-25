@@ -1,11 +1,11 @@
 //! Sound from the local audio graph to the car: apps, prompts and ringtone.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use carlink_core::{AudioFormat, LocalAudio, PcmChunk, ServiceError, ServiceResult, Shutdown};
-use carlink_media::audio::{Gate, SilenceGate};
+use carlink_media::audio::{DropCounter, Gate, SilenceGate};
 use tokio::sync::mpsc;
 
 /// First and longest pause before a capture that ended is opened again.
@@ -68,14 +68,25 @@ async fn capture(
 ) -> ServiceResult<bool> {
     let mut chunks = graph.capture(sink, AudioFormat::MEDIA).await?;
     let mut gate = SilenceGate::new(silence_gate_ms);
+    let mut drops = DropCounter::new(Instant::now());
     let mut any = false;
     while let Some(chunk) = chunks.recv().await {
         any = true;
-        // Late sound is worthless: when nobody reads fast enough it is dropped.
-        if gate.observe(&chunk) == Gate::Open
-            && let Err(mpsc::error::TrySendError::Closed(_)) = out.try_send(chunk)
-        {
-            break;
+        if let Some(dropped) = drops.due(Instant::now()) {
+            tracing::info!(
+                sink,
+                dropped,
+                "sound for the car waits too long; blocks dropped"
+            );
+        }
+        if gate.observe(&chunk) == Gate::Closed {
+            continue;
+        }
+        match out.try_send(chunk) {
+            Ok(()) => drops.passed(),
+            // Late sound is worthless: when nobody reads fast enough it is dropped.
+            Err(mpsc::error::TrySendError::Full(_)) => drops.dropped(),
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
     Ok(any)

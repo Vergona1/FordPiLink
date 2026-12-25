@@ -7,7 +7,7 @@ phone-facing destination API with its web page.
 
 | Module | Role |
 | --- | --- |
-| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music, video and the Spotify app in Android during `MediaInterrupted`, a call and `CarSound`); phone API supervisor (binds again when the server stops) |
+| `lib.rs` | `start()`, `Apps`, `AppsDeps`, `AppsError`; media guard (pauses music, video and the Spotify app in Android during `MediaInterrupted`, a call and `CarSound`, and while the link to the car is gone; what our own players played goes on when it is back within 2 minutes); phone API supervisor (binds again when the server stops) |
 | `uri.rs` | Strict intent-URI builders and input parsing; charset gate and per-app host allow-lists |
 | `navigation.rs` | `Navigator`: destinations, places, fuel along route, cancel, recents |
 | `router.rs` | `DestinationRouter`: one entry point for phone and keyboard destinations; arrival policy |

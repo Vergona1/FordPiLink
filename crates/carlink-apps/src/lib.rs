@@ -18,7 +18,7 @@ use carlink_core::Shutdown;
 use carlink_core::ShutdownHandle;
 use carlink_core::ToastLevel;
 use carlink_core::config::{Config, MockLocationMethod};
-use carlink_core::event::{CoreEvent, EventBus};
+use carlink_core::event::{CoreEvent, EventBus, LinkPhase};
 use carlink_core::nav::Guidance;
 use carlink_core::patience::{Patience, Say};
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
@@ -1158,6 +1158,11 @@ const RESUME_DELAY: Duration = Duration::from_secs(1);
 /// How long the players may take to go on after an interruption.
 const RESUME_BUDGET: Duration = Duration::from_secs(10);
 
+/// When the link to the car is back within this time, the music goes on. A cable that
+/// was touched or a restart of the car's screen takes less. Later the driver has got
+/// used to the silence, or it is another drive.
+const LINK_BACK: Duration = Duration::from_secs(120);
+
 /// One try to silence a player. `true` when it is known to be silent. `ours`
 /// is set as soon as a playing player is asked to pause: the request may reach
 /// it although the answer does not come in time.
@@ -1192,6 +1197,10 @@ struct Holders {
     interrupted: bool,
     in_call: bool,
     car: bool,
+    /// The link to the car dropped: nobody hears us.
+    away: bool,
+    /// The car showed our picture at the last news of the link.
+    linked: bool,
 }
 
 impl Holders {
@@ -1202,6 +1211,13 @@ impl Holders {
             CoreEvent::MediaInterrupted(on) => (&mut self.interrupted, *on, true),
             CoreEvent::Call(call) => (&mut self.in_call, call.status.is_in_call(), false),
             CoreEvent::CarSound(on) => (&mut self.car, *on, false),
+            CoreEvent::Link(link) => {
+                let linked = link.phase == LinkPhase::Streaming;
+                // Before the first picture of a link nothing has dropped.
+                let had = std::mem::replace(&mut self.linked, linked);
+                let away = !linked && (had || self.away);
+                (&mut self.away, away, false)
+            }
             _ => return None,
         };
         let was = std::mem::replace(holder, on);
@@ -1209,13 +1225,21 @@ impl Holders {
     }
 
     fn any(self) -> bool {
-        self.interrupted || self.in_call || self.car
+        self.interrupted || self.in_call || self.car || self.away
+    }
+
+    /// The link did not come back soon. What was paused for it stays so.
+    fn give_up_link(&mut self) {
+        self.away = false;
     }
 }
 
 /// The same as [`media_guard`] for the Spotify app in Android, which plays without
 /// telling anybody. In a task of its own: a call into the container can take
 /// seconds, and the other players must not wait for it.
+///
+/// After a dropped link it stays paused: the built-in player is the one that goes on
+/// by itself.
 async fn android_guard(
     events: EventBus,
     android: Arc<dyn AndroidHost>,
@@ -1250,7 +1274,12 @@ async fn android_guard(
                         if !holders.any() && !ours {
                             asked = wishes.count();
                         }
-                        match holders.take(&event) {
+                        let was_away = holders.away;
+                        let taken = holders.take(&event);
+                        if was_away && !holders.away {
+                            ours = false;
+                        }
+                        match taken {
                             Some(true) => (next, tries) = (Some(now), 0),
                             Some(false) if !holders.any() => {
                                 (next, tries) = (ours.then(|| now + RESUME_DELAY), 0);
@@ -1303,7 +1332,8 @@ async fn android_guard(
 /// (spec 06 section 5). A player that does not answer, or is just starting something, is asked
 /// again until it is silent; after that the user may start it again. A new
 /// interruption cancels a pending resume, and so does what the driver asks a
-/// player for meanwhile. Calls are followed directly:
+/// player for meanwhile. A dropped link to the car counts like an interruption for
+/// [`LINK_BACK`]; after that the players stay paused. Calls are followed directly:
 /// [`CoreEvent::MediaInterrupted`] speaks for the car's audio stream and the
 /// assistant, which may both be done while a call goes on.
 async fn media_guard(
@@ -1339,9 +1369,19 @@ async fn media_guard(
     let mut resume_at: Option<tokio::time::Instant> = None;
     let mut holders = Holders::default();
     let mut asked = 0;
+    let mut link_until = far;
     loop {
         tokio::select! {
             _ = stop.wait() => break,
+            _ = tokio::time::sleep_until(link_until), if holders.away => {
+                holders.give_up_link();
+                if paused_video || paused_music {
+                    tracing::info!("the link did not come back soon: the music stays paused");
+                }
+                (paused_video, paused_music) = (false, false);
+                (pause_at, resume_at) = (None, None);
+                continue;
+            }
             _ = tokio::time::sleep_until(pause_at.unwrap_or(far)), if pause_at.is_some() => {}
             _ = tokio::time::sleep_until(resume_at.unwrap_or(far)), if resume_at.is_some() => {
                 resume_at = None;
@@ -1366,6 +1406,7 @@ async fn media_guard(
                 if !holders.any() && !paused_video && !paused_music {
                     asked = wishes.count();
                 }
+                let was_away = holders.away;
                 let pause = match ev {
                     Ok(event) => match holders.take(&event) {
                         Some(on) => on,
@@ -1374,6 +1415,9 @@ async fn media_guard(
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 };
+                if holders.away && !was_away {
+                    link_until = tokio::time::Instant::now() + LINK_BACK;
+                }
                 if !pause {
                     if !holders.any() {
                         pause_at = None;
@@ -1686,6 +1730,211 @@ mod tests {
         assert!(!browser.calls().iter().any(|(m, p)| plays(m, p)));
         events.publish(CoreEvent::CarSound(false));
         browser.wait_for(ran("v.play()")).await;
+    }
+
+    /// A player in memory that counts how often it was started.
+    #[derive(Default)]
+    struct Tape {
+        plays: std::sync::atomic::AtomicBool,
+        starts: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl MusicPlayer for Tape {
+        async fn search(
+            &self,
+            _: &str,
+            _: &[carlink_core::apps::MusicKind],
+            _: usize,
+        ) -> ServiceResult<Vec<carlink_core::apps::MusicItem>> {
+            unreachable!()
+        }
+        async fn play(
+            &self,
+            _: carlink_core::apps::MusicTarget,
+        ) -> ServiceResult<carlink_core::apps::MusicItem> {
+            unreachable!()
+        }
+        async fn pause(&self) -> ServiceResult<()> {
+            self.plays.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn resume(&self) -> ServiceResult<()> {
+            self.plays.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn next(&self) -> ServiceResult<()> {
+            unreachable!()
+        }
+        async fn previous(&self) -> ServiceResult<()> {
+            unreachable!()
+        }
+        async fn seek(&self, _: carlink_core::apps::SeekTo) -> ServiceResult<()> {
+            unreachable!()
+        }
+        async fn queue(
+            &self,
+            _: carlink_core::apps::MusicTarget,
+        ) -> ServiceResult<carlink_core::apps::MusicItem> {
+            unreachable!()
+        }
+        async fn set_volume(&self, _: u8) -> ServiceResult<()> {
+            unreachable!()
+        }
+        async fn now_playing(&self) -> ServiceResult<Option<carlink_core::NowPlaying>> {
+            let now = serde_json::json!({
+                "source": "spotify", "title": "x",
+                "playing": self.plays.load(std::sync::atomic::Ordering::SeqCst),
+            });
+            Ok(serde_json::from_value(now).unwrap())
+        }
+        async fn set_liked(&self, _: bool) -> ServiceResult<()> {
+            unreachable!()
+        }
+    }
+
+    fn link(phase: LinkPhase) -> CoreEvent {
+        CoreEvent::Link(carlink_core::event::LinkStatus {
+            phase,
+            ..Default::default()
+        })
+    }
+
+    struct Guarded {
+        tape: Arc<Tape>,
+        events: EventBus,
+        wishes: Wishes,
+        _stop: ShutdownHandle,
+    }
+
+    impl Guarded {
+        /// The guard of a player that plays while the car shows our picture.
+        async fn new() -> Self {
+            let tape = Arc::new(Tape::default());
+            tape.plays.store(true, std::sync::atomic::Ordering::SeqCst);
+            let events = EventBus::new(16);
+            let wishes = Wishes::default();
+            let (_stop, stop) = ShutdownHandle::new();
+            let video = YouTubePlayer::new(
+                Config::default().apps.youtube,
+                ChildEnv::inherit(),
+                events.clone(),
+            );
+            tokio::spawn(media_guard(
+                events.clone(),
+                Arc::new(video),
+                tape.clone(),
+                wishes.clone(),
+                stop,
+            ));
+            tokio::task::yield_now().await;
+            let guarded = Self {
+                tape,
+                events,
+                wishes,
+                _stop,
+            };
+            // The first link: nothing dropped before it.
+            assert!(guarded.step(link(LinkPhase::Connecting), 5).await);
+            assert!(guarded.step(link(LinkPhase::Streaming), 5).await);
+            guarded
+        }
+
+        /// Whether it plays `after_s` seconds after `event`.
+        async fn step(&self, event: CoreEvent, after_s: u64) -> bool {
+            self.events.publish(event);
+            tokio::time::sleep(Duration::from_secs(after_s)).await;
+            self.tape.plays.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_waits_for_a_link_that_drops_and_comes_back_soon() {
+        let g = Guarded::new().await;
+        assert!(!g.step(link(LinkPhase::Backoff), 20).await);
+        // The way back has many steps, and none of them is a link.
+        assert!(!g.step(link(LinkPhase::Connecting), 20).await);
+        assert!(!g.step(link(LinkPhase::Negotiated), 20).await);
+        assert!(g.step(link(LinkPhase::Streaming), 3).await);
+        assert_eq!(g.tape.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_stays_paused_when_the_link_was_gone_for_long() {
+        let g = Guarded::new().await;
+        assert!(!g.step(link(LinkPhase::Idle), 125).await);
+        assert!(!g.step(link(LinkPhase::NetworkUp), 5).await);
+        assert!(!g.step(link(LinkPhase::Streaming), 60).await);
+        // Nor does a later interruption bring it back.
+        assert!(!g.step(CoreEvent::MediaInterrupted(true), 5).await);
+        assert!(!g.step(CoreEvent::MediaInterrupted(false), 60).await);
+        // The next drop is like the first.
+        g.tape
+            .plays
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!g.step(link(LinkPhase::Backoff), 5).await);
+        assert!(g.step(link(LinkPhase::Streaming), 3).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_comes_back_starts_nothing_the_driver_had_paused() {
+        let g = Guarded::new().await;
+        g.tape
+            .plays
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!g.step(link(LinkPhase::Backoff), 5).await);
+        assert!(!g.step(link(LinkPhase::Streaming), 60).await);
+        // He asked for silence, or something else, while the link was gone.
+        g.tape
+            .plays
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!g.step(link(LinkPhase::Backoff), 5).await);
+        g.wishes.note();
+        assert!(!g.step(link(LinkPhase::Streaming), 60).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_comes_back_waits_for_a_call_and_the_car() {
+        use carlink_core::{CallState, CallStatus};
+        let g = Guarded::new().await;
+        let call = |status| {
+            CoreEvent::Call(CallState {
+                status,
+                ..CallState::default()
+            })
+        };
+        assert!(!g.step(link(LinkPhase::Backoff), 5).await);
+        assert!(!g.step(call(CallStatus::Active), 5).await);
+        assert!(!g.step(CoreEvent::CarSound(true), 0).await);
+        assert!(!g.step(link(LinkPhase::Streaming), 30).await);
+        assert!(!g.step(call(CallStatus::Idle), 30).await);
+        assert!(g.step(CoreEvent::CarSound(false), 3).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_music_of_android_stays_paused_after_a_dropped_link() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let android = Arc::new(testkit::RecordingHost::ready());
+        let events = EventBus::new(16);
+        let (_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(android_guard(
+            events.clone(),
+            android.clone(),
+            Wishes::default(),
+            stop,
+        ));
+        tokio::task::yield_now().await;
+        android.music_plays.store(true, SeqCst);
+        let step = async |phase| {
+            events.publish(link(phase));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            android.music_plays.load(SeqCst)
+        };
+        assert!(step(LinkPhase::Streaming).await);
+        assert!(!step(LinkPhase::Backoff).await);
+        assert!(!step(LinkPhase::Streaming).await);
     }
 
     #[tokio::test(start_paused = true)]

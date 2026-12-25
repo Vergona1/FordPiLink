@@ -863,7 +863,11 @@ Chromium when it is missing and otherwise only raises its window. There is no se
 HTTP endpoints are those of spec 09 §5.1. The server binds `http.bind_addr`, else the IPv4
 address of `http.interface`; never `0.0.0.0`. The apps react to `CoreEvent::MediaInterrupted`
 and `CarSound` (pause / resume the active player; the Spotify app in Android through
-`carlink-intent music-pause` and `music-play`) and publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
+`carlink-intent music-pause` and `music-play`). A link that drops (`CoreEvent::Link` leaves
+`Streaming`) counts the same way: our Spotify player and YouTube pause, and go on when the car shows
+our picture again within 2 minutes, never over a call, the assistant or the car's own sound, and never
+when the driver had paused them or chose something else. Later they stay paused, and the Spotify app in
+Android always does. The apps publish `NowPlaying`, `Video`, `Nav`, `Foreground` and
 `DestinationArrived`. Cargo feature `librespot` (off by default: its audio back ends need C) adds
 the in-process Connect device and its announcement through avahi; without it Spotify is controlled
 through the Web API on whatever Connect device carries `apps.spotify.device_name`.

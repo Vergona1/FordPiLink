@@ -33,6 +33,13 @@ impl Shape {
             can_hold: call.can_hold,
         }
     }
+
+    /// How many calls there are.
+    fn calls(self) -> usize {
+        usize::from(self.status != CallStatus::Idle)
+            + usize::from(self.waits)
+            + usize::from(self.second)
+    }
 }
 
 /// A number that was just dialled here.
@@ -42,8 +49,8 @@ struct Dialled {
     since_ms: u64,
     /// `ShellState::dial_failures` then.
     failures: u64,
-    /// The call that was up, and whether another one was on hold.
-    before: (CallStatus, bool),
+    /// How the call that was up stood.
+    before: CallStatus,
 }
 
 /// What changed a moment ago.
@@ -57,6 +64,10 @@ pub(crate) struct Guard {
     slot_ms: Option<u64>,
     dialled: Option<Dialled>,
     answered_ms: Option<u64>,
+    /// One of several calls was ended here, and the phone has not said so.
+    ended_ms: Option<u64>,
+    /// A call went away, and another one stayed.
+    lost_ms: Option<u64>,
     moved_ms: Option<u64>,
     /// `ShellState::call_failures` at the last picture.
     failures: u64,
@@ -96,6 +107,21 @@ impl Guard {
         self.answered_ms = Some(now_ms);
     }
 
+    /// End means the call that the driver sees. It does not while a number was only just
+    /// dialled, and not for a second tap: that one would end the other call.
+    pub(crate) fn may_end(&self, now_ms: u64) -> bool {
+        self.dialled.is_none()
+            && !is_new(self.lost_ms, now_ms, NEW_MS)
+            && !is_new(self.ended_ms, now_ms, PHONE_MS)
+    }
+
+    /// The call that is up was ended here. A lone one can be ended again at once.
+    pub(crate) fn note_ended(&mut self, call: &CallState, now_ms: u64) {
+        if Shape::of(call).calls() > 1 {
+            self.ended_ms = Some(now_ms);
+        }
+    }
+
     /// A number may be dialled.
     pub(crate) fn may_dial(&self, now_ms: u64) -> bool {
         !self.call_is_new(now_ms)
@@ -118,7 +144,7 @@ impl Guard {
             incoming: up.incoming,
         });
         self.dialled = Some(Dialled {
-            before: (up.status, up.held.is_some()),
+            before: up.status,
             failures: state.dial_failures,
             call: CallState {
                 status: CallStatus::Dialing,
@@ -149,9 +175,14 @@ impl ShellApp {
             guard.call_ms = Some(now_ms);
             guard.answered_ms = None;
         }
-        // It still rings: the next tap must count.
+        if was.is_some_and(|was| was.calls() > call.calls()) {
+            guard.ended_ms = None;
+            guard.lost_ms = (call.calls() > 0).then_some(now_ms);
+        }
+        // It still rings, or is still up: the next tap must count.
         if std::mem::replace(&mut guard.failures, state.call_failures) != state.call_failures {
             guard.answered_ms = None;
+            guard.ended_ms = None;
         }
         if std::mem::replace(&mut guard.contacts, state.contacts_changed) != state.contacts_changed
         {
@@ -161,8 +192,13 @@ impl ShellApp {
         if before.is_some() && slot.is_some() && before != slot {
             guard.slot_ms = Some(now_ms);
         }
+        // The first call on hold is not yet the new one: End would mean the first.
+        let begun = matches!(call.status, CallStatus::Dialing | CallStatus::Alerting);
         let over = |d: &Dialled| {
-            (call.status, call.second) != d.before
+            let beside = d.before == CallStatus::Active;
+            begun
+                || call.second
+                || (!beside && call.status != d.before)
                 || call.waits
                 || !state.call.phone_connected
                 || state.dial_failures != d.failures
@@ -461,6 +497,134 @@ mod tests {
             assert!(car.app.guard.dialled().is_none());
             assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
         }
+    }
+
+    /// A connected call.
+    fn up() -> CallState {
+        CallState {
+            status: CallStatus::Active,
+            name: Some("Alex Demo".into()),
+            phone_connected: true,
+            can_add: true,
+            ..CallState::default()
+        }
+    }
+
+    #[test]
+    fn a_second_tap_on_answer_does_not_end_all_calls() {
+        let mut car = Car::new(1334);
+        car.app.open(Screen::Phone);
+        let waits = CallState {
+            waiting: Some(WaitingCall::default()),
+            ..up()
+        };
+        car.app.show_event(ShellEvent::Call(waits));
+        car.pass(33);
+        car.pass(1_000);
+        // The upper part of Answer, where End all comes.
+        let answer = pos2(car.place("Answer").x, 90.0);
+        assert_eq!(car.tap(answer), [ShellCommand::Call(CallCommand::Answer)]);
+        let two = CallState {
+            held: Some(WaitingCall::default()),
+            ..up()
+        };
+        car.app.show_event(ShellEvent::Call(two));
+        car.pass(33);
+        assert_eq!(car.tap(answer), []);
+        car.pass(NEW_MS);
+        let all = ShellCommand::Call(CallCommand::HangUpAll);
+        assert_eq!(car.tap(answer), [all], "it lies there");
+    }
+
+    #[test]
+    fn a_second_tap_on_end_leaves_the_other_call() {
+        for (place, name) in [
+            ("screen", "\"End\""),
+            ("bar", "dock-end"),
+            ("search", "End call"),
+        ] {
+            for status in [CallStatus::Active, CallStatus::Dialing] {
+                let mut car = Car::new(1334);
+                if place == "bar" {
+                    let app = AppId::Waze;
+                    car.app.show_event(ShellEvent::Foreground { app });
+                } else {
+                    car.app.open(Screen::Phone);
+                }
+                car.app.contact_filter_open = place == "search";
+                let two = CallState {
+                    status,
+                    held: Some(WaitingCall::default()),
+                    ..up()
+                };
+                let show = |car: &mut Car, call: &CallState| {
+                    car.app.show_event(ShellEvent::Call(call.clone()));
+                    car.pass(33);
+                };
+                show(&mut car, &two);
+                car.pass(1_000);
+                let end = car.place(name);
+
+                // The phone has not said yet that the first tap ended one.
+                car.app.guard.note_ended(&two, car.now);
+                assert_eq!(car.tap(end), [], "{place}: it is being ended");
+                // The other call goes on.
+                show(&mut car, &up());
+                assert_eq!(car.tap(end), [], "{place}: that is the other call");
+                car.pass(NEW_MS);
+                let hang_up = ShellCommand::Call(CallCommand::HangUp);
+                assert_eq!(car.tap(end), [hang_up], "{place}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_end_of_one_of_two_calls_waits_for_the_phone() {
+        let two = CallState {
+            held: Some(WaitingCall::default()),
+            ..up()
+        };
+        for (call, again) in [(up(), true), (two, false)] {
+            let mut car = Car::new(1334);
+            car.app.state.call = call;
+            car.pass(33);
+            car.pass(1_000);
+            car.app.send(ShellCommand::Call(CallCommand::HangUp));
+            assert_eq!(car.app.guard.may_end(car.now), again);
+            // A phone that says nothing does not block End for good.
+            assert!(car.app.guard.may_end(car.now + PHONE_MS));
+            // Nor one that refused.
+            car.app.state.call_failures += 1;
+            car.app.watch_guard(car.now);
+            assert!(car.app.guard.may_end(car.now));
+        }
+    }
+
+    #[test]
+    fn end_stays_off_while_only_the_first_call_is_reported_on_hold() {
+        let mut car = Car::new(1334);
+        car.app.open(Screen::Phone);
+        car.app.show_event(ShellEvent::Call(up()));
+        car.pass(33);
+        car.pass(1_000);
+        let end = car.place("\"End\"");
+        let state = &car.app.state;
+        car.app.guard.note_dialled("5", None, state, car.now);
+        let mut call = CallState {
+            status: CallStatus::Held,
+            ..up()
+        };
+        car.app.show_event(ShellEvent::Call(call.clone()));
+        car.pass(33);
+        car.pass(1_000);
+        assert!(car.app.guard.dialled().is_some());
+        assert_eq!(car.tap(end), []);
+        call.status = CallStatus::Dialing;
+        call.held = Some(WaitingCall::default());
+        car.app.show_event(ShellEvent::Call(call));
+        car.pass(33);
+        assert!(car.app.guard.dialled().is_none());
+        assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
     }
 
     #[test]

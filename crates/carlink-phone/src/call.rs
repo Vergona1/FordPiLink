@@ -159,13 +159,14 @@ impl CallTracker {
         self.calls.len()
     }
 
-    /// The call being shown, which is also the one "end" acts on: an active call
-    /// first, then an outgoing one, a held one, and one that rings.
+    /// The call being shown, which is also the one "end" acts on: an outgoing call
+    /// first, then an active one, a held one, and one that rings. A call dialled beside
+    /// another is there before the phone reports the first one as held.
     pub fn primary_id(&self) -> Option<&str> {
         const ORDER: [RemoteState; 6] = [
-            RemoteState::Active,
             RemoteState::Alerting,
             RemoteState::Dialing,
+            RemoteState::Active,
             RemoteState::Held,
             RemoteState::Incoming,
             RemoteState::Waiting,
@@ -178,6 +179,15 @@ impl CallTracker {
         let primary = self.primary_id();
         self.first_in(RemoteState::Held)
             .filter(|id| Some(*id) != primary)
+    }
+
+    /// The connected call behind the one being shown: on hold, or about to be while
+    /// another one is dialled.
+    fn behind_id(&self) -> Option<&str> {
+        let primary = self.primary_id();
+        self.first_in(RemoteState::Active)
+            .filter(|id| Some(*id) != primary)
+            .or_else(|| self.held_behind_id())
     }
 
     /// `true` when the only call is on hold.
@@ -263,7 +273,7 @@ impl CallTracker {
             signal: self.levels.signal,
             battery: self.levels.battery,
             waiting: other(self.waiting_id()),
-            held: other(self.held_behind_id()),
+            held: other(self.behind_id()),
             // The backend knows this, not the calls.
             can_hold: false,
             can_add: false,
@@ -469,6 +479,24 @@ mod tests {
         add(&mut t, "b", RemoteState::Dialing, Some("2"));
         assert_eq!(t.primary_id(), Some("b"));
         assert!(!t.only_held());
+    }
+
+    #[test]
+    fn a_call_dialled_beside_an_active_one_is_the_one_shown_and_ended() {
+        for state in [RemoteState::Dialing, RemoteState::Alerting] {
+            let mut t = CallTracker::new();
+            connect(&mut t);
+            add(&mut t, "a", RemoteState::Active, Some("1"));
+            add(&mut t, "b", state, Some("2"));
+            assert_eq!(t.primary_id(), Some("b"));
+            let two = t.snapshot();
+            assert_eq!(two.status, status_of(state));
+            assert_eq!(two.number.as_deref(), Some("2"));
+            let first = two.held.expect("the first call is behind it");
+            assert_eq!(first.number.as_deref(), Some("1"));
+            // Not on hold yet, so there is nothing to swap with.
+            assert_eq!(t.held_behind_id(), None);
+        }
     }
 
     #[test]

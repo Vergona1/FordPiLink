@@ -326,7 +326,9 @@ impl ShellApp {
         let sign = Rect::from_center_size(place.center(), vec2(side, side));
         icons::paint(painter, icon, sign, ink);
         // It was the other one a moment ago: this tap was meant for that.
-        if response.clicked() && !self.guard.slot_is_new(self.motion.now()) {
+        let now = self.motion.now();
+        let meant = !self.guard.slot_is_new(now) && (slot != Slot::End || self.guard.may_end(now));
+        if response.clicked() && meant {
             a.push(action);
         }
     }

@@ -528,7 +528,7 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
         "incoming" | "incoming-map" | "ring" => CallStatus::Incoming,
         "held" => CallStatus::Held,
         "active" | "muted" | "long" | "unknown" | "keypad" | "add" | "home" | "two" | "waiting"
-        | "map" | "waiting-map" => CallStatus::Active,
+        | "three" | "map" | "waiting-map" => CallStatus::Active,
         _ => return None,
     };
     let since = carlink_shell::app::unix_ms().saturating_sub(83_000);
@@ -544,13 +544,14 @@ fn call(screen: &str) -> Option<(CallState, bool)> {
         muted: word == "muted",
         audio_in_car: (status == CallStatus::Active).then_some(word != "muted"),
         active_since_unix_ms: connected.then_some(since),
-        held: matches!(word, "two" | "second")
+        held: matches!(word, "two" | "second" | "three")
             .then(|| party("Sam Sample"))
             .flatten(),
-        waiting: word
-            .starts_with("waiting")
-            .then(|| party("Sam Sample"))
-            .flatten(),
+        waiting: match word {
+            "three" => party("Kim Example"),
+            _ if word.starts_with("waiting") => party("Sam Sample"),
+            _ => None,
+        },
         can_add: true,
         ..CallState::default()
     };

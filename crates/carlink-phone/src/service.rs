@@ -2147,7 +2147,18 @@ mod tests {
         // Only dialled: the first call is not ended, swapped or held by us.
         assert_eq!(*h.log.lock().unwrap(), ["dial:5550102031"]);
 
-        // The phone holds the first one, and End is for the new one.
+        // The new one is there before the phone says that it holds the first: End is
+        // for the new one already.
+        let second = added("/ag0/call1", RemoteState::Dialing, Some("5550102031"));
+        h.events.send(second).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Dialing).await;
+        assert_eq!(state.number.as_deref(), Some("5550102031"));
+        assert_eq!(state.held.unwrap().number.as_deref(), Some("1"));
+        h.telephony.hang_up().await.unwrap();
+        let last = h.log.lock().unwrap().pop();
+        assert_eq!(last.as_deref(), Some("hangup:/ag0/call1"));
+
+        // The same once it is on hold.
         let first = "/ag0/call0";
         let held = HfpEvent::CallChanged {
             id: first.into(),
@@ -2156,9 +2167,14 @@ mod tests {
             name: None,
         };
         h.events.send(held).await.unwrap();
-        let second = added("/ag0/call1", RemoteState::Dialing, Some("5550102031"));
-        h.events.send(second).await.unwrap();
-        let state = wait_state(&mut calls, |s| s.status == CallStatus::Dialing).await;
+        let ringing = HfpEvent::CallChanged {
+            id: "/ag0/call1".into(),
+            state: RemoteState::Alerting,
+            number: Some("5550102031".into()),
+            name: None,
+        };
+        h.events.send(ringing).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.status == CallStatus::Alerting).await;
         assert!(state.held.is_some());
         refused(h.telephony.dial("5550102032").await.unwrap_err());
         h.telephony.hang_up().await.unwrap();

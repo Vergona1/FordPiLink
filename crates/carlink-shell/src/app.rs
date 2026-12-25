@@ -805,6 +805,9 @@ impl ShellApp {
         {
             self.guard.note_answered(self.motion.now());
         }
+        if matches!(command, ShellCommand::Call(CallCommand::HangUp)) {
+            self.guard.note_ended(&self.state.call, self.motion.now());
+        }
         match command {
             ShellCommand::Call(CallCommand::HangUp)
                 if self.state.call.status == CallStatus::Incoming =>

@@ -1119,6 +1119,25 @@ fn a_call_is_ended_with_end_and_its_time_is_white() {
 }
 
 #[test]
+fn the_names_of_the_buttons_are_whole_with_three_calls() {
+    for width in WIDTHS {
+        for in_car in [true, false] {
+            let mut stage = Stage::new(width, |app| {
+                call(app, CallStatus::Active);
+                app.state.call.held = Some(Default::default());
+                app.state.call.waiting = Some(Default::default());
+            });
+            stage.app.state.call.audio_in_car = Some(in_car);
+            let words: Vec<String> = stage.words().into_iter().map(|w| w.text).collect();
+            let sound = if in_car { "To phone" } else { "To car" };
+            for name in ["End", "Mute", "End all", sound] {
+                assert!(words.iter().any(|w| w == name), "{width} {name}: {words:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fuel_stops_show_the_distance_and_when_they_came() {
     for width in WIDTHS {
         let mut stage = Stage::new(width, |app| app.open(Screen::Fuel));

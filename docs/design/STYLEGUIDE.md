@@ -249,7 +249,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 - **What a call needs less often** stands as thin pills at the top right: where the sound goes, End all,
   and Hold where the phone link can do that.
   "Sound to car" is filled while the sound is on the phone. While a second call waits its card has that place:
-  they are in the row then, and the keypad is not there.
+  they are in the row then, the sound as "To phone" or "To car", and the keypad is not there.
 - **Add Call** opens the pages of the phone (Calls, Contacts, Keypad) while the call goes on. "Back to call", in the
   accent colour, is at the top right, and End is in the side bar. Whoever is chosen is called at once, and the first
   call goes on hold. Until the phone has begun with the new one all buttons are off: End could mean the first.
@@ -273,7 +273,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 - **What was just tapped shows at once**: pause, like, shuffle and repeat, before the player has answered; after
   4 s without an answer the truth is back. A finger on the time bar moves the knob, and the song goes there once,
   where the finger is lifted. 160 px above or below the bar nothing happens.
-- **Buttons of a call** take no tap for 0.6 s after they changed their meaning; only ending does. After a tap that
+- **Buttons of a call** take no tap for 0.6 s after they changed their meaning; only End and Answer do, not End all.
+  End takes none for 0.6 s after one of two calls went away, nor before the phone has said what became of the last
+  tap on it: a second tap would end the other call. After a tap that
   moved them, as on Keypad, none does. One tap on Answer or Decline is
   enough. "Calling" is there with the tap, and nobody else can be called until it began or failed. A single call on
   hold says "Resume it on your iPhone", and its Mute is off.

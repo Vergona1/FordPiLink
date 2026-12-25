@@ -341,7 +341,8 @@ impl ShellApp {
         // Without the keyboard its key is not there either.
         let keys = self.state.gates.keyboard_allowed;
         let mut close = !keys && button("Done", Look::Primary, 180.0);
-        if in_call && button("End call", Look::Danger, 230.0) {
+        let ends = in_call && button("End call", Look::Danger, 230.0);
+        if ends && self.guard.may_end(self.motion.now()) {
             a.push(UiAction::Send(ShellCommand::Call(CallCommand::HangUp)));
         }
         let mut input = pen.g.rect(field);
@@ -452,16 +453,16 @@ impl ShellApp {
         let Some(does) = tapped.filter(|_| !self.guard.has_moved(now)) else {
             return;
         };
-        // The buttons have just come under the finger. Ending is never wrong, and a call
-        // that rings may be answered at once.
+        // The buttons have just come under the finger. A call may be ended and one that
+        // rings answered at once, but End all comes where Answer was.
         let settled = !self.guard.call_is_new(now);
-        let always = [
-            CallCommand::HangUp,
-            CallCommand::HangUpAll,
-            CallCommand::Answer,
-        ];
+        let meant = |command: &CallCommand| match command {
+            CallCommand::HangUp => self.guard.may_end(now),
+            CallCommand::Answer => true,
+            _ => settled,
+        };
         match does {
-            Does::Send(command) if settled || always.contains(&command) => {
+            Does::Send(command) if meant(&command) => {
                 a.push(UiAction::Send(ShellCommand::Call(command)));
             }
             Does::Keypad if settled => {
@@ -744,6 +745,14 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
     }
     if call.waiting.is_some() {
         // Its card has the top edge, and there are no keys: they get the room of those.
+        // The long names do not fit below a round button.
+        for button in &mut quiet {
+            button.label = match button.label {
+                "Sound to phone" => "To phone",
+                "Sound to car" => "To car",
+                label => label,
+            };
+        }
         row.append(&mut quiet);
         return (row, quiet);
     }
@@ -1126,7 +1135,7 @@ mod tests {
         assert_eq!(names(&quiet), ["End all", "Sound to phone"]);
         call.waiting = Some(WaitingCall::default());
         let (row, quiet) = call_row(&call, false, true);
-        assert_eq!(names(&row), ["End", "Mute", "End all", "Sound to phone"]);
+        assert_eq!(names(&row), ["End", "Mute", "End all", "To phone"]);
         assert!(quiet.is_empty());
         // A second call can be added, but not to two.
         let mut call = CallState {

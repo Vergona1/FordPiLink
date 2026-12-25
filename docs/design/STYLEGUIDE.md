@@ -131,8 +131,9 @@ turn, End or Back comes or goes, nothing else moves.
 - Spotify is the built-in player, as on the home screen. The Android app is an entry of its own and can have
   a place too.
 - An app that is not installed leaves its place empty. It is back there when it returns.
-- The next turn has the room from y 560 to 688 (see "Next turn"), End or Back the 90 px from 688 to 778, and
-  Home, a main control, the 104 px below. Where one of them is not there its room stays empty.
+- The next turn has the room from y 560 to 676 (see "Next turn"), End or Back the 90 px from 676 to 766, and
+  Home, a main control, the 104 px from 778 on. The 12 px between them take no tap, because one tap ends a call.
+  The red button of End is drawn 80 px high, clear of the turn. Where one of them is not there its room stays empty.
 - Back is there only over an external app. Our own deeper pages have a round Back at the top left.
 - Holding Home over an app opens the sheet to type into it.
 - The bar stands on the picture of the home screen or of the song, else on the plain ground.
@@ -142,10 +143,10 @@ turn, End or Back comes or goes, nothing else moves.
 It shows only what the navigation app tells, while that app is not in front. Beside every other app it is
 there, together with Back, and beside the other map app too.
 
-- **In the side bar**: a ground of 132 x 118 px at y 624, an arrow of 66, the distance in 42 bold with its unit
-  in 31. No name of a road: there is no room to read one. The whole room of 148 x 128 takes the tap, which
+- **In the side bar**: a ground of 132 x 112 px at y 618, an arrow of 66, the distance in 42 bold with its unit
+  in 31. No name of a road: there is no room to read one. The whole room of 148 x 116 takes the tap, which
   opens the map of the route. Not there: beside the map that gives the turn, beside any map while nobody knows
-  whose turn it is, during a call (End), and while apps are arranged.
+  whose turn it is, and while apps are arranged. During a call it stays, above End.
 - **Beside an app** it is there and gone at once, without a fade, and the bar is drawn again only when its arrow,
   number or word changes.
 - **On the home screen**: one line above the icons, y 8 to 82, from x 168 to the right margin: the arrow (64),

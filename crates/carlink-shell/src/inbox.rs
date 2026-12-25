@@ -109,9 +109,19 @@ pub struct Inbox {
     imperial: Option<bool>,
     /// The app in front, if it is none of our screens: only the side bar is ours then.
     in_front: Option<AppId>,
+    /// The side bar is not drawn either: a video fills the screen.
+    bar_hidden: bool,
 }
 
 impl Inbox {
+    /// The UI tells whether its picture has no side bar. `true` when the bar is back and
+    /// something came meanwhile that may have woken nobody.
+    #[must_use]
+    pub fn hide_bar(&mut self, hidden: bool) -> bool {
+        let was = std::mem::replace(&mut self.bar_hidden, hidden);
+        was && !hidden && !self.is_empty()
+    }
+
     /// Queues one input, merging it into a queued snapshot of the same kind when
     /// there is one after the last link transition.
     pub fn push(&mut self, input: ShellInput) {
@@ -137,7 +147,7 @@ impl Inbox {
     /// reports every second does not: beside a map nothing of it is on the screen,
     /// and the page that shows it looks by itself. A turn counts only when something
     /// else of it is shown: beside an app that is what the side bar has room for, and
-    /// beside the map it comes from nothing.
+    /// beside the map it comes from, or without the side bar, nothing.
     pub fn is_news(&mut self, input: &ShellInput) -> bool {
         let ShellInput::Event(event) = input else {
             (self.turn, self.turn_app) = ([None, None], None);
@@ -155,7 +165,7 @@ impl Inbox {
                 }
                 let map = self.in_front.as_ref().and_then(AppId::nav_app);
                 let hidden = |app: Option<NavApp>| map.is_some() && app == map;
-                if hidden(was_app) && hidden(self.turn_app) {
+                if self.bar_hidden || (hidden(was_app) && hidden(self.turn_app)) {
                     return false;
                 }
                 let bar_only = self.in_front.is_some();

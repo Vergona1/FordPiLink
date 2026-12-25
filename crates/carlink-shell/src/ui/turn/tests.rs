@@ -262,12 +262,12 @@ fn the_turn_gives_way_to_all_that_has_its_place_already() {
         r.say("turn");
         r.app.state.foreground = None;
         assert_eq!(r.places(1_000), (true, true));
-        // End of a call; the screen of the phone has its own.
+        // On the screen of the phone, and on the others above End of the call.
         r.app.state.call.status = CallStatus::Active;
         r.draw(33, vec![]);
         assert_eq!(r.places(1_000), (true, false));
         r.app.apply(UiAction::Home);
-        assert_eq!(r.places(1_000), (false, true));
+        assert_eq!(r.places(1_000), (true, true));
         // A call that rings has its card where the line is.
         r.app.state.call.status = CallStatus::Incoming;
         assert_eq!(r.places(1_000), (true, false));
@@ -349,15 +349,26 @@ fn beside_an_app_nothing_in_the_bar_moves_for_a_turn() {
         same(&bar_hits(&mut r, 33));
         let gone = bar_hits(&mut r, GAP_MS);
         assert_eq!(gone, still, "{size}: the gap is over");
-        // End takes the place of Back, and the turn waits for it.
+        // End takes the place of Back, and the turn stays above it.
         r.say("turn");
         r.app.state.call.status = CallStatus::Active;
         let call = bar_hits(&mut r, 33);
-        assert!(!call.iter().any(|(_, n)| n.contains("dock-turn")));
         let place = |all: &[(Rect, String)], name: &str| {
-            all.iter().find(|(_, n)| n.contains(name)).map(|n| n.0)
+            let found = all.iter().find(|(_, n)| n.contains(name));
+            found.map(|n| n.0).expect(name)
         };
-        assert_eq!(place(&call, "dock-end"), place(&still, "dock-back"));
+        let end = place(&call, "dock-end");
+        assert_eq!(end, place(&still, "dock-back"));
+        assert_eq!(call.len(), still.len() + 1, "{size}: the turn is there too");
+        assert!(place(&call, "dock-turn").bottom() <= end.top());
+        // A tap for Home that lands too high does not end the call.
+        let clear = place(&call, "dock-home").top() - end.bottom();
+        assert!(clear >= l.px(bar::SLOT_CLEAR) - 0.01, "{size}: {clear}");
+        for y in [end.bottom() + 1.0, end.bottom() + clear - 1.0] {
+            r.app.sent.clear();
+            r.tap(pos2(end.center().x, y));
+            assert!(r.app.sent.is_empty(), "{size} {y}: {:?}", r.app.sent);
+        }
     }
 }
 
@@ -372,14 +383,23 @@ fn beside_an_app_a_tap_goes_back_or_opens_the_map() {
     let app = AppId::GoogleMaps;
     assert!(r.app.sent.contains(&ShellCommand::Launch { app }));
 
-    let mut r = Reel::new("1334x882");
-    r.say("maps");
-    r.app.state.foreground = Some(spotify());
-    r.draw(33, vec![]);
-    r.draw(1_000, vec![]);
-    r.app.sent.clear();
-    r.tap(pos2(bar::CX, bar::SLOT_CY));
-    assert!(r.app.opening.is_none() && !r.app.sent.is_empty());
+    // Back shows the screen it was opened from, Home the home screen.
+    for (cy, wanted) in [
+        (bar::SLOT_CY, Screen::Settings),
+        (bar::HOME_CY, Screen::Home),
+    ] {
+        let mut r = Reel::new("1334x882");
+        r.say("maps");
+        r.app.open(Screen::Settings);
+        r.app.state.foreground = Some(spotify());
+        r.draw(33, vec![]);
+        r.draw(1_000, vec![]);
+        r.app.sent.clear();
+        r.tap(pos2(bar::CX, cy));
+        assert!(r.app.opening.is_none());
+        assert!(r.app.sent.contains(&ShellCommand::GoHome));
+        assert_eq!(r.app.stack.current(), wanted);
+    }
 }
 
 #[test]

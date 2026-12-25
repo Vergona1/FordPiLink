@@ -279,7 +279,7 @@ impl ShellApp {
     fn draw_slot(&self, ui: &Ui, l: &Layout, p: &Palette, a: &mut Vec<UiAction>) {
         let Some(slot) = self.dock_slot() else { return };
         let hit = l.bar_hit(bar::SLOT_CY, bar::SLOT.y);
-        let place = l.bar_place(bar::SLOT_CY, bar::SLOT);
+        let place = l.bar_place(bar::SLOT_CY, bar::END);
         let (salt, icon, fill, ink, action) = match slot {
             Slot::End => (
                 "dock-end",
@@ -297,6 +297,14 @@ impl ShellApp {
             ),
         };
         let response = widgets::hit(ui, hit, salt);
+        // A tap beside a button counts for the nearest one. This room takes it instead,
+        // so that one for Home that lands too high does not end a call.
+        let clear = Rect::from_min_max(
+            pos2(hit.left(), hit.bottom()),
+            pos2(hit.right(), l.y(bar::HOME_HIT.top())),
+        );
+        let id = ui.scope_id().with("dock-clear");
+        ui.interact(clear, id, egui::Sense::click_and_drag());
         let painter = ui.painter();
         let radius = place.height() * 0.3;
         painter.rect_filled(place, radius, fill);
@@ -306,7 +314,7 @@ impl ShellApp {
         } else {
             press.paint_sign(painter, place.center(), l.px(bar::PRESSED), p);
         }
-        let side = place.height() * if slot == Slot::End { 0.8 } else { 0.62 };
+        let side = place.height() * if slot == Slot::End { 0.86 } else { 0.7 };
         let sign = Rect::from_center_size(place.center(), vec2(side, side));
         icons::paint(painter, icon, sign, ink);
         if response.clicked() {

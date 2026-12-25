@@ -108,6 +108,12 @@ impl Transport {
         }
     }
 
+    /// Tells the queue whether the side bar is there to show a turn. `true` when it has
+    /// to be drawn again (see `Inbox::hide_bar`).
+    fn hide_bar(&self, hidden: bool) -> bool {
+        matches!(self, Self::Daemon { inbox, .. } if inbox::lock(inbox).hide_bar(hidden))
+    }
+
     /// Collects everything that arrived since the last frame.
     fn drain(&mut self, unix_ms: u64, out: &mut Vec<ShellInput>) {
         match self {
@@ -1706,7 +1712,11 @@ impl eframe::App for ShellApp {
         let mut root = ui.new_child(egui::UiBuilder::new().max_rect(layout.screen()));
         let mut actions: Vec<UiAction> = Vec::new();
 
-        if !self.dock_hidden(&ctx, now) {
+        let no_dock = self.dock_hidden(&ctx, now);
+        if self.transport.hide_bar(no_dock) {
+            ctx.request_repaint();
+        }
+        if !no_dock {
             egui::Panel::left("dock")
                 .exact_size(layout.dock_w)
                 .show_separator_line(false)
@@ -3402,6 +3412,42 @@ mod tests {
         full.textures_delta.clear();
         assert_eq!(out, KeyboardOutput::default());
         assert_eq!(text, "abc");
+    }
+
+    #[test]
+    fn a_turn_does_not_wake_a_fullscreen_video() {
+        let mut app = demo();
+        app.pump(0);
+        launch(&mut app, AppId::YouTube);
+        let (commands, _queue) = tokio::sync::mpsc::channel(8);
+        let queue = inbox::shared();
+        app.transport = Transport::Daemon {
+            commands,
+            inbox: Arc::clone(&queue),
+            _thread: std::thread::spawn(|| {}),
+        };
+        app.state.video.fullscreen = true;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut ShellApp, now| {
+            app.set_clock(now);
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = egui::RawInput::default();
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        let turn = |metres| {
+            let mut guidance = crate::demo::turn("turn");
+            guidance.as_mut().expect("a turn").metres_to_turn = Some(metres);
+            ShellInput::Event(Box::new(ShellEvent::Turns { guidance }))
+        };
+        draw(&mut app, 60_000);
+        draw(&mut app, 60_000);
+        assert!(inbox::lock(&queue).is_news(&turn(1_500)), "the bar lingers");
+        draw(&mut app, 60_000 + DOCK_LINGER_MS);
+        assert!(!inbox::lock(&queue).is_news(&turn(300)));
+        app.state.video.fullscreen = false;
+        draw(&mut app, 61_000 + DOCK_LINGER_MS);
+        assert!(inbox::lock(&queue).is_news(&turn(150)));
     }
 
     #[test]

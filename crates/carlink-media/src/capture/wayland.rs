@@ -28,6 +28,7 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -74,8 +75,8 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 use super::{
-    BUFFERS, CapturedFrame, Damage, FailureRun, FrameSource, OutputMode, Pixels, drawn_at,
-    mark_filled, wire_time,
+    BUFFERS, CapturedFrame, Damage, FailureRun, FrameSource, OutputMode, Pixels, apply_twice,
+    drawn_at, mark_filled, wire_time,
 };
 use crate::error::MediaError;
 
@@ -493,10 +494,14 @@ impl Fitted {
 
         if let Some(manager) = output_manager.as_ref() {
             match wait_until(&mut queue, &mut events, CONFIGURE_WAIT, |e| e.manager_done) {
-                Ok(()) if !wanted() => {}
-                Ok(()) => {
-                    configure_output(&mut queue, &mut events, &qh, manager, output_mode, &picked)?
-                }
+                Ok(()) => configure_output(
+                    &mut queue,
+                    &mut events,
+                    &qh,
+                    manager,
+                    (output_mode, &picked),
+                    wanted,
+                )?,
                 Err(e) => tracing::error!(
                     error = %e,
                     wanted_width = output_mode.width,
@@ -970,7 +975,8 @@ fn wait_until(
 
 /// Sets the head of the captured output (`output_name`; the first head when the output has no
 /// name) to the requested mode, unless it has it already. The rate matters as much as the
-/// size: Android and every app draw at the rate of the output.
+/// size: Android and every app draw at the rate of the output. `still_wanted` is asked before
+/// every try.
 /// A failure is logged with both sizes and is not fatal: the mismatch warning of the
 /// video worker then explains the black border.
 fn configure_output(
@@ -978,8 +984,8 @@ fn configure_output(
     events: &mut Events,
     qh: &QueueHandle<Events>,
     manager: &ZwlrOutputManagerV1,
-    wanted: OutputMode,
-    output_name: &str,
+    (wanted, output_name): (OutputMode, &str),
+    still_wanted: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     let Some(head) = events.heads.first().cloned() else {
         tracing::error!("no output head reported; the output stays at its current size");
@@ -1008,7 +1014,7 @@ fn configure_output(
     }
     let name = head.name.clone().unwrap_or_default();
     let mode_mhz = i32::try_from(wanted.fps.max(1).saturating_mul(1000)).unwrap_or(60_000);
-    for attempt in 0..2 {
+    apply_twice(still_wanted, || {
         events.config_result = None;
         let serial = events.manager_serial.unwrap_or(0);
         let config: ZwlrOutputConfigurationV1 = manager.create_configuration(serial, qh, ());
@@ -1035,12 +1041,12 @@ fn configure_output(
                     fps = wanted.fps,
                     "output mode set"
                 );
-                return Ok(());
             }
-            Some(ConfigOutcome::Cancelled) if attempt == 0 => {
-                // The output changed under us: take the new serial and try once more.
+            Some(ConfigOutcome::Cancelled) => {
+                // The output changed under us: take the new serial for another try.
                 events.manager_done = false;
                 wait_until(queue, events, CONFIGURE_WAIT, |e| e.manager_done)?;
+                return Ok(ControlFlow::Continue(()));
             }
             outcome => {
                 tracing::error!(
@@ -1053,11 +1059,10 @@ fn configure_output(
                     wanted_height = wanted.height,
                     "could not set the output mode; another size does not match the encoder"
                 );
-                return Ok(());
             }
         }
-    }
-    Ok(())
+        Ok(ControlFlow::Break(()))
+    })
 }
 
 fn remaining(deadline: Instant) -> Duration {

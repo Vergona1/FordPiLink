@@ -675,6 +675,39 @@ mod tests {
         assert!(news(turn(150, |now| now.app = Some(NavApp::GoogleMaps))));
         assert!(news(turn(150, same)));
         assert!(!news(turn(60, same)));
+        // During a call the turn is there above End.
+        assert!(news(front(AppId::Android("com.spotify.music".into()))));
+        let status = carlink_core::CallStatus::Active;
+        assert!(news(ShellEvent::Call(carlink_core::CallState {
+            status,
+            ..Default::default()
+        })));
+        assert!(news(turn(300, same)));
+    }
+
+    #[test]
+    fn without_the_side_bar_a_turn_wakes_nothing() {
+        let mut inbox = inbox::Inbox::default();
+        let input = |event| ShellInput::Event(Box::new(event));
+        let turn = |metres| {
+            let mut guidance = crate::demo::turn("turn");
+            guidance.as_mut().expect("a turn").metres_to_turn = Some(metres);
+            input(ShellEvent::Turns { guidance })
+        };
+        let app = carlink_core::AppId::YouTube;
+        inbox.is_news(&input(ShellEvent::Foreground { app }));
+        assert!(inbox.is_news(&turn(1_500)));
+        assert!(!inbox.hide_bar(true));
+        assert!(!inbox.is_news(&turn(300)));
+        let call = ShellEvent::Call(Default::default());
+        assert!(inbox.is_news(&input(call)), "it brings the bar back");
+        // Nothing came between the last look and the picture with the bar, or a turn.
+        assert!(!inbox.hide_bar(false));
+        assert!(!inbox.hide_bar(true));
+        inbox.push(turn(150));
+        assert!(inbox.hide_bar(false), "it is drawn once more");
+        assert!(!inbox.hide_bar(false));
+        assert!(inbox.is_news(&turn(60)));
     }
 
     #[test]

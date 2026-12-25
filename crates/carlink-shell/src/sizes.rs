@@ -145,32 +145,36 @@ pub mod bar {
     pub const NEWS_DOT: f32 = 24.0;
 
     /// End of a call, or Back in an Android app.
-    pub const SLOT_CY: f32 = 733.0;
-    /// Its button and hit area.
+    pub const SLOT_CY: f32 = 721.0;
+    /// Its hit area; it is as wide as the bar.
     pub const SLOT: Vec2 = vec2(115.0, 90.0);
+    /// The red button of End in it, clear of the ground of the turn.
+    pub const END: Vec2 = vec2(115.0, 80.0);
+    /// Between it and Home a tap does nothing: one tap ends a call.
+    pub const SLOT_CLEAR: f32 = 12.0;
     /// The circle that shows a press on Back or Home, clear of what is beside them.
     pub const PRESSED: f32 = 90.0;
 
     /// The next turn: all the room between the apps and End or Back.
-    pub const TURN_HIT: Rect = rect(0.0, 560.0, WIDTH, 128.0);
+    pub const TURN_HIT: Rect = rect(0.0, 560.0, WIDTH, 116.0);
     /// Centre of its ground.
-    pub const TURN_CY: f32 = 624.0;
+    pub const TURN_CY: f32 = 618.0;
     /// Its ground.
-    pub const TURN: Vec2 = vec2(132.0, 118.0);
+    pub const TURN: Vec2 = vec2(132.0, 112.0);
     /// The corners of the ground.
     pub const TURN_RADIUS: f32 = 30.0;
     /// Edge of the arrow.
     pub const TURN_ARROW: f32 = 66.0;
     /// Centre of the arrow.
-    pub const TURN_ARROW_CY: f32 = 603.0;
+    pub const TURN_ARROW_CY: f32 = 599.0;
     /// Text size of the distance. Bold; its unit has [`MIN_TEXT`].
     pub const TURN_TEXT: f32 = 42.0;
     /// Centre of the distance.
-    pub const TURN_TEXT_CY: f32 = 656.0;
+    pub const TURN_TEXT_CY: f32 = 651.0;
     /// Centre of the word above a distance without an arrow.
-    pub const TURN_WORD_CY: f32 = 599.0;
+    pub const TURN_WORD_CY: f32 = 593.0;
     /// Centre of that distance.
-    pub const TURN_ALONE_CY: f32 = 643.0;
+    pub const TURN_ALONE_CY: f32 = 637.0;
     /// Edge of the icon of the map while no turn is known.
     pub const TURN_APP: f32 = 62.0;
 
@@ -570,6 +574,8 @@ mod tests {
             assert!(bottom - top >= MIN_TOUCH);
         }
         const { assert!(bar::HOME_HIT.max.y - bar::HOME_HIT.min.y >= MAIN_TOUCH) };
+        let slot = bar::SLOT_CY + bar::SLOT.y / 2.0;
+        assert_eq!(slot + bar::SLOT_CLEAR, bar::HOME_HIT.top());
         let turn = bar::TURN_HIT;
         let ground = Rect::from_center_size(pos2(bar::CX, bar::TURN_CY), bar::TURN);
         assert!(turn.contains_rect(ground) && bar::PANEL.contains_rect(ground));

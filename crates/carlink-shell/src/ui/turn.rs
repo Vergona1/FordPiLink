@@ -416,7 +416,7 @@ impl ShellApp {
         }
     }
 
-    /// The turn below the apps, while there is no End and no map that shows it itself.
+    /// The turn below the apps, unless its own map is in front, which shows it itself.
     pub(super) fn draw_dock_turn(
         &mut self,
         ui: &Ui,
@@ -424,7 +424,7 @@ impl ShellApp {
         p: &Palette,
         a: &mut Vec<UiAction>,
     ) {
-        let free = !self.call_in_dock() && self.home.arranging.is_none() && !self.turn.beside_map;
+        let free = self.home.arranging.is_none() && !self.turn.beside_map;
         let on = free && self.turn.held;
         // Beside an app a fade would cost several pictures of a map that moves.
         let at_once = !free || self.state.external_foreground();

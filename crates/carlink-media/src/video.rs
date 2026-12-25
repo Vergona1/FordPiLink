@@ -86,16 +86,29 @@ const MISMATCH_LOG_EVERY_US: u64 = 10_000_000;
 /// Runs the video pipeline until shutdown or until the request channel closes.
 pub async fn run_video(
     cfg: Arc<Config>,
+    requests: tokio::sync::mpsc::Receiver<VideoRequest>,
+    out: Sender<EncodedVideo>,
+    shutdown: Shutdown,
+) -> Result<(), MediaError> {
+    let media = cfg.media.clone();
+    let fit = move |mode, wanted: &dyn Fn() -> bool| capture::fit_output(&media, mode, wanted);
+    run_video_with(cfg, requests, out, shutdown, fit).await
+}
+
+/// [`run_video`], with what sets the size of the output.
+async fn run_video_with(
+    cfg: Arc<Config>,
     mut requests: tokio::sync::mpsc::Receiver<VideoRequest>,
     out: Sender<EncodedVideo>,
     mut shutdown: Shutdown,
+    fit: impl FnOnce(OutputMode, &dyn Fn() -> bool) -> Result<(), MediaError> + Send + 'static,
 ) -> Result<(), MediaError> {
     let (ends_tx, mut ends_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerEnd>();
     // Before the first request is taken: the size the car wants has to come last.
-    let (media, standby) = (cfg.media.clone(), standby_mode(&cfg));
+    let standby = standby_mode(&cfg);
     tokio::select! {
         () = shutdown.wait() => return Ok(()),
-        () = fit_first(move |wanted| capture::fit_output(&media, standby, wanted), FIT_WAIT) => {}
+        () = fit_first(move |wanted| fit(standby, wanted), FIT_WAIT) => {}
     }
     let mut sup = Supervisor::new(cfg, out, ends_tx);
     let mut control = VideoControl::new();
@@ -2516,6 +2529,29 @@ mod tests {
         .await;
         go.send(()).unwrap();
         assert_eq!(told.recv(), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn the_pipeline_sets_the_standby_size_before_it_takes_a_request() {
+        let cfg = Config::default();
+        let standby = standby_mode(&cfg);
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(1);
+        req_tx.send(VideoRequest::Stop).await.unwrap();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
+        let (_handle, shutdown) = carlink_core::shutdown::ShutdownHandle::new();
+        let (tell, told) = std::sync::mpsc::channel();
+        // The queue has one place: it stays taken until the request is.
+        let queue = req_tx.clone();
+        let fit = move |mode, wanted: &dyn Fn() -> bool| {
+            std::thread::sleep(Duration::from_millis(100));
+            tell.send((mode, wanted(), queue.capacity())).unwrap();
+            Ok(())
+        };
+        let task = tokio::spawn(run_video_with(Arc::new(cfg), req_rx, out_tx, shutdown, fit));
+        drop(req_tx);
+        let end = tokio::time::timeout(Duration::from_secs(10), task).await;
+        end.expect("it ends with its requests").unwrap().unwrap();
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [(standby, true, 0)]);
     }
 
     #[tokio::test]

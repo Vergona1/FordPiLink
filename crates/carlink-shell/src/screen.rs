@@ -34,6 +34,8 @@ pub enum Screen {
     BluetoothSwitches,
     /// Pairing codes for "send from iPhone" and Bluetooth.
     Pairing,
+    /// The switch of the Wi-Fi, its networks and their passwords.
+    Wifi,
 }
 
 impl Screen {
@@ -52,6 +54,7 @@ impl Screen {
             Self::Bluetooth => "iPhone",
             Self::BluetoothSwitches => "Bluetooth",
             Self::Pairing => "Pairing",
+            Self::Wifi => "Wi-Fi",
         }
     }
 
@@ -71,7 +74,8 @@ impl Screen {
             | Self::SideBar
             | Self::Bluetooth
             | Self::BluetoothSwitches
-            | Self::Pairing => AppId::Settings,
+            | Self::Pairing
+            | Self::Wifi => AppId::Settings,
         })
     }
 

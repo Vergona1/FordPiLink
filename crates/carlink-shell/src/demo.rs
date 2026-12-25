@@ -21,6 +21,9 @@ use carlink_core::nav::{Guidance, GuidanceState, NavAction, Turn, TurnKind};
 use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
+use carlink_core::wifi::{
+    WifiCommand, WifiLock, WifiNetwork, WifiPassword, WifiState, WifiTrouble,
+};
 use carlink_core::{
     AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallKind, CallRecord,
     CallState, Contact, ContactsRead, Destination, DestinationSource, GeoPoint, LinkPhase,
@@ -240,6 +243,37 @@ const VIDEOS: &[(&str, &str, u32)] = &[
     ("Relaxing lake sounds", "Calm Water", 3600),
 ];
 
+/// Made-up networks: the name, how strong, what it asks for, and whether it is known.
+const WIFI: &[(&str, u8, WifiLock, bool)] = &[
+    ("demo network", 3, WifiLock::Password, true),
+    ("Demo Phone", 2, WifiLock::Password, true),
+    ("Cabin by the Lake", 0, WifiLock::Password, true),
+    ("Blue Door", 3, WifiLock::Password, false),
+    ("Coffee Place", 2, WifiLock::Open, false),
+    ("Office", 1, WifiLock::Unsupported, false),
+];
+/// How long joining one takes, s.
+const WIFI_JOIN_S: u8 = 3;
+
+fn demo_wifi() -> WifiState {
+    let network = |(name, bars, lock, known): &(&str, u8, WifiLock, bool)| WifiNetwork {
+        name: (*name).to_owned(),
+        bars: *bars,
+        lock: *lock,
+        known: *known,
+        hidden: false,
+    };
+    WifiState {
+        available: true,
+        on: true,
+        joined: Some(WIFI[0].0.to_owned()),
+        online: Some(true),
+        networks: WIFI.iter().map(network).collect(),
+        looked: true,
+        ..WifiState::default()
+    }
+}
+
 /// The fake daemon.
 #[derive(Debug)]
 pub struct FakeDaemon {
@@ -264,6 +298,9 @@ pub struct FakeDaemon {
     /// Seconds the first call has been connected; `None` once the second one rang.
     waiting_in: Option<u8>,
     spotify: SpotifyStatus,
+    wifi: WifiState,
+    /// The network that is being joined, with its password, and the seconds left.
+    wifi_join: Option<(WifiNetwork, Option<WifiPassword>, u8)>,
     /// The sign-in whose page is open, and the seconds left.
     sign_in: Option<(SpotifyAccount, u8)>,
     /// The sign-in page is in front.
@@ -445,6 +482,8 @@ impl FakeDaemon {
                 connect_device: SignInState::SignedOut,
                 detail: None,
             },
+            wifi: demo_wifi(),
+            wifi_join: None,
             sign_in: None,
             browser_front: false,
             assistant_step: 0,
@@ -481,6 +520,7 @@ impl FakeDaemon {
         daemon.push(ShellEvent::Apps { apps: demo_apps() });
         daemon.push(ShellEvent::Foreground { app: AppId::Home });
         daemon.push(ShellEvent::Settings(daemon.settings.clone()));
+        daemon.push(ShellEvent::Wifi(daemon.wifi.clone()));
         daemon.push(ShellEvent::Spotify(daemon.spotify.clone()));
         daemon.push(ShellEvent::Pairing(daemon.pairing.clone()));
         daemon.push(ShellEvent::Recents {
@@ -650,6 +690,7 @@ impl FakeDaemon {
                 self.push(ShellEvent::Spotify(self.spotify.clone()));
             }
             ShellCommand::Pairing(cmd) => self.pairing_cmd(cmd),
+            ShellCommand::Wifi(cmd) => self.wifi_cmd(cmd),
             ShellCommand::Assistant { start } => {
                 if start {
                     self.assistant_active = true;
@@ -1070,6 +1111,75 @@ impl FakeDaemon {
         self.push(ShellEvent::Call(self.call.clone()));
     }
 
+    fn wifi_cmd(&mut self, cmd: WifiCommand) {
+        match cmd {
+            WifiCommand::Look => return,
+            WifiCommand::SetOn { on } => {
+                self.wifi.on = on;
+                self.wifi_join = None;
+                self.wifi.joining = None;
+                self.wifi.joined = on.then(|| WIFI[0].0.to_owned());
+                self.wifi.online = Some(on);
+            }
+            WifiCommand::Join {
+                name,
+                password,
+                hidden,
+            } => {
+                self.wifi.joining = Some(name.clone());
+                self.wifi.failed = None;
+                let network = self.wifi.network(&name).cloned();
+                let network = network.unwrap_or(WifiNetwork {
+                    name,
+                    bars: if hidden { 2 } else { 0 },
+                    ..WifiNetwork::default()
+                });
+                self.wifi_join = Some((network, password, WIFI_JOIN_S));
+            }
+            WifiCommand::Forget { name } => {
+                if self.wifi.joined.as_ref() == Some(&name) {
+                    self.wifi.joined = None;
+                    self.wifi.online = Some(false);
+                }
+                self.wifi.networks.retain(|n| n.name != name || n.bars > 0);
+                for network in &mut self.wifi.networks {
+                    network.known &= network.name != name;
+                }
+            }
+        }
+        self.tell_wifi();
+    }
+
+    /// The Wi-Fi, and what the dock shows of it.
+    fn tell_wifi(&mut self) {
+        self.settings.wifi_ssid = self.wifi.joined.clone();
+        self.settings.online = self.wifi.online;
+        self.push(ShellEvent::Wifi(self.wifi.clone()));
+        self.push(ShellEvent::Settings(self.settings.clone()));
+    }
+
+    /// The network is joined, or not: eight zeros are the wrong password of the demo.
+    fn finish_wifi(&mut self, mut network: WifiNetwork, password: Option<WifiPassword>) {
+        self.wifi.joining = None;
+        let trouble = if network.bars == 0 {
+            Some(WifiTrouble::OutOfRange)
+        } else if password.is_some_and(|p| p.expose() == "00000000") {
+            Some(WifiTrouble::WrongPassword)
+        } else {
+            None
+        };
+        if let Some(trouble) = trouble {
+            self.wifi.failed = Some((network.name, trouble));
+        } else {
+            self.wifi.joined = Some(network.name.clone());
+            network.known = true;
+            self.wifi.networks.retain(|n| n.name != network.name);
+            self.wifi.networks.insert(0, network);
+            self.wifi.online = Some(true);
+        }
+        self.tell_wifi();
+    }
+
     fn pairing_cmd(&mut self, cmd: PairingCommand) {
         match cmd {
             PairingCommand::StartHttpPairing => {
@@ -1297,6 +1407,13 @@ impl FakeDaemon {
                     incoming: true,
                 });
                 self.push(ShellEvent::Call(self.call.clone()));
+            }
+        }
+        if let Some((network, password, left)) = self.wifi_join.take() {
+            if left > 1 {
+                self.wifi_join = Some((network, password, left - 1));
+            } else {
+                self.finish_wifi(network, password);
             }
         }
         if let Some((account, left)) = self.sign_in {
@@ -1642,6 +1759,21 @@ mod tests {
 
     fn drain(d: &mut FakeDaemon) -> Vec<ShellEvent> {
         std::iter::from_fn(|| d.pop_event()).collect()
+    }
+
+    #[test]
+    fn the_dock_of_the_demo_follows_the_wifi() {
+        let mut daemon = daemon();
+        for on in [false, true] {
+            daemon.wifi_cmd(WifiCommand::SetOn { on });
+            let mut settings = drain(&mut daemon).into_iter().filter_map(|e| match e {
+                ShellEvent::Settings(s) => Some(s),
+                _ => None,
+            });
+            let last = settings.next_back().unwrap();
+            assert_eq!(last.wifi_ssid.is_some(), on);
+            assert_eq!(last.online, Some(on));
+        }
     }
 
     #[test]

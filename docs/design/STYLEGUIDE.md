@@ -299,6 +299,19 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
   contacts, the favorites and the recents ended, and names the switch of a missing one. "Ask again" reads them
   at once; until the answers are there it says "Asking" and takes no taps.
+- **Settings > Wi-Fi**: as on the phone. The switch, and below it the network in use with a check mark; then "My
+  networks" and "Other networks", the strongest first; "Other…" is for one that hides its name. A row has a lock,
+  the arcs of the Wi-Fi sign as bars and a chevron. The second line says only what is not as usual: "No internet yet",
+  "Joining…", "Not in range", "Wrong password". A row leads to the page of its network with Join and Forget, which asks
+  for a second tap; a new network with a password leads to the field at once. "Join" is grey for a network that is not
+  in range, unless it hides its name. A known one is always tried with its saved password; after "Wrong password" there
+  is also "New password". While the car moves there is Join, but
+  no keyboard: "Stop the car to type the password."
+- **Password**: the field in the bar beside the circle, "Show" next to it, and the words about it below: what is
+  missing, that it is joining, or what went wrong. After a wrong password the typed one stays, to be corrected. It is
+  gone when the page is left. The key that confirms says "Join"; it is grey until
+  the password can be one, and while the network is joined. Meanwhile the waiting sign stands beside "Joining…".
+- The first page of the settings and the list of the networks have no arrows; they move under the finger.
 - **Search**: a field of 100, three suggestions at most, keys at least 87 high. Chips are Fuel, Home and
   Work; recent destinations are rows with a clock.
 - **Set up with your phone**: title and code in the frame of every screen, the steps beside the code. What
@@ -396,6 +409,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | New song | The words change at once; cover and ground cross over | 233 ms |
 | Clock's pill, when the assistant begins or ends | Colour only | 167 ms |
 | Picture of an app that opens | A fade | 133 ms |
+| Waiting sign, while a network is joined | Eight spokes, the brightest steps on. Only while the driver waits for an answer, a minute at most | once around in 1 s |
 | Day / night | Colours cross over; they wait while a finger is down | 400 ms |
 
 - The values are in `motion.rs`. A place is worked out from the time that has passed, never from counted
@@ -403,7 +417,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 - What is drawn takes its taps at its final place at once. A new touch or change goes on from where things are.
 - Over a map nothing moves: cards are there at once, and only the colour of the clock's pill changes. The
   phone screen of a call is always there at once.
-- `reduce_motion` leaves the fades only.
+- `reduce_motion` leaves the fades only; the waiting sign stands still.
 - Never: bounce, live blur, an endless pulse, running text.
 - To look at it: with `SNAPSHOT_FILM=8` the example `snapshot` writes the pictures of the way to a card, a
   page or an app that opens.

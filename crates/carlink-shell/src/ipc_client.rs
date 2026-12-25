@@ -85,6 +85,7 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::Call(_) => "call",
         ShellCommand::Spotify(_) => "spotify",
         ShellCommand::Pairing(_) => "pairing",
+        ShellCommand::Wifi(_) => "wifi",
         ShellCommand::Assistant { .. } => "assistant",
         ShellCommand::SetSetting { .. } => "set_setting",
         ShellCommand::GetSettings => "get_settings",

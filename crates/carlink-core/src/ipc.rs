@@ -14,8 +14,9 @@
 //! * Unknown message types and unknown fields are ignored by both sides
 //!   ([`decode_line`] returns `Ok(None)` for them), so either process can be
 //!   updated first.
-//! * Secrets never travel here. The shell learns only whether a key is
-//!   configured ([`SettingsSnapshot`]).
+//! * Secrets never travel to the shell. It learns only whether a key is
+//!   configured ([`SettingsSnapshot`]). One goes the other way: the password of a
+//!   Wi-Fi network that is typed on the car screen ([`WifiCommand::Join`]).
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ use crate::nav::{
     Destination, Guidance, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion,
 };
 use crate::vehicle::{MotionState, VehicleState};
+use crate::wifi::{WifiCommand, WifiState};
 
 /// Protocol version. Bump the major part on incompatible changes.
 pub const IPC_VERSION: u32 = 1;
@@ -401,6 +403,8 @@ pub enum ShellCommand {
     Spotify(SpotifyCommand),
     /// Pairing.
     Pairing(PairingCommand),
+    /// Wi-Fi.
+    Wifi(WifiCommand),
     /// The on-screen microphone button, or the overlay's close button.
     Assistant {
         /// `true` to open or barge in, `false` to close.
@@ -675,6 +679,8 @@ pub enum ShellEvent {
     Spotify(SpotifyStatus),
     /// Pairing state.
     Pairing(PairingState),
+    /// Wi-Fi.
+    Wifi(WifiState),
     /// Settings summary.
     Settings(SettingsSnapshot),
     /// A toast.
@@ -898,6 +904,16 @@ mod tests {
                 app: AppId::YouTube,
             },
             ShellCommand::Pairing(PairingCommand::ConfirmBluetoothPasskey { accept: true }),
+            ShellCommand::Wifi(WifiCommand::Look),
+            ShellCommand::Wifi(WifiCommand::SetOn { on: false }),
+            ShellCommand::Wifi(WifiCommand::Join {
+                name: "Truck \"5\"".into(),
+                password: Some(crate::wifi::WifiPassword::new(" [p] \\ \"q\" ")),
+                hidden: true,
+            }),
+            ShellCommand::Wifi(WifiCommand::Forget {
+                name: "Truck".into(),
+            }),
             ShellCommand::SetSetting {
                 key: "nav.default_app".into(),
                 value: serde_json::json!("waze"),
@@ -916,6 +932,19 @@ mod tests {
     fn events_round_trip() {
         let dest = Destination::from_query("coffee", DestinationSource::Shortcut);
         let events = vec![
+            ShellEvent::Wifi(WifiState {
+                available: true,
+                on: true,
+                joined: Some("Truck".into()),
+                failed: Some(("Home".into(), crate::wifi::WifiTrouble::OutOfRange)),
+                networks: vec![crate::wifi::WifiNetwork {
+                    name: "Truck".into(),
+                    bars: 3,
+                    known: true,
+                    ..Default::default()
+                }],
+                ..WifiState::default()
+            }),
             ShellEvent::Hello {
                 version: IPC_VERSION,
             },

@@ -18,6 +18,7 @@ use carlink_core::ipc::{
     PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
 };
 use carlink_core::nav::MapTurn;
+use carlink_core::wifi::WifiCommand;
 use carlink_core::{
     AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
     MusicPlayer, NavDelivery, NavOutcome, NavRequest, Navigator, ServiceError, ServiceResult,
@@ -33,6 +34,7 @@ use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use crate::hub::{Hub, Snapshot};
 use crate::settings::Settings;
 use crate::watch::gate;
+use crate::wifi::Wifi;
 
 /// A shell that says nothing at first, or stops reading, is dropped.
 const HELLO_WAIT: Duration = Duration::from_secs(5);
@@ -64,6 +66,7 @@ pub struct Services {
     pub spotify: SpotifyAccounts,
     /// Hears of the colours the owner chose.
     pub android: Arc<dyn AndroidHost>,
+    pub wifi: Wifi,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -260,6 +263,8 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::GetRecents
         // The CarPlay session takes one request at a time by itself.
         | C::SwitchScreenSize
+        // Only passed on: the Wi-Fi has a queue of its own.
+        | C::Wifi(_)
         | C::Music(
             MusicCommand::Search { .. }
             | MusicCommand::Browse { .. }
@@ -339,6 +344,7 @@ fn trouble(name: &str) -> &'static str {
         "call.find_contacts" => "Could not search the contacts",
         "call.read_lists" => "Could not ask the phone",
         "pairing" => "Pairing did not work",
+        "wifi" => "Could not change the Wi-Fi",
         "set_setting" => "Setting not saved",
         music if music.starts_with("music.") => "Could not control the music",
         video if video.starts_with("video.") => "Could not control the video",
@@ -421,6 +427,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
         C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
         C::Pairing(_) => "pairing",
+        C::Wifi(_) => "wifi",
         C::Assistant { .. } => "assistant",
         C::Dictate { .. } => "dictate",
         C::SetSetting { .. } => "set_setting",
@@ -740,6 +747,23 @@ async fn perform(
         ShellCommand::Video(command) => return video(to, command, reply).await,
         ShellCommand::Call(command) => return call(to, command, reply).await,
         ShellCommand::Pairing(command) => return pairing(to, command).await,
+        ShellCommand::Wifi(command) => {
+            // Only with the keyboard there is something new to type.
+            let typed = matches!(&command, WifiCommand::Join { password, hidden, .. }
+                if *hidden || password.is_some());
+            let gate = if typed {
+                gate(&to.hub, |g| g.0, "The keyboard")
+            } else {
+                Ok(())
+            };
+            let done = gate.and_then(|()| to.wifi.send(command));
+            if done.is_err() {
+                // The screen already shows what it asked for.
+                let wifi = to.hub.read(|s| s.wifi.clone());
+                to.hub.tell(ShellEvent::Wifi(wifi));
+            }
+            return done;
+        }
         ShellCommand::SetSetting { key, value } => {
             let result = to.settings.set(&key, value).await;
             // Also when it could not be saved: the screen has it already.
@@ -1091,6 +1115,30 @@ pub(crate) mod tests {
         assert_eq!(cfg.shell.app_size_pct, 125);
     }
 
+    /// The screen shows "Joining" at once, so it has to hear of a refusal, and of the
+    /// same one again.
+    #[tokio::test]
+    async fn a_refused_wifi_command_is_answered_with_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, _replies) = mpsc::channel(8);
+        let (_, mut screen) = to.hub.attach();
+        for _ in 0..2 {
+            while screen.try_recv().is_ok() {}
+            let join = WifiCommand::Join {
+                name: "Truck".into(),
+                password: None,
+                hidden: false,
+            };
+            // There is no Wi-Fi here.
+            let done = perform(&to, ShellCommand::Wifi(join), &AppId::Settings, &reply).await;
+            assert!(done.is_err());
+            let told = std::iter::from_fn(|| screen.try_recv().ok());
+            let wifi = told.filter(|e| matches!(**e, ShellEvent::Wifi(_)));
+            assert_eq!(wifi.count(), 1);
+        }
+    }
+
     /// A launcher with an open sign-in page.
     struct SignInPage;
 
@@ -1191,6 +1239,7 @@ pub(crate) mod tests {
             bluetooth: phone.bluetooth,
             spotify: apps.spotify,
             android: apps.android,
+            wifi: Wifi::default(),
         };
         (Arc::new(services), stop)
     }

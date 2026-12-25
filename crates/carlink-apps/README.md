@@ -41,7 +41,7 @@ phone-facing destination API with its web page.
 | `encode.rs` | Base64url, SHA-256, random tokens and codes |
 | `android_size.rs` | How large Android draws |
 | `android_health.rs`, `android_watch.rs`, `waydroid/heal.rs` | Whether Android works, and starting it again |
-| `bin/carlink-intent.rs` | Root helper for the Android container |
+| `bin/carlink-intent.rs` | Root helper for the Android container, and for saving and removing a Wi-Fi network |
 
 ## Configuration
 
@@ -199,6 +199,9 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
+- `wifi-add` and `wifi-forget` save and remove a Wi-Fi network for `carlinkd`. The network comes on
+  stdin and is checked again; the helper writes the profile (for root only, mode 0600) and has `nmcli`
+  load it. It removes nothing but Wi-Fi networks and never prints a name or a password.
 - Pairing: open for 5 minutes and for one phone. The QR code holds a 256-bit secret in
   the fragment of the link, which a browser never sends. The page takes it out of
   the address bar first and proves that it has it. The six digits are the

@@ -33,7 +33,7 @@ if [ "$PURGE" = 1 ] && [ "$YES" = 0 ] && ! pretend; then
 fi
 
 step "services"
-for u in carlink-shell carlinkd carlink-probe carlink-compositor; do
+for u in carlink-shell carlinkd carlink-probe carlink-compositor carlink-wifi-on; do
     run systemctl disable --now "$u.service" || true
 done
 

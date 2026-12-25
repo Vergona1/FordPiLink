@@ -56,6 +56,9 @@
 //! - `turns <on|off>`: gives our own app (and no other) the right to read
 //!   notifications, or takes it away; prints `turns=on`, `turns=off`,
 //!   `turns=absent` (an app without that service) or `turns=refused`
+//! - `wifi-add`: saves the Wi-Fi network that stands as JSON on stdin; prints `saved`
+//! - `wifi-forget <uuid>`: removes a saved Wi-Fi network (and no other connection);
+//!   prints `forgotten` or `absent`. Neither of the two can say a password
 //! - `has-companion`: prints `yes` or `no`, whether that app is installed
 //!
 //! The number and length of the arguments are bounded, and `waydroid` runs
@@ -90,6 +93,8 @@ use carlink_core::nav::NavApp;
 
 #[path = "carlink-intent/android.rs"]
 mod android;
+#[path = "carlink-intent/wifi.rs"]
+mod wifi;
 
 /// The Waydroid executable. Absolute, because this runs as root.
 const WAYDROID: &str = "/usr/bin/waydroid";
@@ -211,9 +216,11 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["companion-off"] => companion_off().map(Some),
         ["turns", "on"] => turns(true).map(Some),
         ["turns", "off"] => turns(false).map(Some),
+        ["wifi-add"] => wifi::add(std::io::stdin()).map(Some),
+        ["wifi-forget", id] => wifi::forget(id).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | wifi-add | wifi-forget <uuid> | has-companion"
         ),
     }
 }

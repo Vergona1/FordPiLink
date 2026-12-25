@@ -8,6 +8,7 @@ use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::nav::Guidance;
+use carlink_core::wifi::WifiState;
 use carlink_core::{
     AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
     PhoneLists, ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony,
@@ -19,10 +20,10 @@ use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::hub::{Hub, Snapshot};
-use crate::network;
 use crate::resume::Clock;
 use crate::settings::Settings;
 use crate::setup;
+use crate::wifi::Wifi;
 
 /// The page in front is asked this often, so that the keyboard opens soon
 /// after a tap on its text field.
@@ -30,9 +31,6 @@ const PAGE_IN_FRONT: Duration = Duration::from_millis(500);
 
 /// A player behind another app only feeds the car's now-playing line.
 const PAGE_BEHIND: Duration = Duration::from_secs(3);
-
-/// How often the network status on the Settings screen is looked up.
-const NETWORK_EVERY: Duration = Duration::from_secs(15);
 
 /// How often the supply voltage is looked at. The kernel shows an alarm for about
 /// two seconds.
@@ -59,6 +57,7 @@ pub struct Sources {
     pub vehicle: VehicleBus,
     pub carplay: carlink_airplay::CarPlayHandle,
     pub clock: Arc<dyn Clock>,
+    pub wifi: Wifi,
 }
 
 /// Feeds the hub from the bus. `rx` must have been subscribed before anything
@@ -298,9 +297,7 @@ fn join_pairing(http: &PairingState, bluetooth: &PairingState) -> PairingState {
 
 /// Keeps the settings summary current.
 pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
-    let mut net = network::Follow::default();
-    let mut tick = tokio::time::interval(NETWORK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut wifi = src.wifi.watch();
     // Only the Pi may have no battery for its clock.
     let unsure = || cfg!(target_os = "linux") && src.clock.now().is_none();
     let set = async {
@@ -313,14 +310,16 @@ pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
     loop {
         // Everything but the network is there at once: the first screen must
         // not wait for it.
+        let net = wifi.borrow_and_update().clone();
         src.hub.show(ShellEvent::Settings(SettingsSnapshot {
             clock_unsure,
-            ..summary(&src, net.now()).await
+            ..summary(&src, &net).await
         }));
         tokio::select! {
             () = shutdown.wait() => return,
             () = src.refresh.notified() => {}
-            _ = tick.tick() => net.take(network::status().await),
+            // Its sender is in `src`, so it does not end.
+            _ = wifi.changed() => {}
             () = &mut set, if clock_unsure => clock_unsure = false,
         }
     }
@@ -372,7 +371,7 @@ fn clock_mhz(sys: &Path) -> Option<u32> {
     Some(khz / 1_000)
 }
 
-async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
+async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
     let cfg = src.settings.current();
     let files = cfg.clone();
     let (openai_key, assistant_spend) = tokio::task::spawn_blocking(move || {
@@ -395,7 +394,7 @@ async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
         openai_key,
         assistant_spend,
         spotify_account: Some(src.hub.read(|s| spotify_text(&s.spotify)).to_owned()),
-        wifi_ssid: net.ssid.clone(),
+        wifi_ssid: net.joined.clone(),
         online: net.online,
         clock_unsure: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),

@@ -71,6 +71,12 @@ pub enum IconKind {
     Fuel,
     /// Wi-Fi arcs.
     Wifi,
+    /// The lowest of them: a weak network.
+    WifiWeak,
+    /// Two of them.
+    WifiFair,
+    /// A closed padlock.
+    Lock,
     /// A phone with waves: linked without a wire. Not the mark of the standard.
     Bluetooth,
     /// Clock face.
@@ -167,6 +173,9 @@ impl IconKind {
         Self::Mute,
         Self::Fuel,
         Self::Wifi,
+        Self::WifiWeak,
+        Self::WifiFair,
+        Self::Lock,
         Self::Bluetooth,
         Self::Clock,
         Self::Check,
@@ -230,6 +239,9 @@ impl IconKind {
             Self::Mute => "mute",
             Self::Fuel => "fuel",
             Self::Wifi => "wifi",
+            Self::WifiWeak => "wifi weak",
+            Self::WifiFair => "wifi fair",
+            Self::Lock => "lock",
             Self::Bluetooth => "bluetooth",
             Self::Clock => "clock",
             Self::Check => "ok",
@@ -797,12 +809,23 @@ fn sign(kind: IconKind) -> Drawing {
                 .line(&[(7.8, 8.6), (10.2, 8.6)])
                 .bent(1.6, &hose)
         }
-        IconKind::Wifi => {
-            for r in [5.0, 9.2, 13.4] {
+        IconKind::Wifi | IconKind::WifiFair | IconKind::WifiWeak => {
+            let arcs = match kind {
+                IconKind::WifiWeak => 1,
+                IconKind::WifiFair => 2,
+                _ => 3,
+            };
+            for r in [5.0, 9.2, 13.4].into_iter().take(arcs) {
                 d = d.arc(12.0, 18.6, r, -135.0, -45.0);
             }
             d.disc(12.0, 18.6, 1.7)
         }
+        IconKind::Lock => d
+            .outline(2.4, &[(5.2, 10.8), (18.8, 10.8), (18.8, 21.0), (5.2, 21.0)])
+            .line(&[(8.0, 10.4), (8.0, 7.4)])
+            .arc(12.0, 7.4, 4.0, 180.0, 360.0)
+            .line(&[(16.0, 7.4), (16.0, 10.4)])
+            .disc(12.0, 15.9, 1.6),
         IconKind::Bluetooth => d
             .frame(3.2, 3.0, 12.4, 21.0, 2.0)
             .line(&[(7.2, 17.4), (8.4, 17.4)])
@@ -1553,7 +1576,7 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 58);
+        assert_eq!(total, 61);
     }
 
     /// The apps with a tile of our own drawing.
@@ -1737,7 +1760,9 @@ mod tests {
     #[test]
     fn a_drawing_keeps_inside_its_grid_and_in_the_middle() {
         let n = 240;
-        for kind in IconKind::ALL {
+        // These two lie on the whole sign, in the same place.
+        let parts = [IconKind::WifiWeak, IconKind::WifiFair];
+        for kind in IconKind::ALL.iter().filter(|kind| !parts.contains(kind)) {
             let mask = drawn(&sign(*kind), n, n as f32 / 24.0);
             let (mut low, mut high) = ([n; 2], [0; 2]);
             for (i, _) in mask.iter().enumerate().filter(|(_, a)| **a > 0.5) {

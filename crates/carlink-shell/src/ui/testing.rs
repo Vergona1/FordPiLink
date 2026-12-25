@@ -101,7 +101,9 @@ mod screens {
                         third of that name, with everything that goes with it";
 
     /// Screens with a list that moves under the finger.
-    const LISTS: [&str; 9] = [
+    const LISTS: [&str; 11] = [
+        "settings",
+        "wi-fi",
         "music",
         "contact",
         "favourites",
@@ -210,6 +212,21 @@ mod screens {
             ("bluetooth", |app| app.open(Screen::BluetoothSwitches)),
             ("display", |app| app.open(Screen::Display)),
             ("side bar", |app| app.open(Screen::SideBar)),
+            ("wi-fi", |app| app.open(Screen::Wifi)),
+            ("wi-fi off", |app| assert!(app.show_page("wifi-off"))),
+            ("network", |app| assert!(app.show_page("wifi-network"))),
+            ("network in use", |app| {
+                assert!(app.show_page("wifi-joined"))
+            }),
+            ("password", |app| assert!(app.show_page("wifi-typed"))),
+            ("password wrong", |app| assert!(app.show_page("wifi-wrong"))),
+            ("saved password wrong", |app| {
+                assert!(app.show_page("wifi-old-password"))
+            }),
+            ("password joining", |app| {
+                assert!(app.show_page("wifi-joining"))
+            }),
+            ("other network", |app| assert!(app.show_page("wifi-other"))),
             ("pairing", |app| app.open(Screen::Pairing)),
             ("pairing with codes", |app| {
                 app.open(Screen::Pairing);
@@ -281,6 +298,11 @@ mod screens {
             settings.version = LONG.into();
             settings.spotify_account = Some(LONG.into());
         }
+        // The longest a network can have, in the widest letters.
+        for (n, network) in state.wifi.networks.iter_mut().enumerate() {
+            network.name = format!("{n}{}", "W".repeat(31));
+        }
+        state.wifi.joined = Some("M".repeat(32));
         state.spotify.detail = Some(LONG.into());
     }
 
@@ -355,7 +377,7 @@ mod screens {
             let app = &self.app;
             let field = (&app.music_query, &app.video_query, &app.contact_filter);
             format!(
-                "{:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {} {} {}",
+                "{:?} {:?} {:?} {:?} {} {} {} {} {} {} {:?} {} {} {} {:?}",
                 app.sent.len(),
                 app.stack,
                 app.music.spot(),
@@ -370,6 +392,7 @@ mod screens {
                 app.setup.is_some(),
                 app.forgets.is_some(),
                 app.contact_shown.is_some(),
+                app.wifi,
             )
         }
     }
@@ -481,6 +504,11 @@ mod screens {
             "\"Favorites\"",
             "Spotify library",
             "Spotify player",
+            "\"Status\"",
+            "\"Security\"",
+            // The field that has the keyboard, and a password without a character.
+            "wifi-name",
+            "\"Show\"",
         ];
         let mut dead = Vec::new();
         for size in [SIZES[0], SIZES[1]] {
@@ -494,7 +522,9 @@ mod screens {
                     let keys = what.contains("(\"key\"");
                     // The first page of the results has none before it.
                     let pager = name == "video" && what.contains("\"\"") && r.top() > 250.0;
-                    let holds = what.contains("choice") || pager;
+                    // It is out of range there; a test of the page looks at it.
+                    let far = name == "network" && what.contains("\"Join\"");
+                    let holds = what.contains("choice") || pager || far;
                     if keys || holds || idle.iter().any(|i| what.contains(i)) {
                         continue;
                     }

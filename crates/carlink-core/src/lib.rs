@@ -43,6 +43,7 @@ pub mod task;
 pub mod time;
 pub mod transport;
 pub mod vehicle;
+pub mod wifi;
 
 pub use android::{AndroidPhase, AndroidStatus};
 pub use apps::{

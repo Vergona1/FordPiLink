@@ -1,0 +1,18 @@
+// Lets the car screen choose the Wi-Fi: look for networks, join a known one, and the
+// switch. Only for the user carlink.
+// "network-control" is wider than its use here: it also starts and stops any other known
+// connection. "settings.modify.system" is left out on purpose, because who may change
+// connections may also read all saved passwords. /usr/libexec/carlink-intent saves and
+// removes a Wi-Fi network instead.
+polkit.addRule(function (action, subject) {
+    if (subject.user !== "carlink") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    switch (action.id) {
+        case "org.freedesktop.NetworkManager.wifi.scan":
+        case "org.freedesktop.NetworkManager.network-control":
+        case "org.freedesktop.NetworkManager.enable-disable-wifi":
+            return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

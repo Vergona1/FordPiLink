@@ -33,6 +33,7 @@ use crate::resume::{self, Resume};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
 use crate::watch::Sources;
+use crate::wifi::{self, Wifi};
 use crate::{audio, calls, input, ipc, link, setup, shell, simulate, watch, watchdog};
 
 /// Longest wait for the USB side to give the port back. systemd allows 15 s
@@ -469,8 +470,23 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         vehicle_bus.clone(),
         cfg.vehicle.max_age_ms,
     ));
+    let wifi = Wifi::default();
+    if !options.simulate {
+        let deps = wifi::Deps {
+            hub: hub.clone(),
+            events: events.clone(),
+            file: cfg.general.data_dir.join("wifi.json"),
+        };
+        let (wifi, interface) = (wifi.clone(), cfg.http.interface.clone());
+        let stop = shutdown.clone();
+        restarting("Wi-Fi", &shutdown, move || {
+            wifi.clone()
+                .run(deps.clone(), interface.clone(), stop.clone())
+        });
+    }
     let sources = Arc::new(Sources {
         clock: clock.clone(),
+        wifi: wifi.clone(),
         hub: hub.clone(),
         events: events.clone(),
         settings: settings.clone(),
@@ -581,6 +597,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         bluetooth: phone.bluetooth,
         spotify: apps.spotify,
         android: apps.android,
+        wifi,
     });
     tasks.needed(
         "screen connection",

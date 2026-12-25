@@ -12,7 +12,6 @@ mod ipc;
 mod link;
 mod logging;
 mod media;
-mod network;
 mod pair;
 mod phone_sound;
 mod report;
@@ -25,6 +24,7 @@ mod tasks;
 mod tls;
 mod watch;
 mod watchdog;
+mod wifi;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

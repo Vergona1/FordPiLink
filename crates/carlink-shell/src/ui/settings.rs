@@ -30,9 +30,9 @@ use crate::ui::roll::{Frame, Lying, TOP_BAR};
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
-const FIRST: f32 = frame::TOP;
+pub(super) const FIRST: f32 = frame::TOP;
 /// Free space at both ends of a row.
-const INSET: f32 = 30.0;
+pub(super) const INSET: f32 = 30.0;
 /// How large Android apps can draw, per cent.
 const APP_SIZES: [u16; 3] = [100, 125, 150];
 /// How long a button to forget a device asks for a second tap, and how soon after the
@@ -49,7 +49,7 @@ const MAX_DEVICES: usize = 3;
 
 /// What a row of the settings shows at its right end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End<'a> {
+pub(super) enum End<'a> {
     /// A switch, on or off.
     Switch(bool),
     /// The value that holds now.
@@ -72,28 +72,21 @@ enum Button<'a> {
 }
 
 /// A group of rows below the title, and which of them come next.
-struct Group {
+pub(super) struct Group {
+    /// The list they lie in, if they move with one.
+    list: Option<Lying>,
     left: f32,
     width: f32,
     top: f32,
     next: usize,
+    count: usize,
     /// Height of a row.
     row: f32,
-    /// The list it moves with.
-    list: Option<Lying>,
 }
 
 impl Group {
-    /// The same in a list, from `top` on. `pen` draws only where one sees the list.
-    fn moving(pen: &Pen<'_>, list: Lying, top: f32, count: usize, row: f32) -> Self {
-        Self {
-            list: Some(list),
-            ..Self::of(pen, top, count, row)
-        }
-    }
-
     /// Draws the ground of `count` rows from `top` on.
-    fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
+    pub(super) fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
         Self::of(pen, top, count, ROW)
     }
 
@@ -111,17 +104,32 @@ impl Group {
             pen.fill(line, 0.0, pen.p.edge);
         }
         Self {
+            list: None,
             left: r.left(),
             width: r.width(),
             top,
             next: 0,
+            count,
             row,
-            list: None,
+        }
+    }
+
+    /// The same as a part of a list that a finger moves. `pen` draws only where one
+    /// sees the list.
+    pub(super) fn lying(pen: &Pen<'_>, list: Lying, top: f32, count: usize) -> Self {
+        Self::lying_of(pen, list, top, count, ROW)
+    }
+
+    fn lying_of(pen: &Pen<'_>, list: Lying, top: f32, count: usize, row: f32) -> Self {
+        Self {
+            list: Some(list),
+            ..Self::of(pen, top, count, row)
         }
     }
 
     /// The place of the next row.
-    fn place(&mut self) -> Rect {
+    pub(super) fn place(&mut self) -> Rect {
+        debug_assert!(self.next < self.count, "a row below its ground");
         let top = self.top + self.row * self.next as f32;
         self.next += 1;
         area(self.left, top, self.width, self.row)
@@ -129,7 +137,7 @@ impl Group {
 
     /// The next row: its name, words below it, and what is at its end. All of it
     /// is the target. Returns `true` on the frame it is tapped.
-    fn row(
+    pub(super) fn row(
         &mut self,
         pen: &Pen<'_>,
         name: &str,
@@ -138,8 +146,9 @@ impl Group {
         enabled: bool,
     ) -> bool {
         let (r, p) = (self.place(), &pen.p);
-        let part = self.list.map_or(Some(r), |list| list.reach(r));
-        let response = part.map(|part| pen.hit(part, ("setting", name)));
+        // Of a row at the edge of a list only the part that one sees takes a tap.
+        let reach = self.list.map_or(Some(r), |list| list.reach(r));
+        let response = reach.map(|reach| pen.hit(reach, ("setting", name)));
         if let Some(response) = response.as_ref().filter(|_| enabled) {
             pen.press(r, GROUP_RADIUS, response);
         }
@@ -294,7 +303,7 @@ fn words(
 }
 
 /// The one column of the settings.
-fn column(pen: &Pen<'_>) -> Rect {
+pub(super) fn column(pen: &Pen<'_>) -> Rect {
     let width = pen.g.width - RIGHT - LEFT;
     area(LEFT, FIRST, width, pen.g.height - FIRST)
 }
@@ -356,8 +365,17 @@ impl ShellApp {
         let ready = spotify.connect_device == SignInState::SignedIn;
         let warm = self.state.vehicle.outside_temp_c.map(|t| t.value);
         let warm = warm.map(|t| format::temperature(t, self.imperial()));
+        let wifi = self.state.wifi.clone();
+        let wifi = match (&wifi.joined, &wifi.joining) {
+            _ if !wifi.available => s.wifi_ssid.as_deref().unwrap_or_default(),
+            _ if !wifi.on => "Off",
+            (_, Some(_)) => "Joining…",
+            (Some(name), _) => name,
+            _ => "Not connected",
+        };
         let rows = [
             ("iPhone", phone, None, Some(Screen::Bluetooth)),
+            ("Wi-Fi", wifi, None, Some(Screen::Wifi)),
             ("Display", theme, None, Some(Screen::Display)),
             ("Apps", "Restart", Some(SettingsPage::Apps), None),
             (
@@ -394,9 +412,11 @@ impl ShellApp {
         let room = pen.g.height - EDGE - FIRST;
         let row = (room / count as f32).clamp(MIN_TOUCH, ROW);
         let frame = Frame::down(pen, LEFT, TOP_BAR, FIRST).of(row, count);
-        let list = self.roll_page(pen, frame, true);
+        // The bar is there once the page was moved.
+        let bar = self.list.y() > 0.5;
+        let list = self.roll_page(pen, frame, bar);
         let pen = &pen.clipped(list.seen);
-        let mut group = Group::moving(pen, list, list.top, count, row);
+        let mut group = Group::lying_of(pen, list, list.first(), count, row);
         // The way to everything that is tedious to type in a car comes first.
         let keys = End::Leads("Keys and sign-ins");
         if group.row(pen, "Set up with your phone", None, keys, true) {
@@ -436,7 +456,7 @@ impl ShellApp {
         let list = self.roll_page(pen, frame, true);
         let pen = &pen.clipped(list.seen);
 
-        let mut group = Group::moving(pen, list, list.top, apps.len(), ROW);
+        let mut group = Group::lying(pen, list, list.top, apps.len());
         for tile in &apps {
             let nav = &self.state.nav;
             let guides = nav.app.map(AppId::from_nav_app).as_ref() == Some(&tile.id);
@@ -454,7 +474,7 @@ impl ShellApp {
             }
         }
         let top = list.top + ROW * apps.len() as f32 + gap;
-        let mut group = Group::moving(pen, list, top, 1, ROW);
+        let mut group = Group::lying(pen, list, top, 1);
         let hint = Some(if self.state.nav.navigating {
             "Your route stops. About a minute"
         } else {
@@ -484,7 +504,7 @@ impl ShellApp {
     /// last drive goes on.
     fn draw_driving(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let s = self.state.settings.clone().unwrap_or_default();
-        let mut group = Group::new(pen, FIRST, 6);
+        let mut group = Group::new(pen, FIRST, 7);
         let apps = ["Waze", "Google Maps"];
         let chosen = usize::from(s.default_nav_app != NavApp::Waze);
         if let Some(i) = group.choices(pen, "Navigation app", None, &apps, Some(chosen)) {
@@ -931,7 +951,14 @@ impl ShellApp {
 
     /// Whether the button of this device was tapped for the second time. The first tap
     /// only asks, because the way back is to pair again.
-    fn forget(&mut self, pen: &Pen<'_>, r: Rect, verb: &str, name: &str, id: &str) -> bool {
+    pub(super) fn forget(
+        &mut self,
+        pen: &Pen<'_>,
+        r: Rect,
+        verb: &str,
+        name: &str,
+        id: &str,
+    ) -> bool {
         let asked = self.is_asked(id);
         let label = format!("{verb} {name}");
         let tapped = if asked {
@@ -1260,11 +1287,18 @@ mod tests {
                 Screen::Bluetooth => app.draw_iphone(ui, &l, &palette, a),
                 Screen::BluetoothSwitches => app.draw_bluetooth_switches(ui, &l, &palette, a),
                 Screen::Pairing => app.draw_pairing(ui, &l, &palette, a),
+                Screen::Wifi => app.draw_wifi(ui, &l, &palette, a, 0),
                 _ => app.draw_settings(ui, &l, &palette, a),
             })
         };
         draw(app, egui::pos2(-9.0, -9.0));
-        let all = take_targets();
+        let mut all = take_targets();
+        if !all.iter().any(|(_, name)| name.contains(what)) {
+            // It is further down.
+            app.list.put(9_999.0);
+            draw(app, egui::pos2(-9.0, -9.0));
+            all = take_targets();
+        }
         let found = all.iter().find(|(_, name)| name.contains(what));
         let at = found.unwrap_or_else(|| panic!("no {what} in {all:?}")).0;
         let actions = draw(app, at.center());
@@ -1345,7 +1379,11 @@ mod tests {
                 assert_eq!(app.stack.page(), SettingsPage::Main);
                 assert_eq!(app.stack.current(), Screen::Settings);
             }
-            for (row, screen) in [("iPhone", Screen::Bluetooth), ("Display", Screen::Display)] {
+            for (row, screen) in [
+                ("iPhone", Screen::Bluetooth),
+                ("\"Wi-Fi\"", Screen::Wifi),
+                ("Display", Screen::Display),
+            ] {
                 let mut app = demo();
                 app.open(Screen::Settings);
                 tap_row(&mut app, size, row);

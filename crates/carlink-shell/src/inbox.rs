@@ -58,6 +58,7 @@ enum Snapshot {
     Spotify,
     Pairing,
     Settings,
+    Wifi,
 }
 
 fn snapshot_of(input: &ShellInput) -> Option<Snapshot> {
@@ -83,6 +84,7 @@ fn snapshot_of(input: &ShellInput) -> Option<Snapshot> {
         ShellEvent::Spotify(_) => Snapshot::Spotify,
         ShellEvent::Pairing(_) => Snapshot::Pairing,
         ShellEvent::Settings(_) => Snapshot::Settings,
+        ShellEvent::Wifi(_) => Snapshot::Wifi,
         _ => return None,
     })
 }

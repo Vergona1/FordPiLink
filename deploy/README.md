@@ -101,8 +101,18 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
   the link down, disconnect it from the truck's own Bluetooth.
 * **Phone audio:** what the iPhone plays comes out of the car, and it connects by itself when the car
   starts. Settings, Bluetooth has a switch for each, and one for Bluetooth itself.
-* **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
-  Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
+* **Wi-Fi:** Settings, Wi-Fi on the car screen, or `sudo nmcli device wifi connect "NAME" --ask`.
+  NetworkManager alone keeps the password. A network that cannot be joined is not kept, and the car
+  goes back to the one before. When the router goes away and comes back, the car joins it again, for
+  ever: it looks every 10 s in the first five minutes, and once a minute later. During a call it does
+  not look and joins nothing by itself, because calls use the same antenna. The network last chosen on
+  the screen goes first, then the strongest known one. While `carlinkd` runs, `nmcli device show wlan0`
+  therefore says `GENERAL.AUTOCONNECT: no`; when it ends, NetworkManager chooses again. The switch in
+  the settings is on again after the next start, because the Wi-Fi is the way into the Pi
+  (`carlink-wifi-on.service`, which does not need `carlinkd`). Networks that
+  ask for a user name, or show a page to sign in, do not work.
+  Use a 5 GHz network: 2.4 GHz disturbs Bluetooth calls. To keep a network on 5 GHz:
+  `sudo nmcli connection modify "NAME" wifi.band a`.
 * **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
   `http://fordpilink.local:8787`. It is answered on Wi-Fi and, when the Pi is in your
   Tailscale network, at the same port of its Tailscale address. There your own devices pair with a
@@ -235,7 +245,8 @@ u-blox receivers with their own USB port are fine.
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
 | Computing time | System services and the services of the users go before Android when both want the processor (`CPUWeight=400` and `IOWeight=400` for `system.slice` and `user.slice`; the second only counts with the card scheduler `bfq`). Android starts 12 s after `carlinkd`, or at once when the car shows our picture. While it starts and the car does not show our picture yet, its own share is 25 in place of 100, for 60 s at most; `carlinkd` may give the sound and its picture encoder a higher priority (`LimitNICE=-11`). When memory runs out, the compositor and the shell are ended last (`OOMScoreAdjust=-500`) |
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
-| Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
+| Network | NetworkManager keeps off the car link; `carlink-wifi-on.service` turns the Wi-Fi on at every start; Wi-Fi power saving off; once a minute it asks `network-test.debian.org` whether the internet is there; mDNS on `wlan0` and `eth0` only |
+| polkit | One rule: `carlink` may look for Wi-Fi networks, start and stop known connections of any kind, and use the Wi-Fi switch (`/etc/polkit-1/rules.d/50-carlink-wifi.rules`). It may not change or read connections: `carlink-intent` saves a Wi-Fi network, removes one, and never gives out a password. `carlinkd` itself holds file rights near those of root (see `setcap` in `install.sh`), so this protects the passwords from the other programs of `carlink`, not from a broken `carlinkd` |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 

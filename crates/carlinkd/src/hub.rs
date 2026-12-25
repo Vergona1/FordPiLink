@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::nav::Guidance;
+use carlink_core::wifi::WifiState;
 use carlink_core::{
     AndroidStatus, AppId, AppInfo, AssistantUiState, CallState, CoreEvent, Destination,
     DisplayInfo, EventBus, LinkStatus, MotionState, NavStatus, NowPlaying, PhoneLists, ShellEvent,
@@ -58,6 +59,7 @@ pub struct Snapshot {
     pub assistant: AssistantUiState,
     pub spotify: SpotifyStatus,
     pub pairing: PairingState,
+    pub wifi: WifiState,
     pub settings: Option<SettingsSnapshot>,
     pub apps: Vec<AppInfo>,
     /// The app to open again after Android has started anew.
@@ -128,6 +130,7 @@ impl Snapshot {
         out.push(ShellEvent::Assistant(self.assistant.clone()));
         out.push(ShellEvent::Spotify(self.spotify.clone()));
         out.push(ShellEvent::Pairing(self.pairing.clone()));
+        out.push(ShellEvent::Wifi(self.wifi.clone()));
         if let Some(settings) = &self.settings {
             out.push(ShellEvent::Settings(settings.clone()));
         }
@@ -271,7 +274,17 @@ impl Hub {
         self.show_locked(&mut self.lock(), event);
     }
 
-    fn show_locked(&self, inner: &mut Inner, event: ShellEvent) {
+    /// The same, and sends it also when nothing changed. For the answer to a command
+    /// whose effect the shell shows before it is there.
+    pub fn tell(&self, event: ShellEvent) {
+        let mut inner = self.lock();
+        if !self.show_locked(&mut inner, event.clone()) {
+            let _ = self.out.send(Arc::new(event));
+        }
+    }
+
+    /// Whether it was sent.
+    fn show_locked(&self, inner: &mut Inner, event: ShellEvent) -> bool {
         let now = &mut inner.now;
         let changed = match &event {
             ShellEvent::Link(v) => put(&mut now.link, v.clone()),
@@ -304,6 +317,7 @@ impl Hub {
             ShellEvent::Assistant(v) => put(&mut now.assistant, v.clone()),
             ShellEvent::Spotify(v) => put(&mut now.spotify, v.clone()),
             ShellEvent::Pairing(v) => put(&mut now.pairing, v.clone()),
+            ShellEvent::Wifi(v) => put(&mut now.wifi, v.clone()),
             ShellEvent::Settings(v) => put(&mut now.settings, Some(v.clone())),
             ShellEvent::Arrival { destination, .. }
             | ShellEvent::ContinueRoute { destination, .. } => {
@@ -320,6 +334,7 @@ impl Hub {
             // No shell connected is not an error.
             let _ = self.out.send(Arc::new(event));
         }
+        changed
     }
 
     /// The phone is the player with this track, or no more.
@@ -383,7 +398,8 @@ impl Hub {
             | CoreEvent::Knob(_)
             | CoreEvent::Voice(_)
             | CoreEvent::MediaInterrupted(_)
-            | CoreEvent::CarSound(_) => return,
+            | CoreEvent::CarSound(_)
+            | CoreEvent::InternetBack => return,
         };
         self.show(event);
     }

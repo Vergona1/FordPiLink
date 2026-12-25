@@ -110,6 +110,8 @@ pub struct Keyboard {
     pub verbatim: bool,
     /// What the key that confirms does here: "Go", "Search" or "Done".
     pub confirm: &'static str,
+    /// That key can be used. While it cannot, it is grey and takes no taps.
+    pub ready: bool,
 }
 
 impl Default for Keyboard {
@@ -119,6 +121,7 @@ impl Default for Keyboard {
             shift: false,
             verbatim: false,
             confirm: "Go",
+            ready: true,
         }
     }
 }

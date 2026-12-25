@@ -314,6 +314,8 @@ pub struct ShellState {
     pub spotify: SpotifyStatus,
     /// Pairing state.
     pub pairing: PairingState,
+    /// Wi-Fi: the switch, the network in use and the ones around.
+    pub wifi: carlink_core::wifi::WifiState,
     /// Settings summary; `None` until the daemon has sent one.
     pub settings: Option<SettingsSnapshot>,
     /// Request ids the list answers must match.
@@ -377,6 +379,7 @@ impl Default for ShellState {
             dictations: 0,
             spotify: SpotifyStatus::default(),
             pairing: PairingState::default(),
+            wifi: carlink_core::wifi::WifiState::default(),
             settings: None,
             expected: Expected::default(),
             toasts: VecDeque::new(),
@@ -550,12 +553,17 @@ impl ShellState {
             }
             ShellEvent::Spotify(status) => self.spotify = status,
             ShellEvent::Pairing(state) => self.pairing = state,
+            ShellEvent::Wifi(state) => self.wifi = state,
             ShellEvent::Settings(snapshot) => self.settings = Some(snapshot),
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
                 if command.starts_with("music") {
                     self.wishes = Wishes::default();
                     self.show_playing(false, now_ms);
+                }
+                if command == "wifi" {
+                    // It was not even tried.
+                    self.wifi.joining = None;
                 }
                 self.launch_failures += u64::from(command == "launch" || command == "restart_app");
                 self.dial_failures += u64::from(command == "call.dial" || command == "call");

@@ -553,7 +553,8 @@ impl MusicPlayer for EitherMusic {
             return self.0.phone.press(PhoneKey::Pause).await;
         }
         if waited {
-            // It is silent already, and stays so.
+            // It is silent already, and stays so. The last song of a start waits as well.
+            self.0.wishes.note();
             return Ok(());
         }
         self.0.music.pause().await

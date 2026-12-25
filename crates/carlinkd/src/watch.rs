@@ -400,6 +400,7 @@ async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
         clock_unsure: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pick_up: cfg.general.pick_up,
+        play_at_start: cfg.general.play_at_start,
         look: cfg.shell.look(),
     }
 }

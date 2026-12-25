@@ -14,6 +14,7 @@ log_dir = "/var/lib/carlink/log"
 units = "imperial"
 locale = "en-US"
 pick_up = true
+play_at_start = true
 
 [safety]
 allow_video_in_motion = true

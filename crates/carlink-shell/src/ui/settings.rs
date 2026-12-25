@@ -324,7 +324,7 @@ impl ShellApp {
     /// last drive goes on.
     fn draw_driving(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let s = self.state.settings.clone().unwrap_or_default();
-        let mut group = Group::new(pen, FIRST, 5);
+        let mut group = Group::new(pen, FIRST, 6);
         let apps = ["Waze", "Google Maps"];
         let chosen = usize::from(s.default_nav_app != NavApp::Waze);
         if let Some(i) = group.choices(pen, "Navigation app", &apps, Some(chosen)) {
@@ -348,6 +348,11 @@ impl ShellApp {
                 s.allow_keyboard_in_motion,
             ),
             ("Pick up where I left off", "general.pick_up", s.pick_up),
+            (
+                "Play music at startup",
+                "general.play_at_start",
+                s.play_at_start,
+            ),
         ] {
             if group.row(pen, name, None, End::Switch(on), true) {
                 a.push(set(key, json!(!on)));

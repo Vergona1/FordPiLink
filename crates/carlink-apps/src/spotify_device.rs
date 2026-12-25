@@ -103,6 +103,12 @@ pub fn reconnect_delay(failures: u32) -> Duration {
     Duration::from_secs(STEPS_S[index])
 }
 
+/// The same when the network failed and not the sign-in. The music at the start of
+/// the car waits for this, and the internet may come minutes later.
+pub fn network_delay(failures: u32) -> Duration {
+    reconnect_delay(failures).min(Duration::from_secs(10))
+}
+
 /// Whether a failed token request means that the stored sign-in is void, and
 /// not that the network or Spotify had a problem.
 pub fn sign_in_is_void(error: &str) -> bool {

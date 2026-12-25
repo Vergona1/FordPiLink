@@ -491,6 +491,8 @@ pub struct SettingsSnapshot {
     pub version: String,
     /// `general.pick_up`.
     pub pick_up: bool,
+    /// `general.play_at_start`.
+    pub play_at_start: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
 }

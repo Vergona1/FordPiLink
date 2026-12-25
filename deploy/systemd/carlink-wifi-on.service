@@ -1,0 +1,15 @@
+[Unit]
+Description=FordPiLink: Wi-Fi on at every start, also without carlinkd
+# The switch on the car screen says "Comes back on at the next start".
+After=NetworkManager.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/carlink/wifi-back switch
+# NetworkManager may not answer yet.
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

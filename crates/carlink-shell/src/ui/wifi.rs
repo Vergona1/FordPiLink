@@ -846,6 +846,7 @@ mod tests {
             bars,
             lock,
             known,
+            hidden: false,
         }
     }
 

@@ -1,5 +1,7 @@
 //! NetworkManager over D-Bus. The rules for the user `carlink` are in
-//! `deploy/polkit/50-carlink-wifi.rules`.
+//! `deploy/polkit/50-carlink-wifi.rules`. They do not let it change profiles, because
+//! that is also the right to read all passwords: the root helper `carlink-intent` saves
+//! and removes a network.
 //!
 //! Never run on the Pi yet: written from the D-Bus reference of NetworkManager 1.52.
 
@@ -7,7 +9,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use carlink_core::wifi::WifiTrouble;
+use carlink_apps::process::{self, ChildEnv};
+use carlink_apps::waydroid::HELPER_PATH;
+use carlink_core::wifi::{NewWifi, WifiKey as Key, WifiPassword, WifiTrouble};
 use carlink_core::{ServiceError, ServiceResult};
 use futures_util::{FutureExt, StreamExt};
 use tokio::time::{Instant, timeout};
@@ -15,8 +19,8 @@ use zbus::message::Type;
 use zbus::wire::{OwnedObjectPath, OwnedVariant, Variant};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
-use super::plan::{Around, Key, Phase, Profile, Sight, answers, shown};
-use super::{NewNetwork, Radio};
+use super::Radio;
+use super::plan::{Around, Phase, Profile, Sight, answers, shown};
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -33,6 +37,9 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// Longest wait for one answer.
 const ANSWER: Duration = Duration::from_secs(8);
 
+/// Longest wait for the root helper, which waits up to 10 s for each of two answers.
+const HELPER: Duration = Duration::from_secs(25);
+
 /// The profiles are read again after this time, also when none came or went.
 const PROFILES: Duration = Duration::from_secs(60);
 
@@ -43,6 +50,7 @@ const NEIGHBOURS: &str = "/proc/net/arp";
 mod state {
     pub const DISCONNECTED: u32 = 30;
     pub const PREPARE: u32 = 40;
+    pub const NEED_AUTH: u32 = 60;
     pub const ACTIVATED: u32 = 100;
     pub const FAILED: u32 = 120;
 }
@@ -103,59 +111,39 @@ fn get<T: TryFrom<OwnedVariant>>(props: &Props, name: &str) -> Option<T> {
     T::try_from(props.get(name)?.clone()).ok()
 }
 
-/// Why the device failed.
-fn trouble(reason: u32) -> WifiTrouble {
+/// Runs the root helper. Its errors hold no names and no passwords.
+async fn helper(args: &[&str], stdin: Option<&str>) -> ServiceResult<()> {
+    let args = [&["-n", HELPER_PATH], args].concat();
+    let out = process::run("sudo", &args, &ChildEnv::inherit(), stdin, HELPER).await?;
+    if out.success {
+        return Ok(());
+    }
+    let words: String = out.stderr.trim().chars().take(160).collect();
+    Err(ServiceError::backend(words))
+}
+
+/// The router broke off the greeting.
+const BROKEN_OFF: u32 = 8;
+
+/// NetworkManager wants another password. It stops at `NEED_AUTH` in every join, also
+/// in one that works (seen in the logs of the Pi), but then without this reason.
+fn is_refusal(state: u32, reason: u32) -> bool {
+    state == state::NEED_AUTH && reason == BROKEN_OFF
+}
+
+/// Why the device failed. `refused`: see [`is_refusal`].
+fn trouble(reason: u32, refused: bool) -> WifiTrouble {
     match reason {
-        // No secrets: the password was refused, and there is nobody to ask. The other
-        // one comes when the router throws us out before the end of the greeting.
-        7 | 8 => WifiTrouble::WrongPassword,
+        // No secrets: the password was refused, and there is nobody to ask.
+        7 => WifiTrouble::WrongPassword,
+        // Also a weak signal or a router that still starts does this.
+        BROKEN_OFF if refused => WifiTrouble::WrongPassword,
         // No address, and the ways DHCP can fail.
         5 | 15 | 16 | 17 => WifiTrouble::NoAddress,
         // The network was not found; or it stopped answering.
         53 | 11 => WifiTrouble::OutOfRange,
         _ => WifiTrouble::Failed,
     }
-}
-
-/// The settings of a new profile.
-fn profile<'a>(new: &'a NewNetwork) -> HashMap<&'a str, HashMap<&'a str, Variant<'a>>> {
-    let mut all = HashMap::from([
-        (
-            "connection",
-            HashMap::from([
-                ("id", Variant::from(new.name.as_str())),
-                ("uuid", Variant::from(new.id.as_str())),
-                ("type", Variant::from("802-11-wireless")),
-                ("autoconnect", Variant::from(true)),
-                // For ever.
-                ("autoconnect-retries", Variant::from(0_i32)),
-            ]),
-        ),
-        (
-            "802-11-wireless",
-            HashMap::from([
-                ("ssid", Variant::from(new.ssid.clone())),
-                ("mode", Variant::from("infrastructure")),
-                ("hidden", Variant::from(new.hidden)),
-                // No power saving.
-                ("powersave", Variant::from(2_u32)),
-            ]),
-        ),
-        ("ipv4", HashMap::from([("method", Variant::from("auto"))])),
-        ("ipv6", HashMap::from([("method", Variant::from("auto"))])),
-    ]);
-    let management = match new.key {
-        Key::Psk => "wpa-psk",
-        Key::Sae => "sae",
-        Key::Owe => "owe",
-        Key::Open | Key::Unsupported => return all,
-    };
-    let mut security = HashMap::from([("key-mgmt", Variant::from(management))]);
-    if let Some(password) = &new.password {
-        security.insert("psk", Variant::from(password.expose()));
-    }
-    all.insert("802-11-wireless-security", security);
-    all
 }
 
 impl Nm {
@@ -277,8 +265,8 @@ impl Nm {
     async fn active(&self, active: &str) -> ServiceResult<(Option<Profile>, Option<bool>)> {
         let props = all(&self.conn, active, ACTIVE_IFACE).await?;
         let id: Option<String> = get(&props, "Uuid");
-        let known = self.known.iter().map(|s| &s.profile);
-        let profile = known.filter(|p| Some(&p.id) == id.as_ref()).cloned().next();
+        let mut known = self.known.iter().map(|s| &s.profile);
+        let profile = known.find(|p| Some(&p.id) == id.as_ref()).cloned();
         let Some(config) = get::<OwnedObjectPath>(&props, "Ip4Config") else {
             return Ok((profile, None));
         };
@@ -318,6 +306,7 @@ fn stored(path: &OwnedObjectPath, settings: &HashMap<String, Props>) -> Option<S
         profile: Profile {
             id: get(connection, "uuid")?,
             name: shown(&get::<Vec<u8>>(wireless, "ssid")?),
+            hidden: get(wireless, "hidden").unwrap_or(false),
         },
     })
 }
@@ -342,6 +331,7 @@ impl Radio for Nm {
         };
         Ok(Sight {
             on,
+            by_itself: get(&device, "Autoconnect").unwrap_or(false),
             phase,
             joined,
             around: if on { self.around().await? } else { Vec::new() },
@@ -394,48 +384,33 @@ impl Radio for Nm {
         .await
     }
 
-    async fn add(&mut self, network: &NewNetwork) -> ServiceResult<()> {
-        const TO_DISK: u32 = 0x1;
-        // It is joined in a moment, and by us.
-        const BLOCK_AUTOCONNECT: u32 = 0x20;
-        let more: HashMap<&str, Variant<'_>> = HashMap::new();
-        let settings = profile(network);
-        let (path, _): (OwnedObjectPath, Props) = bounded(async {
-            proxy(&self.conn, SETTINGS, SETTINGS_IFACE)
+    async fn set_by_itself(&mut self, on: bool) -> ServiceResult<()> {
+        // Lasts until NetworkManager ends; it is saved nowhere.
+        bounded(async {
+            proxy(&self.conn, self.device.as_str(), PROPERTIES)
                 .await?
-                .call(
-                    "AddConnection2",
-                    &(settings, TO_DISK | BLOCK_AUTOCONNECT, more),
-                )
+                .call("Set", &(DEVICE_IFACE, "Autoconnect", Variant::from(on)))
                 .await
         })
-        .await?;
-        self.known.push(Stored {
-            path,
-            profile: Profile {
-                id: network.id.clone(),
-                name: network.name.clone(),
-            },
-        });
-        Ok(())
+        .await
+    }
+
+    async fn add(&mut self, network: &NewWifi) -> ServiceResult<()> {
+        // Wiped when it goes, as the password itself.
+        let text = serde_json::to_string(network)
+            .map(WifiPassword::new)
+            .map_err(|_| ServiceError::invalid("the network could not be written down"))?;
+        helper(&["wifi-add"], Some(text.expose())).await?;
+        self.read = None;
+        self.read_known().await?;
+        self.stored(&network.id).map(|_| ())
     }
 
     async fn forget(&mut self, id: &str) -> ServiceResult<()> {
-        if self.read.is_none() {
-            self.read_known().await?;
-        }
-        let Ok(path) = self.stored(id) else {
-            // Gone already.
-            return Ok(());
-        };
-        bounded::<()>(async {
-            proxy(&self.conn, path.as_str(), PROFILE_IFACE)
-                .await?
-                .call("Delete", &())
-                .await
-        })
-        .await?;
+        // Asked in any case: one that could not be read is not in our list.
+        helper(&["wifi-forget", id], None).await?;
         self.known.retain(|s| s.profile.id != id);
+        self.read = None;
         Ok(())
     }
 
@@ -461,13 +436,14 @@ impl Radio for Nm {
         })?;
         let end = async {
             // The link before is taken down first; that is no failure of this one.
-            let mut begun = false;
+            let (mut begun, mut refused) = (false, false);
             while let Some((new, reason)) = self.next_state().await {
+                refused |= is_refusal(new, reason);
                 match new {
                     state::PREPARE => begun = true,
                     state::ACTIVATED if begun => return Ok(()),
-                    state::FAILED if begun => return Err(trouble(reason)),
-                    ..=state::DISCONNECTED if begun => return Err(trouble(reason)),
+                    state::FAILED if begun => return Err(trouble(reason, refused)),
+                    ..=state::DISCONNECTED if begun => return Err(trouble(reason, refused)),
                     _ => {}
                 }
             }
@@ -482,45 +458,20 @@ impl Radio for Nm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carlink_core::wifi::WifiPassword;
-
-    fn new(key: Key) -> NewNetwork {
-        NewNetwork {
-            id: "id".into(),
-            name: "Truck".into(),
-            ssid: b"Truck".to_vec(),
-            key,
-            hidden: false,
-            password: Some(WifiPassword::new("12345678")),
-        }
-    }
-
-    #[test]
-    fn a_profile_tries_for_ever_and_saves_no_power() {
-        for (key, management) in [
-            (Key::Psk, Some("wpa-psk")),
-            (Key::Sae, Some("sae")),
-            (Key::Owe, Some("owe")),
-            (Key::Open, None),
-        ] {
-            let new = new(key);
-            let all = profile(&new);
-            assert_eq!(
-                all["connection"]["autoconnect-retries"],
-                Variant::from(0_i32)
-            );
-            assert_eq!(all["802-11-wireless"]["powersave"], Variant::from(2_u32));
-            let security = all.get("802-11-wireless-security");
-            let found = security.map(|s| s["key-mgmt"].clone());
-            assert_eq!(found, management.map(Variant::from));
-        }
-    }
 
     #[test]
     fn a_wrong_password_is_told_apart_from_a_network_that_is_away() {
-        assert_eq!(trouble(7), WifiTrouble::WrongPassword);
-        assert_eq!(trouble(53), WifiTrouble::OutOfRange);
-        assert_eq!(trouble(17), WifiTrouble::NoAddress);
-        assert_eq!(trouble(1), WifiTrouble::Failed);
+        for refused in [false, true] {
+            assert_eq!(trouble(7, refused), WifiTrouble::WrongPassword);
+            assert_eq!(trouble(53, refused), WifiTrouble::OutOfRange);
+            assert_eq!(trouble(17, refused), WifiTrouble::NoAddress);
+            assert_eq!(trouble(1, refused), WifiTrouble::Failed);
+        }
+        // Thrown out, but nobody wanted another password.
+        assert_eq!(trouble(8, false), WifiTrouble::Failed);
+        assert_eq!(trouble(8, true), WifiTrouble::WrongPassword);
+        assert!(is_refusal(60, 8));
+        // Every join that works stops there too.
+        assert!(!is_refusal(60, 0) && !is_refusal(120, 8));
     }
 }

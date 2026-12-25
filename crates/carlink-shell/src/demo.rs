@@ -261,6 +261,7 @@ fn demo_wifi() -> WifiState {
         bars: *bars,
         lock: *lock,
         known: *known,
+        hidden: false,
     };
     WifiState {
         available: true,

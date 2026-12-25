@@ -1313,15 +1313,23 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   projects. Until the first test (section 10, row 17) expect some of them to be wrong; a wrong one makes
   a task fail, not press something else.
 * **Wi-Fi** belongs to NetworkManager, which also keeps the passwords. `carlinkd/src/wifi` watches it
-  over D-Bus and starts what NetworkManager stopped trying: a known network in range is joined 4 s
-  after it shows up, the one last chosen on the screen first, then the strongest. Without one it asks
+  over D-Bus and is the only one that chooses: it sets `Autoconnect` of the device to false, because
+  NetworkManager takes the first profile in an order of its own and, with unlimited retries, stays with
+  one that fails. A known network in range is joined 4 s after it shows up, the one last chosen on the
+  screen first, then the strongest; one that failed lets the others go first. What NetworkManager joined
+  before the daemon was there stays when it works. NetworkManager gets the choice back when it refuses to
+  join for us (for 5 min) and, by `ExecStopPost`, whenever `carlinkd` ends. Without a network the daemon asks
   for a scan every 10 s for 5 min, every 30 s up to 30 min, and every 60 s for ever. A link that works
-  is left alone, and nothing is looked for during a call. A link without the internet is kept, unless
+  is left alone. During a call the daemon asks for no scan, joins nothing by itself and builds no link anew.
+  NetworkManager's own scans go on then while there is no link; there is no setting against them, and how
+  many there are has to be counted on the Pi (`wifi-check.sh call`). A link without the internet is kept, unless
   its router does not answer for 90 s (`/proc/net/arp`); then it is built anew, every 5 min at most.
   `CoreEvent::InternetBack` wakes whoever waits before the next try (the Spotify device).
-  The car screen joins networks with `WifiCommand`; a password goes from the shell to the daemon only.
+  The car screen joins networks with `WifiCommand`; a password goes from the shell to the daemon and on the
+  stdin of `carlink-intent wifi-add` to NetworkManager. The user `carlink` has no right to change
+  connections (`settings.modify.system`), because that is also the right to read all their passwords.
   A new network is a new profile, which is deleted when it does not work; then the one before is
-  started again. Its UUID is in `<data_dir>/wifi.json` meanwhile, for the case that the power goes.
+  started again. Its UUID is in `<data_dir>/wifi.json` until it works or is really gone, also over a power cut.
   Pages to sign in (captive portals) and networks with a user name are not supported. **The D-Bus
   part is only type-checked, it has not met the real NetworkManager yet.**
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the

@@ -1,15 +1,20 @@
 //! When to look for a network and which one to join. No D-Bus and no clock of its own
 //! here, so all of it can be tested.
+//!
+//! This is the only place that decides. NetworkManager would join a network by itself
+//! too, but it takes the first one in an order of its own and can stay with one that
+//! fails, so that is switched off while the daemon runs ([`Sight::by_itself`]).
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use carlink_core::wifi::{WifiLock, WifiNetwork};
+use carlink_core::wifi::{WifiKey as Key, WifiNetwork};
 use tokio::time::Instant;
 
-/// A known network in range is left to NetworkManager for this long.
-const ITS_TURN: Duration = Duration::from_secs(4);
+/// A look around finds the networks one after the other: after this time the better
+/// ones have shown up too.
+const SETTLE: Duration = Duration::from_secs(4);
 
 /// How long after the loss of the link, how often we look and try. The router of the
 /// truck needs minutes to start, or stays off for days: it never ends.
@@ -37,50 +42,6 @@ const RENEW: Duration = Duration::from_secs(5 * 60);
 /// More networks than this are not told to the screen.
 const MAX_NETWORKS: usize = 40;
 
-/// How a network protects itself, as far as we can join it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Open,
-    /// Encrypted without a password.
-    Owe,
-    /// WPA2, or WPA2 and WPA3.
-    Psk,
-    /// WPA3 only.
-    Sae,
-    Unsupported,
-}
-
-impl Key {
-    pub fn lock(self) -> WifiLock {
-        match self {
-            Self::Open | Self::Owe => WifiLock::Open,
-            Self::Psk | Self::Sae => WifiLock::Password,
-            Self::Unsupported => WifiLock::Unsupported,
-        }
-    }
-
-    /// From the flags of an access point.
-    pub fn of(flags: u32, wpa: u32, rsn: u32) -> Self {
-        const PRIVACY: u32 = 0x1;
-        const PSK: u32 = 0x100;
-        const SAE: u32 = 0x400;
-        const OWE: u32 = 0x800;
-        let all = wpa | rsn;
-        if all & PSK != 0 {
-            Self::Psk
-        } else if all & SAE != 0 {
-            Self::Sae
-        } else if all & OWE != 0 {
-            Self::Owe
-        } else if all & 0x2200 == 0 && flags & PRIVACY == 0 {
-            // Also an open one that offers itself encrypted beside it.
-            Self::Open
-        } else {
-            Self::Unsupported
-        }
-    }
-}
-
 /// A network in range: the strongest access point of its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Around {
@@ -98,6 +59,8 @@ pub struct Profile {
     /// Its UUID.
     pub id: String,
     pub name: String,
+    /// It does not say its name.
+    pub hidden: bool,
 }
 
 /// What the radio does.
@@ -117,8 +80,10 @@ pub enum Phase {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sight {
     pub on: bool,
+    /// NetworkManager joins networks by its own choice.
+    pub by_itself: bool,
     pub phase: Phase,
-    /// The profile in use.
+    /// The profile in use, or the one that is being joined.
     pub joined: Option<Profile>,
     pub around: Vec<Around>,
     pub known: Vec<Profile>,
@@ -155,6 +120,10 @@ pub struct Watcher {
     waiting: Option<Instant>,
     /// How often each was tried since then.
     tries: BTreeMap<String, u32>,
+    /// The network that was last asked for here, until it was seen to end.
+    asked: Option<String>,
+    /// The network that is being joined, whoever asked for it.
+    joining: Option<String>,
     joined_at: Option<Instant>,
     scanned: Option<Instant>,
     checked: Option<Instant>,
@@ -168,7 +137,8 @@ fn due(last: Option<Instant>, every: Duration, now: Instant) -> bool {
 }
 
 impl Watcher {
-    /// The next step, if any. `call`: somebody is on the phone, which shares the antenna.
+    /// The next step, if any. `call`: somebody is on the phone, which shares the antenna,
+    /// so nothing is looked for, joined or built anew until it ends.
     /// `list`: somebody looks at the list of networks. `chosen`: the network that was
     /// last chosen on the screen.
     pub fn next(
@@ -189,13 +159,25 @@ impl Watcher {
             }
             Phase::Busy => {
                 self.waiting = None;
+                if let Some(joining) = &sight.joined {
+                    self.joining = Some(joining.id.clone());
+                }
                 None
             }
-            Phase::Idle => self.search(now, sight, call, list, chosen),
+            Phase::Idle => {
+                // One that failed without being asked for here counts as a try too.
+                if let Some(failed) = self.joining.take()
+                    && self.asked.take().as_ref() != Some(&failed)
+                {
+                    *self.tries.entry(failed).or_default() += 1;
+                }
+                self.search(now, sight, call, list, chosen)
+            }
             Phase::Joined => {
                 self.down = None;
                 self.waiting = None;
                 self.tries.clear();
+                (self.joining, self.asked) = (None, None);
                 self.keep(now, sight, call).or_else(|| {
                     (list && !call && due(self.scanned, LIST, now)).then(|| {
                         self.scanned = Some(now);
@@ -222,9 +204,10 @@ impl Watcher {
             .map_or(CALM, |(_, every)| *every);
         if let Some(id) = self.candidate(sight, chosen) {
             let since = *self.waiting.get_or_insert(now);
-            if now.duration_since(since) >= ITS_TURN && due(self.joined_at, pace, now) {
+            if !call && now.duration_since(since) >= SETTLE && due(self.joined_at, pace, now) {
                 self.joined_at = Some(now);
                 *self.tries.entry(id.clone()).or_default() += 1;
+                self.asked = Some(id.clone());
                 return Some(Step::Join(id));
             }
         } else {
@@ -307,6 +290,7 @@ pub fn list(sight: &Sight, before: &[WifiNetwork]) -> Vec<WifiNetwork> {
             bars: bars(around.strength, old.map(|n| n.bars)),
             lock: around.key.lock(),
             known: sight.known.iter().any(|k| k.name == around.name),
+            hidden: false,
         });
     }
     for known in &sight.known {
@@ -314,6 +298,7 @@ pub fn list(sight: &Sight, before: &[WifiNetwork]) -> Vec<WifiNetwork> {
             all.push(WifiNetwork {
                 name: known.name.clone(),
                 known: true,
+                hidden: known.hidden,
                 ..WifiNetwork::default()
             });
         }
@@ -358,6 +343,7 @@ pub mod tests {
         Profile {
             id: format!("id-{name}"),
             name: name.into(),
+            hidden: false,
         }
     }
 
@@ -498,6 +484,43 @@ pub mod tests {
     }
 
     #[test]
+    fn a_known_network_is_joined_only_after_a_call() {
+        let (mut watcher, start) = (Watcher::default(), Instant::now());
+        let there = idle(&[("Truck", 30)]);
+        for s in 0..1_800 {
+            let now = start + Duration::from_secs(s);
+            assert_eq!(watcher.next(now, &there, true, true, None), None);
+        }
+        let now = start + Duration::from_secs(1_800);
+        let after = watcher.next(now, &there, false, false, None);
+        assert_eq!(after, Some(Step::Join("id-Truck".into())), "right after it");
+    }
+
+    #[test]
+    fn a_network_that_failed_by_itself_lets_the_others_go_first() {
+        let (mut watcher, start) = (Watcher::default(), Instant::now());
+        let two = idle(&[("Truck", 90), ("Home", 40)]);
+        // NetworkManager had begun with it before anybody asked.
+        let begun = Sight {
+            phase: Phase::Busy,
+            joined: Some(known("Truck")),
+            ..two.clone()
+        };
+        assert_eq!(steps(&mut watcher, start, 0..45, &begun), []);
+        let next = steps(&mut watcher, start, 45..50, &two);
+        let join = next.iter().find(|(_, s)| matches!(s, Step::Join(_)));
+        assert_eq!(join.unwrap().1, Step::Join("id-Home".into()));
+        // One that was asked for here counts once, not twice.
+        let begun = Sight {
+            joined: Some(known("Home")),
+            ..begun
+        };
+        steps(&mut watcher, start, 50..70, &begun);
+        steps(&mut watcher, start, 70..72, &two);
+        assert_eq!(watcher.tries["id-Home"], 1);
+    }
+
+    #[test]
     fn a_link_without_the_internet_is_kept_and_asked() {
         let (mut watcher, start) = (Watcher::default(), Instant::now());
         // The router answers, but the dish still starts.
@@ -550,24 +573,6 @@ pub mod tests {
                 ..idle(&[("Truck", 90)])
             };
             assert_eq!(steps(&mut watcher, start, 0..600, &sight), []);
-        }
-    }
-
-    #[test]
-    fn the_lock_comes_from_the_flags() {
-        for (flags, key) in [
-            ((0, 0, 0), Key::Open),
-            ((0, 0, 0x1000), Key::Open),
-            ((1, 0, 0), Key::Unsupported),
-            ((1, 0, 0x188), Key::Psk),
-            ((1, 0x144, 0x144), Key::Psk),
-            ((1, 0, 0x588), Key::Psk),
-            ((1, 0, 0x488), Key::Sae),
-            ((1, 0, 0x888), Key::Owe),
-            ((1, 0, 0x288), Key::Unsupported),
-            ((1, 0, 0x2088), Key::Unsupported),
-        ] {
-            assert_eq!(Key::of(flags.0, flags.1, flags.2), key, "{flags:x?}");
         }
     }
 

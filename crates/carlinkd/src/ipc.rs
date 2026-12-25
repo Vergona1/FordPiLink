@@ -707,14 +707,20 @@ async fn perform(
         ShellCommand::Pairing(command) => return pairing(to, command).await,
         ShellCommand::Wifi(command) => {
             // Only with the keyboard there is something new to type.
-            if let WifiCommand::Join {
-                password, hidden, ..
-            } = &command
-                && (*hidden || password.is_some())
-            {
-                gate(&to.hub, |g| g.0, "The keyboard")?;
+            let typed = matches!(&command, WifiCommand::Join { password, hidden, .. }
+                if *hidden || password.is_some());
+            let gate = if typed {
+                gate(&to.hub, |g| g.0, "The keyboard")
+            } else {
+                Ok(())
+            };
+            let done = gate.and_then(|()| to.wifi.send(command));
+            if done.is_err() {
+                // The screen already shows what it asked for.
+                let wifi = to.hub.read(|s| s.wifi.clone());
+                to.hub.tell(ShellEvent::Wifi(wifi));
             }
-            return to.wifi.send(command);
+            return done;
         }
         ShellCommand::SetSetting { key, value } => {
             let result = to.settings.set(&key, value).await;
@@ -1052,6 +1058,30 @@ pub(crate) mod tests {
         cfg.general.data_dir = dir.path().to_path_buf();
         crate::settings::overlay(&mut cfg);
         assert_eq!(cfg.shell.app_size_pct, 125);
+    }
+
+    /// The screen shows "Joining" at once, so it has to hear of a refusal, and of the
+    /// same one again.
+    #[tokio::test]
+    async fn a_refused_wifi_command_is_answered_with_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, _replies) = mpsc::channel(8);
+        let (_, mut screen) = to.hub.attach();
+        for _ in 0..2 {
+            while screen.try_recv().is_ok() {}
+            let join = WifiCommand::Join {
+                name: "Truck".into(),
+                password: None,
+                hidden: false,
+            };
+            // There is no Wi-Fi here.
+            let done = perform(&to, ShellCommand::Wifi(join), &AppId::Settings, &reply).await;
+            assert!(done.is_err());
+            let told = std::iter::from_fn(|| screen.try_recv().ok());
+            let wifi = told.filter(|e| matches!(**e, ShellEvent::Wifi(_)));
+            assert_eq!(wifi.count(), 1);
+        }
     }
 
     /// A launcher with an open sign-in page.

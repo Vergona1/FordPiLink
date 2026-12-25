@@ -274,7 +274,17 @@ impl Hub {
         self.show_locked(&mut self.lock(), event);
     }
 
-    fn show_locked(&self, inner: &mut Inner, event: ShellEvent) {
+    /// The same, and sends it also when nothing changed. For the answer to a command
+    /// whose effect the shell shows before it is there.
+    pub fn tell(&self, event: ShellEvent) {
+        let mut inner = self.lock();
+        if !self.show_locked(&mut inner, event.clone()) {
+            let _ = self.out.send(Arc::new(event));
+        }
+    }
+
+    /// Whether it was sent.
+    fn show_locked(&self, inner: &mut Inner, event: ShellEvent) -> bool {
         let now = &mut inner.now;
         let changed = match &event {
             ShellEvent::Link(v) => put(&mut now.link, v.clone()),
@@ -324,6 +334,7 @@ impl Hub {
             // No shell connected is not an error.
             let _ = self.out.send(Arc::new(event));
         }
+        changed
     }
 
     /// The phone is the player with this track, or no more.

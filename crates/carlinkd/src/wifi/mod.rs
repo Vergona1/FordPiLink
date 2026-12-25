@@ -1,10 +1,11 @@
 //! The Wi-Fi of the car: it comes back by itself, for ever, and the owner chooses the
 //! network on the car screen.
 //!
-//! NetworkManager does the work and keeps the passwords. It gives up, though: after a
-//! few failed tries, or one that looks like a wrong password, it leaves a network alone
-//! until somebody asks for it. The router of the truck starts and stops with the engine
-//! while the Pi stays on, so here somebody asks, see [`plan::Watcher`].
+//! NetworkManager does the work and keeps the passwords, but which network is joined and
+//! when is decided here alone, see [`plan::Watcher`]: the router of the truck starts and
+//! stops with the engine while the Pi stays on. While this runs, NetworkManager's own
+//! choice is switched off. It gets it back when it refuses to join for us, and from
+//! systemd when this daemon ends (`deploy/bin/wifi-back`).
 //!
 //! The Wi-Fi is the only other way into the Pi. So a network that cannot be joined
 //! leaves nothing behind and the one before comes back, and the switch is on again at
@@ -26,7 +27,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carlink_core::patience::{Patience, Say};
 use carlink_core::wifi::{
-    MAX_NAME_BYTES, WifiCommand, WifiLock, WifiPassword, WifiState, WifiTrouble,
+    MAX_NAME_BYTES, NewWifi, WifiCommand, WifiKey as Key, WifiLock, WifiPassword, WifiState,
+    WifiTrouble,
 };
 use carlink_core::{
     CoreEvent, EventBus, ServiceError, ServiceResult, ShellEvent, Shutdown, ToastLevel, fsutil,
@@ -36,7 +38,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::hub::Hub;
-use plan::{Key, Phase, Profile, Sight, Step, Watcher};
+use plan::{Phase, Profile, Sight, Step, Watcher};
 
 /// How often NetworkManager is looked at: while something happens, and while the link
 /// works. A change of the link is noticed at once.
@@ -55,6 +57,15 @@ const JOIN: Duration = Duration::from_secs(60);
 /// How often a switch that is off for no known reason is turned on.
 const WAKE: Duration = Duration::from_secs(60);
 
+/// NetworkManager keeps its own choice for this long after it refused something.
+const LEFT_TO_IT: Duration = Duration::from_secs(5 * 60);
+
+/// A network that could not be removed is removed again after this time.
+const CLEAN: Duration = Duration::from_secs(10);
+
+/// A look around that is younger than this is not repeated for a join.
+const FRESH: Duration = Duration::from_secs(20);
+
 /// Pause before NetworkManager is looked for again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -69,18 +80,6 @@ const TOLD: u32 = 5;
 
 const TROUBLE: &str = "Could not change the Wi-Fi";
 
-/// A network to add.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewNetwork {
-    /// UUID of the profile.
-    pub id: String,
-    pub name: String,
-    pub ssid: Vec<u8>,
-    pub key: Key,
-    pub hidden: bool,
-    pub password: Option<WifiPassword>,
-}
-
 /// NetworkManager, or a stand-in.
 #[async_trait]
 pub trait Radio: Send {
@@ -91,7 +90,9 @@ pub trait Radio: Send {
     /// Asks for the state of the internet; the answer comes with a later look.
     async fn check(&mut self) -> ServiceResult<()>;
     async fn set_on(&mut self, on: bool) -> ServiceResult<()>;
-    async fn add(&mut self, network: &NewNetwork) -> ServiceResult<()>;
+    /// Whether NetworkManager joins networks by its own choice.
+    async fn set_by_itself(&mut self, on: bool) -> ServiceResult<()>;
+    async fn add(&mut self, network: &NewWifi) -> ServiceResult<()>;
     async fn forget(&mut self, id: &str) -> ServiceResult<()>;
     /// Starts to join a known network.
     async fn start(&mut self, id: &str) -> ServiceResult<()>;
@@ -105,9 +106,10 @@ pub trait Radio: Send {
 struct Kept {
     /// The network last chosen on the screen.
     chosen: Option<String>,
-    /// A new network that is being tried. When the power goes meanwhile, nobody knows
-    /// whether it works, so it is taken away at the next start.
-    trying: Option<String>,
+    /// New networks that are being tried, or did not work and could not be removed yet.
+    /// When the power goes meanwhile, nobody knows whether they work, so they are taken
+    /// away at the next start.
+    trying: Vec<String>,
 }
 
 impl Kept {
@@ -208,10 +210,12 @@ impl Wifi {
             joining: None,
             failed: None,
             scanned: None,
+            last_scan: None,
             woken: None,
+            left_to_it: None,
+            cleaned: None,
             joins: 0,
             off_by_hand: false,
-            started: false,
         };
         let mut patience = Patience::new(PATIENCE);
         let work = async {
@@ -261,12 +265,16 @@ struct Service {
     joining: Option<String>,
     failed: Option<(String, WifiTrouble)>,
     scanned: Option<Instant>,
+    last_scan: Option<Instant>,
     /// When the switch was last turned on from here.
     woken: Option<Instant>,
     /// Tries to bring the link back since it was lost.
     joins: u32,
     off_by_hand: bool,
-    started: bool,
+    /// When NetworkManager got its own choice back.
+    left_to_it: Option<Instant>,
+    /// When networks that did not work were last removed.
+    cleaned: Option<Instant>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -278,13 +286,14 @@ impl Service {
         queue: &mut mpsc::Receiver<WifiCommand>,
     ) -> ServiceError {
         let mut silent = 0;
-        // After a command the screen hears of everything.
+        // After a command the screen hears of everything, also when nothing changed: it
+        // may already show what it asked for.
         let mut all = false;
         loop {
             match radio.look().await {
                 Ok(sight) => {
                     silent = 0;
-                    self.sight = sight;
+                    self.see(sight);
                     self.show(std::mem::take(&mut all));
                     if let Err(e) = self.step(radio).await {
                         tracing::info!(error = %e, "a step to bring the Wi-Fi back failed");
@@ -315,10 +324,18 @@ impl Service {
         }
     }
 
+    /// Takes over what was found. A network that did not work and is still there is not
+    /// a known one.
+    fn see(&mut self, mut sight: Sight) {
+        let trying = &self.kept.trying;
+        sight.known.retain(|p| !trying.contains(&p.id));
+        self.sight = sight;
+    }
+
     /// NetworkManager is gone.
     fn lost(&mut self) {
         self.sight = Sight::default();
-        self.publish(WifiState::default());
+        self.publish(WifiState::default(), false);
     }
 
     fn list_open(&self) -> bool {
@@ -332,13 +349,8 @@ impl Service {
     }
 
     async fn step(&mut self, radio: &mut dyn Radio) -> ServiceResult<()> {
-        if !std::mem::replace(&mut self.started, true)
-            && let Some(id) = self.kept.trying.take()
-        {
-            tracing::info!("a new Wi-Fi network was not finished before the stop; removing it");
-            self.kept.write(&self.deps.file);
-            let _ = radio.forget(&id).await;
-        }
+        self.clean(radio).await;
+        self.decide_alone(radio).await;
         if self.sight.phase == Phase::Joined {
             self.joins = 0;
         }
@@ -357,11 +369,7 @@ impl Service {
         match self.watcher.next(now, &self.sight, call, list, chosen) {
             None => Ok(()),
             Some(Step::Scan) => {
-                self.scanned.get_or_insert(now);
-                // NetworkManager refuses when it has just looked itself.
-                if let Err(e) = radio.scan().await {
-                    tracing::debug!(error = %e, "no look around now");
-                }
+                self.scan(radio).await;
                 Ok(())
             }
             Some(Step::Check) => radio.check().await,
@@ -370,13 +378,71 @@ impl Service {
                 if self.joins <= TOLD {
                     tracing::info!(join = self.joins, "joining a known Wi-Fi network");
                 }
-                radio.start(&id).await
+                self.start(radio, &id).await
             }
             Some(Step::Renew(id)) => {
                 tracing::warn!("the router does not answer; building the Wi-Fi link anew");
-                radio.start(&id).await
+                self.start(radio, &id).await
             }
         }
+    }
+
+    async fn scan(&mut self, radio: &mut dyn Radio) {
+        let now = Instant::now();
+        self.scanned.get_or_insert(now);
+        self.last_scan = Some(now);
+        // NetworkManager refuses when it has just looked itself.
+        if let Err(e) = radio.scan().await {
+            tracing::debug!(error = %e, "no look around now");
+        }
+    }
+
+    /// Starts to join a known network. The Wi-Fi is the way into the Pi: when
+    /// NetworkManager does not take this from us, it shall do it by itself.
+    async fn start(&mut self, radio: &mut dyn Radio, id: &str) -> ServiceResult<()> {
+        let done = radio.start(id).await;
+        if done.is_err() {
+            self.left_to_it = Some(Instant::now());
+            let _ = radio.set_by_itself(true).await;
+        }
+        done
+    }
+
+    /// Two that choose a network would work against each other.
+    async fn decide_alone(&mut self, radio: &mut dyn Radio) {
+        let wait = self.left_to_it.is_some_and(|at| at.elapsed() < LEFT_TO_IT);
+        if !self.sight.by_itself || wait {
+            return;
+        }
+        if let Err(e) = radio.set_by_itself(false).await {
+            self.left_to_it = Some(Instant::now());
+            tracing::warn!(error = %e, "NetworkManager goes on choosing the Wi-Fi by itself");
+        }
+    }
+
+    /// Removes networks that were not finished, until each is really gone.
+    async fn clean(&mut self, radio: &mut dyn Radio) {
+        if self.kept.trying.is_empty() || self.cleaned.is_some_and(|at| at.elapsed() < CLEAN) {
+            return;
+        }
+        self.cleaned = Some(Instant::now());
+        for id in self.kept.trying.clone() {
+            let joined = self.sight.joined.as_ref().filter(|p| p.id == id);
+            if joined.is_some() && self.sight.phase == Phase::Joined {
+                // It works after all, and it may be the only way into the Pi.
+                self.kept.chosen = Some(id.clone());
+                self.finished(&id);
+                continue;
+            }
+            tracing::info!("removing a new Wi-Fi network that was not finished");
+            self.tried(radio, Some(&id)).await;
+        }
+    }
+
+    /// Nothing is left to do for a new network.
+    fn finished(&mut self, id: &str) {
+        self.kept.trying.retain(|t| t != id);
+        self.kept.write(&self.deps.file);
     }
 
     async fn command(&mut self, radio: &mut dyn Radio, command: WifiCommand) {
@@ -405,6 +471,9 @@ impl Service {
                 password,
                 hidden,
             } => {
+                // Before anything can go wrong: every end is news to the screen then.
+                (self.joining, self.failed) = (Some(name.clone()), None);
+                self.show(true);
                 let ended = self.join(radio, &name, password, hidden).await;
                 if let Err(why) = ended {
                     tracing::info!(?why, "a chosen Wi-Fi network could not be joined");
@@ -440,17 +509,25 @@ impl Service {
         if password.is_none() && before.as_ref().is_some_and(|p| p.name == name) {
             return Ok(());
         }
+        let old = known
+            .iter()
+            .find(|p| self.kept.chosen.as_ref() == Some(&p.id))
+            .or(known.first());
+        let hidden = hidden || old.is_some_and(|p| p.hidden);
+        if !hidden && !name.is_empty() && self.sight.around(name).is_none() {
+            self.look_again(radio).await;
+        }
         let around = self.sight.around(name).cloned();
         let key = match &around {
             Some(around) => around.key,
             None if password.is_some() => Key::Psk,
             None => Key::Open,
         };
-        let old = known
-            .iter()
-            .find(|p| self.kept.chosen.as_ref() == Some(&p.id))
-            .or(known.first());
         let new = match old {
+            // The link that works is not given up for one that cannot.
+            Some(_) if password.is_none() && around.is_none() && !hidden => {
+                return Err(WifiTrouble::OutOfRange);
+            }
             Some(_) if password.is_none() => None,
             _ if key == Key::Unsupported => return Err(WifiTrouble::Unsupported),
             _ if name.is_empty() || (hidden && name.len() > MAX_NAME_BYTES) => {
@@ -462,7 +539,7 @@ impl Service {
                 if locked && !password.as_ref().is_some_and(WifiPassword::is_possible) {
                     return Err(WifiTrouble::WrongPassword);
                 }
-                Some(NewNetwork {
+                Some(NewWifi {
                     id: uuid::Uuid::new_v4().to_string(),
                     name: name.to_owned(),
                     ssid: around.map_or_else(|| name.as_bytes().to_vec(), |a| a.ssid),
@@ -472,13 +549,11 @@ impl Service {
                 })
             }
         };
-        (self.joining, self.failed) = (Some(name.to_owned()), None);
-        self.show(true);
         let Some(id) = new.as_ref().map(|n| &n.id).or(old.map(|p| &p.id)) else {
             return Err(WifiTrouble::Failed);
         };
         if let Some(new) = &new {
-            self.kept.trying = Some(id.clone());
+            self.kept.trying.push(id.clone());
             self.kept.write(&self.deps.file);
             if let Err(e) = radio.add(new).await {
                 tracing::warn!(error = %e, "NetworkManager did not take the network");
@@ -492,11 +567,8 @@ impl Service {
             ended = Err(WifiTrouble::Failed);
         }
         if ended.is_ok() {
-            self.kept = Kept {
-                chosen: Some(id.clone()),
-                trying: None,
-            };
-            self.kept.write(&self.deps.file);
+            self.kept.chosen = Some(id.clone());
+            self.finished(id);
             if new.is_some() {
                 // The profile with the old password would be in the way.
                 for profile in &known {
@@ -508,7 +580,7 @@ impl Service {
         self.tried(radio, new.as_ref().map(|n| n.id.as_str())).await;
         if let Some(before) = before {
             tracing::info!("going back to the Wi-Fi network before");
-            if let Err(e) = radio.start(&before.id).await {
+            if let Err(e) = self.start(radio, &before.id).await {
                 // The watcher goes on with it.
                 tracing::warn!(error = %e, "going back failed");
             }
@@ -516,14 +588,27 @@ impl Service {
         ended
     }
 
-    /// A new network that did not work leaves nothing behind.
+    /// Looks around once more, unless that was just done.
+    async fn look_again(&mut self, radio: &mut dyn Radio) {
+        if self.last_scan.is_some_and(|at| at.elapsed() < FRESH) {
+            return;
+        }
+        self.scan(radio).await;
+        tokio::time::sleep(SCANNED).await;
+        if let Ok(sight) = radio.look().await {
+            self.see(sight);
+        }
+    }
+
+    /// A new network that did not work leaves nothing behind. Until it is gone it stays
+    /// in the notes, and [`Self::clean`] tries again.
     async fn tried(&mut self, radio: &mut dyn Radio, new: Option<&str>) {
         let Some(id) = new else {
             return;
         };
-        if radio.forget(id).await.is_ok() {
-            self.kept.trying = None;
-            self.kept.write(&self.deps.file);
+        match radio.forget(id).await {
+            Ok(()) => self.finished(id),
+            Err(e) => tracing::warn!(error = %e, "a Wi-Fi network was not removed yet"),
         }
     }
 
@@ -549,15 +634,21 @@ impl Service {
             .take_if(|(of, _)| state.joined.as_ref() == Some(of));
         state.joining.clone_from(&self.joining);
         state.failed.clone_from(&self.failed);
-        self.publish(state);
+        self.publish(state, all);
     }
 
-    fn publish(&mut self, state: WifiState) {
+    /// `again`: also when the screen was told the same before.
+    fn publish(&mut self, state: WifiState, again: bool) {
         let was = self.state.borrow().online;
         if state.online == Some(true) && was != Some(true) {
             self.deps.events.publish(CoreEvent::InternetBack);
         }
-        self.deps.hub.show(ShellEvent::Wifi(state.clone()));
+        let event = ShellEvent::Wifi(state.clone());
+        if again {
+            self.deps.hub.tell(event);
+        } else {
+            self.deps.hub.show(event);
+        }
         self.state.send_if_modified(|now| {
             let news = *now != state;
             *now = state;

@@ -65,6 +65,72 @@ pub enum WifiLock {
     Unsupported,
 }
 
+/// How a network protects itself, as far as we can join it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiKey {
+    /// Nothing.
+    Open,
+    /// Encrypted without a password.
+    Owe,
+    /// WPA2, or WPA2 and WPA3.
+    Psk,
+    /// WPA3 only.
+    Sae,
+    /// Anything else.
+    Unsupported,
+}
+
+impl WifiKey {
+    /// What it asks the driver for.
+    pub fn lock(self) -> WifiLock {
+        match self {
+            Self::Open | Self::Owe => WifiLock::Open,
+            Self::Psk | Self::Sae => WifiLock::Password,
+            Self::Unsupported => WifiLock::Unsupported,
+        }
+    }
+
+    /// From the flags of an access point.
+    pub fn of(flags: u32, wpa: u32, rsn: u32) -> Self {
+        const PRIVACY: u32 = 0x1;
+        const PSK: u32 = 0x100;
+        const SAE: u32 = 0x400;
+        const OWE: u32 = 0x800;
+        let all = wpa | rsn;
+        if all & PSK != 0 {
+            Self::Psk
+        } else if all & SAE != 0 {
+            Self::Sae
+        } else if all & OWE != 0 {
+            Self::Owe
+        } else if all & 0x2200 == 0 && flags & PRIVACY == 0 {
+            // Also an open one that offers itself encrypted beside it.
+            Self::Open
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
+/// A network to save in NetworkManager. It goes to the root helper as JSON on its
+/// stdin, because it holds the password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWifi {
+    /// UUID of the profile.
+    pub id: String,
+    /// Its name as text.
+    pub name: String,
+    /// The name as it is sent; it need not be text.
+    pub ssid: Vec<u8>,
+    /// How it protects itself.
+    pub key: WifiKey,
+    /// It does not say its name by itself.
+    pub hidden: bool,
+    /// Its password, unless it has none.
+    pub password: Option<WifiPassword>,
+}
+
 /// One network.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +143,8 @@ pub struct WifiNetwork {
     pub lock: WifiLock,
     /// It was joined before, so no password is asked for.
     pub known: bool,
+    /// It does not say its name, so nobody knows whether it is in range.
+    pub hidden: bool,
 }
 
 /// Why a network could not be joined.
@@ -202,5 +270,23 @@ mod tests {
         };
         assert_eq!(state.trouble("Truck"), Some(WifiTrouble::WrongPassword));
         assert_eq!(state.trouble("Home"), None);
+    }
+
+    #[test]
+    fn the_lock_comes_from_the_flags() {
+        for (flags, key) in [
+            ((0, 0, 0), WifiKey::Open),
+            ((0, 0, 0x1000), WifiKey::Open),
+            ((1, 0, 0), WifiKey::Unsupported),
+            ((1, 0, 0x188), WifiKey::Psk),
+            ((1, 0x144, 0x144), WifiKey::Psk),
+            ((1, 0, 0x588), WifiKey::Psk),
+            ((1, 0, 0x488), WifiKey::Sae),
+            ((1, 0, 0x888), WifiKey::Owe),
+            ((1, 0, 0x288), WifiKey::Unsupported),
+            ((1, 0, 0x2088), WifiKey::Unsupported),
+        ] {
+            assert_eq!(WifiKey::of(flags.0, flags.1, flags.2), key, "{flags:x?}");
+        }
     }
 }

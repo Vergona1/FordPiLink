@@ -11,7 +11,11 @@
 //! again, unless it comes back by itself.
 //!
 //! A phone that is near and turns the link down again and again is asked less and
-//! less often: something else may have its calls, and may have one right now.
+//! less often: something else may have its calls, and may have one right now. Its owner
+//! is told once, and not again before the link has worked.
+//!
+//! While a call is out of reach with its phone, only that phone is asked: another one
+//! that connects would take its place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +38,7 @@ const REFUSALS: u32 = 2;
 /// Such a phone is asked again only after this long; each request may show a
 /// question on it.
 const REFUSED_PAUSE: Duration = Duration::from_secs(300);
-/// Turned down this often in a row, a phone is asked less often, and its owner is
+/// Turned down this often, with no other failure in between, a phone is asked less often, and its owner is
 /// told once.
 const TURNED_DOWN: u32 = 5;
 /// The pauses from then on; the last one stays.
@@ -110,6 +114,8 @@ pub struct Reconnect {
     refused: BTreeMap<String, (u32, Instant)>,
     /// The same for links that were turned down.
     turned_down: BTreeMap<String, (u32, Instant)>,
+    /// Phones whose owner was told that they turn the link down.
+    told: BTreeSet<String>,
     /// Phones that were disconnected on purpose.
     held: BTreeSet<String>,
 }
@@ -127,6 +133,7 @@ impl Reconnect {
             connected_tries: 0,
             refused: BTreeMap::new(),
             turned_down: BTreeMap::new(),
+            told: BTreeSet::new(),
             held: BTreeSet::new(),
         }
     }
@@ -147,6 +154,28 @@ impl Reconnect {
         self.restart();
     }
 
+    /// The owner asks for a phone by hand, or looks at the page that says why there is
+    /// none: every phone may be asked at once. What is known of them stays.
+    pub fn ask_now(&mut self, now: Instant) {
+        self.held.clear();
+        for (times, again) in self.turned_down.values_mut() {
+            // The pauses begin again at the shortest one.
+            *times = (*times).min(TURNED_DOWN);
+            *again = now;
+        }
+        self.restart();
+    }
+
+    /// Phones whose owner was told earlier that they turn the link down.
+    pub fn set_told(&mut self, told: BTreeSet<String>) {
+        self.told = told;
+    }
+
+    /// See [`Reconnect::set_told`]; to be kept over a restart.
+    pub fn told(&self) -> &BTreeSet<String> {
+        &self.told
+    }
+
     /// The owner disconnected this phone; it is not called back.
     pub fn hold(&mut self, address: &str) {
         self.held.insert(address.to_owned());
@@ -160,6 +189,7 @@ impl Reconnect {
             return false;
         };
         self.turned_down.remove(address);
+        self.told.remove(address);
         self.refused.remove(address);
         self.held.remove(address);
         if self.last.as_deref() == Some(address) {
@@ -172,6 +202,7 @@ impl Reconnect {
     /// The owner removed this phone. `true` when it was the last one connected.
     pub fn forget(&mut self, address: &str) -> bool {
         self.turned_down.remove(address);
+        self.told.remove(address);
         self.refused.remove(address);
         self.held.remove(address);
         self.last.take_if(|last| last == address).is_some()
@@ -191,6 +222,27 @@ impl Reconnect {
 
     /// The phone to ask now, if there is one. The attempt counts as started.
     pub fn pick(&mut self, now: Instant, phones: &[KnownPhone]) -> Option<String> {
+        self.pick_from(now, phones, |_| true)
+    }
+
+    /// The same while a call is out of reach: only its phone is asked, or the last one
+    /// when nobody knows which that is.
+    pub fn pick_for_call(
+        &mut self,
+        now: Instant,
+        phones: &[KnownPhone],
+        lost: Option<&str>,
+    ) -> Option<String> {
+        let only = lost.map(str::to_owned).or_else(|| self.last.clone())?;
+        self.pick_from(now, phones, |p| p.address.eq_ignore_ascii_case(&only))
+    }
+
+    fn pick_from(
+        &mut self,
+        now: Instant,
+        phones: &[KnownPhone],
+        may: impl Fn(&KnownPhone) -> bool,
+    ) -> Option<String> {
         let began = *self.began.get_or_insert(now);
         let dense = now.saturating_duration_since(began) < DENSE_FOR;
         self.next = Some(now + if dense { DENSE_EVERY } else { self.interval });
@@ -201,6 +253,7 @@ impl Reconnect {
             .retain(|address, _| phones.iter().any(|p| p.address == *address));
         let mut turn: Vec<&KnownPhone> = phones
             .iter()
+            .filter(|p| may(p))
             .filter(|p| !self.held.contains(&p.address))
             .filter(|p| {
                 self.refused
@@ -246,7 +299,10 @@ impl Reconnect {
                 self.refused.remove(address);
                 None
             }
-            Outcome::Away => None,
+            Outcome::Away => {
+                self.turned_down.remove(address);
+                None
+            }
             Outcome::TurnedDown => {
                 let (times, again) = self
                     .turned_down
@@ -257,9 +313,11 @@ impl Reconnect {
                     let pause = usize::try_from(more).unwrap_or(usize::MAX);
                     *again = now + TURNED_DOWN_PAUSES[pause.min(TURNED_DOWN_PAUSES.len() - 1)];
                 }
-                (*times == TURNED_DOWN).then_some(Tell::TurnedDown)
+                let often = *times >= TURNED_DOWN;
+                (often && self.told.insert(address.to_owned())).then_some(Tell::TurnedDown)
             }
             Outcome::Refused => {
+                self.turned_down.remove(address);
                 let entry = self.refused.entry(address.to_owned()).or_insert((0, now));
                 entry.0 = entry.0.saturating_add(1);
                 entry.1 = now + REFUSED_PAUSE;
@@ -280,6 +338,28 @@ pub fn load_last(path: &Path) -> Option<String> {
     let bytes = fsutil::read_optional(path).ok().flatten()?;
     let address = std::str::from_utf8(&bytes).ok()?.trim();
     is_bluetooth_address(address).then(|| address.to_owned())
+}
+
+/// Where the phones are kept whose owner was told that they turn the link down.
+pub fn told_path(contacts_cache: &Path) -> PathBuf {
+    contacts_cache.with_file_name("phones-told")
+}
+
+/// Reads what [`save_told`] wrote. Anything unreadable counts as none: the note is
+/// then shown once more.
+pub fn load_told(path: &Path) -> BTreeSet<String> {
+    let bytes = fsutil::read_optional(path).ok().flatten();
+    let text = String::from_utf8(bytes.unwrap_or_default()).unwrap_or_default();
+    let known = text.lines().filter(|line| is_bluetooth_address(line));
+    known.map(str::to_owned).collect()
+}
+
+/// Keeps the phones over a restart (atomically, mode 0600).
+pub fn save_told(path: &Path, told: &BTreeSet<String>) {
+    let text: String = told.iter().map(|address| format!("{address}\n")).collect();
+    if let Err(e) = fsutil::write_atomic_private(path, text.as_bytes()) {
+        tracing::warn!(error = %e, "it could not be noted that the owner was told");
+    }
 }
 
 /// Remembers the phone (atomically, mode 0600), or forgets it.
@@ -496,9 +576,72 @@ mod tests {
             .filter_map(|_| r.ended(A, Outcome::TurnedDown, t))
             .collect();
         assert_eq!(told, [Tell::TurnedDown]);
+        // Neither the next start of the car nor one of the Pi says it again.
+        r.start_over();
+        let kept = r.told().clone();
+        let mut after = Reconnect::new(10, Some(A.into()));
+        after.set_told(kept);
+        for r in [&mut r, &mut after] {
+            assert!((0..20).all(|_| r.ended(A, Outcome::TurnedDown, t).is_none()));
+            assert!(r.is_turned_down());
+        }
         assert_eq!(r.pick(t, &phones(&[A, B])).as_deref(), Some(B));
+        // Once it has worked, it is news again.
         r.link_up(Some(A));
-        assert!(!r.is_turned_down());
+        assert!(!r.is_turned_down() && r.told().is_empty());
+        let told = (0..20).filter_map(|_| r.ended(A, Outcome::TurnedDown, t));
+        assert_eq!(told.count(), 1);
+    }
+
+    #[test]
+    fn another_failure_in_between_starts_the_count_again() {
+        let mut r = Reconnect::new(10, None);
+        let t = Instant::now();
+        for _ in 0..5 {
+            for _ in 1..TURNED_DOWN {
+                assert_eq!(r.ended(A, Outcome::TurnedDown, t), None);
+            }
+            r.ended(A, Outcome::Away, t);
+            assert!(!r.is_turned_down());
+        }
+    }
+
+    #[test]
+    fn a_phone_asked_for_by_hand_is_asked_at_once() {
+        let mut r = Reconnect::new(10, Some(A.into()));
+        let t = Instant::now();
+        for _ in 0..12 {
+            r.ended(A, Outcome::TurnedDown, t);
+        }
+        assert_eq!(r.pick(t + s(200), &phones(&[A])), None, "a long pause");
+        r.ask_now(t + s(200));
+        assert!(r.is_turned_down(), "the page still says why");
+        assert!(r.due(t + s(200)));
+        let asked = r.pick(t + s(200), &phones(&[A]));
+        assert_eq!(asked.as_deref(), Some(A));
+        // It says no again: not five minutes of silence after that.
+        r.ended(A, Outcome::TurnedDown, t + s(201));
+        assert_eq!(r.pick(t + s(262), &phones(&[A])).as_deref(), Some(A));
+    }
+
+    #[test]
+    fn while_a_call_is_out_of_reach_only_its_phone_is_asked() {
+        let mut r = Reconnect::new(10, Some(B.into()));
+        let t = Instant::now();
+        let mut known = phones(&[A, B]);
+        for at in [0, 3, 6, 9] {
+            let asked = r.pick_for_call(t + s(at), &known, Some(A));
+            assert_eq!(asked.as_deref(), Some(A));
+            r.ended(A, Outcome::Away, t + s(at));
+        }
+        // Also when the other one is here.
+        known[1].connected = true;
+        let asked = r.pick_for_call(t + s(12), &known, Some(A));
+        assert_eq!(asked.as_deref(), Some(A));
+        // Nobody knows whose call it was: the last phone, and no other.
+        assert_eq!(r.pick_for_call(t + s(15), &known, None).as_deref(), Some(B));
+        let mut r = Reconnect::new(10, None);
+        assert_eq!(r.pick_for_call(t, &known, None), None);
     }
 
     #[test]
@@ -585,6 +728,18 @@ mod tests {
         save_last(&path, None);
         assert!(!path.exists());
         save_last(&path, None);
+    }
+
+    #[test]
+    fn who_was_told_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = told_path(&dir.path().join("contacts.json"));
+        assert!(load_told(&path).is_empty());
+        let told = BTreeSet::from([A.to_owned(), B.to_owned()]);
+        save_told(&path, &told);
+        assert_eq!(load_told(&path), told);
+        std::fs::write(&path, "nonsense\n").unwrap();
+        assert!(load_told(&path).is_empty());
     }
 
     #[test]

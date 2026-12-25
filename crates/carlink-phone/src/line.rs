@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::hfp::{HfpEvent, HfpSnapshot, RemoteState, diff};
+use crate::hfp::{HfpEvent, HfpSnapshot, RemoteState, diff, may_be_same};
 
 /// How soon a look that found the call gone is repeated.
 pub(crate) const LOOK_AGAIN: Duration = Duration::from_millis(300);
@@ -26,7 +26,8 @@ pub(crate) struct Line {
     /// The last look found the call gone.
     doubt: bool,
     service_gone: Option<Instant>,
-    lost_in_call: Option<Instant>,
+    /// Since when the phone of a call is away, and its address.
+    lost: Option<(Instant, Option<String>)>,
 }
 
 fn has_call(snap: &HfpSnapshot) -> bool {
@@ -39,15 +40,19 @@ impl Line {
     pub fn read(&mut self, snap: HfpSnapshot, now: Instant) -> Option<Vec<HfpEvent>> {
         self.service_gone = None;
         let had = has_call(&self.last);
-        if had && snap.phone.is_some() && !has_call(&snap) && !self.doubt {
+        let same = may_be_same(self.last.address(), snap.address());
+        if had && same && snap.phone.is_some() && !has_call(&snap) && !self.doubt {
             self.doubt = true;
             return None;
         }
         self.doubt = false;
-        if snap.phone.is_some() {
-            self.lost_in_call = None;
-        } else if had {
-            self.lost_in_call = Some(now);
+        if had && (snap.phone.is_none() || !same) {
+            self.lose(now);
+        }
+        // Another phone knows nothing of that call.
+        let back = |of: &Option<String>| may_be_same(of.as_deref(), snap.address());
+        if snap.phone.is_some() && self.lost.as_ref().is_some_and(|(_, of)| back(of)) {
+            self.lost = None;
         }
         let events = diff(&self.last, &snap);
         self.last = snap;
@@ -62,7 +67,7 @@ impl Line {
             return None;
         }
         if had {
-            self.lost_in_call = Some(now);
+            self.lose(now);
         }
         self.doubt = false;
         let events = diff(&self.last, &HfpSnapshot::default());
@@ -72,10 +77,22 @@ impl Line {
 
     /// The phone is in a call, or was when the link to it was lost a moment ago.
     pub fn in_call(&self, now: Instant) -> bool {
-        has_call(&self.last)
-            || self
-                .lost_in_call
-                .is_some_and(|since| now < since + PHONE_AWAY)
+        has_call(&self.last) || self.lost(now).is_some()
+    }
+
+    /// The address of the phone whose call is out of reach. While there is one, no other
+    /// phone is asked for.
+    pub fn lost_phone(&self, now: Instant) -> Option<&str> {
+        self.lost(now)?.as_deref()
+    }
+
+    fn lost(&self, now: Instant) -> Option<&Option<String>> {
+        let (since, of) = self.lost.as_ref()?;
+        (now < *since + PHONE_AWAY).then_some(of)
+    }
+
+    fn lose(&mut self, now: Instant) {
+        self.lost = Some((now, self.last.address().map(str::to_owned)));
     }
 }
 
@@ -102,6 +119,33 @@ mod tests {
 
     fn s(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn another_phone_is_not_the_one_with_the_call() {
+        let of = |address: &str, calls: &[(&str, RemoteState)]| {
+            let mut snap = phone(calls);
+            snap.phone = Some(PhoneLink {
+                address: Some(address.to_owned()),
+                name: None,
+            });
+            snap
+        };
+        let (a, b) = ("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02");
+        let active = [("a", RemoteState::Active)];
+        let (mut line, t) = (Line::default(), Instant::now());
+        line.read(of(a, &active), t);
+        line.read(HfpSnapshot::default(), t);
+        assert_eq!(line.lost_phone(t), Some(a));
+        assert!(line.read(of(b, &[]), t + s(5)).is_some());
+        assert_eq!(line.lost_phone(t + s(5)), Some(a), "still that one");
+        assert!(line.in_call(t + s(59)) && !line.in_call(t + s(60)));
+        line.read(of(a, &active), t + s(20));
+        assert_eq!(line.lost_phone(t + s(20)), None);
+        // It may also take the place of the first between two looks.
+        let events = line.read(of(b, &[]), t + s(30)).unwrap();
+        assert_eq!(events[0], HfpEvent::PhoneDisconnected);
+        assert_eq!(line.lost_phone(t + s(31)), Some(a));
     }
 
     #[test]

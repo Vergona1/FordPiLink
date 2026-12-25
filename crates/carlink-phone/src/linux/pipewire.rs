@@ -61,6 +61,8 @@ pub(crate) struct PipewireSession {
     unknown_states: std::sync::Mutex<SeenOnce>,
     /// The phone as BlueZ last described it, used while BlueZ does not answer.
     last_phone: std::sync::Mutex<Option<DeviceInfo>>,
+    /// The gateway object that the last snapshot is of; commands go there.
+    in_use: std::sync::Mutex<Option<String>>,
 }
 
 /// Connects when the telephony service is running. `adapter` is the BlueZ
@@ -123,15 +125,47 @@ pub(crate) fn note_unknown_state(seen: &std::sync::Mutex<SeenOnce>, text: &str) 
     });
 }
 
-/// The gateway object in use: the one with the smallest object path, so the
-/// choice is the same on every poll when two phones are connected.
-fn gateway_path(managed: &Managed) -> Option<String> {
-    managed
+/// The phones that are connected.
+fn gateways(managed: &Managed) -> Vec<String> {
+    let mut paths: Vec<String> = managed
         .iter()
         .filter(|(_, ifaces)| ifaces.contains_key(GATEWAY))
-        .map(|(path, _)| path.as_str())
-        .min()
-        .map(str::to_owned)
+        .map(|(path, _)| path.as_str().to_owned())
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// The gateway object in use: one with a call, else the one that was `in_use`, else the
+/// one with the smallest object path. So a second phone changes nothing, and a phone
+/// that comes back with its call is seen beside it.
+fn gateway_path(managed: &Managed, in_use: Option<&str>) -> Option<String> {
+    let has_call = |gateway: &str| {
+        let prefix = format!("{gateway}/");
+        let calls = managed
+            .iter()
+            .filter(|(_, ifaces)| ifaces.contains_key(CALL));
+        calls
+            .into_iter()
+            .any(|(path, _)| path.as_str().starts_with(&prefix))
+    };
+    // Sorted, and the first of equals wins.
+    gateways(managed)
+        .into_iter()
+        .min_by_key(|path| (!has_call(path), Some(path.as_str()) != in_use))
+}
+
+/// The address of the phone behind `gateway`.
+fn gateway_address(managed: &Managed, gateway: &str) -> Option<String> {
+    let (_, ifaces) = managed.iter().find(|(path, _)| path.as_str() == gateway)?;
+    prop_str(ifaces.get(GATEWAY)?, "Address").filter(|a| crate::is_bluetooth_address(a))
+}
+
+/// Whether the audio link of `gateway` ended with an error.
+fn audio_failed(managed: &Managed, gateway: &str) -> bool {
+    let object = managed.iter().find(|(path, _)| path.as_str() == gateway);
+    let link = object.and_then(|(_, ifaces)| ifaces.get(TRANSPORT));
+    link.and_then(|props| prop_str(props, "State")).as_deref() == Some("error")
 }
 
 /// Whether the audio link of `gateway` is up; it is "pending" until the sound is
@@ -197,6 +231,7 @@ impl PipewireSession {
             seen_kinds: std::sync::Mutex::new(SeenOnce::default()),
             unknown_states: std::sync::Mutex::new(SeenOnce::default()),
             last_phone: std::sync::Mutex::new(None),
+            in_use: std::sync::Mutex::new(None),
         }
     }
 
@@ -212,28 +247,33 @@ impl PipewireSession {
     /// only the phones, each phone lists its own calls.
     async fn objects(&self) -> ServiceResult<Option<(String, Managed)>> {
         let mut objects = self.listed(ROOT).await.map_err(bus_error)?;
-        let Some(gateway) = gateway_path(&objects) else {
-            return Ok(None);
-        };
-        match self.listed(&gateway).await {
-            Ok(calls) => objects.extend(calls),
-            // It may have left since; the next read tells.
-            Err(e) => {
-                let Some(name) = error_name(&e) else {
-                    return Err(bus_error(e));
-                };
-                note_once(&self.seen_kinds, &name, || {
-                    tracing::warn!(error = name, "the phone's calls could not be listed");
-                });
+        for gateway in gateways(&objects) {
+            match self.listed(&gateway).await {
+                Ok(calls) => objects.extend(calls),
+                // It may have left since; the next read tells.
+                Err(e) => {
+                    let Some(name) = error_name(&e) else {
+                        return Err(bus_error(e));
+                    };
+                    note_once(&self.seen_kinds, &name, || {
+                        tracing::warn!(error = name, "the phone's calls could not be listed");
+                    });
+                }
             }
         }
-        Ok(Some((gateway, objects)))
+        let gateway = gateway_path(&objects, self.in_use().as_deref());
+        Ok(gateway.map(|gateway| (gateway, objects)))
+    }
+
+    fn in_use(&self) -> Option<String> {
+        self.in_use.lock().ok()?.clone()
     }
 
     /// The gateway object of the phone in use.
     async fn first_gateway(&self) -> ServiceResult<String> {
         let phones = self.listed(ROOT).await.map_err(bus_error)?;
-        gateway_path(&phones).ok_or_else(|| ServiceError::unavailable("no phone connected"))
+        gateway_path(&phones, self.in_use().as_deref())
+            .ok_or_else(|| ServiceError::unavailable("no phone connected"))
     }
 
     /// Logs once per kind of object what the service exposes: object path,
@@ -261,12 +301,12 @@ impl PipewireSession {
     /// The phone on the other end, as BlueZ describes it. A failed read keeps
     /// the last answer: the gateway object says the phone is still there, and
     /// losing its address would stop the call audio.
-    async fn phone(&self) -> Option<DeviceInfo> {
+    async fn phone(&self, address: Option<&str>) -> Option<DeviceInfo> {
         let system = self.system.as_ref()?;
         let read = bounded(
             PHONE_TIMEOUT,
             "BlueZ",
-            connected_phone(system, &self.adapter_prefix),
+            connected_phone(system, &self.adapter_prefix, address),
         )
         .await;
         let mut last = self.last_phone.lock().ok()?;
@@ -274,7 +314,8 @@ impl PipewireSession {
             Ok(phone) => *last = phone,
             Err(e) => tracing::debug!(error = %e, "phone details not read; keeping the last ones"),
         }
-        last.clone()
+        let same = |p: &DeviceInfo| address.is_none_or(|a| p.address.eq_ignore_ascii_case(a));
+        last.clone().filter(same)
     }
 
     /// Forgets the phone: the next one may be another.
@@ -311,6 +352,9 @@ impl Session for PipewireSession {
             return Ok(HfpSnapshot::default());
         };
         self.log_new_kinds(&managed);
+        if let Ok(mut in_use) = self.in_use.lock() {
+            *in_use = Some(gateway.clone());
+        }
         // Only the calls of the gateway in use.
         let prefix = format!("{gateway}/");
         let mut calls = BTreeMap::new();
@@ -338,10 +382,12 @@ impl Session for PipewireSession {
                 },
             );
         }
-        let phone = self.phone().await;
+        let address = gateway_address(&managed, &gateway);
+        let phone = self.phone(address.as_deref()).await;
         Ok(HfpSnapshot {
             audio: audio_link(&managed, &gateway),
             codec: audio_codec(&managed, &gateway),
+            audio_failed: audio_failed(&managed, &gateway),
             // This service reports no signal strength.
             levels: PhoneLevels {
                 signal: None,
@@ -351,7 +397,7 @@ impl Session for PipewireSession {
                     .map(level_from_percent),
             },
             phone: Some(PhoneLink {
-                address: phone.as_ref().map(|p| p.address.clone()),
+                address: phone.as_ref().map(|p| p.address.clone()).or(address),
                 name: phone.map(|p| p.name),
             }),
             calls,
@@ -608,13 +654,13 @@ mod tests {
     #[test]
     fn the_audio_link_is_up_from_pending_on() {
         let gateway = "/org/pipewire/Telephony/ag1";
-        for (state, up) in [
+        for (text, up) in [
             ("idle", false),
             ("pending", true),
             ("active", true),
             ("error", false),
         ] {
-            let state = OwnedVariant::from(zbus::Str::from(state));
+            let state = OwnedVariant::from(zbus::Str::from(text));
             let mut ifaces = object(&[GATEWAY, TRANSPORT]);
             ifaces
                 .entry(TRANSPORT.to_owned())
@@ -623,6 +669,7 @@ mod tests {
             let path = OwnedObjectPath::try_from(gateway.to_owned()).unwrap();
             let managed: Managed = HashMap::from([(path, ifaces)]);
             assert_eq!(audio_link(&managed, gateway), Some(up));
+            assert_eq!(audio_failed(&managed, gateway), text == "error");
         }
         assert_eq!(audio_link(&Managed::new(), gateway), None);
     }
@@ -643,17 +690,18 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_in_use_is_the_lowest_path() {
+    fn the_gateway_in_use_is_the_one_with_the_call_and_else_stays() {
         let mut managed: Managed = HashMap::new();
         let path = |p: &str| OwnedObjectPath::try_from(p.to_owned()).unwrap();
         managed.insert(path("/org/pipewire/Telephony/ag1"), object(&[GATEWAY]));
         managed.insert(path("/org/pipewire/Telephony/ag0"), object(&[GATEWAY]));
-        managed.insert(path("/org/pipewire/Telephony/ag0/call0"), object(&[CALL]));
-        assert_eq!(
-            gateway_path(&managed).as_deref(),
-            Some("/org/pipewire/Telephony/ag0")
-        );
-        assert_eq!(gateway_path(&Managed::new()), None);
+        let (ag0, ag1) = ("/org/pipewire/Telephony/ag0", "/org/pipewire/Telephony/ag1");
+        assert_eq!(gateway_path(&managed, None).as_deref(), Some(ag0));
+        assert_eq!(gateway_path(&managed, Some(ag1)).as_deref(), Some(ag1));
+        // A phone that comes back with its call, beside another one.
+        managed.insert(path("/org/pipewire/Telephony/ag1/call0"), object(&[CALL]));
+        assert_eq!(gateway_path(&managed, Some(ag0)).as_deref(), Some(ag1));
+        assert_eq!(gateway_path(&Managed::new(), None), None);
     }
 
     #[test]

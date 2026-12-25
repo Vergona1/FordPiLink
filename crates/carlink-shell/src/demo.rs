@@ -1097,6 +1097,8 @@ impl FakeDaemon {
                 self.pairing.bluetooth_passkey = None;
                 self.pairing.bluetooth_candidate = None;
             }
+            // The phone of the demo says no again.
+            PairingCommand::ConnectBluetooth => return,
             PairingCommand::ForgetBluetoothDevice { address } => {
                 self.pairing
                     .bluetooth_devices

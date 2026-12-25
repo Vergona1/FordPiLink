@@ -39,7 +39,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use crate::PhoneDeps;
 use crate::audio::{self, BridgeEnd, BridgeIo, HFP_RATE, RingTone};
 use crate::call::CallTracker;
-use crate::call_log::CallLog;
+use crate::call_log::{CallLog, Ended};
 use crate::contacts::ContactBook;
 use crate::hfp::HfpEvent;
 use crate::number;
@@ -50,13 +50,14 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest the reject of a waiting call may hold up ending the other calls.
 /// Well inside [`COMMAND_TIMEOUT`], which covers both steps.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// After this long without a phone audio link the call stays on the phone. Longer
-/// than the phone is asked for it.
+/// A connected call is not heard in the car for this long before that is said. Longer
+/// than the phone is asked for its sound.
 const CAR_AUDIO_DEADLINE: Duration = Duration::from_secs(9);
 /// How long a call stays on the screen after the link to its phone was lost.
 const AWAY_LIMIT: Duration = Duration::from_secs(60);
-/// A phone that is back tells of its call within this time, or it is over.
-const BACK_LIMIT: Duration = Duration::from_secs(4);
+/// A phone that is back tells of its call within this time, or it is over. How long
+/// PipeWire takes for that is not measured; the log says it each time.
+const BACK_LIMIT: Duration = Duration::from_secs(8);
 /// Pause between attempts to open the call audio bridge.
 const BRIDGE_RETRY: Duration = Duration::from_secs(2);
 /// Pause before the bridge is reopened after the car preempted it. The car
@@ -188,6 +189,7 @@ enum Command {
 /// Messages from the audio tasks to the actor.
 #[derive(Debug)]
 enum TaskMsg {
+    HangUpFailed,
     BridgeStarted,
     BridgeFailed(String),
     BridgeEnded(BridgeEnd),
@@ -352,7 +354,8 @@ struct Actor {
     ring: Option<Slot>,
     next_bridge_try: Option<Instant>,
     ring_retry_at: Option<Instant>,
-    audio_since: Option<Instant>,
+    /// Since when a connected call is not heard in the car.
+    unheard_since: Option<Instant>,
     toast_shown: bool,
     /// The audio link to the phone is up, when the backend reports it.
     link: Option<bool>,
@@ -437,7 +440,7 @@ pub fn spawn(
         ring: None,
         next_bridge_try: None,
         ring_retry_at: None,
-        audio_since: None,
+        unheard_since: None,
         toast_shown: false,
         link: None,
         contacts: (ContactsRead::NotYet, None),
@@ -577,9 +580,8 @@ impl Actor {
                     self.hang_up(reply);
                     return;
                 }
-                self.call_log.hung_up(Instant::now());
                 let waiting = self.tracker.waiting_id().map(str::to_owned);
-                self.call_backend(reply, move |b| async move {
+                self.end_calls(self.tracker.ids(), reply, move |b| async move {
                     b.hang_up_all(waiting.as_deref()).await
                 });
             }
@@ -591,9 +593,9 @@ impl Actor {
                 }
             }
             // Only the car's microphone is ours to mute.
-            Command::SetMuted { muted: true, reply } if self.audio_on_phone() => {
+            Command::SetMuted { muted: true, reply } if self.sound_is_elsewhere() => {
                 let _ = reply.send(Err(ServiceError::denied(
-                    "the call audio is on the phone, mute it there",
+                    "the call is not heard here, mute it on the phone",
                 )));
             }
             Command::SetMuted { muted, reply } => {
@@ -642,12 +644,28 @@ impl Actor {
         self.route.on_phone() || (self.toast_shown && !self.car_audio_up())
     }
 
+    /// `CallState::audio_in_car`.
+    fn audio_in_car(&self) -> Option<bool> {
+        let known = self.tracker.snapshot().status == CallStatus::Active
+            && !self.tracker.is_away()
+            && self.cfg.bridge_audio
+            && self.backend.moves_audio();
+        known.then(|| self.link_up() && !self.route.on_phone())
+    }
+
+    /// Another microphone than the car's is heard in the call, and nothing here can mute
+    /// that one.
+    fn sound_is_elsewhere(&self) -> bool {
+        self.tracker.is_away() || self.audio_in_car() == Some(false) || self.audio_on_phone()
+    }
+
     /// Without the phone nothing can be done to its call from here. The red button
     /// takes it off the screen.
     fn leave_lost_call(&mut self) -> bool {
         let lost = self.tracker.is_away();
         if lost {
             tracing::info!("a call whose phone is away was closed by hand");
+            self.call_log.give_up(Ended::ClosedWhileLost);
             self.tracker.drop_away();
         }
         lost
@@ -657,18 +675,28 @@ impl Actor {
     /// is not waited for longer than [`AWAY_LIMIT`].
     fn follow_lost_call(&mut self, now: Instant) {
         if !self.tracker.is_away() {
-            (self.away_since, self.back_since) = (None, None);
+            if self.away_since.take().is_some() && self.tracker.has_calls() {
+                let ms = |at: Instant| now.saturating_duration_since(at).as_millis() as u64;
+                tracing::info!(
+                    after_ms = self.back_since.map_or(0, ms),
+                    "the phone is back and lists its call"
+                );
+            }
+            self.back_since = None;
             return;
         }
         let since = *self.away_since.get_or_insert(now);
-        self.back_since = match self.tracker.phone() {
-            Some(_) => self.back_since.or(Some(now)),
-            None => None,
-        };
+        // Only the phone that had the call knows what became of it.
+        let back = self.tracker.phone_is_back();
+        self.back_since = back.then(|| self.back_since.unwrap_or(now));
         let silent = self.back_since.is_some_and(|at| now >= at + BACK_LIMIT);
         if silent || now >= since + AWAY_LIMIT {
             tracing::info!(phone_is_back = silent, "nothing more is heard of the call");
+            if silent {
+                self.call_log.give_up(Ended::OverWhenLinkWasBack);
+            }
             self.tracker.drop_away();
+            (self.away_since, self.back_since) = (None, None);
         }
     }
 
@@ -712,7 +740,7 @@ impl Actor {
         if in_car {
             self.route.choose_car(now);
             self.next_bridge_try = None;
-            self.audio_since = None;
+            self.unheard_since = None;
             self.toast_shown = false;
             if self.link_up() {
                 self.call_backend(reply, |b| async move { b.refuse_audio(false).await });
@@ -757,7 +785,9 @@ impl Actor {
                 self.tell_backend(|b| async move { b.refuse_audio(true).await });
             }
             Some(Step::GiveUp) => tracing::info!("the phone keeps the call audio"),
-            Some(Step::Taken) => tracing::info!("call audio taken back on the phone"),
+            Some(Step::Taken) => {
+                tracing::info!("call audio taken away on the phone; it stays there");
+            }
             Some(Step::Welcome) => {
                 self.tell_backend(|b| async move { b.refuse_audio(false).await });
             }
@@ -768,6 +798,11 @@ impl Actor {
                     "The call is still in the car. Move it on the phone",
                 );
             }
+        }
+        // The driver talks at the phone now: a wish from before counts no more. After a
+        // short loss it does, and the button says so again.
+        if in_call && self.tracker.muted() && !seen.link && self.route.phone_has_it() {
+            self.tracker.set_muted(false);
         }
     }
 
@@ -788,7 +823,6 @@ impl Actor {
 
     /// Ends the foreground call.
     fn hang_up(&mut self, reply: oneshot::Sender<ServiceResult<()>>) {
-        self.call_log.hung_up(Instant::now());
         if self.leave_lost_call() {
             let _ = reply.send(Ok(()));
             return;
@@ -799,10 +833,37 @@ impl Actor {
         };
         if self.tracker.only_held() {
             // PipeWire refuses to end a held call through the call itself.
-            self.call_backend(reply, |b| async move { b.hang_up_all(None).await });
+            self.end_calls(
+                vec![id],
+                reply,
+                |b| async move { b.hang_up_all(None).await },
+            );
         } else {
-            self.call_backend(reply, move |b| async move { b.hang_up(&id).await });
+            self.end_calls(vec![id.clone()], reply, move |b| async move {
+                b.hang_up(&id).await
+            });
         }
+    }
+
+    /// Tells the phone to end these calls, and notes that it was done from here.
+    fn end_calls<F, Fut>(
+        &mut self,
+        ids: Vec<String>,
+        reply: oneshot::Sender<ServiceResult<()>>,
+        f: F,
+    ) where
+        F: FnOnce(Arc<dyn CallBackend>) -> Fut + Send + 'static,
+        Fut: Future<Output = ServiceResult<()>> + Send + 'static,
+    {
+        self.call_log.hung_up(ids, Instant::now());
+        let done = self.task_tx.clone();
+        self.call_backend(reply, move |b| async move {
+            let ended = f(b).await;
+            if ended.is_err() {
+                let _ = done.send(TaskMsg::HangUpFailed).await;
+            }
+            ended
+        });
     }
 
     /// Runs one backend call in its own task, bounded by [`COMMAND_TIMEOUT`].
@@ -872,6 +933,7 @@ impl Actor {
         }
         self.tracker.apply(&ev, unix_ms());
         self.fill_names();
+        self.follow_lost_call(Instant::now());
     }
 
     /// What an event means beside the calls themselves.
@@ -887,7 +949,12 @@ impl Actor {
                     self.change_lists(|lists| *lists = PhoneLists::default());
                 }
             }
+            HfpEvent::AudioFailed => {
+                tracing::info!("the call audio link broke");
+                self.route.broke();
+            }
             HfpEvent::PhoneDisconnected => {
+                self.route.broke();
                 self.link = None;
                 self.contacts.0 = ContactsRead::NotYet;
                 self.change_lists(|lists| {
@@ -974,6 +1041,7 @@ impl Actor {
     fn task_msg(&mut self, msg: TaskMsg) {
         let now = Instant::now();
         match msg {
+            TaskMsg::HangUpFailed => self.call_log.hang_up_failed(),
             TaskMsg::BridgeStarted => {
                 if let Some(slot) = self.bridge.as_mut() {
                     slot.running = true;
@@ -997,6 +1065,10 @@ impl Actor {
             TaskMsg::BridgeEnded(end) => {
                 tracing::info!(?end, "call audio bridge closed");
                 self.bridge = None;
+                if let BridgeEnd::CarClosed(Some(SpeechCloseReason::Preempted)) = end {
+                    // That is said below, and the next try takes a while.
+                    self.unheard_since = Some(now + BRIDGE_RETRY_PREEMPTED);
+                }
                 if let BridgeEnd::CarClosed(_) = end {
                     self.call_log.car_closed();
                     self.route.closed_by_car(now + BRIDGE_RETRY_PREEMPTED);
@@ -1039,30 +1111,36 @@ impl Actor {
         }
         self.follow_lost_call(now);
         self.follow_audio();
-        if self.tracker.has_active_or_held() {
-            // Spec 4.6: the toast counts from the moment the call is connected,
-            // not from dialing or ring-back.
-            let since = *self.audio_since.get_or_insert(now);
-            let car_audio_up = self.car_audio_up();
-            // With bridging switched off the phone keeps the audio by
-            // configuration; that is not worth a warning on every call.
-            if self.cfg.bridge_audio
-                && !self.toast_shown
-                && !car_audio_up
-                && !self.route.on_phone()
-                && now.duration_since(since) >= CAR_AUDIO_DEADLINE
-            {
-                self.toast_shown = true;
-                let text = if self.link == Some(true) {
-                    "The car takes no call audio, move the call to the phone"
-                } else {
-                    "Call audio stays on the phone"
-                };
-                self.events.toast(ToastLevel::Warning, text);
-            }
-        } else {
-            self.audio_since = None;
+        if !self.tracker.has_active_or_held() && !self.tracker.is_away() {
+            self.unheard_since = None;
             self.toast_shown = false;
+            return;
+        }
+        // Spec 4.6: this counts from the moment the call is connected, not from dialing
+        // or ring-back, and again from each moment its sound is lost. On hold there is
+        // nothing to hear.
+        let talks = self.tracker.snapshot().status == CallStatus::Active;
+        if !talks || self.tracker.is_away() || self.car_audio_up() {
+            self.unheard_since = None;
+            return;
+        }
+        let since = *self.unheard_since.get_or_insert(now);
+        // With bridging switched off the phone keeps the audio by configuration, and
+        // somebody may have chosen that: neither is worth a warning. What is still being
+        // tried is none yet.
+        if self.cfg.bridge_audio
+            && !self.toast_shown
+            && !self.route.on_phone()
+            && !self.route.is_moving()
+            && now.saturating_duration_since(since) >= CAR_AUDIO_DEADLINE
+        {
+            self.toast_shown = true;
+            let text = if self.link == Some(true) && self.backend.moves_audio() {
+                "The car plays no call sound. Tap Sound to phone"
+            } else {
+                "The sound of the call is not coming through here"
+            };
+            self.events.toast(ToastLevel::Warning, text);
         }
     }
 
@@ -1126,7 +1204,7 @@ impl Actor {
     }
 
     /// Logs why the bridge is not started, once per reason per call, so the
-    /// "Call audio stays on the phone" toast can be explained from the log.
+    /// note about the missing sound can be explained from the log.
     fn note_bridge_block(&mut self, block: BridgeBlock) {
         if self.bridge_block_logged == Some(block) {
             return;
@@ -1187,18 +1265,15 @@ impl Actor {
             && self.tracker.has_active_or_held()
             && self.backend.holds_one_call();
         snapshot.can_add = snapshot.phone_connected && self.backend.adds_call();
-        if snapshot.status == CallStatus::Active
-            && !snapshot.link_lost
-            && self.cfg.bridge_audio
-            && self.backend.moves_audio()
-        {
-            snapshot.audio_in_car = Some(self.link_up() && !self.route.on_phone());
-        }
+        snapshot.audio_in_car = self.audio_in_car();
+        // The car's microphone is off, but another one may be heard.
+        snapshot.muted &= !self.sound_is_elsewhere();
         self.call_log.see(
             Instant::now(),
             snapshot.status.is_in_call(),
             snapshot.status == CallStatus::Active,
             snapshot.link_lost,
+            &self.tracker.ids(),
         );
         let before = self.calls_tx.borrow().clone();
         if before != snapshot {
@@ -2485,7 +2560,7 @@ mod tests {
             .await
             .unwrap();
         let ev = wait_for_bus(&mut bus, |e| {
-            matches!(e, CoreEvent::Toast { level: ToastLevel::Warning, text } if text.contains("phone"))
+            matches!(e, CoreEvent::Toast { level: ToastLevel::Warning, text } if text.contains("sound"))
         })
         .await;
         assert!(matches!(ev, CoreEvent::Toast { .. }));
@@ -2595,6 +2670,7 @@ mod tests {
         assert_eq!(asked(&h), 1);
         h.events.send(HfpEvent::AudioLink(true)).await.unwrap();
         until(|| h.speech.opens.load(Ordering::SeqCst) == 2).await;
+        wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
         h.telephony.set_muted(true).await.unwrap();
     }
 
@@ -2632,9 +2708,11 @@ mod tests {
         assert_eq!(state.status, CallStatus::Active);
         assert_eq!(state.active_since_unix_ms, before.active_since_unix_ms);
         assert_eq!(state.audio_in_car, None);
+        assert!(!state.muted, "the microphone of the phone is on");
         assert!(h.telephony.set_audio_in_car(true).await.is_err());
+        assert!(h.telephony.set_muted(true).await.is_err(), "not ours");
 
-        // It is back in time, and the microphone is still off.
+        // It is back in time, and with its sound the car's microphone, still off.
         tokio::time::sleep(Duration::from_secs(40)).await;
         assert!(calls.borrow().link_lost);
         let back = vec![
@@ -2645,10 +2723,12 @@ mod tests {
         h.events.send(HfpEvent::Together(back)).await.unwrap();
         let state = wait_state(&mut calls, |s| !s.link_lost).await;
         assert_eq!(state.status, CallStatus::Active);
-        assert!(state.muted);
+        assert!(!state.muted);
         assert_eq!(state.active_since_unix_ms, before.active_since_unix_ms);
-        // And its sound comes back to the car.
         until(|| asked(&h) == 1).await;
+        h.events.send(HfpEvent::AudioLink(true)).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
+        assert!(state.muted);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2659,7 +2739,7 @@ mod tests {
         h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
         wait_state(&mut calls, |s| s.link_lost).await;
         h.events.send(phone()).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(BACK_LIMIT - Duration::from_secs(1)).await;
         assert!(calls.borrow().link_lost, "it may still tell of it");
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(calls.borrow().status, CallStatus::Idle);
@@ -2716,21 +2796,86 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sound_lost_in_a_call_is_asked_for_again() {
+    async fn sound_that_breaks_in_a_call_is_asked_for_again() {
         let h = harness(|_| {}, ContactBook::new());
         let mut calls = talking(&h).await;
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        h.events.send(HfpEvent::AudioLink(false)).await.unwrap();
-        wait_state(&mut calls, |s| s.audio_in_car == Some(false)).await;
+        tokio::time::sleep(Duration::from_secs(240)).await;
+        h.telephony.set_muted(true).await.unwrap();
+        let mut bus = h.bus.subscribe();
+        h.events
+            .send(HfpEvent::Together(vec![
+                HfpEvent::AudioFailed,
+                HfpEvent::AudioLink(false),
+            ]))
+            .await
+            .unwrap();
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(false)).await;
+        assert!(!state.muted, "nobody knows which microphone is on");
         until(|| asked(&h) == 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         h.events.send(HfpEvent::AudioLink(true)).await.unwrap();
-        wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
+        assert!(state.muted, "still off, and the button says so");
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(drain_toasts(&mut bus), [""; 0], "it came back by itself");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sound_taken_on_the_phone_stays_there_and_no_mute_is_shown() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = talking(&h).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        h.telephony.set_muted(true).await.unwrap();
+        let mut bus = h.bus.subscribe();
+        h.events.send(HfpEvent::AudioLink(false)).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(false)).await;
+        assert!(!state.muted);
+        assert!(h.telephony.set_muted(true).await.is_err());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(asked(&h), 0);
+        assert_eq!(drain_toasts(&mut bus), [""; 0], "somebody chose that");
+        // Much later the button brings it back: with the microphone on.
+        h.telephony.set_audio_in_car(true).await.unwrap();
+        h.events.send(HfpEvent::AudioLink(true)).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
+        assert!(!state.muted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_phone_that_had_the_call_can_say_that_it_is_over() {
+        let h = harness(|_| {}, ContactBook::new());
+        let mut calls = talking(&h).await;
+        h.events.send(HfpEvent::PhoneDisconnected).await.unwrap();
+        wait_state(&mut calls, |s| s.link_lost).await;
+        // The phone of a passenger connects meanwhile.
+        h.events
+            .send(HfpEvent::PhoneConnected {
+                address: Some("AA:BB:CC:DD:EE:02".into()),
+                name: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(calls.borrow().link_lost, "the call is still waited for");
+        let since = calls.borrow().active_since_unix_ms;
+        let back = vec![
+            HfpEvent::PhoneDisconnected,
+            phone(),
+            added("/ag1/call0", RemoteState::Active, Some("1")),
+        ];
+        h.events.send(HfpEvent::Together(back)).await.unwrap();
+        let state = wait_state(&mut calls, |s| !s.link_lost).await;
+        assert_eq!(state.status, CallStatus::Active);
+        assert_eq!(state.active_since_unix_ms, since);
     }
 
     #[tokio::test(start_paused = true)]
     async fn while_carplay_is_away_the_phone_has_the_sound() {
         let h = harness(|_| {}, ContactBook::new());
         let mut calls = talking(&h).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        h.telephony.set_muted(true).await.unwrap();
+        let mut bus = h.bus.subscribe();
         h.speech.unavailable.store(true, Ordering::SeqCst);
         let control = Arc::clone(&h.speech.controls.lock().unwrap()[0]);
         control.closed.send_replace(Some(SpeechCloseReason::Done));
@@ -2745,12 +2890,17 @@ mod tests {
         h.events.send(HfpEvent::AudioLink(false)).await.unwrap();
         let state = wait_state(&mut calls, |s| s.audio_in_car == Some(false)).await;
         assert_eq!(state.status, CallStatus::Active, "the call goes on");
+        assert!(!state.muted, "the phone's microphone is on");
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(asked(&h), 0);
+        assert_eq!(drain_toasts(&mut bus), [""; 0], "that was done by itself");
         // CarPlay is back: at once, not after the pause for a car that took it.
         h.speech.unavailable.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(asked(&h), 1);
+        h.events.send(HfpEvent::AudioLink(true)).await.unwrap();
+        let state = wait_state(&mut calls, |s| s.audio_in_car == Some(true)).await;
+        assert!(!state.muted, "as the button says");
     }
 
     fn removed(id: &str) -> HfpEvent {

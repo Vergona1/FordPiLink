@@ -928,9 +928,21 @@ connects; the shell then drops the calls it has seen itself.
 Nothing of ours ends a call. While one runs, Bluetooth stays on whatever the car link does (and at a start of the
 daemon while a phone is connected), and no list, profile or other phone is asked for. A call that is missing in one
 answer of the telephony service is looked up again before it counts as over. When the phone is out of reach the call stays with
-`CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. A lost audio link is
-asked for again; when it is taken away again right after that, the driver chose the phone. While the car
-plays no call audio the phone gets it. Each call ends with one line "call over" in the log: who ended it, how
+`CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. Only the phone that had
+it (by its Bluetooth address) can bring it back or say that it is over, and no other phone is asked meanwhile. Within
+8 s after it is back it must list the call; how long it takes is in the log ("the phone is back and lists its call").
+
+An audio link that ends in a call was ended by somebody, on the phone or by another car kit, and is not asked for
+again: two car kits must not pull at one call. It is asked for after a sign of a fault only: Bluetooth was lost, the
+link has the state "error", or the car closed its stream first. While the car plays no call audio the phone gets it.
+`CallState::muted` speaks of the car's microphone and is false while another one is heard. A wish to mute outlives a
+short loss, and ends when the sound stays on the phone.
+
+A phone that refuses the hands-free link is asked less and less often. `PairingCommand::ConnectBluetooth` asks at once;
+the shell sends it from the page of the iPhone. The addresses whose owner was told of the refusals are kept beside the
+contacts (`phones-told`, 0600) until the link has worked, so that the note is not repeated at every start.
+
+Each call ends with one line "call over" in the log: why (the words of `carlink-phone/src/call_log.rs`), how
 long it was, and how often the links were lost. Lines with "call state", "call audio link", "audio link of the phone" (with
 the codec), "car link during a call" and "a phone disconnected" (with the reason of BlueZ) tell the rest. None has a
 name or a number.

@@ -141,7 +141,7 @@ bridge that the car preempts is reopened after 10 s (2 s after other failures)
 and "The car took the call audio" is shown once per call. When the bridge
 cannot start because the phone's address is unknown or the car offers no
 telephony stream, the log says which, once per call. With `bridge_audio =
-false` no "Call audio stays on the phone" toast is shown. The bridge is mono:
+false` no note about the missing sound is shown. The bridge is mono:
 stereo chunks from either side are mixed down, with one warning per direction.
 
 `CallState.battery` and `CallState.signal` use the 0 to 5 scale. With oFono both

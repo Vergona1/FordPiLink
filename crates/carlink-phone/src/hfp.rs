@@ -112,6 +112,8 @@ pub struct HfpSnapshot {
     pub audio: Option<bool>,
     /// The codec of that link, by its number. For the log.
     pub codec: Option<u8>,
+    /// That link is down because of an error, not because somebody ended it.
+    pub audio_failed: bool,
 }
 
 /// A change reported by a backend.
@@ -132,6 +134,8 @@ pub enum HfpEvent {
     Levels(PhoneLevels),
     /// The call audio link went up or down.
     AudioLink(bool),
+    /// The call audio link broke. [`HfpEvent::AudioLink`] follows.
+    AudioFailed,
     /// A call appeared.
     CallAdded {
         /// Service object id.
@@ -171,12 +175,34 @@ pub enum HfpEvent {
     Calls(Result<Vec<CallRecord>, ContactsRead>),
 }
 
+/// Whether two addresses may be those of one phone. One that is not known may be any.
+pub(crate) fn may_be_same(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => true,
+    }
+}
+
+impl HfpSnapshot {
+    /// The address of the phone, when known.
+    pub(crate) fn address(&self) -> Option<&str> {
+        self.phone.as_ref()?.address.as_deref()
+    }
+}
+
 /// The events that turn snapshot `old` into snapshot `new`, in an order that
 /// keeps the tracker consistent: the phone connects before its calls appear. When
 /// the phone goes away nothing is said about its calls, because nobody knows.
 ///
 /// A call in state [`RemoteState::Disconnected`] counts as absent.
 pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
+    if !may_be_same(old.address(), new.address()) {
+        // Another phone took its place. That says nothing about the calls of the first.
+        let nobody = HfpSnapshot::default();
+        let mut out = diff(old, &nobody);
+        out.extend(diff(&nobody, new));
+        return out;
+    }
     let mut out = Vec::new();
     let live = |c: &RemoteCall| c.state != RemoteState::Disconnected;
     let new_calls: BTreeMap<&String, &RemoteCall> =
@@ -203,6 +229,9 @@ pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
         && old.audio != new.audio
         && let Some(up) = new.audio
     {
+        if !up && new.audio_failed && old.audio == Some(true) {
+            out.push(HfpEvent::AudioFailed);
+        }
         out.push(HfpEvent::AudioLink(up));
     }
 
@@ -270,6 +299,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         new.calls.insert(
             "/c/0".into(),
@@ -285,6 +315,46 @@ mod tests {
     }
 
     #[test]
+    fn another_phone_does_not_end_the_call_of_the_first() {
+        let other = PhoneLink {
+            address: Some("AA:BB:CC:DD:EE:00".into()),
+            name: None,
+        };
+        let mut old = HfpSnapshot {
+            phone: Some(phone()),
+            ..HfpSnapshot::default()
+        };
+        old.calls
+            .insert("/c/0".into(), call(RemoteState::Active, None));
+        let new = HfpSnapshot {
+            phone: Some(other),
+            ..HfpSnapshot::default()
+        };
+        let events = diff(&old, &new);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], HfpEvent::PhoneDisconnected);
+        assert!(matches!(events[1], HfpEvent::PhoneConnected { .. }));
+    }
+
+    #[test]
+    fn an_audio_link_that_breaks_says_so() {
+        let link = |up, audio_failed| HfpSnapshot {
+            phone: Some(phone()),
+            audio: Some(up),
+            audio_failed,
+            ..HfpSnapshot::default()
+        };
+        assert_eq!(
+            diff(&link(true, false), &link(false, true)),
+            [HfpEvent::AudioFailed, HfpEvent::AudioLink(false)]
+        );
+        assert_eq!(
+            diff(&link(true, false), &link(false, false)),
+            [HfpEvent::AudioLink(false)]
+        );
+    }
+
+    #[test]
     fn a_phone_that_goes_away_does_not_say_that_its_call_ended() {
         let mut old = HfpSnapshot {
             phone: Some(phone()),
@@ -292,6 +362,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -321,6 +392,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Dialing, Some("1")));
@@ -346,6 +418,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -366,6 +439,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Incoming, Some("9")));
@@ -432,6 +506,7 @@ mod tests {
             levels: PhoneLevels::default(),
             audio: None,
             codec: None,
+            audio_failed: false,
         };
         assert!(diff(&s, &s.clone()).is_empty());
     }

@@ -274,6 +274,7 @@ impl Session for OfonoSession {
             levels: self.levels(&modem_path).await,
             audio: None,
             codec: None,
+            audio_failed: false,
         })
     }
 

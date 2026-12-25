@@ -264,6 +264,8 @@ pub enum PairingCommand {
         /// `true` when the code matches the phone.
         accept: bool,
     },
+    /// Ask the paired phones for their hands-free link at once.
+    ConnectBluetooth,
     /// Forget a Bluetooth phone.
     ForgetBluetoothDevice {
         /// Bluetooth address.

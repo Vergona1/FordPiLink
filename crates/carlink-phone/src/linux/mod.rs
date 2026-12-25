@@ -109,6 +109,9 @@ pub(crate) struct HfpLink {
     /// It is in a call, or was when the link was lost a moment ago. Then Bluetooth
     /// stays as it is, and only a lost link is connected again.
     pub in_call: bool,
+    /// The phone whose call is out of reach, when its address is known. Another phone may
+    /// be up meanwhile.
+    pub lost: Option<String>,
 }
 
 /// The Linux call backend: picks a telephony service, keeps the session up
@@ -149,15 +152,8 @@ impl DbusBackend {
 
     /// The telephony service is gone or stopped: no session, no hands-free link.
     fn go_down(&self) {
-        self.lose_link(false);
-    }
-
-    fn lose_link(&self, in_call: bool) {
         self.set_session(None);
-        self.link.send_replace(HfpLink {
-            in_call,
-            ..HfpLink::default()
-        });
+        self.link.send_replace(HfpLink::default());
     }
 
     /// The service does not answer. A call is kept for a while; then it goes, and the
@@ -176,7 +172,12 @@ impl DbusBackend {
             self.set_session(None);
             return pause(RETRY_IN_CALL, shutdown).await;
         };
-        self.lose_link(line.in_call(now));
+        self.set_session(None);
+        self.link.send_replace(HfpLink {
+            in_call: line.in_call(now),
+            lost: line.lost_phone(now).map(str::to_owned),
+            ..HfpLink::default()
+        });
         busy.send_replace(false);
         phone_book.stop();
         tell(events, news).await && pause(RETRY, shutdown).await
@@ -292,6 +293,7 @@ impl DbusBackend {
                     up: phone.is_some(),
                     address: phone.and_then(|p| p.address.clone()),
                     in_call: line.in_call(now),
+                    lost: line.lost_phone(now).map(str::to_owned),
                 });
                 if !tell(&events, news).await {
                     self.go_down();

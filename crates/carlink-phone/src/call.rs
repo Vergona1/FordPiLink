@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use carlink_core::{CallState, CallStatus, ContactsRead, WaitingCall};
 
-use crate::hfp::{HfpEvent, PhoneLevels, PhoneLink, RemoteState};
+use crate::hfp::{HfpEvent, PhoneLevels, PhoneLink, RemoteState, may_be_same};
 
 /// One call as the tracker keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub struct CallTracker {
     calls: BTreeMap<String, TrackedCall>,
     /// Calls that were on when the link to the phone was lost. They may go on there.
     away: Vec<TrackedCall>,
+    /// The address of the phone they were on.
+    away_on: Option<String>,
     muted: bool,
 }
 
@@ -60,7 +62,7 @@ impl CallTracker {
                 });
             }
             HfpEvent::PhoneDisconnected => {
-                self.phone = None;
+                let phone = self.phone.take();
                 self.levels = PhoneLevels::default();
                 let calls = std::mem::take(&mut self.calls);
                 // One that only rang goes on ringing at the phone.
@@ -70,6 +72,7 @@ impl CallTracker {
                     .collect();
                 if !on.is_empty() {
                     self.away = on;
+                    self.away_on = phone.and_then(|p| p.address);
                 }
             }
             HfpEvent::Together(events) => {
@@ -104,8 +107,13 @@ impl CallTracker {
                     incoming: rings_here(*state),
                     active_since_unix_ms: active_since,
                 };
-                // The phone is back and says what became of the call.
-                call.go_on_from(&std::mem::take(&mut self.away));
+                // The phone is back and says what became of the call, or another phone
+                // has one of its own.
+                let same = self.phone_is_back();
+                let away = std::mem::take(&mut self.away);
+                if same {
+                    call.go_on_from(&away);
+                }
                 self.calls.insert(id.clone(), call);
             }
             HfpEvent::CallChanged {
@@ -150,6 +158,7 @@ impl CallTracker {
             | HfpEvent::ListsAsked
             | HfpEvent::Favourites(_)
             | HfpEvent::Calls(_)
+            | HfpEvent::AudioFailed
             | HfpEvent::AudioLink(_) => {}
         }
     }
@@ -158,6 +167,17 @@ impl CallTracker {
     /// became of it.
     pub fn is_away(&self) -> bool {
         self.calls.is_empty() && !self.away.is_empty()
+    }
+
+    /// The phone that had the lost call is connected, not just any.
+    pub fn phone_is_back(&self) -> bool {
+        let here = self.phone.as_ref();
+        here.is_some_and(|p| may_be_same(p.address.as_deref(), self.away_on.as_deref()))
+    }
+
+    /// The ids of the calls in any phase.
+    pub fn ids(&self) -> Vec<String> {
+        self.calls.keys().cloned().collect()
     }
 
     /// Nothing more is expected of the calls that were lost with the link.

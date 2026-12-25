@@ -108,6 +108,10 @@ pub(crate) enum PairingCommand {
         accept: bool,
         reply: oneshot::Sender<ServiceResult<()>>,
     },
+    /// Ask the paired phones for their hands-free link now.
+    Connect {
+        reply: oneshot::Sender<ServiceResult<()>>,
+    },
     /// Remove a phone (upper-case address).
     Forget {
         address: String,
@@ -186,6 +190,13 @@ impl BluetoothPairing {
     /// Answers a passkey confirmation: `true` when the code matches the phone.
     pub async fn confirm_passkey(&self, accept: bool) -> ServiceResult<()> {
         self.request(|reply| PairingCommand::Confirm { accept, reply })
+            .await
+    }
+
+    /// Asks the paired phones for their hands-free link at once, whatever pause they
+    /// have. Returns before one answered.
+    pub async fn connect(&self) -> ServiceResult<()> {
+        self.request(|reply| PairingCommand::Connect { reply })
             .await
     }
 

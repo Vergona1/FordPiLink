@@ -30,6 +30,10 @@ fn a_distance_has_the_steps_of_a_road_sign() {
         (152, "500 ft", "150 m"),
         (290, "950 ft", "300 m"),
         (296, "950 ft", "300 m"),
+        // Counted down by the wheels, past what an app calls 0.1 mi.
+        (165, "550 ft", "150 m"),
+        (161, "0.1 mi", "150 m"),
+        (160, "500 ft", "150 m"),
         (298, "0.2 mi", "300 m"),
         (640, "0.4 mi", "650 m"),
         (974, "0.6 mi", "950 m"),
@@ -50,7 +54,7 @@ fn what_the_app_says_in_round_numbers_stays_as_it_is() {
         let metres = (f64::from(feet) * 0.3048).round() as u32;
         assert_eq!(far(metres, true), format!("{feet} ft"));
     }
-    for tenths in 2..100 {
+    for tenths in 1..100 {
         let metres = (f64::from(tenths) * 160.9344).round() as u32;
         let miles = format!("{:.1} mi", f64::from(tenths) / 10.0);
         assert_eq!(far(metres, true), miles);
@@ -95,6 +99,18 @@ fn little_or_nothing_is_no_turn() {
     now.seconds_left = Some(4_800);
     let time = TurnView::new(&now, true).unwrap().distance.unwrap();
     assert_eq!(time.to_string(), "1 h 20 min");
+    let brief = |now: &Guidance| {
+        let view = TurnView::new(now, true).unwrap();
+        view.brief.unwrap().to_string()
+    };
+    assert_eq!(brief(&now), "80 min");
+    now.seconds_left = Some(7_500);
+    assert_eq!(brief(&now), "2:05 h");
+    now.seconds_left = None;
+    now.arrival = demo::turn("clock").unwrap().arrival;
+    assert!(!brief(&now).ends_with('M'), "{}", brief(&now));
+    let clock = TurnView::new(&now, true).unwrap();
+    assert_eq!(clock.road.as_deref(), Some("arrival"));
     // While a route is looked for, its turns are not valid.
     let mut old = demo::turn("turn").unwrap();
     for state in [
@@ -261,29 +277,41 @@ fn the_turn_gives_way_to_all_that_has_its_place_already() {
 
 #[test]
 fn a_tap_opens_the_map_of_the_route() {
-    for (app, wanted) in [
-        (Some(NavApp::GoogleMaps), AppId::GoogleMaps),
-        (Some(NavApp::Waze), AppId::Waze),
-        (None, AppId::Waze),
+    let (waze, maps) = (Some(NavApp::Waze), Some(NavApp::GoogleMaps));
+    for (from, nav, navigating, wanted) in [
+        // The turn itself says it, whatever the last route of the daemon was.
+        (maps, waze, false, AppId::GoogleMaps),
+        (maps, None, false, AppId::GoogleMaps),
+        (waze, maps, true, AppId::Waze),
+        // One that does not is of the route in use, or of the usual app.
+        (None, maps, true, AppId::GoogleMaps),
+        (None, maps, false, AppId::Waze),
+        (None, None, false, AppId::Waze),
     ] {
         for at in [pos2(bar::CX, bar::TURN_CY), pos2(700.0, 45.0)] {
             let mut r = Reel::new("1334x882");
-            r.app.state.nav.app = app;
+            (r.app.state.nav.app, r.app.state.nav.navigating) = (nav, navigating);
             r.say("turn");
+            r.app.state.turns.as_mut().unwrap().app = from;
             r.draw(33, vec![]);
             r.tap(at);
             let opening = r.app.opening.as_ref().map(|o| o.app.clone());
             assert_eq!(opening, Some(wanted.clone()), "{at:?}");
         }
     }
-    // The app of the route is kept while the daemon does not name it.
+    // It is kept in a gap, and not for the next route.
     let mut r = Reel::new("1334x882");
-    r.app.state.nav.app = Some(NavApp::GoogleMaps);
-    r.say("turn");
+    r.app.state.nav.app = waze;
+    r.say("maps");
     r.draw(33, vec![]);
-    r.app.state.nav.app = None;
-    r.draw(33, vec![]);
+    r.app.state.turns = None;
+    assert_eq!(r.places(33), (true, true));
     assert_eq!(r.app.turn_app(), AppId::GoogleMaps);
+    r.draw(GAP_MS, vec![]);
+    r.say("turn");
+    r.app.state.turns.as_mut().unwrap().app = None;
+    r.draw(33, vec![]);
+    assert_eq!(r.app.turn_app(), AppId::Waze);
 }
 
 #[test]
@@ -325,6 +353,62 @@ fn after_the_arrival_nothing_is_waited_for() {
 }
 
 #[test]
+fn a_route_that_ended_behind_an_app_leaves_nothing() {
+    for last in ["turn", "arrived"] {
+        // The end is seen over the app, or only in the picture without it.
+        for drawn in [true, false] {
+            let mut r = Reel::new("1334x882");
+            r.say("turn");
+            assert_eq!(r.places(1_000), (true, true));
+            r.app.state.foreground = Some(AppId::Waze);
+            r.say(last);
+            r.draw(1_000, vec![]);
+            r.app.state.turns = None;
+            if drawn {
+                r.draw(50_000, vec![]);
+            }
+            r.app.state.foreground = None;
+            assert_eq!(r.places(33), (false, false), "{last} {drawn}");
+            assert_eq!(r.places(1_000), (false, false), "{last} {drawn}");
+            // A route that goes on is there at once.
+            r.say("turn");
+            assert_eq!(r.places(1_000), (true, true));
+        }
+    }
+}
+
+#[test]
+fn the_number_of_an_exit_can_be_read() {
+    for size in ["1334x882", "1920x882"] {
+        for exit in [0, 1, 9, 12] {
+            let mut r = Reel::new(size);
+            r.say("roundabout");
+            r.app.state.turns.as_mut().unwrap().turns[0].kind = TurnKind::Roundabout { exit };
+            r.draw(33, vec![]);
+            let shapes = r.draw(1_000, vec![]);
+            let words = shapes.iter().filter_map(|shape| match shape {
+                Shape::Text(t) => Some((t.galley.text(), &t.galley.job.sections[0].format)),
+                _ => None,
+            });
+            let words: Vec<_> = words.collect();
+            let said = match exit {
+                0 => "Roundabout".to_owned(),
+                _ => format!("Exit {exit}"),
+            };
+            assert!(words.iter().any(|(text, _)| *text == said), "{said}");
+            let l = r.app.layout(r.size.0 as u32, r.size.1 as u32);
+            let number = exit.to_string();
+            let inside: Vec<_> = words.iter().filter(|(t, _)| *t == number).collect();
+            let wanted = if (1..=9).contains(&exit) { 2 } else { 0 };
+            assert_eq!(inside.len(), wanted, "{size} {exit}");
+            for (_, format) in inside {
+                assert!(format.font_id.size >= l.text(sizes::MIN_TEXT));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_lost_daemon_takes_the_turn_with_it() {
     use crate::state::ShellInput;
     let mut r = Reel::new("1334x882");
@@ -349,6 +433,9 @@ fn nothing_of_a_turn_leaves_its_ground() {
         "rest",
         "long",
         "roundabout",
+        "enter",
+        "time",
+        "clock",
         "exit",
         "arrive",
         "arrived",

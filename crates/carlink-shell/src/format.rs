@@ -5,6 +5,8 @@ use chrono::{DateTime, Local, NaiveDate, Timelike};
 
 const METRES_PER_MILE: f64 = 1609.344;
 const METRES_PER_FOOT: f64 = 0.3048;
+/// "0.1 mi" of a map app, in the whole metres it comes in.
+const TENTH_MILE_M: f64 = 161.0;
 
 /// Clock text in local time, `"14:05"` or `"2:05 PM"`.
 pub fn clock_text(unix_ms: u64, twelve_hour: bool) -> String {
@@ -72,7 +74,8 @@ impl std::fmt::Display for RoadDistance {
 
 /// A distance on the road in the steps of map apps: 50 ft below 1000 ft, else 0.1 mi;
 /// 10 m below 100 m, 50 m below 1 km, else 0.1 km. From 10 mi or km on whole ones,
-/// and "Now" at the place itself.
+/// and "Now" at the place itself. What the app calls 0.1 mi stays that: in feet it
+/// would look more exact than it is.
 pub fn road_distance(metres: u32, imperial: bool) -> RoadDistance {
     let metres = f64::from(metres);
     let steps = |value: f64, step: f64| (value / step).round() * step;
@@ -83,7 +86,10 @@ pub fn road_distance(metres: u32, imperial: bool) -> RoadDistance {
         let step = if metres < 95.0 { 10.0 } else { 50.0 };
         (steps(metres, step), "m", metres / 1000.0, "km")
     };
-    if near < 1.0 {
+    if imperial && metres == TENTH_MILE_M {
+        let value = "0.1".to_owned();
+        RoadDistance { value, unit: "mi" }
+    } else if near < 1.0 {
         RoadDistance::words("Now".into())
     } else if near < 1000.0 {
         let value = format!("{near:.0}");

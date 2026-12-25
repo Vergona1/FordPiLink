@@ -60,7 +60,10 @@ fn far(metres: u32, units: Units) -> String {
         Units::Imperial => (metres * 3.280_84, "ft", metres / 1_609.344, "mi"),
         Units::Metric => (metres, "m", metres / 1_000.0, "km"),
     };
-    if small < 25.0 {
+    if units == Units::Imperial && metres == 161.0 {
+        // The app said a tenth of a mile, and not 550 ft.
+        "0.1 mi".into()
+    } else if small < 25.0 {
         format!("less than 50 {name}")
     } else if small < 975.0 {
         format!("{} {name}", near(small))
@@ -111,6 +114,7 @@ mod tests {
         for (metres, imperial, metric) in [
             (5, "less than 50 ft", "less than 50 m"),
             (152, "500 ft", "150 m"),
+            (161, "0.1 mi", "150 m"),
             (300, "0.2 mi", "300 m"),
             (3_862, "2.4 mi", "3.9 km"),
             (40_000, "25 mi", "40 km"),

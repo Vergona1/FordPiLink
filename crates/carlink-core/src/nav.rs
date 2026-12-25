@@ -513,6 +513,9 @@ pub enum GuidanceState {
 pub struct Guidance {
     /// How the route stands.
     pub state: GuidanceState,
+    /// The app that says it. It may be another than the one in [`NavStatus`], which
+    /// knows nothing of a route that was started by hand.
+    pub app: Option<NavApp>,
     /// The road the car is on.
     pub road: Option<String>,
     /// Name of the destination.

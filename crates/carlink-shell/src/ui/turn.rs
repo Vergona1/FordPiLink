@@ -41,8 +41,12 @@ pub(crate) struct TurnView {
     pub sign: Sign,
     /// To the turn, or to the destination when no turn is known.
     pub distance: Option<RoadDistance>,
+    /// The same in the side bar, where a time has less room.
+    pub brief: Option<RoadDistance>,
     /// In the side bar in place of what is missing.
     pub word: Option<&'static str>,
+    /// Before the road: what a roundabout is about.
+    pub lead: Option<String>,
     /// Beside the distance on the home screen: the road, or what goes on.
     pub road: Option<String>,
     /// The road after that one.
@@ -59,7 +63,9 @@ impl TurnView {
         let state = |icon, word, words: &str| Self {
             sign: Sign::Icon(icon),
             distance: None,
+            brief: None,
             word: Some(word),
+            lead: None,
             road: Some(words.to_owned()),
             then: None,
             rest: None,
@@ -116,24 +122,46 @@ impl TurnView {
             return Some(Self {
                 sign,
                 distance,
+                brief: None,
                 word: (!whole).then_some("Next"),
+                lead: match turn.kind {
+                    TurnKind::Roundabout { exit: 0 } => Some("Roundabout".into()),
+                    TurnKind::Roundabout { exit } => Some(format!("Exit {exit}")),
+                    _ => None,
+                },
                 road: destination.or_else(|| named(&turn.road)),
                 then: now.turns.get(1).and_then(|turn| named(&turn.road)),
                 rest: join([minutes, clock.or(left.map(|d| d.to_string()))]),
                 over: false,
             });
         }
-        let (distance, rest) = match (left, minutes, clock) {
-            (Some(left), minutes, clock) => (left, join([minutes, clock])),
-            (None, Some(minutes), clock) => (RoadDistance::words(minutes), clock),
-            (None, None, Some(clock)) => (RoadDistance::words(clock), None),
+        let (distance, brief, rest) = match (left, minutes, clock) {
+            (Some(left), minutes, clock) => (left, None, join([minutes, clock])),
+            (None, Some(minutes), clock) => {
+                let brief = now.seconds_left.map(brief_time);
+                (RoadDistance::words(minutes), brief, clock)
+            }
+            (None, None, Some(clock)) => {
+                let figures = clock.split(' ').next().unwrap_or_default().to_owned();
+                let brief = Some(RoadDistance::words(figures));
+                (RoadDistance::words(clock), brief, None)
+            }
             (None, None, None) => return None,
         };
         let to = named(&now.destination).map(|name| format!("to {name}"));
+        // A time of day is no way to go.
+        let only_clock = now.metres_left.is_none() && now.seconds_left.is_none();
+        let to = if only_clock {
+            Some("arrival".into())
+        } else {
+            to
+        };
         Some(Self {
             sign: Sign::Icon(IconKind::Flag),
             distance: Some(distance),
+            brief,
             word: None,
+            lead: None,
             road: Some(to.unwrap_or_else(|| "to the destination".into())),
             then: None,
             rest,
@@ -142,9 +170,24 @@ impl TurnView {
     }
 }
 
+fn whole_minutes(seconds: u64) -> u64 {
+    (seconds.saturating_add(30) / 60).max(1)
+}
+
+/// The same as [`minutes`] for the side bar: "80 min", "2:05 h".
+fn brief_time(seconds: u64) -> RoadDistance {
+    let all = whole_minutes(seconds);
+    let (value, unit) = if all < 100 {
+        (all.to_string(), "min")
+    } else {
+        (format!("{}:{:02}", all / 60, all % 60), "h")
+    };
+    RoadDistance { value, unit }
+}
+
 /// Seconds that are left, as one says them.
 fn minutes(seconds: u64) -> String {
-    let all = (seconds.saturating_add(30) / 60).max(1);
+    let all = whole_minutes(seconds);
     match (all / 60, all % 60) {
         (0, m) => format!("{m} min"),
         (h, 0) => format!("{h} h"),
@@ -161,15 +204,23 @@ pub(crate) struct TurnWatch {
     held: bool,
     /// Since when there is no turn, ms.
     gone: Option<u64>,
-    /// The app of the route, also while the daemon does not name it.
+    /// The app that said the turn, also while there is none for a moment.
     app: Option<NavApp>,
+    /// An app was in front in the last picture: no turn was on the screen.
+    covered: bool,
 }
 
 impl TurnWatch {
-    fn see(&mut self, view: Option<TurnView>, app: Option<NavApp>, now: u64) {
-        self.app = app.or(self.app);
+    /// `app` is the one of the turn, and `covered` while an app is in front.
+    fn see(&mut self, view: Option<TurnView>, app: Option<NavApp>, covered: bool, now: u64) {
+        let unseen = std::mem::replace(&mut self.covered, covered) || covered;
         if view.is_some() {
+            // A new route may be one of the other app.
+            self.app = app.or(self.app.filter(|_| self.held));
             (self.held, self.gone) = (true, None);
+        } else if unseen {
+            // Nothing was there that could flicker, and the route may be long over.
+            (self.held, self.gone) = (false, None);
         } else if self.held {
             let since = *self.gone.get_or_insert(now);
             let over = self.view.as_ref().is_some_and(|view| view.over);
@@ -258,18 +309,20 @@ fn fit_road(name: &str, fits: impl Fn(&str) -> bool) -> String {
     found.unwrap_or(&tries[3]).clone()
 }
 
-/// Paints the sign of a turn or of the route. Without one nothing.
-fn paint_sign(painter: &Painter, sign: Sign, place: Rect, ink: Color32) {
+/// Paints the sign of a turn or of the route. Without one nothing. `least` is the
+/// smallest text size.
+fn paint_sign(painter: &Painter, sign: Sign, place: Rect, least: f32, ink: Color32) {
     match sign {
         Sign::None => {}
         Sign::Icon(icon) => icons::paint(painter, icon, place, ink),
         Sign::Way(TurnKind::Arrive) => icons::paint(painter, IconKind::Flag, place, ink),
         Sign::Way(kind) => {
             icons::paint_turn(painter, kind, place, ink);
-            if let TurnKind::Roundabout { exit: exit @ 1.. } = kind {
+            // Two figures have no room in the ring at a size one can read.
+            if let TurnKind::Roundabout { exit: exit @ 1..=9 } = kind {
                 let (text, side) = (exit.to_string(), place.width());
                 let middle = Align2::CENTER_CENTER;
-                let size = side * if exit > 9 { 0.32 } else { 0.42 };
+                let size = (side * 0.5).max(least);
                 let at = icons::roundabout_centre(place);
                 widgets::bold(painter, at, middle, &text, size, ink, side);
             }
@@ -328,7 +381,13 @@ impl ShellApp {
         let imperial = self.imperial();
         let now = self.state.turns.as_ref();
         let view = now.and_then(|now| TurnView::new(now, imperial));
-        self.turn.see(view, self.state.nav.app, now_ms);
+        // The app in use is only a guess for a turn that does not say whose it is, and
+        // stays named after its route.
+        let nav = &self.state.nav;
+        let route = nav.app.filter(|_| nav.navigating);
+        let app = now.and_then(|now| now.app).or(route);
+        let covered = self.state.external_foreground();
+        self.turn.see(view, app, covered, now_ms);
     }
 
     /// The app that leads the way.
@@ -392,19 +451,26 @@ impl ShellApp {
             widgets::bold(painter, at, middle, word, small, p.text, room);
         };
         let alone = view.sign == Sign::None && view.distance.is_some();
-        match &view.distance {
+        match view.brief.as_ref().or(view.distance.as_ref()) {
             Some(distance) => {
                 let mut size = (l.text(bar::TURN_TEXT), small);
                 let wide = distance_width(painter, distance, size).1;
-                // Only a time is ever wider.
+                // Only a very long way or time is ever wider.
                 size.0 = (size.0 * (room / wide).min(1.0)).max(small);
-                let left = pill.center().x - distance_width(painter, distance, size).1 / 2.0;
+                let wide = distance_width(painter, distance, size).1;
+                let left = pill.center().x - wide / 2.0;
                 let cy = if alone {
                     bar::TURN_ALONE_CY
                 } else {
                     bar::TURN_TEXT_CY
                 };
-                paint_distance(painter, distance, (left, l.y(cy)), size, p.text);
+                if wide <= room {
+                    paint_distance(painter, distance, (left, l.y(cy)), size, p.text);
+                } else {
+                    let at = pos2(pill.center().x, l.y(cy));
+                    let (all, middle) = (distance.to_string(), Align2::CENTER_CENTER);
+                    widgets::bold(painter, at, middle, &all, small, p.text, room);
+                }
             }
             None => word(bar::TURN_TEXT_CY),
         }
@@ -413,7 +479,7 @@ impl ShellApp {
             Sign::None => map_in(square(bar::TURN_ARROW_CY, bar::TURN_APP)),
             sign => {
                 let place = square(bar::TURN_ARROW_CY, bar::TURN_ARROW);
-                paint_sign(painter, sign, place, p.text);
+                paint_sign(painter, sign, place, small, p.text);
             }
         }
     }
@@ -469,7 +535,7 @@ impl ShellApp {
             return paint_app(painter, &app, tiles::icon_for(&app), icon, 1.0);
         };
         if view.sign != Sign::None {
-            paint_sign(painter, view.sign, first, p.text);
+            paint_sign(painter, view.sign, first, l.text(sizes::MIN_TEXT), p.text);
             x += side + gap * 0.75;
         }
         if let Some(distance) = &view.distance {
@@ -482,6 +548,11 @@ impl ShellApp {
             let at = pos2(end, cy);
             widgets::text(painter, at, Align2::RIGHT_CENTER, rest, small, p.text);
             end -= widgets::width_of(painter, rest, small) + gap * 1.5;
+        }
+        if let Some(lead) = &view.lead {
+            let at = pos2(x, cy);
+            widgets::text(painter, at, Align2::LEFT_CENTER, lead, size, p.text);
+            x += widgets::width_of(painter, lead, size) + gap;
         }
         let Some(road) = &view.road else { return };
         let room = (end - x).max(0.0);

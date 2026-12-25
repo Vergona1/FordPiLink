@@ -538,7 +538,8 @@ impl Turns {
                 && counts(*app)
                 && newest.as_ref().is_none_or(|(at, _)| reading.at > *at)
             {
-                newest = Some((reading.at, left));
+                let app = Some(*app);
+                newest = Some((reading.at, Guidance { app, ..left }));
             }
         }
         let guidance = newest.map(|(_, guidance)| guidance);
@@ -842,6 +843,8 @@ mod tests {
         };
         // Whose route it is, is not known.
         assert_eq!(both(), (Some(900), None));
+        // Each turn says whose it is.
+        let from = || turns.out.borrow().as_ref().and_then(|g| g.app);
         // Waze says nothing at a light, but it still has a route.
         turns.hear(&shown("com.waze", "a", "500 m", 60_000));
         turns.hear(&shown(MAPS, "m", "900 m", 0));
@@ -849,6 +852,7 @@ mod tests {
 
         use_route(Some(NavApp::Waze));
         assert_eq!(both(), (None, Some(500)));
+        assert_eq!(from(), Some(NavApp::Waze));
         turns.hear(&shown(MAPS, "m", "900 m", 0));
         assert_eq!(metres(&turns), Some(500));
         turns.hear(&gone("a"));
@@ -858,6 +862,7 @@ mod tests {
         use_route(None);
         turns.hear(&gone("a"));
         assert_eq!(metres(&turns), Some(900));
+        assert_eq!(from(), Some(NavApp::GoogleMaps));
     }
 
     #[tokio::test(start_paused = true)]

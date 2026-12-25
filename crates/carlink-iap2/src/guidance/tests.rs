@@ -160,6 +160,7 @@ fn the_bytes_are_those_of_the_specification() {
     let mut rig = Rig::new(true, false);
     rig.route(Some(Guidance {
         state: GuidanceState::Active,
+        app: None,
         road: Some("Elm".into()),
         destination: Some("Home".into()),
         turns: vec![Turn {

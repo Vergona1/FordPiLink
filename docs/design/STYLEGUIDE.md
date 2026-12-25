@@ -147,16 +147,19 @@ It shows only what the navigation app tells, while that app is not in front.
   the distance (52 bold), the road (38), and at the right what is left of the drive (34). It covers no icon and
   no badge. A card at the top (a call, a destination) takes its place, and so does arranging apps.
 - **Arrows**: our own, on the grid of 24, with a stroke of 3.2 so that they are read in a glance. The road
-  one leaves is there at 45 %. A roundabout has the number of the exit in its middle, and says nothing of its
-  direction. The destination and the rest of the drive have the flag.
+  one leaves is there at 45 %. A roundabout is a closed ring with the way in at the bottom and no
+  arrow, because where the exit is on it is not known. The number of the exit is in it (at least 31 bold, up to
+  9), and on the home screen "Exit 2" or "Roundabout" stands before the road. The destination and the rest of the drive have the flag.
 - **Not known**: no direction, no arrow: "Next" and the distance. No distance: the arrow and "Next". No turn:
   the flag and the rest of the drive. Never guess left or right.
 - **Distance**: steps of 50 ft below 1000 ft, then 0.1 mi, from 10 mi on whole miles. Metric: 10 m below
-  100 m, 50 m below 1 km, then 0.1 km. "Now" at the turn itself.
+  100 m, 50 m below 1 km, then 0.1 km. "Now" at the turn itself. What the app calls 0.1 mi stays 0.1 mi.
+- **Only a time is left**: in the side bar "80 min", from 100 min on "2:05 h", and the clock without AM or PM.
 - **Road**: whole, then with short words ("N Demo Blvd"), then only the first of several names, then an
   ellipsis. "then" and the road after it only where both are whole.
 - **Without a turn for a moment** the ground stays for 3 s with the icon of the map and no number, because an
-  old one is worse than none. Then it fades. After the arrival it goes at once.
+  old one is worse than none. Then it fades. After the arrival it goes at once, and a
+  route that ended behind an app leaves nothing.
 - A new turn or number is simply there; only the ground fades.
 
 ## 6. Home

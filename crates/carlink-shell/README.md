@@ -254,11 +254,12 @@ From top to bottom:
 
 `ShellEvent::Turns` comes only when `nav.control.turns` is on (off by default, see the README of the
 repository). `ui/turn.rs` shows it in the side bar and in a line above the icons of the home screen, never
-beside an app. A tap opens the app of the route.
+beside an app. A tap opens the app that said the turn (`Guidance::app`), which may be another
+than the one of the last route in `NavStatus`.
 
 - The daemon counts the distance down and drops what is too old. The shell reckons nothing: when the daemon
   has no turn, the numbers are gone in the next picture and only their ground stays for 3 s.
-- A turn of unknown direction has no arrow.
+- A turn of unknown direction has no arrow, and neither has a roundabout.
 - The window is woken only when another number or word is to be shown, and not while an app is in front.
 - To look at it: `turn-home-`, `turn-spotify-`, `turn-call-` or `turn-gap-` with a word of `demo::turn`, such as
   `turn-spotify-long`, as the screen of the example `snapshot`. In the demo, start a route to a destination.

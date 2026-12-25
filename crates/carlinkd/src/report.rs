@@ -226,6 +226,7 @@ fn demo_route(second: u32, arrival: u64) -> Option<Guidance> {
         } else {
             GuidanceState::Active
         },
+        app: None,
         road: Some(road.into()),
         destination: Some("TEST Arrive".into()),
         turns: turns.collect(),

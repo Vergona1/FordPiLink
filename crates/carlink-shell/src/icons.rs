@@ -250,7 +250,9 @@ const STROKE: f32 = 2.0;
 /// Width of the way of a turn: it is read while driving.
 const WAY: f32 = 3.2;
 /// Middle of a roundabout.
-const ROUND: Point = (12.6, 10.6);
+const ROUND: Point = (12.0, 10.2);
+/// Its radius, up to the middle of the line.
+const ROUND_R: f32 = 8.0;
 /// How strong the road is that one leaves.
 const ROAD: f32 = 0.45;
 /// Steps along the cloth of the flag.
@@ -937,22 +939,12 @@ fn turn(kind: TurnKind) -> Option<(Drawing, Option<Drawing>)> {
             let road = d().way(0.0, &[(5.4, 11.6), (5.4, 3.0)]);
             return Some((way, Some(road)));
         }
-        // Round against the clock. Where the exit is on it is not known, only its
-        // number, which stands in the middle.
+        // The way in, and a ring that is the same on all sides: where the exit is on
+        // it is not known, only its number, which stands in the middle.
         TurnKind::Roundabout { .. } => {
             let (x, y) = ROUND;
-            let ring = arc(x, y, 7.8, 90.0, -180.0);
-            let left = x - 7.8;
-            d().way(0.0, &ring)
-                .way(0.0, &[(x, y + 7.8), (x, 21.4)])
-                .area(
-                    0.8,
-                    &[
-                        (left - 4.0, y - 0.6),
-                        (left + 4.0, y - 0.6),
-                        (left, y + 5.4),
-                    ],
-                )
+            d().way(0.0, &arc(x, y, ROUND_R, 90.0, 450.0))
+                .way(0.0, &[(x, y + ROUND_R), (x, 21.8)])
         }
     };
     Some((way, None))
@@ -1651,6 +1643,23 @@ mod tests {
                 assert!(apart > 0.15, "{:?} and {:?}: {apart}", TURNS[i], TURNS[j]);
             }
         }
+    }
+
+    #[test]
+    fn a_roundabout_points_nowhere() {
+        let n = 240;
+        let (way, road) = turn(TurnKind::Roundabout { exit: 1 }).expect("a sign");
+        assert!(road.is_none());
+        let mask = drawn(&way, n, n as f32 / 24.0);
+        for (i, a) in mask.iter().enumerate() {
+            let (x, y) = (i % n, i / n);
+            let other = mask[y * n + n - 1 - x];
+            assert!((a - other).abs() < 0.01, "left and right at {x}, {y}");
+        }
+        // The ring is closed, and the way in is below it.
+        let seen = |y: f32| mask[(y * 10.0) as usize * n + n / 2] > 0.5;
+        assert!(seen(ROUND.1 - ROUND_R) && seen(ROUND.1 + ROUND_R));
+        assert!(seen(22.5) && !seen(ROUND.1));
     }
 
     #[test]

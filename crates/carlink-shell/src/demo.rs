@@ -205,9 +205,11 @@ fn with_other_size(display: DisplayInfo) -> DisplayInfo {
 
 /// What the daemon can say of the next turn, for the demo and for pictures: `turn`,
 /// `maps` (as Google Maps tells it), `unknown`, `no-distance`, `rest`, `long`,
-/// `roundabout`, `exit`, `arrive`, `arrived`, `rerouting`. The roads do not exist.
+/// `roundabout`, `enter` (one without a number), `time` and `clock` (only what is
+/// left of the drive), `exit`, `arrive`, `arrived`, `rerouting`. The roads do not exist.
 pub fn turn(name: &str) -> Option<Guidance> {
     let next = |kind, road: &str, metres| Guidance {
+        app: Some(NavApp::Waze),
         turns: vec![Turn {
             kind,
             road: Some(road.into()),
@@ -232,6 +234,7 @@ pub fn turn(name: &str) -> Option<Guidance> {
             now
         }
         "maps" => Guidance {
+            app: Some(NavApp::GoogleMaps),
             // Noon of a day in 2025, in New York.
             arrival: Some(1_750_003_200),
             ..next(TurnKind::Left, "toward Demo Street", Some(640))
@@ -249,6 +252,16 @@ pub fn turn(name: &str) -> Option<Guidance> {
             Some(1_126),
         ),
         "roundabout" => next(TurnKind::Roundabout { exit: 2 }, "Demo Circle", Some(290)),
+        "enter" => next(TurnKind::Roundabout { exit: 0 }, "Demo Circle", Some(290)),
+        "time" => Guidance {
+            seconds_left: Some(4_800),
+            ..Guidance::default()
+        },
+        "clock" => Guidance {
+            // 12:45 PM in New York.
+            arrival: Some(1_750_005_900),
+            ..Guidance::default()
+        },
         "exit" => next(TurnKind::ExitRight, "Exit 12: Demo Road", Some(1_610)),
         "arrive" => next(TurnKind::Arrive, "Demo Street", Some(60)),
         "arrived" => state(GuidanceState::Arrived),
@@ -378,6 +391,7 @@ impl FakeDaemon {
     fn push_turn(&mut self) {
         let guidance = self.navigating.then(|| {
             let mut now = turn("turn").unwrap_or_default();
+            now.app = Some(self.nav_app);
             // Some way each second, and then the same turn again.
             let gone = (self.tick_no % 40) as u32 * 14;
             now.metres_to_turn = now.metres_to_turn.map(|m| (m + 400).saturating_sub(gone));

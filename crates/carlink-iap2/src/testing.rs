@@ -35,6 +35,9 @@ pub struct FakeCarOptions {
     pub location: bool,
     /// Declare the vehicle status component and answer 0xA100.
     pub vehicle_status: bool,
+    /// Declare the two turn displays of the Bronco. The car asks for turns when
+    /// the test calls [`FakeCar::ask_for_turns`].
+    pub route_guidance: bool,
     /// Sentences the fake car emits for location (must carry checksums).
     pub nmea_sentences: Vec<String>,
     /// A drive: one group of sentences for each [`FakeCar::telemetry`], in
@@ -51,6 +54,7 @@ impl Default for FakeCarOptions {
             cert_len: 908,
             location: true,
             vehicle_status: true,
+            route_guidance: false,
             ignore_rejection: false,
             drive: VecDeque::new(),
             nmea_sentences: vec![
@@ -371,6 +375,10 @@ impl FakeCar {
         if self.opts.offer_carplay_start && !self.revised {
             sent.push(id::CARPLAY_START_SESSION);
         }
+        if self.opts.route_guidance {
+            sent.push(id::START_ROUTE_GUIDANCE_UPDATES);
+            sent.push(id::STOP_ROUTE_GUIDANCE_UPDATES);
+        }
         let accepted = [
             id::CARPLAY_AVAILABILITY,
             id::DEVICE_UUID_UPDATE,
@@ -390,10 +398,14 @@ impl FakeCar {
             id::AUTHENTICATION_SUCCEEDED,
             id::MEDIA_LIBRARY_UPDATE,
         ];
-        let accepted: Vec<u16> = self
-            .accepted_override
-            .clone()
-            .unwrap_or_else(|| accepted.to_vec());
+        let accepted: Vec<u16> = self.accepted_override.clone().unwrap_or_else(|| {
+            let mut accepted = accepted.to_vec();
+            if self.opts.route_guidance {
+                accepted.push(id::ROUTE_GUIDANCE_UPDATE);
+                accepted.push(id::ROUTE_GUIDANCE_MANEUVER);
+            }
+            accepted
+        });
         let mut m = Message::new(id::IDENTIFICATION_INFORMATION)
             .text(0, "Ford Bronco")
             .text(1, "Bronco")
@@ -445,7 +457,47 @@ impl FakeCar {
                 m = next;
             }
         }
+        if self.opts.route_guidance {
+            let limit = |id, value: u16| Param::raw(id, &value.to_be_bytes());
+            let cluster = [
+                limit(0, 1),
+                Param::text(1, "Cluster display"),
+                limit(2, 20),
+                limit(4, 20),
+                limit(6, 10),
+            ];
+            let other = [
+                limit(0, 2),
+                Param::text(1, "IOD display"),
+                limit(4, 18),
+                limit(6, 10),
+            ];
+            for members in [&cluster[..], &other[..]] {
+                if let Ok(next) = m.clone().group(30, members) {
+                    m = next;
+                }
+            }
+        }
         m
+    }
+
+    /// Queues StartRouteGuidanceUpdates for these displays, with the flags the
+    /// Bronco sets.
+    pub fn ask_for_turns(&mut self, displays: &[u16]) {
+        let mut m = Message::new(id::START_ROUTE_GUIDANCE_UPDATES);
+        for display in displays {
+            m = m.u16(0, *display);
+        }
+        self.send(&m.flag(1).flag(2).flag(5));
+    }
+
+    /// Queues StopRouteGuidanceUpdates for these displays.
+    pub fn stop_turns(&mut self, displays: &[u16]) {
+        let mut m = Message::new(id::STOP_ROUTE_GUIDANCE_UPDATES);
+        for display in displays {
+            m = m.u16(0, *display);
+        }
+        self.send(&m);
     }
 
     fn on_message(&mut self, msg: Message) {

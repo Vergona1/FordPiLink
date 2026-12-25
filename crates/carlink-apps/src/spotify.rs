@@ -66,6 +66,12 @@ pub const SCOPES: &str = "user-read-playback-state user-modify-playback-state us
 /// Refresh the access token this long before it expires.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 
+/// The most a search request may ask for, per kind.
+const SEARCH_PAGE: usize = 10;
+
+/// The most results of one kind a search collects.
+const SEARCH_MAX: usize = 50;
+
 /// How long a started login waits for the browser to come back.
 pub const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -302,6 +308,37 @@ pub fn parse_search(v: &Value) -> Vec<MusicItem> {
         }
     }
     out
+}
+
+/// `(limit, offset)` of the requests that bring `wanted` results of a kind.
+fn search_requests(wanted: usize) -> impl Iterator<Item = (usize, usize)> {
+    let wanted = wanted.clamp(1, SEARCH_MAX);
+    (0..wanted)
+        .step_by(SEARCH_PAGE)
+        .map(move |offset| (SEARCH_PAGE.min(wanted - offset), offset))
+}
+
+/// Whether any kind in a `search` reply has a further page.
+fn search_has_more(v: &Value) -> bool {
+    v.as_object().is_some_and(|kinds| {
+        kinds
+            .values()
+            .any(|page| page.get("next").is_some_and(Value::is_string))
+    })
+}
+
+/// Adds a later page: each kind stays together, nothing appears twice.
+fn add_search_page(found: &mut Vec<MusicItem>, page: Vec<MusicItem>) {
+    for item in page {
+        if found.iter().any(|f| f.uri == item.uri) {
+            continue;
+        }
+        let at = found
+            .iter()
+            .rposition(|f| f.kind == item.kind)
+            .map_or(found.len(), |last| last + 1);
+        found.insert(at, item);
+    }
 }
 
 /// `GET /me/player/devices`: `(name, id, active)` per device.
@@ -1307,17 +1344,35 @@ impl SpotifyPlayer {
         } else {
             kinds.iter().map(|k| kind_name(*k)).collect()
         };
-        let params = vec![
-            ("q", query.to_string()),
-            ("type", wanted.join(",")),
-            ("limit", limit.clamp(1, 50).to_string()),
-            ("market", self.cfg.market.clone()),
-        ];
-        let v = self
-            .api(reqwest::Method::GET, "/search", &params, None)
-            .await?
-            .unwrap_or(Value::Null);
-        Ok(parse_search(&v))
+        let mut found = Vec::new();
+        for (count, offset) in search_requests(limit) {
+            let mut params = vec![
+                ("q", query.to_string()),
+                ("type", wanted.join(",")),
+                ("limit", count.to_string()),
+                ("market", self.cfg.market.clone()),
+            ];
+            if offset > 0 {
+                params.push(("offset", offset.to_string()));
+            }
+            let reply = self
+                .api(reqwest::Method::GET, "/search", &params, None)
+                .await;
+            let v = match reply {
+                Ok(v) => v.unwrap_or(Value::Null),
+                Err(e) if offset == 0 => return Err(e),
+                Err(e) => {
+                    // What the first requests brought is still good.
+                    tracing::debug!(error = %e, "no further search results");
+                    break;
+                }
+            };
+            add_search_page(&mut found, parse_search(&v));
+            if !search_has_more(&v) {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     async fn now_playing_json(&self) -> ServiceResult<Option<Value>> {
@@ -2512,6 +2567,123 @@ mod tests {
         assert!(parse_spotify_uri("spotify:track:short").is_none());
         assert!(parse_spotify_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC;rm").is_none());
         assert!(parse_spotify_uri("https://open.spotify.com/track/x").is_none());
+    }
+
+    #[test]
+    fn a_search_request_never_asks_for_more_than_ten() {
+        let requests = |wanted| search_requests(wanted).collect::<Vec<_>>();
+        assert_eq!(requests(0), [(1, 0)]);
+        assert_eq!(requests(1), [(1, 0)]);
+        assert_eq!(requests(10), [(10, 0)]);
+        assert_eq!(requests(11), [(10, 0), (1, 10)]);
+        assert_eq!(requests(20), [(10, 0), (10, 10)]);
+        assert_eq!(requests(500).len(), 5);
+    }
+
+    /// Limit and offset of each search that arrived.
+    type Asked = Arc<Mutex<Vec<(usize, usize)>>>;
+
+    /// A Web API with `total` songs and one artist, which refuses requests
+    /// for more than ten and fails from offset `broken_from` on.
+    async fn search_api(total: usize, broken_from: usize) -> (String, Asked) {
+        let asked = Asked::default();
+        let notes = asked.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await.unwrap();
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() > 2 {
+                    line.clear();
+                }
+                let target = first.split(' ').nth(1).unwrap();
+                let url = url::Url::parse(&format!("http://x{target}")).unwrap();
+                assert_eq!(url.path(), "/search");
+                let number = |key: &str| {
+                    let mut pairs = url.query_pairs();
+                    pairs
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.parse::<usize>().unwrap())
+                };
+                let limit = number("limit").unwrap();
+                let offset = number("offset").unwrap_or(0);
+                notes.lock().unwrap().push((limit, offset));
+                let end = total.min(offset + limit);
+                let songs: Vec<Value> = (offset..end)
+                    .map(|n| json!({"name": format!("Song {n}"), "uri": format!("song:{n}")}))
+                    .collect();
+                let next = (end < total).then_some("more");
+                // The same artist on each page, as when results move.
+                let body = json!({
+                    "artists": {"items": [{"name": "A", "uri": "artist:a"}], "next": null},
+                    "tracks": {"items": songs, "next": next},
+                })
+                .to_string();
+                let status = match (limit, offset) {
+                    (11.., _) => "400 Bad Request",
+                    (_, from) if from >= broken_from => "500 Internal Server Error",
+                    _ => "200 OK",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (base, asked)
+    }
+
+    #[tokio::test]
+    async fn a_long_search_comes_in_pages() {
+        const NEVER: usize = usize::MAX;
+        for (wanted, total, broken_from, requests, songs) in [
+            (1, 40, NEVER, vec![(1, 0)], 1),
+            (10, 40, NEVER, vec![(10, 0)], 10),
+            (11, 40, NEVER, vec![(10, 0), (1, 10)], 11),
+            (20, 40, NEVER, vec![(10, 0), (10, 10)], 20),
+            // There is no more to ask for.
+            (20, 7, NEVER, vec![(10, 0)], 7),
+            // The first page stays when the second fails.
+            (20, 40, 10, vec![(10, 0), (10, 10)], 10),
+        ] {
+            let (api_base, asked) = search_api(total, broken_from).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (mut player, _port, _events) = login_player(dir.path(), api_base.clone()).await;
+            let inner = Arc::get_mut(&mut player).unwrap();
+            inner.api_base = api_base;
+            inner.token.get_mut().value =
+                Some(("AT".into(), Instant::now() + Duration::from_secs(3600)));
+            let found = player.search_kinds("road", &[], wanted).await.unwrap();
+            assert_eq!(*asked.lock().unwrap(), requests, "{wanted} of {total}");
+            let uris: Vec<&str> = found.iter().map(|i| i.uri.as_str()).collect();
+            let mut want = vec!["artist:a".to_string()];
+            want.extend((0..songs).map(|n| format!("song:{n}")));
+            assert_eq!(uris, want);
+        }
+    }
+
+    #[test]
+    fn a_later_search_page_joins_its_kinds() {
+        let page = |album: &str, songs: &[&str]| {
+            let items = |uris: &[&str]| -> Vec<Value> {
+                uris.iter()
+                    .map(|uri| json!({"name": uri, "uri": uri}))
+                    .collect()
+            };
+            parse_search(&json!({
+                "albums": {"items": items(&[album])},
+                "tracks": {"items": items(songs)},
+            }))
+        };
+        let mut found = page("a1", &["t1"]);
+        add_search_page(&mut found, page("a2", &["t1", "t2"]));
+        let uris: Vec<&str> = found.iter().map(|i| i.uri.as_str()).collect();
+        assert_eq!(uris, ["a1", "a2", "t1", "t2"]);
     }
 
     #[test]

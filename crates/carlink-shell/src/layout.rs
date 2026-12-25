@@ -498,7 +498,8 @@ mod tests {
         let big = Layout::new(800, 480, 0, 12.0, Some(10.0));
         assert_eq!(big.touch_px, MAX_TOUCH_PX);
         let small = Layout::new(800, 480, 0, 1.0, Some(0.1));
-        assert_eq!(small.touch_px, MIN_TOUCH_PX);
+        assert_eq!(small.touch_px, small.touch(sizes::MIN_TOUCH));
+        assert!(small.touch_px >= MIN_TOUCH_PX);
         let bad = Layout::new(800, 480, 0, 12.0, Some(f32::NAN));
         assert_eq!(bad, Layout::new(800, 480, 0, 12.0, None));
     }

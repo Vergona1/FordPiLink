@@ -6,19 +6,21 @@
 
 use egui::epaint::RectShape;
 use egui::layers::ShapeIdx;
-use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Response, Stroke, Ui, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Stroke, Ui, pos2, vec2,
+};
 
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::sizes::{self, Sizes, lists, playing};
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 use crate::ui::widgets::{self, Look};
 
 /// The free edge at the right and at the bottom.
 pub(crate) const EDGE: f32 = 12.0;
 
 /// Two lines in a row below this height would touch its edges.
-const LOW_ROW: f32 = 100.0;
+const LOW_ROW: f32 = 94.0;
 
 /// Where a design pixel is on the screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,23 +210,49 @@ impl<'a> Pen<'a> {
     /// A flat translucent fill with a thin edge.
     pub(crate) fn glass(&self, r: Rect, radius: f32) {
         self.fill(r, radius, self.p.raised);
+        self.edge(r, radius);
+    }
+
+    /// The thin edge of a key or of glass.
+    pub(crate) fn edge(&self, r: Rect, radius: f32) {
         self.painter.rect_stroke(
             self.g.rect(r),
             self.corner(r, radius),
-            Stroke::new(1.0, self.p.glass_edge),
+            Stroke::new(1.0, self.p.edge),
             egui::StrokeKind::Inside,
         );
     }
 
-    fn night(&self) -> bool {
-        theme::luminance(self.p.text) > 0.5
+    /// Shows a finger on a plain ground: a row, a card, a key.
+    pub(crate) fn press(&self, r: Rect, radius: f32, response: &Response) {
+        self.press_on(r, radius, response, self.p.raised);
     }
 
-    /// Shows a finger on `r` from its touch-down on.
-    pub(crate) fn press(&self, r: Rect, radius: f32, response: &Response) {
-        if response.is_pointer_button_down_on() {
-            self.fill(r, radius, self.p.pressed);
-        }
+    /// Shows a finger on a ground of any colour.
+    pub(crate) fn press_on(&self, r: Rect, radius: f32, response: &Response, ground: Color32) {
+        let (corner, wash) = (self.corner(r, radius), self.p.pressed_on(ground));
+        widgets::press(response).paint(&self.painter, self.g.rect(r), corner, wash);
+    }
+
+    /// Shows a finger on a sign without a tile. Call it before the sign is drawn.
+    pub(crate) fn press_sign(&self, cx: f32, cy: f32, response: &Response) {
+        let size = self.g.px(sizes::press::SIGN);
+        let press = widgets::press(response);
+        press.paint_sign(&self.painter, self.g.at(cx, cy), size, &self.p);
+    }
+
+    /// A running time: its figures do not shiver.
+    pub(crate) fn figures(
+        &self,
+        x: f32,
+        y: f32,
+        align: Align2,
+        text: &str,
+        size: f32,
+        colour: Color32,
+    ) {
+        let font = FontId::proportional(self.g.text(size));
+        widgets::figures(&self.painter, self.g.at(x, y), align, text, &font, colour);
     }
 
     /// Takes the taps of `r`, which is raised to the smallest target.
@@ -249,13 +277,16 @@ impl<'a> Pen<'a> {
         let (mut fill, mut ink) = widgets::colours(look, &self.p);
         if !enabled {
             (fill, ink) = (self.p.raised.gamma_multiply(0.5), self.p.text_dim);
-        } else if matches!(look, Look::Normal | Look::Ghost) {
-            fill = self.p.raised;
+        } else if look == Look::Ghost {
+            fill = self.p.key;
         }
         let radius = r.height() / 2.0;
         self.fill(r, radius, fill);
         if enabled {
-            self.press(r, radius, &response);
+            if fill == self.p.key {
+                self.edge(r, radius);
+            }
+            self.press_on(r, radius, &response, fill);
         }
         let c = r.center();
         if text.is_empty() {
@@ -320,13 +351,11 @@ impl<'a> Pen<'a> {
             let pill = around(c.x, c.y, each - 12.0, lists::TAB.y);
             let radius = lists::TAB.y / 2.0;
             if chosen == Some(i) {
-                // Dark at night, grey by day.
-                let alpha = if self.night() { 130 } else { 34 };
-                self.fill(pill, radius, Color32::from_black_alpha(alpha));
+                self.fill(pill, radius, self.p.surface_hi);
             }
             self.press(pill, radius, &response);
             let (align, colour) = (Align2::CENTER_CENTER, self.p.text);
-            self.bold(c.x, c.y, align, name, sizes::BODY, colour, each - 16.0);
+            self.bold(c.x, c.y, align, name, sizes::CONTROL, colour, each - 16.0);
             if response.clicked() {
                 tapped = Some(i);
             }
@@ -357,11 +386,6 @@ impl<'a> Pen<'a> {
         self.painter.add(egui::Shape::line(points, line));
     }
 
-    /// Right edge of a list. One that fits needs no room for the arrows.
-    pub(crate) fn list_right(&self, fits: bool) -> f32 {
-        self.g.width - EDGE - if fits { 0.0 } else { lists::ARROW_HIT }
-    }
-
     /// Keeps the place of a ground whose size is known only after what stands on it.
     pub(crate) fn fill_later(&self) -> ShapeIdx {
         self.painter.add(egui::Shape::Noop)
@@ -376,20 +400,27 @@ impl<'a> Pen<'a> {
     /// The arrows at the right edge that move a list by a page: -1 for up, 1 for
     /// down. A list that fits has none.
     pub(crate) fn arrows(&self, up: bool, down: bool) -> i32 {
+        let left = self.g.width - lists::ARROW_HIT;
+        self.arrows_at(lists::ARROW_CY.map(|cy| pos2(left, cy)), up, down)
+    }
+
+    /// The same arrows somewhere else: the left edge and the middle of the height of
+    /// both targets.
+    pub(crate) fn arrows_at(&self, places: [Pos2; 2], up: bool, down: bool) -> i32 {
         if !up && !down {
             return 0;
         }
-        let cx = self.g.width - lists::ARROW_RIGHT;
         let hit = lists::ARROW_HIT;
         let mut by = 0;
-        for (cy, turn, on, name) in [
-            (lists::ARROW_CY[0], -1.0, up, "list-up"),
-            (lists::ARROW_CY[1], 1.0, down, "list-down"),
+        for (at, turn, on, name) in [
+            (places[0], -1.0, up, "list-up"),
+            (places[1], 1.0, down, "list-down"),
         ] {
-            let r = area(self.g.width - hit, cy - hit / 2.0, hit, hit);
+            let r = area(at.x, at.y - hit / 2.0, hit, hit);
+            let (cx, cy) = (at.x + hit - lists::ARROW_RIGHT, at.y);
             let response = self.hit(r, name);
             if on {
-                self.press(r, hit / 2.0, &response);
+                self.press_sign(cx, cy, &response);
                 self.chevron(cx, cy, turn, self.p.text);
             } else {
                 self.chevron(cx, cy, turn, self.p.text_dim.gamma_multiply(0.4));
@@ -401,27 +432,15 @@ impl<'a> Pen<'a> {
         by
     }
 
-    /// A row of a list: a name and a second line on a rounded fill. The rows touch:
-    /// the gap seen between them belongs to the targets.
-    pub(crate) fn row(
+    /// The words of a row: below each other, or in a low row beside each other.
+    pub(crate) fn row_text(
         &self,
         r: Rect,
         title: &str,
         detail: Option<&str>,
         colour: Color32,
-        salt: impl std::hash::Hash + std::fmt::Debug,
-    ) -> bool {
-        let response = self.hit(r, salt);
-        let radius = lists::TILE_RADIUS;
-        let face = r.shrink2(vec2(0.0, 4.0));
-        self.fill(face, radius, self.p.raised);
-        self.press(face, radius, &response);
-        self.row_text(r, title, detail, colour);
-        response.clicked()
-    }
-
-    /// The words of a row: below each other, or in a low row beside each other.
-    pub(crate) fn row_text(&self, r: Rect, title: &str, detail: Option<&str>, colour: Color32) {
+        detail_colour: Color32,
+    ) {
         let (x, mut room) = (r.left() + 28.0, r.width() - 56.0);
         let (left, y) = (Align2::LEFT_CENTER, r.center().y);
         let Some(detail) = detail.filter(|d| !d.trim().is_empty()) else {
@@ -430,15 +449,15 @@ impl<'a> Pen<'a> {
         if r.height() < LOW_ROW {
             let (right, size) = (Align2::RIGHT_CENTER, sizes::SMALL_TEXT);
             let words = self.width(detail, size).min(room * 0.5);
-            let (end, dim) = (r.right() - 28.0, self.p.text_dim);
-            self.text(end, y, right, detail, size, dim, words + 2.0);
+            let end = r.right() - 28.0;
+            self.text(end, y, right, detail, size, detail_colour, words + 2.0);
             room -= words + 32.0;
             return self.text(x, y, left, title, sizes::CONTROL, colour, room);
         }
         let part = (r.height() * 0.23).min(22.0);
         self.text(x, y - part, left, title, sizes::CONTROL, colour, room);
-        let dim = self.p.text_dim;
-        self.text(x, y + part, left, detail, sizes::SMALL_TEXT, dim, room);
+        let size = sizes::SMALL_TEXT;
+        self.text(x, y + part, left, detail, size, detail_colour, room);
     }
 }
 

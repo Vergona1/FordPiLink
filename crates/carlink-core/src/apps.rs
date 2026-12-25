@@ -555,6 +555,31 @@ pub struct WaitingCall {
     pub incoming: bool,
 }
 
+/// What the last read of the phone's contacts brought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactsRead {
+    /// None has ended since the phone connected.
+    #[default]
+    NotYet,
+    /// There were contacts.
+    Read,
+    /// The phone sent an empty book.
+    Empty,
+    /// The service that reads them is not there.
+    NotReady,
+    /// The phone refused.
+    Refused,
+    /// The phone does not allow it.
+    SwitchOff,
+    /// The phone turned the link down.
+    LinkTaken,
+    /// No answer in time.
+    Timeout,
+    /// Anything else went wrong.
+    Failed,
+}
+
 /// Phone and call state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -588,6 +613,10 @@ pub struct CallState {
     /// The sound of the connected call is in the car, not on the phone. `None` when
     /// the phone link cannot move it.
     pub audio_in_car: Option<bool>,
+    /// How the last read of the contacts of this phone ended.
+    pub contacts: ContactsRead,
+    /// When contacts were read last since the start, ms since the Unix epoch.
+    pub contacts_at_unix_ms: Option<u64>,
 }
 
 /// Spotify has two sign-ins, because it has two services.

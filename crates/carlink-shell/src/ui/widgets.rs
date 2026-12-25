@@ -11,10 +11,13 @@ use egui::{
     vec2,
 };
 
+use carlink_core::AppId;
+
 use crate::icons::{self, IconKind};
 use crate::keyboard::{Key, KeyOutcome, KeyRepeat, Keyboard};
 use crate::layout::Layout;
-use crate::theme::{CALL, Palette};
+use crate::sizes::press as pressing;
+use crate::theme::{self, ANSWER, Palette};
 
 /// Visual role of a button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +60,140 @@ fn released_on(response: &Response, rect: Rect) -> bool {
             .is_some_and(|pos| rect.contains(pos))
 }
 
+/// How strongly a control shows the finger: 1 is pressed, 0 is normal.
+///
+/// Every control uses it. A press is there in the picture that hears of the finger,
+/// stays for at least [`pressing::LEAST_S`] and then fades. A finger that may no
+/// longer tap leaves the control normal at once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Press(f32);
+
+/// What is remembered of the last finger on a control. Times in s.
+#[derive(Debug, Clone, Copy)]
+enum Touch {
+    /// On it since a time; the pass that saw it last.
+    Down { since: f64, pass: u64 },
+    /// Lifted at a time; it stays pressed until the other.
+    Up { at: f64, until: f64 },
+}
+
+/// The press of an ordinary control.
+pub fn press(response: &Response) -> Press {
+    let ctx = &response.ctx;
+    let taps = ctx.input(|i| i.pointer.could_any_button_be_click());
+    let down = response.is_pointer_button_down_on() && taps;
+    press_state(ctx, response.id, down, response.clicked())
+}
+
+/// The press of a control that follows its finger itself: whether lifting it now
+/// would act, and whether it acted in this pass. Call it in every pass.
+pub(crate) fn press_state(ctx: &egui::Context, id: egui::Id, down: bool, tapped: bool) -> Press {
+    let id = id.with("press");
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let before: Option<Touch> = ctx.data(|d| d.get_temp(id));
+    let touch = match before {
+        // Asked for twice in one pass.
+        Some(Touch::Up { at, .. }) if tapped && at == now => before,
+        _ if tapped => {
+            let since = match before {
+                Some(Touch::Down { since, pass: seen }) if pass <= seen + 1 => since,
+                _ => now,
+            };
+            let until = now.max(since + pressing::LEAST_S);
+            Some(Touch::Up { at: now, until })
+        }
+        Some(Touch::Down { since, pass: seen }) if down && pass <= seen + 1 => {
+            Some(Touch::Down { since, pass })
+        }
+        _ if down => Some(Touch::Down { since: now, pass }),
+        Some(Touch::Down { .. }) => None,
+        up => up,
+    };
+    let (touch, strength) = match touch {
+        None => (None, 0.0),
+        Some(Touch::Down { .. }) => (touch, 1.0),
+        Some(Touch::Up { until, .. }) => {
+            let left = until + pressing::FADE_S - now;
+            if left <= 0.0 {
+                (None, 0.0)
+            } else {
+                let next = if now < until {
+                    until - now
+                } else {
+                    left.min(STEP_S)
+                };
+                ctx.request_repaint_after(Duration::from_secs_f64(next.max(0.001)));
+                (touch, (left / pressing::FADE_S).min(1.0) as f32)
+            }
+        }
+    };
+    match touch {
+        Some(touch) => {
+            ctx.data_mut(|d| d.insert_temp(id, touch));
+        }
+        None if before.is_some() => ctx.data_mut(|d| d.remove::<Touch>(id)),
+        None => {}
+    }
+    Press(strength)
+}
+
+/// Between two pictures of something that moves, s.
+const STEP_S: f64 = 1.0 / 30.0;
+
+impl Press {
+    /// No finger.
+    pub const NONE: Press = Press(0.0);
+
+    /// 0 to 1.
+    pub fn strength(self) -> f32 {
+        self.0
+    }
+
+    /// Lays `wash` over the control: [`Palette::pressed`] on a plain ground, else
+    /// what [`Palette::pressed_on`] says.
+    pub fn paint(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        radius: impl Into<CornerRadius>,
+        wash: Color32,
+    ) {
+        if self.0 > 0.0 {
+            painter.rect_filled(rect, radius, wash.gamma_multiply(self.0));
+        }
+    }
+
+    /// The circle around a sign that has no tile. Draw it before the sign.
+    pub fn paint_sign(self, painter: &Painter, centre: Pos2, diameter: f32, p: &Palette) {
+        if self.0 > 0.0 {
+            let wash = p.pressed.gamma_multiply(self.0);
+            painter.circle_filled(centre, diameter / 2.0, wash);
+        }
+    }
+
+    /// Over the icon of an app.
+    pub(crate) fn paint_app(self, painter: &Painter, app: &AppId, rect: Rect, radius: f32) {
+        if self.0 > 0.0 {
+            let own = crate::app_icons::get(painter.ctx(), app);
+            let ground = own.map_or(theme::app_colours(app).0, |own| own.edge);
+            self.paint(painter, rect, radius, theme::pressed_tile(app, ground));
+        }
+    }
+
+    /// The place of an icon while it is pressed.
+    pub fn shrink(self, rect: Rect) -> Rect {
+        let size = 1.0 - (1.0 - pressing::SHRINK) * self.0;
+        Rect::from_center_size(rect.center(), rect.size() * size)
+    }
+}
+
 pub(crate) fn colours(look: Look, p: &Palette) -> (Color32, Color32) {
     match look {
-        Look::Normal => (p.surface, p.text),
+        Look::Normal => (p.key, p.text),
         Look::Primary => (p.accent, p.on_accent),
         Look::Selected => (p.accent, p.on_accent),
-        Look::Danger => (p.danger, Color32::WHITE),
-        Look::Ok => (CALL, Color32::WHITE),
+        Look::Danger => (p.danger_fill, Color32::WHITE),
+        Look::Ok => (ANSWER, Color32::WHITE),
         // Unlike a letter key, and never the colour of the screen behind it.
         Look::Ghost => (p.surface_hi, p.text),
     }
@@ -85,17 +215,22 @@ pub fn paint_button(
     p: &Palette,
     text_size: f32,
     enabled: bool,
-    pressed: bool,
+    press: Press,
 ) {
     let (mut fill, mut fg) = colours(look, p);
     if !enabled {
         // Greyed out whatever its colour was: a pale green still looks like "go".
         (fill, fg) = (p.surface.gamma_multiply(0.6), p.text_dim);
     }
-    painter.rect_filled(rect, corner(rect.height()), fill);
+    let radius = corner(rect.height());
+    painter.rect_filled(rect, radius, fill);
+    if look == Look::Normal {
+        let edge = Stroke::new(1.0, p.edge);
+        painter.rect_stroke(rect, radius, edge, egui::StrokeKind::Inside);
+    }
     paint_label(painter, rect, label, icon, text_size, fg);
-    if pressed && enabled {
-        painter.rect_filled(rect, corner(rect.height()), p.pressed);
+    if enabled {
+        press.paint(painter, rect, radius, p.pressed_on(fill));
     }
 }
 
@@ -175,9 +310,7 @@ pub fn pill(
     let round = CornerRadius::same((rect.height() / 2.0).min(255.0) as u8);
     painter.rect_filled(rect, round, fill);
     paint_label(painter, rect, label, icon, text_size, fg);
-    if response.is_pointer_button_down_on() {
-        painter.rect_filled(rect, round, p.pressed);
-    }
+    press(&response).paint(painter, rect, round, p.pressed_on(fill));
     response.clicked()
 }
 
@@ -211,7 +344,7 @@ pub fn button_in(
 ) -> bool {
     let salt = ("btn", label, rect.min.x as i32, rect.min.y as i32);
     let response = hit(ui, target, salt);
-    let pressed = response.is_pointer_button_down_on();
+    let press = press(&response);
     paint_button(
         ui.painter(),
         rect,
@@ -221,75 +354,8 @@ pub fn button_in(
         p,
         text_size,
         enabled,
-        pressed,
+        press,
     );
-    enabled && response.clicked()
-}
-
-/// What a settings row shows at its right end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowEnd<'a> {
-    /// A switch, on or off.
-    Switch(bool),
-    /// The value that holds now.
-    Value(&'a str),
-}
-
-/// A row of the settings: its name on the left, a switch or a value on the right.
-/// The whole row is the target. Returns `true` on the frame it is tapped.
-#[allow(clippy::too_many_arguments)]
-pub fn setting_row(
-    ui: &Ui,
-    rect: Rect,
-    label: &str,
-    end: RowEnd<'_>,
-    enabled: bool,
-    p: &Palette,
-    text_size: f32,
-) -> bool {
-    let salt = ("setting", label, rect.min.x as i32, rect.min.y as i32);
-    let response = hit(ui, rect, salt);
-    let pressed = enabled && response.is_pointer_button_down_on();
-    let painter = ui.painter();
-    painter.rect_filled(rect, corner(rect.height()), p.surface);
-    if pressed {
-        painter.rect_filled(rect, corner(rect.height()), p.pressed);
-    }
-    let quiet = if pressed { p.text } else { p.text_dim };
-    let inset = rect.height() * 0.3;
-    let y = rect.center().y;
-    let left = match end {
-        RowEnd::Switch(on) => {
-            let track = Rect::from_center_size(
-                pos2(rect.right() - inset - rect.height() * 0.42, y),
-                vec2(rect.height() * 0.84, rect.height() * 0.46),
-            );
-            let radius = track.height() / 2.0;
-            let round = CornerRadius::same(radius as u8);
-            let knob = radius * 0.72;
-            // On is filled with its knob at the right, off an outline.
-            if on {
-                painter.rect_filled(track, round, p.accent);
-                let at = pos2(track.right() - radius, y);
-                painter.circle_filled(at, knob, p.on_accent);
-            } else {
-                let line = Stroke::new((rect.height() * 0.035).max(2.0), quiet);
-                painter.rect_stroke(track, round, line, egui::StrokeKind::Inside);
-                painter.circle_filled(pos2(track.left() + radius, y), knob * 0.8, quiet);
-            }
-            track.left()
-        }
-        RowEnd::Value(value) => {
-            let room = rect.width() * 0.5;
-            let shown = fit_text(painter, value, text_size, room);
-            let at = pos2(rect.right() - inset, y);
-            text(painter, at, Align2::RIGHT_CENTER, &shown, text_size, quiet);
-            at.x - width_of(painter, &shown, text_size)
-        }
-    };
-    let at = pos2(rect.left() + inset, y);
-    let label = fit_text(painter, label, text_size, left - inset * 0.5 - at.x);
-    text(painter, at, Align2::LEFT_CENTER, &label, text_size, p.text);
     enabled && response.clicked()
 }
 
@@ -365,6 +431,53 @@ pub fn width_bold(painter: &Painter, value: &str, size: f32) -> f32 {
     width_in(painter, value, &bold_font(painter, size))
 }
 
+/// `value` with every figure in a cell as wide as the widest one, so that a clock
+/// does not shiver, and its width.
+fn figures_job(
+    painter: &Painter,
+    value: &str,
+    font: &FontId,
+    color: Color32,
+) -> (egui::text::LayoutJob, f32) {
+    let width = |c: char| width_in(painter, c.encode_utf8(&mut [0; 4]), font);
+    let cell = ('0'..='9').map(width).fold(0.0, f32::max);
+    let format = egui::TextFormat::simple(font.clone(), color);
+    let mut job = egui::text::LayoutJob::default();
+    let (mut after, mut all) = (0.0, 0.0);
+    for c in value.chars() {
+        let own = width(c);
+        let side = if c.is_ascii_digit() {
+            (cell - own) / 2.0
+        } else {
+            0.0
+        };
+        job.append(c.encode_utf8(&mut [0; 4]), after + side, format.clone());
+        after = side;
+        all += own + side * 2.0;
+    }
+    (job, all)
+}
+
+/// Width of [`figures`].
+pub fn figures_width(painter: &Painter, value: &str, font: &FontId) -> f32 {
+    figures_job(painter, value, font, Color32::PLACEHOLDER).1
+}
+
+/// Draws a clock or a running time, its figures in cells of one width.
+pub fn figures(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    value: &str,
+    font: &FontId,
+    color: Color32,
+) {
+    let (job, width) = figures_job(painter, value, font, color);
+    let galley = painter.layout_job(job);
+    let place = align.anchor_size(pos, vec2(width, galley.size().y));
+    painter.galley(place.min, galley, color);
+}
+
 /// Draws a bold line, cut to fit `max_w`.
 pub fn bold(
     painter: &Painter,
@@ -404,7 +517,7 @@ fn fit_tail(painter: &Painter, value: &str, size: f32, max_w: f32) -> String {
 const MAX_LINE: usize = 300;
 
 /// A line without line breaks and other control characters.
-fn one_line(chars: impl Iterator<Item = char>) -> String {
+pub(crate) fn one_line(chars: impl Iterator<Item = char>) -> String {
     let clean = |c: char| if c.is_control() { ' ' } else { c };
     chars.take(MAX_LINE).map(clean).collect()
 }
@@ -503,53 +616,6 @@ pub fn window(offset: usize, count: usize, capacity: usize) -> Range<usize> {
     start..(start + capacity).min(count)
 }
 
-/// Previous / next buttons for a list. Changes `offset` when tapped.
-pub fn pager(
-    ui: &Ui,
-    rect: Rect,
-    offset: &mut usize,
-    count: usize,
-    capacity: usize,
-    p: &Palette,
-    text_size: f32,
-) {
-    if count <= capacity {
-        return;
-    }
-    let half = (rect.width() - rect.height() * 0.2) / 2.0;
-    let up = Rect::from_min_size(rect.left_top(), vec2(half, rect.height()));
-    let down = Rect::from_min_size(
-        pos2(up.right() + rect.height() * 0.2, rect.top()),
-        vec2(half, rect.height()),
-    );
-    if button(
-        ui,
-        up,
-        "",
-        Some(IconKind::Previous),
-        Look::Normal,
-        *offset > 0,
-        p,
-        text_size,
-    ) {
-        *offset = offset.saturating_sub(capacity);
-    }
-    let more = *offset + capacity < count;
-    if button(
-        ui,
-        down,
-        "",
-        Some(IconKind::Next),
-        Look::Normal,
-        more,
-        p,
-        text_size,
-    ) && more
-    {
-        *offset += capacity;
-    }
-}
-
 /// Tap-and-hold keyboard. Edits `text` in place and returns what happened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyboardOutput {
@@ -579,12 +645,17 @@ pub fn keyboard(
     // Keys fire when the finger lifts over the key it went down on, however far it
     // moved inside the key and however long it stayed: in a moving car a press is
     // rarely still enough, or short enough, for a strict click.
-    let mut pressed_key: Option<Key> = None;
+    let mut presses = Vec::with_capacity(keys.len());
     for (i, (key, key_rect)) in keys.iter().enumerate() {
         // The gap around a key belongs to it, so no tap falls between two keys.
         let target = key_rect.expand(layout.gap / 2.0);
         let response = hit(ui, target, ("key", i));
-        let mut down = response.is_pointer_button_down_on();
+        // Lifting it here would type.
+        let mut down = response.is_pointer_button_down_on()
+            && ui.input(|i| {
+                let inside = i.pointer.latest_pos().is_some_and(|at| target.contains(at));
+                inside || i.pointer.could_any_button_be_click()
+            });
         if *key == Key::Backspace {
             // egui gives a finger that rests for long to nobody; one that slid off
             // the key must not go on deleting.
@@ -597,9 +668,8 @@ pub fn keyboard(
                             .is_some_and(|at| target.expand(layout.tap_slop()).contains(at))
                 });
         }
-        if down {
-            pressed_key = Some(*key);
-        }
+        let typed = released_on(&response, target);
+        presses.push(press_state(ui.ctx(), response.id, down, typed));
         if *key == Key::Backspace {
             if down {
                 if repeat.held_key() != Some(Key::Backspace) {
@@ -615,13 +685,12 @@ pub fn keyboard(
                 // The whole tap fell between two frames.
                 record(kb.press(Key::Backspace, text), &mut out);
             }
-        } else if released_on(&response, target) {
+        } else if typed {
             record(kb.press(*key, text), &mut out);
-            pressed_key = Some(*key);
         }
     }
 
-    for (key, key_rect) in &keys {
+    for ((key, key_rect), press) in keys.iter().zip(presses) {
         let label = key.label(kb.layer(), kb.shifted());
         let (look, icon) = match key {
             Key::Go => (Look::Primary, None),
@@ -637,12 +706,11 @@ pub fn keyboard(
             Key::Space | Key::Layer => (Look::Ghost, None),
             Key::Char(_) => (Look::Normal, None),
         };
-        let label = if *key == Key::Backspace {
-            ""
-        } else {
-            label.as_str()
+        let label = match key {
+            Key::Backspace => "",
+            Key::Go => kb.confirm,
+            _ => label.as_str(),
         };
-        let held = repeat.held_key() == Some(*key) || pressed_key == Some(*key);
         paint_button(
             ui.painter(),
             *key_rect,
@@ -652,7 +720,7 @@ pub fn keyboard(
             p,
             size,
             true,
-            held,
+            press,
         );
     }
     out
@@ -728,7 +796,8 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// The last `count` lines of a text that is wrapped at `width`.
+/// The last `count` lines of a text that is wrapped at `width`. Without its beginning
+/// it starts with an ellipsis, at a word.
 pub fn last_lines(
     painter: &Painter,
     value: &str,
@@ -736,12 +805,29 @@ pub fn last_lines(
     width: f32,
     count: usize,
 ) -> Vec<String> {
-    let words = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let font = FontId::proportional(size.max(1.0));
-    let galley = painter.layout(words, font, Color32::PLACEHOLDER, width.max(1.0));
-    let skip = galley.rows.len().saturating_sub(count);
-    let rows = galley.rows.iter().skip(skip);
-    rows.map(|row| row.text().trim().to_owned()).collect()
+    let wrap = |words: String| -> Vec<String> {
+        let font = FontId::proportional(size.max(1.0));
+        let galley = painter.layout(words, font, Color32::PLACEHOLDER, width.max(1.0));
+        let rows = galley.rows.iter();
+        rows.map(|row| row.text().trim().to_owned()).collect()
+    };
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let all = wrap(words.join(" "));
+    if all.len() <= count {
+        return all;
+    }
+    // What the last lines hold, less a word at a time until the sign fits too.
+    let kept: usize = all[all.len() - count..]
+        .iter()
+        .map(|line| line.split_whitespace().count())
+        .sum();
+    for keep in (1..=kept.min(words.len())).rev() {
+        let lines = wrap(format!("…{}", words[words.len() - keep..].join(" ")));
+        if lines.len() <= count {
+            return lines;
+        }
+    }
+    all[all.len() - count..].to_vec()
 }
 
 /// Draws wrapped text inside `rect`, top-down, at most as many lines as fit.
@@ -913,14 +999,137 @@ mod tests {
                 Look::Ghost,
             ] {
                 let (fill, text) = colours(look, &p);
-                // The buttons of a call are large and white, as people know them.
-                let call = matches!(look, Look::Danger | Look::Ok);
-                let least = if call { 3.0 } else { 4.5 };
-                assert!(crate::theme::contrast(text, fill) >= least, "{look:?}");
+                assert!(theme::contrast(text, fill) >= 4.5, "{look:?}");
+                let wash = p.pressed_on(fill);
+                let (under, words) = (fill.blend(wash), text.blend(wash));
+                assert!(theme::contrast(fill, under) >= theme::PRESS_CONTRAST);
+                assert!(theme::contrast(words, under) >= 3.0, "{look:?} pressed");
             }
             assert!(crate::theme::contrast(p.text, p.surface_hi) >= 4.5);
             assert!(crate::theme::contrast(p.text, p.surface.blend(p.pressed)) >= 4.5);
         }
+    }
+
+    /// Passes over one button at (100, 100): at each time the events, and what came
+    /// of them: the strength of the press, a tap, and the wait for the next picture.
+    fn on_a_button(passes: &[(f64, Vec<Event>)]) -> Vec<(f32, bool, Duration)> {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_center_size(pos2(100.0, 100.0), vec2(120.0, 100.0));
+        let warm_up = [(0.0, vec![]), (0.1, vec![]), (0.2, vec![])];
+        let mut seen = Vec::new();
+        for (t, events) in warm_up.iter().chain(passes) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(*t),
+                events: events.clone(),
+                ..RawInput::default()
+            };
+            let mut now = (0.0, false);
+            let mut full = ctx.run_ui(input, |ui| {
+                let response = hit(ui, rect, "a button");
+                let strength = press(&response).strength();
+                assert_eq!(press(&response).strength(), strength, "asked again");
+                now = (strength, response.clicked());
+            });
+            full.textures_delta.clear();
+            let wait = full.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            seen.push((now.0, now.1, wait));
+        }
+        seen.split_off(warm_up.len())
+    }
+
+    const ON_IT: Pos2 = pos2(100.0, 100.0);
+
+    fn touch_down() -> Vec<Event> {
+        vec![Event::PointerMoved(ON_IT), button(ON_IT, true)]
+    }
+
+    fn lift(at: Pos2) -> Vec<Event> {
+        vec![button(at, false), Event::PointerGone]
+    }
+
+    #[test]
+    fn a_tap_within_one_picture_is_shown_for_a_tenth_of_a_second_and_acts_once() {
+        let both = [touch_down(), lift(ON_IT)].concat();
+        let seen = on_a_button(&[
+            (1.0, both),
+            (1.05, vec![]),
+            (1.09, vec![]),
+            (1.16, vec![]),
+            (1.24, vec![]),
+        ]);
+        let strengths: Vec<f32> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(strengths[..3], [1.0, 1.0, 1.0]);
+        assert!((0.4..0.7).contains(&strengths[3]), "{strengths:?}");
+        assert_eq!(strengths[4], 0.0);
+        assert_eq!(seen.iter().filter(|s| s.1).count(), 1);
+        assert!(seen[0].1, "it acts at once");
+    }
+
+    #[test]
+    fn a_press_shows_with_the_finger_and_ends_in_time() {
+        let seen = on_a_button(&[
+            (1.0, touch_down()),
+            (1.5, vec![]),
+            (1.6, lift(ON_IT)),
+            (1.63, vec![]),
+            (1.7, vec![]),
+            (1.74, vec![]),
+            (1.78, vec![]),
+            (1.8, vec![]),
+        ]);
+        let strengths: Vec<f32> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(strengths[..3], [1.0, 1.0, 1.0]);
+        assert!(strengths[3] < 1.0 && strengths[3] > strengths[4]);
+        assert!(strengths[4] > 0.0);
+        assert_eq!(strengths[5..], [0.0, 0.0, 0.0]);
+        assert_eq!(seen.iter().filter(|s| s.1).count(), 1);
+        // It asks for pictures while it fades, and for none 200 ms after the finger.
+        assert!(seen[3].2 <= Duration::from_millis(34), "{:?}", seen[3].2);
+        assert!(seen[7].2 > Duration::from_secs(1), "{:?}", seen[7].2);
+    }
+
+    #[test]
+    fn a_finger_that_slides_off_leaves_at_once_and_does_nothing() {
+        let away = ON_IT + vec2(150.0, 0.0);
+        let seen = on_a_button(&[
+            (1.0, touch_down()),
+            (1.02, vec![Event::PointerMoved(away)]),
+            (1.04, vec![]),
+            (1.06, lift(away)),
+            (1.08, vec![]),
+        ]);
+        let strengths: Vec<f32> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(strengths, [1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(!seen.iter().any(|s| s.1));
+    }
+
+    #[test]
+    fn the_figures_of_a_clock_stand_in_cells_of_one_width() {
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_ui(RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let font = bold_font(painter, crate::sizes::bar::CLOCK_TEXT);
+            let wide = figures_width(painter, "12:59", &font);
+            assert!(wide <= crate::sizes::bar::CLOCK_ROOM, "{wide}");
+            // The colon and the middle of each figure stay where they are.
+            let places = |value: &str| {
+                let (job, width) = figures_job(painter, value, &font, Color32::RED);
+                assert!((width - wide).abs() < 0.01, "{value}");
+                let galley = painter.layout_job(job);
+                assert_eq!(galley.text(), value);
+                let glyphs = galley.rows[0].glyphs.iter();
+                let middles = glyphs.map(|g| g.pos.x + g.advance_width / 2.0);
+                middles.collect::<Vec<f32>>()
+            };
+            let first = places("00:00");
+            for value in ["11:11", "12:59", "20:47"] {
+                for (a, b) in places(value).into_iter().zip(&first) {
+                    assert!((a - b).abs() <= 1.0, "{value}: {a} {b}");
+                }
+            }
+        });
+        full.textures_delta.clear();
     }
 
     #[test]
@@ -959,6 +1168,7 @@ mod tests {
             let lines = last_lines(painter, &long, 36.0, 400.0, 2);
             assert_eq!(lines.len(), 2);
             assert!(lines.join(" ").ends_with("eight nine ten"), "{lines:?}");
+            assert!(lines[0].starts_with('…'), "{lines:?}");
             for line in &lines {
                 assert!(width_of(painter, line, 36.0) <= 401.0, "{line}");
             }

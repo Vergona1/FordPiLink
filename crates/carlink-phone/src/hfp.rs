@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use carlink_core::{Contact, ServiceError};
+use carlink_core::{Contact, ContactsRead, ServiceError};
 
 /// Call phase as reported by the telephony service (the `State` vocabulary
 /// shared by PipeWire's `Call1` and oFono's `VoiceCall`).
@@ -157,6 +157,8 @@ pub enum HfpEvent {
     },
     /// The phone book was downloaded (PBAP). Contacts never leave the device.
     PhoneBook(Vec<Contact>),
+    /// A read of the phone book ended without contacts.
+    NoPhoneBook(ContactsRead),
 }
 
 /// The events that turn snapshot `old` into snapshot `new`, in an order that

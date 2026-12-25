@@ -76,7 +76,7 @@ impl Default for Gates {
     }
 }
 
-/// Request ids of the newest request per list. An answer is kept only when its id
+/// Request ids of the newest request per list, until its answer comes. An answer is kept only when its id
 /// is the one expected, so a late answer to an older request cannot overwrite a
 /// newer list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,8 +147,8 @@ pub struct ShellState {
     pub foreground: Option<AppId>,
     /// Latest autocomplete answer, taken by the search screen.
     pub suggestions: Option<(u64, Vec<PlaceSuggestion>)>,
-    /// Latest fuel-stop list.
-    pub places: Vec<Place>,
+    /// A fuel-stop list that came and was not taken yet. It can be empty.
+    pub places: Option<Vec<Place>>,
     /// Latest navigation answer, taken by the screen that asked.
     pub nav_answer: Option<(u64, Result<NavOutcome, ServiceError>)>,
     /// Navigation status.
@@ -175,6 +175,8 @@ pub struct ShellState {
     pub sign_in_field: Option<TextField>,
     /// Latest YouTube search results.
     pub video_results: Vec<VideoItem>,
+    /// The newest search was answered without a video.
+    pub no_videos: bool,
     /// Phone and call state.
     pub call: CallState,
     /// Calls that rang and stopped without an answer since the phone was looked at.
@@ -185,6 +187,8 @@ pub struct ShellState {
     pub recent_calls: VecDeque<RecentCall>,
     /// Latest contact search results.
     pub contacts: Vec<Contact>,
+    /// The newest search was answered without a contact.
+    pub no_contacts: bool,
     /// Assistant overlay state.
     pub assistant: AssistantUiState,
     /// Speech for a text field.
@@ -222,7 +226,7 @@ impl Default for ShellState {
             apps: Vec::new(),
             foreground: None,
             suggestions: None,
-            places: Vec::new(),
+            places: None,
             nav_answer: None,
             nav: NavStatus::default(),
             recents: Vec::new(),
@@ -236,11 +240,13 @@ impl Default for ShellState {
             video: VideoStatus::default(),
             sign_in_field: None,
             video_results: Vec::new(),
+            no_videos: false,
             call: CallState::default(),
             missed_calls: 0,
             recent_calls: VecDeque::new(),
             declined: false,
             contacts: Vec::new(),
+            no_contacts: false,
             assistant: AssistantUiState::default(),
             dictation: DictationState::default(),
             dictations: 0,
@@ -325,7 +331,8 @@ impl ShellState {
             }
             ShellEvent::Places { request_id, items } => {
                 if self.expected.places == Some(request_id) {
-                    self.places = items;
+                    self.expected.places = None;
+                    self.places = Some(items);
                 }
             }
             ShellEvent::NavResult { request_id, result } => {
@@ -376,12 +383,16 @@ impl ShellState {
             ShellEvent::SignInField { field } => self.sign_in_field = field,
             ShellEvent::VideoResults { request_id, items } => {
                 if self.expected.videos == Some(request_id) {
+                    self.expected.videos = None;
+                    self.no_videos = items.is_empty();
                     self.video_results = items;
                 }
             }
             ShellEvent::Call(call) => self.on_call(call),
             ShellEvent::Contacts { request_id, items } => {
                 if self.expected.contacts == Some(request_id) {
+                    self.expected.contacts = None;
+                    self.no_contacts = items.is_empty();
                     self.contacts = items;
                 }
             }
@@ -991,7 +1002,8 @@ mod tests {
             }),
             0,
         );
-        assert!(s.places.is_empty());
+        assert_eq!(s.places, None);
+        assert_eq!(s.expected.places, Some(9));
         s.apply(
             event(ShellEvent::Places {
                 request_id: 9,
@@ -999,7 +1011,25 @@ mod tests {
             }),
             0,
         );
-        assert_eq!(s.places.first().map(|p| p.name.as_str()), Some("new"));
+        let places = s.places.take().expect("a list");
+        assert_eq!(places.first().map(|p| p.name.as_str()), Some("new"));
+        assert_eq!(s.expected.places, None);
+    }
+
+    #[test]
+    fn an_empty_answer_is_an_answer() {
+        let mut s = ShellState::new();
+        (s.expected.places, s.expected.videos) = (Some(1), Some(2));
+        s.expected.contacts = Some(3);
+        let (request_id, items) = (1, vec![]);
+        s.apply(event(ShellEvent::Places { request_id, items }), 0);
+        let (request_id, items) = (2, vec![]);
+        s.apply(event(ShellEvent::VideoResults { request_id, items }), 0);
+        let (request_id, items) = (3, vec![]);
+        s.apply(event(ShellEvent::Contacts { request_id, items }), 0);
+        assert_eq!(s.expected, Expected::default());
+        assert_eq!(s.places, Some(vec![]));
+        assert!(s.no_videos && s.no_contacts);
     }
 
     #[test]

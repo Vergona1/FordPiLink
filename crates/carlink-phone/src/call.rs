@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use carlink_core::{CallState, CallStatus, WaitingCall};
+use carlink_core::{CallState, CallStatus, ContactsRead, WaitingCall};
 
 use crate::hfp::{HfpEvent, PhoneLevels, PhoneLink, RemoteState};
 
@@ -118,7 +118,7 @@ impl CallTracker {
             HfpEvent::CallRemoved { id } => {
                 self.calls.remove(id);
             }
-            HfpEvent::PhoneBook(_) | HfpEvent::AudioLink(_) => {}
+            HfpEvent::PhoneBook(_) | HfpEvent::NoPhoneBook(_) | HfpEvent::AudioLink(_) => {}
         }
     }
 
@@ -257,6 +257,9 @@ impl CallTracker {
             // The backend knows this, not the calls.
             can_hold: false,
             audio_in_car: None,
+            // The actor knows these.
+            contacts: ContactsRead::NotYet,
+            contacts_at_unix_ms: None,
         }
     }
 

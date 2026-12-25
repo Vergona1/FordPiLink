@@ -110,6 +110,10 @@ pub enum IconKind {
     Smartphone,
     /// Triangle with an exclamation mark.
     Warning,
+    /// Lines with a play triangle: what plays next.
+    Queue,
+    /// An arrow that bounces off: a missed call.
+    Missed,
 }
 
 impl IconKind {
@@ -165,6 +169,8 @@ impl IconKind {
         Self::Artist,
         Self::Smartphone,
         Self::Warning,
+        Self::Queue,
+        Self::Missed,
     ];
 
     /// A short name for logs and accessibility labels.
@@ -220,6 +226,8 @@ impl IconKind {
             Self::Refresh => "refresh",
             Self::Smartphone => "smartphone",
             Self::Warning => "warning",
+            Self::Queue => "queue",
+            Self::Missed => "missed call",
         }
     }
 }
@@ -320,6 +328,14 @@ pub fn paint_signal(painter: &Painter, rect: Rect, lit: u8, color: Color32, dim:
         let ink = if i < lit { color } else { dim };
         painter.rect_filled(bar, pitch * 0.2, ink);
     }
+}
+
+/// A line across `rect`: what is drawn there is missing. `ink` stands out from it.
+pub fn paint_missing(painter: &Painter, rect: Rect, ink: Color32) {
+    let away = vec2(1.0, 1.0) * rect.width().min(rect.height()) * 0.42;
+    let c = rect.center();
+    let line = Stroke::new((rect.height() * 0.12).max(2.0), ink);
+    painter.line_segment([c - away, c + away], line);
 }
 
 /// Draws `kind` filling `rect` (a square is best) in `color`.
@@ -812,6 +828,28 @@ pub fn paint(painter: &Painter, kind: IconKind, rect: Rect, color: Color32) {
                 end + vec2(r * 0.12, r * 0.42),
             ]);
         }
+        IconKind::Queue => {
+            for (y, left) in [(-0.8, 0.05), (0.0, -1.0), (0.8, -1.0)] {
+                line(c + vec2(r * left, r * y), c + vec2(r, r * y));
+            }
+            fill(vec![
+                c + vec2(-r, -r * 1.2),
+                c + vec2(-r * 0.3, -r * 0.8),
+                c + vec2(-r, -r * 0.4),
+            ]);
+        }
+        IconKind::Missed => {
+            polyline(vec![
+                c + vec2(-r * 1.05, -r * 0.55),
+                c + vec2(-r * 0.05, r * 0.45),
+                c + vec2(r * 1.05, -r * 0.65),
+            ]);
+            polyline(vec![
+                c + vec2(r * 0.35, -r * 0.7),
+                c + vec2(r * 1.1, -r * 0.7),
+                c + vec2(r * 1.1, r * 0.05),
+            ]);
+        }
         IconKind::Warning => {
             let (top, side) = (c + vec2(0.0, -r), c + vec2(r * 1.1, r * 0.9));
             let other = pos2(2.0 * c.x - side.x, side.y);
@@ -857,6 +895,6 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 50);
+        assert_eq!(total, 52);
     }
 }

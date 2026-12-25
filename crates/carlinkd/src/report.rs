@@ -1,12 +1,14 @@
-//! What the car is told over iAP2: the track and the phone call.
+//! What the car is told over iAP2: the track, the phone call and, for a test
+//! when parked, a made-up route.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use carlink_core::nav::{Guidance, GuidanceState, Turn, TurnKind};
 use carlink_core::time::unix_ms;
-use carlink_core::{CallState, CallStatus, WaitingCall};
+use carlink_core::{CallState, CallStatus, Stamp, VehicleBus, VehicleState, WaitingCall};
 use carlink_iap2::{CallStateUpdate, Iap2Command, NowPlayingUpdate};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::hub::{Hub, Snapshot};
@@ -134,9 +136,206 @@ pub async fn run(hub: Arc<Hub>, commands: mpsc::Sender<Iap2Command>) {
     }
 }
 
+/// How often the demo route looks at the speed.
+const DEMO_STEP: Duration = Duration::from_millis(200);
+/// Seconds to each turn of the demo route.
+const DEMO_LEG_S: u32 = 11;
+/// What the distance falls by each second.
+const DEMO_SPEED: u32 = 50;
+/// The end of the demo route: five turns and 5 s at the destination.
+const DEMO_S: u32 = 60;
+const DEMO_TURNS: [(TurnKind, &str); 5] = [
+    (TurnKind::Straight, "TEST Straight"),
+    (TurnKind::Left, "TEST Left"),
+    (TurnKind::Right, "TEST Right"),
+    (TurnKind::Roundabout { exit: 2 }, "TEST Exit 2"),
+    (TurnKind::Arrive, "TEST Arrive"),
+];
+
+/// Below this the car stands still, m/s.
+const STILL_MPS: f32 = 0.3;
+/// A speed older than this is not known, ms.
+const SPEED_MAX_AGE_MS: u64 = 3_000;
+
+/// `true` only when the speed is known to be zero.
+fn stands_still(vehicle: &VehicleState, now: Stamp) -> bool {
+    vehicle
+        .speed_mps
+        .is_some_and(|v| v.is_fresh(now, SPEED_MAX_AGE_MS) && v.value < STILL_MPS)
+}
+
+/// The demo route `second` seconds after its start; `None` when it is over.
+fn demo_route(second: u32, arrival: u64) -> Option<Guidance> {
+    if second >= DEMO_S {
+        return None;
+    }
+    let leg = DEMO_LEG_S * DEMO_SPEED;
+    let last = DEMO_TURNS.len() - 1;
+    let passed = (second / DEMO_LEG_S) as usize;
+    let arrived = passed > last;
+    let at = passed.min(last);
+    let metres = if arrived {
+        0
+    } else {
+        leg - second % DEMO_LEG_S * DEMO_SPEED
+    };
+    let turns = DEMO_TURNS[at..].iter().map(|(kind, road)| Turn {
+        kind: *kind,
+        road: Some((*road).into()),
+        metres: Some(leg),
+    });
+    let road = at.checked_sub(1).map_or("TEST Start", |i| DEMO_TURNS[i].1);
+    Some(Guidance {
+        state: if arrived {
+            GuidanceState::Arrived
+        } else {
+            GuidanceState::Active
+        },
+        road: Some(road.into()),
+        destination: Some("TEST Arrive".into()),
+        turns: turns.collect(),
+        metres_to_turn: Some(metres),
+        metres_left: Some(metres + leg * (last - at) as u32),
+        seconds_left: Some(u64::from((DEMO_S - 5).saturating_sub(second))),
+        arrival: Some(arrival),
+    })
+}
+
+/// Shows the demo route once, from when the car wants turns and stands still.
+/// It ends at the first movement, and when the speed is no longer known.
+pub async fn demo(
+    vehicle: VehicleBus,
+    wanted: watch::Receiver<bool>,
+    commands: mpsc::Sender<Iap2Command>,
+) {
+    let still = || vehicle.read(|v| stands_still(v, Stamp::now()));
+    let mut tick = tokio::time::interval(DEMO_STEP);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if *wanted.borrow() && still() {
+            break;
+        }
+    }
+    tracing::info!("the demo route starts");
+    let start = tokio::time::Instant::now();
+    let arrival = unix_ms() / 1_000 + u64::from(DEMO_S - 5);
+    let mut told = None;
+    loop {
+        let second = start.elapsed().as_secs() as u32;
+        let route = demo_route(second, arrival).filter(|_| still());
+        let over = route.is_none();
+        if (over || told != Some(second))
+            && commands
+                .send(Iap2Command::RouteGuidance(route))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        if over {
+            tracing::info!(second, "the demo route is over");
+            return;
+        }
+        told = Some(second);
+        tick.tick().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carlink_core::{DataSource, VehicleReading, VehicleSample};
+
+    fn drive(vehicle: &VehicleBus, mps: f32) {
+        let sample = VehicleSample::SpeedMps(mps);
+        vehicle.apply(&VehicleReading::now(DataSource::Iap2Location, sample));
+    }
+
+    /// The demo with a car that wants turns.
+    fn demo_rig() -> (VehicleBus, watch::Sender<bool>, mpsc::Receiver<Iap2Command>) {
+        let vehicle = VehicleBus::new(5_000);
+        let (wanted, wants) = watch::channel(true);
+        let (commands, told) = mpsc::channel(16);
+        tokio::spawn(demo(vehicle.clone(), wants, commands));
+        (vehicle, wanted, told)
+    }
+
+    async fn route(told: &mut mpsc::Receiver<Iap2Command>) -> Option<Guidance> {
+        match told.recv().await {
+            Some(Iap2Command::RouteGuidance(route)) => route,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_demo_shows_every_turn_in_a_minute_and_ends() {
+        let (vehicle, _wanted, mut told) = demo_rig();
+        drive(&vehicle, 0.0);
+        let mut kinds = Vec::new();
+        let first = route(&mut told).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let mut next = Some(first);
+        while let Some(shown) = next {
+            let names = shown.turns.iter().map(|t| &t.road).chain([&shown.road]);
+            for name in names.chain([&shown.destination]) {
+                assert!(name.as_ref().unwrap().starts_with("TEST"));
+            }
+            assert!(shown.metres_to_turn.unwrap() <= 550);
+            if kinds.last() != Some(&shown.turns[0].kind) {
+                kinds.push(shown.turns[0].kind);
+            }
+            if shown.state == GuidanceState::Arrived {
+                assert_eq!(shown.metres_left, Some(0));
+            }
+            next = route(&mut told).await;
+        }
+        assert_eq!(kinds, DEMO_TURNS.map(|(kind, _)| kind));
+        assert_eq!(start.elapsed().as_secs(), 60);
+        assert!(told.recv().await.is_none(), "it runs once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_movement_ends_the_demo() {
+        let (vehicle, _wanted, mut told) = demo_rig();
+        drive(&vehicle, 0.0);
+        for _ in 0..5 {
+            assert!(route(&mut told).await.is_some());
+        }
+        drive(&vehicle, 0.5);
+        let moved = tokio::time::Instant::now();
+        assert_eq!(route(&mut told).await, None);
+        assert!(moved.elapsed() <= DEMO_STEP);
+        drive(&vehicle, 0.0);
+        assert!(told.recv().await.is_none(), "it does not come back");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_demo_waits_for_the_question_and_for_a_known_speed_of_zero() {
+        let (vehicle, wanted, mut told) = demo_rig();
+        let minute = Duration::from_secs(60);
+        let quiet = tokio::time::timeout(minute, told.recv());
+        assert!(quiet.await.is_err(), "the speed is not known");
+        drive(&vehicle, 10.0);
+        let quiet = tokio::time::timeout(minute, told.recv());
+        assert!(quiet.await.is_err(), "the car drives");
+        wanted.send_replace(false);
+        drive(&vehicle, 0.0);
+        let quiet = tokio::time::timeout(minute, told.recv());
+        assert!(quiet.await.is_err(), "the car did not ask");
+        wanted.send_replace(true);
+        assert!(route(&mut told).await.is_some());
+    }
+
+    #[test]
+    fn an_old_speed_is_no_speed() {
+        let vehicle = VehicleBus::new(5_000);
+        drive(&vehicle, 0.0);
+        let now = Stamp::now();
+        let later = Stamp::new(now.mono_ms + SPEED_MAX_AGE_MS + 1, now.unix_ms);
+        assert!(vehicle.read(|v| stands_still(v, now)));
+        assert!(!vehicle.read(|v| stands_still(v, later)));
+    }
 
     fn at(position_ms: u32, playing: bool) -> NowPlayingUpdate {
         NowPlayingUpdate {

@@ -144,7 +144,28 @@ come from its `Handsfree` and `NetworkRegistration` interfaces. With PipeWire
 the battery comes from BlueZ's `Battery1` when BlueZ has it, and the signal is
 always `None` because that service does not report one.
 
-The phone book download waits for the transfer's `PropertiesChanged` signals.
+The phone book is read 5 s after the phone connects and never during a call: a
+call that starts in the middle stops the read, and it begins again 5 s after that
+call. obexd takes its bus name before it offers `Client1`, so each read asks every
+2 s, for at most 30 s, until that interface is there. The daemon also starts obexd
+when it starts itself: while obexd runs, it announces the Pi to phones as a reader
+of phone books (service 112E).
+
+| Log `reason` | Cause | Read again after |
+| --- | --- | --- |
+| `ServiceNotReady` | obexd or its `Client1` is missing. Not counted as a failure. | 5 s, three times, then every 10 min |
+| `Refused` | OBEX 0x41, unauthorized | 1, 5, 30 min |
+| `SwitchOff` | OBEX 0x43, forbidden | 1, 5, 30 min |
+| `LinkTaken` | errno 111: the phone turned the link down | 30 s, 2 min, 10 min |
+| `Timeout`, `Other` | no answer; anything else | 2, 10, 30 min |
+
+"phone book empty" is a result of its own, read again like `SwitchOff`; the cache is
+kept. After the last pause only a new connection or `contacts_refresh_min` reads
+again. The rules are in `pbap`, without a bus. The log holds the error name and
+number, never the address. `CallState::contacts` carries how the last read ended, and
+`contacts_at_unix_ms` when contacts last came.
+
+The download waits for the transfer's `PropertiesChanged` signals.
 obexd removes the transfer object as it completes, so a status poll (every
 500 ms, the fallback) that finds the object gone counts the transfer as
 finished and lets the file decide. Opening the session is bounded to 30 s, every
@@ -202,7 +223,7 @@ with its own umask.
 
 ## What is tested where
 
-Covered by `cargo test -p carlink-phone` on any platform (118 tests):
+Covered by `cargo test -p carlink-phone` on any platform:
 
 - Number normalisation and DTMF validation.
 - The call state machine (`hfp`, `call`): remote states, primary and waiting
@@ -216,9 +237,10 @@ Covered by `cargo test -p carlink-phone` on any platform (118 tests):
 - The pairing window, passkey timeout, single pending confirmation, and the
   reconnect schedule: density, order, rests, deleted pairings, the remembered
   phone (`reconnect`).
-- The phone-book transfer decision (`pbap`): complete, error, still running,
-  transfer object gone, which file names are download leftovers, and when the
-  periodic refresh is due.
+- The phone book (`pbap`): the reason and the pauses of each failure, a service
+  that comes late, a call before and during a read, a phone that leaves, one read at
+  a time, the empty book, the end of a transfer, and which file names are download
+  leftovers.
 - The log-once rules (`once`) and the level scale (`hfp`).
 - The service actor: reject waiting, swap and hang up all, ending a held call,
   the order of the HFP node search, no car stream while the phone side fails or
@@ -258,7 +280,8 @@ Run these on the Pi with the iPhone, in this order.
 7. Dial from the contacts list, then DTMF from the keypad (an automated phone
    menu is a good test).
 8. Mute: the far end hears nothing while muted.
-9. Phone book: after connect, a contact name appears for an incoming call.
+9. Phone book: the log says "phone book read" with a count, and a contact name
+   appears for an incoming call. If not, look up the `reason` above.
    Check that the phone book file is gone from the runtime directory.
 10. Forget: the device is removed and no longer reconnects.
 
@@ -266,8 +289,11 @@ Assumptions to verify in the truck:
 
 - The phone accepts the Pi as an HFP unit with wideband speech (16 kHz)
   and the car head unit or PipeWire stream accepts a telephony role.
-- The phone's "Sync Contacts" option is enabled for the Pi, or the phone book
-  is empty.
+- The phone's "Sync Contacts" option is enabled for the Pi. The phone answers 0x41
+  or an empty book otherwise.
+- Whether 0x41 also comes from a phone that was paired while obexd did not run, or
+  that has not been unlocked, and whether 111 means that the truck's own Bluetooth
+  reads the phone book.
 - BlueZ treats the Pi as trusted after pairing, so reconnects need no prompt.
 - Call state updates arrive within about one second of the phone's change.
 - Linear interpolation (after a low-pass when decimating) is acceptable for the resampling

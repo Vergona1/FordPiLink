@@ -3,7 +3,7 @@
 //! `cargo run -p carlink-shell --example snapshot -- 1920x720 home night out.ppm`
 //!
 //! The screen is `app` (Waze, which draws the rest itself), `home`, `arrange`, `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
-//! missed call), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
+//! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file.
@@ -57,6 +57,7 @@ fn main() -> anyhow::Result<()> {
             | "arrival"
             | "continue"
             | "badge"
+            | "no-signal"
     ) && !PAGES.contains(&screen.as_str())
         && call(screen).is_none()
     {
@@ -115,6 +116,10 @@ fn main() -> anyhow::Result<()> {
             if let Some(event) = over_home(screen)? {
                 app.show_event(event);
             }
+            if screen == "no-signal" {
+                // Another phone, so that nothing is left of the first one's signal.
+                app.show_event(ShellEvent::Call(CallState::default()));
+            }
             if screen == "badge" {
                 let ringing = |status| CallState {
                     phone_connected: true,
@@ -136,6 +141,12 @@ fn main() -> anyhow::Result<()> {
                 "music-search" => app.open_music_search(),
                 _ => {}
             }
+        }
+        if i == 3 && screen == "no-signal" {
+            app.show_event(ShellEvent::Call(CallState {
+                phone_connected: true,
+                ..CallState::default()
+            }));
         }
         if i == 3 && screen.ends_with("-phone") {
             let now = serde_json::json!({
@@ -248,7 +259,10 @@ fn inter(file: Vec<u8>) -> egui::FontDefinitions {
 }
 
 /// The pages that `ShellApp::show_page` knows.
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 10] = [
+    "iphone",
+    "iphone-no-contacts",
+    "bluetooth-switches",
     "driving",
     "spotify",
     "vehicle",

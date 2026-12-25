@@ -5,22 +5,23 @@
 //! While the name filter is being typed, the keyboard takes the full width with the
 //! field and the matching contacts above it.
 
-use egui::{Align2, Rect, Ui, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Rect, Ui, Vec2, pos2, vec2};
 
 use carlink_core::ipc::CallCommand;
-use carlink_core::{CallState, CallStatus, ShellCommand};
+use carlink_core::{CallState, CallStatus, Contact, ContactsRead, PhoneNumber, ShellCommand};
 
 use crate::app::{ShellApp, UiAction};
 use crate::dictation::Target;
 use crate::format;
 use crate::icons::IconKind;
 use crate::layout::Layout;
-use crate::screen::PhoneTab;
 use crate::screen::grid::{EDGE, Pen, area, around, letters};
+use crate::screen::{PhoneTab, Screen};
 use crate::sizes::phone::{ANSWER, DIGIT, KEY, LEFT, ROW};
 use crate::sizes::search::{FIELD_HEIGHT, ROW as FILTER_ROW};
-use crate::sizes::{BODY, CONTROL, MAIN_TOUCH, SMALL_TEXT, TITLE};
+use crate::sizes::{CONTROL, SMALL_TEXT, TOUCH_GAP, frame};
 use crate::theme::Palette;
+use crate::ui::search::rows::{self, Columns, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
 const KEYPAD: [[&str; 3]; 4] = [
@@ -37,13 +38,66 @@ const TAB_WIDTH: f32 = 200.0;
 /// From one key to the next.
 const KEY_PITCH: Vec2 = vec2(170.0, 150.0);
 /// Centre of the first row of keys, on the dial pad and during a call.
-const KEYS_TOP: f32 = 201.0;
+const KEYS_TOP: f32 = frame::TOP + KEY / 2.0;
 const CALL_KEYS_TOP: f32 = 216.0;
 /// Where the keys end.
-const KEYS_RIGHT: f32 = LEFT + KEY_PITCH.x * 3.0;
+const KEYS_RIGHT: f32 = LEFT + KEY_PITCH.x * 2.0 + KEY;
+/// Top of the contacts, below the field.
+const CONTACTS_TOP: f32 = frame::TOP + FIELD_HEIGHT + frame::GROUP_GAP;
+/// Height of the name of a call on one line and on two.
+const NAME_CY: f32 = 316.0;
+const LONG_NAME_CY: [f32; 2] = [302.0, 360.0];
 /// Height of the buttons of a call, and the distance between them at most.
 const CALL_CY: f32 = 620.0;
 const CALL_STEP: f32 = 230.0;
+/// While there are no contacts, the phone is asked again after this time, ms.
+const ASK_AGAIN_MS: u64 = 15_000;
+/// Contacts older than this are asked for again, ms.
+const CONTACTS_OLD_MS: u64 = 5 * 60_000;
+/// A page that was not drawn for this long was closed, ms.
+const CLOSED_MS: u64 = 2_500;
+
+/// The contacts page's memory, from picture to picture.
+#[derive(Debug, Clone, Copy, Default)]
+struct ContactsPage {
+    /// The newest request, and when it was seen.
+    asked: Option<u64>,
+    asked_ms: u64,
+    /// Since when there has been nothing to show.
+    empty_ms: u64,
+    drawn_ms: Option<u64>,
+}
+
+/// Why there are no contacts, when the last read of them says so.
+fn contacts_trouble(read: ContactsRead) -> Option<&'static str> {
+    Some(match read {
+        ContactsRead::NotYet | ContactsRead::Read => return None,
+        ContactsRead::Empty => "Your phone sent no contacts.",
+        ContactsRead::Refused | ContactsRead::SwitchOff => {
+            "Your phone does not share its contacts with the car."
+        }
+        ContactsRead::LinkTaken => "Your phone turned down the request for its contacts.",
+        ContactsRead::Timeout => "Your phone did not answer in time.",
+        ContactsRead::NotReady | ContactsRead::Failed => "Your contacts could not be read.",
+    })
+}
+
+impl ContactsPage {
+    /// Takes in what happened since the last picture. `true` when the contacts have
+    /// to be asked for: nobody has to tap for the newest ones.
+    fn watch(&mut self, asked: Option<u64>, empty: bool, connected: bool, now_ms: u64) -> bool {
+        let drawn = self.drawn_ms.replace(now_ms);
+        let opened = drawn.is_none_or(|at| now_ms.saturating_sub(at) > CLOSED_MS);
+        if opened || asked != self.asked {
+            (self.asked, self.asked_ms) = (asked, now_ms);
+        }
+        if opened || !empty || !connected {
+            self.empty_ms = now_ms;
+        }
+        let wait = if empty { ASK_AGAIN_MS } else { CONTACTS_OLD_MS };
+        connected && now_ms.saturating_sub(self.asked_ms) >= wait
+    }
+}
 
 impl ShellApp {
     /// The phone screen.
@@ -65,20 +119,22 @@ impl ShellApp {
             return self.draw_contact_filter(pen, l, a, in_call, now_ms);
         }
         if in_call {
+            self.contact_shown = None;
             return self.draw_call(pen, a, &call);
         }
-        // Calls from before the start are not known: no tab without a call.
+        if let Some(contact) = self.contact_shown.clone() {
+            return self.draw_numbers(pen, a, &contact);
+        }
+        // Every tab has its place, also without a call: nothing moves under a finger.
         let tabs = [PhoneTab::Recents, PhoneTab::Contacts, PhoneTab::Keypad];
         let names = ["Recents", "Contacts", "Keypad"];
-        let from = usize::from(self.state.recent_calls.is_empty());
-        let (tabs, names) = (&tabs[from..], &names[from..]);
         let chosen = tabs.iter().position(|tab| *tab == self.stack.phone);
-        if let Some(tapped) = pen.tabs(names, chosen, TAB_WIDTH * tabs.len() as f32) {
+        if let Some(tapped) = pen.tabs(&names, chosen, TAB_WIDTH * tabs.len() as f32) {
             self.stack.phone = tabs[tapped];
             self.list_offset = 0;
         }
         match self.stack.phone {
-            PhoneTab::Contacts => self.draw_contacts(pen, a),
+            PhoneTab::Contacts => self.draw_contacts(pen, a, now_ms),
             PhoneTab::Recents => self.draw_recent_calls(pen, a),
             PhoneTab::Keypad => self.draw_dial_pad(pen, a),
         }
@@ -86,50 +142,58 @@ impl ShellApp {
 
     /// The calls of this drive, the missed ones in red. A tap calls back.
     fn draw_recent_calls(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
-        let (p, top) = (&pen.p, 128.0);
-        let capacity = (((pen.g.height - top) / ROW).floor().max(1.0)) as usize;
+        let p = &pen.p;
         let calls = self.state.recent_calls.clone();
-        let right = pen.list_right(calls.len() <= capacity);
-        let range = widgets::window(self.list_offset, calls.len(), capacity);
-        for (slot, index) in range.clone().enumerate() {
-            let call = &calls[index];
-            let r = area(LEFT, top + ROW * slot as f32, right - LEFT, ROW);
-            let who = call.name.as_ref().or(call.number.as_ref());
-            let who = who.map_or("Unknown caller", String::as_str);
-            let (how, colour) = match (call.missed, call.incoming) {
-                (true, _) => ("Missed", p.warning),
-                (_, true) => ("Incoming", p.text),
-                _ => ("Outgoing", p.text),
-            };
-            let at = format::clock_text(call.at_unix_ms, self.imperial());
-            let about = format!("{how}, {at}");
-            if pen.row(r, who, Some(&about), colour, ("call", index))
-                && let Some(number) = call.number.clone()
-            {
-                self.dial(number, a);
-            }
+        if calls.is_empty() {
+            // Calls from before the start are not known.
+            let width = rows::right(&pen.g) - LEFT;
+            rows::notice(pen, LEFT, frame::TOP, width, "No recent calls.", None);
+            return;
         }
-        match pen.arrows(range.start > 0, range.end < calls.len()) {
-            0 => {}
-            1 => self.list_offset = range.end,
-            _ => self.list_offset = range.start.saturating_sub(capacity),
+        let capacity = rows::page_rows(&pen.g, frame::TOP);
+        let range = rows::page(pen, &mut self.list_offset, calls.len(), capacity);
+        let columns = Columns::new(pen, frame::TOP, ROW, range.len(), calls.len());
+        let now = crate::app::unix_ms();
+        for (slot, index) in range.enumerate() {
+            let call = &calls[index];
+            let number = call.number.as_deref();
+            let known = number.and_then(|n| contact_of(&self.state.contacts, n));
+            let name = call.name.as_deref().or(known.map(|c| c.name.as_str()));
+            let who = who(name, number, "Unknown caller");
+            let (colour, sign) = if call.missed {
+                (p.danger, Some(IconKind::Missed))
+            } else {
+                (p.text, None)
+            };
+            let when = format::call_time(call.at_unix_ms, now, self.imperial());
+            let row = columns.row(slot);
+            let Some(number) = number else {
+                // Nobody to call back.
+                row.show(pen, &who, Some(&when), colour, sign);
+                continue;
+            };
+            if row.draw(pen, &who, Some(&when), colour, sign, ("call", index)) {
+                self.dial(number.to_owned(), a);
+            }
         }
     }
 
-    /// The phone book, with a refresh and a name filter.
-    fn draw_contacts(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
-        let p = &pen.p;
-        let refresh = area(pen.g.width - EDGE - 270.0, 14.0, 270.0, MAIN_TOUCH);
-        let icon = Some(IconKind::Refresh);
-        if pen.button(refresh, "Refresh", icon, Look::Normal, true) {
+    /// The phone book, with a field for a name.
+    fn draw_contacts(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, now_ms: u64) {
+        let (p, ctx) = (&pen.p, pen.ui.ctx());
+        let contacts = self.state.contacts.clone();
+        let connected = self.state.call.phone_connected;
+        let memory = egui::Id::unique("contacts-page");
+        let known = ctx.data(|d| d.get_temp::<ContactsPage>(memory));
+        let mut page = known.unwrap_or_default();
+        let asked = self.state.expected.contacts;
+        if page.watch(asked, contacts.is_empty(), connected, now_ms) {
+            page.asked_ms = now_ms;
             self.search_contacts(a);
         }
 
-        let top = 128.0 + FIELD_HEIGHT + 16.0;
-        let capacity = (((pen.g.height - top) / ROW).floor().max(1.0)) as usize;
-        let contacts = self.state.contacts.clone();
-        let right = pen.list_right(contacts.len() <= capacity);
-        let field = area(LEFT, 128.0, right - LEFT, FIELD_HEIGHT);
+        let end = rows::right(&pen.g);
+        let field = area(LEFT, frame::TOP, end - LEFT, FIELD_HEIGHT);
         let response = pen.hit(field, "contact-filter");
         let (rect, size) = (pen.g.rect(field), pen.g.text(CONTROL));
         let (typed, hint) = (&self.contact_filter, "Find a name");
@@ -143,33 +207,112 @@ impl ShellApp {
         }
 
         if contacts.is_empty() {
-            let text = "No contacts yet. Connect a phone with Bluetooth, then refresh.";
-            let r = area(LEFT + 20.0, top + 10.0, right - LEFT - 40.0, 200.0);
-            pen.paragraph(r, text, BODY, p.text_dim);
+            self.draw_no_contacts(pen, a, &mut page, connected, now_ms);
         }
-        let range = widgets::window(self.list_offset, contacts.len(), capacity);
-        for (slot, index) in range.clone().enumerate() {
-            let contact = &contacts[index];
-            let r = area(LEFT, top + ROW * slot as f32, right - LEFT, ROW);
-            let number = contact.numbers.first().map(|n| n.number.clone());
-            let salt = ("row", index, &contact.name);
-            if pen.row(r, &contact.name, number.as_deref(), p.text, salt)
-                && let Some(number) = number
-            {
-                self.dial(number, a);
+        ctx.data_mut(|d| d.insert_temp(memory, page));
+        let capacity = rows::page_rows(&pen.g, CONTACTS_TOP);
+        let range = rows::page(pen, &mut self.list_offset, contacts.len(), capacity);
+        let columns = Columns::new(pen, CONTACTS_TOP, ROW, range.len(), contacts.len());
+        for (slot, index) in range.enumerate() {
+            if draw_contact(pen, columns.row(slot), &contacts[index], index) {
+                self.choose_contact(&contacts[index], a);
             }
-        }
-        let by = pen.arrows(range.start > 0, range.end < contacts.len());
-        match by {
-            0 => {}
-            1 => self.list_offset = range.end,
-            _ => self.list_offset = range.start.saturating_sub(capacity),
         }
     }
 
-    /// The name filter with its keyboard: the field (with Done, and End while a call
-    /// is up) at the top, the contacts that match what is typed so far, and the
-    /// keyboard at the bottom. Done or Go asks the daemon for the filtered list.
+    /// Calls a contact with one number; one with more has a list to pick from.
+    fn choose_contact(&mut self, contact: &Contact, a: &mut Vec<UiAction>) {
+        match numbers_of(contact)[..] {
+            [] => {}
+            [number] => self.dial(number.number.clone(), a),
+            _ => {
+                self.contact_shown = Some(contact.clone());
+                self.list_offset = 0;
+            }
+        }
+    }
+
+    /// The numbers of one contact, a row for each.
+    fn draw_numbers(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, contact: &Contact) {
+        if pen.back_circle() {
+            a.push(UiAction::Back);
+        }
+        pen.title(&contact.name, true, rows::right(&pen.g));
+        let numbers = numbers_of(contact);
+        let capacity = rows::page_rows(&pen.g, frame::TOP);
+        let range = rows::page(pen, &mut self.list_offset, numbers.len(), capacity);
+        let columns = Columns::new(pen, frame::TOP, ROW, range.len(), numbers.len());
+        for (slot, index) in range.enumerate() {
+            let number = numbers[index];
+            let shown = format::phone_number(&number.number);
+            let label = first_large(&number.label);
+            let (title, below) = if label.is_empty() {
+                (&shown, None)
+            } else {
+                (&label, Some(shown.as_str()))
+            };
+            let (row, ink) = (columns.row(slot), pen.p.text);
+            if row.draw(pen, title, below, ink, None, ("number", index)) {
+                self.dial(number.number.clone(), a);
+            }
+        }
+    }
+
+    /// The phone book without a name: one sentence why, and what helps.
+    fn draw_no_contacts(
+        &mut self,
+        pen: &Pen<'_>,
+        a: &mut Vec<UiAction>,
+        page: &mut ContactsPage,
+        connected: bool,
+        now_ms: u64,
+    ) {
+        let (top, width) = (CONTACTS_TOP, rows::right(&pen.g) - LEFT);
+        let notice = |text, button| rows::notice(pen, LEFT, top, width, text, button);
+        if !connected {
+            let text = "Connect your phone to see its contacts.";
+            if notice(text, Some("Connect a phone")) {
+                a.push(UiAction::Open(Screen::Bluetooth));
+            }
+            return;
+        }
+        // With an answer there is nothing to wait for.
+        if self.state.no_contacts {
+            if !self.contact_filter.trim().is_empty() {
+                if notice("No contact has this name.", Some("Show all contacts")) {
+                    self.contact_filter.clear();
+                    self.state.no_contacts = false;
+                    page.empty_ms = now_ms;
+                    self.search_contacts(a);
+                }
+                return;
+            }
+            if let Some(why) = contacts_trouble(self.state.call.contacts) {
+                if notice(why, Some("Show the iPhone")) {
+                    a.push(UiAction::Open(Screen::Bluetooth));
+                }
+                return;
+            }
+        }
+        match Wait::follow(pen.ui.ctx(), now_ms.saturating_sub(page.empty_ms)) {
+            Wait::Nothing => {}
+            Wait::Shapes => rows::row_shapes(pen, top),
+            Wait::Words => {
+                notice("Waiting for the contacts of your phone.", None);
+            }
+            Wait::Button => {
+                let text = "Your phone has not sent its contacts yet.";
+                if notice(text, Some("Try again")) {
+                    page.empty_ms = now_ms;
+                    self.search_contacts(a);
+                }
+            }
+        }
+    }
+
+    /// The name filter with its keyboard: the field (with End while a call is up) at
+    /// the top, the contacts that match what is typed so far, and the keyboard at the
+    /// bottom. Done on it asks the daemon for the filtered list.
     fn draw_contact_filter(
         &mut self,
         pen: &Pen<'_>,
@@ -179,15 +322,17 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let p = &pen.p;
-        let geometry = l.search(l.content_rect());
+        let geometry = rows::field_screen(l);
         let mut field = pen.g.back(geometry.field);
         let mut button = |label, look, width: f32| {
             let r = area(field.right() - width, field.top(), width, field.height());
-            field.max.x = r.left() - EDGE;
+            field.max.x = r.left() - TOUCH_GAP;
             pen.button(r, label, None, look, true)
         };
-        let mut close = button("Done", Look::Primary, 180.0);
-        if in_call && button("Hang up", Look::Danger, 230.0) {
+        // Without the keyboard its key is not there either.
+        let keys = self.state.gates.keyboard_allowed;
+        let mut close = !keys && button("Done", Look::Primary, 180.0);
+        if in_call && button("End call", Look::Danger, 230.0) {
             a.push(UiAction::Send(ShellCommand::Call(CallCommand::HangUp)));
         }
         let mut input = pen.g.rect(field);
@@ -203,11 +348,11 @@ impl ShellApp {
         // The contacts already on screen, narrowed as the name is typed.
         let keyboard = pen.g.back(geometry.keyboard);
         let list = Rect::from_min_max(
-            pos2(field.left(), field.bottom() + EDGE),
+            pos2(field.left(), (field.bottom() + EDGE).max(frame::TOP)),
             pos2(keyboard.right(), keyboard.top() - EDGE),
         );
         let capacity = (list.height().max(0.0) / FILTER_ROW).floor() as usize;
-        let matches: Vec<(usize, carlink_core::Contact)> = self
+        let matches: Vec<(usize, Contact)> = self
             .state
             .contacts
             .iter()
@@ -216,26 +361,24 @@ impl ShellApp {
             .take(capacity)
             .map(|(i, c)| (i, c.clone()))
             .collect();
+        let high = FILTER_ROW * matches.len() as f32;
+        let card = rows::card(pen, list.left(), list.top(), list.width(), high);
         for (slot, (index, contact)) in matches.iter().enumerate() {
-            let top = list.top() + FILTER_ROW * slot as f32;
-            let r = area(list.left(), top, list.width(), FILTER_ROW);
-            let number = contact.numbers.first().map(|n| n.number.clone());
-            let salt = ("row", index, &contact.name);
-            if pen.row(r, &contact.name, number.as_deref(), p.text, salt)
-                && let Some(number) = number
-            {
-                self.dial(number, a);
+            let row = Row::of(card, FILTER_ROW, slot, matches.len());
+            if draw_contact(pen, row, contact, *index) {
+                self.choose_contact(contact, a);
                 close = true;
             }
         }
 
         let mut text = self.contact_filter.clone();
+        self.keyboard.confirm = "Done";
         let out = widgets::gated_keyboard(
             pen.ui,
             geometry.keyboard,
             &letters(l),
             p,
-            self.state.gates.keyboard_allowed,
+            keys,
             &mut self.keyboard,
             &mut self.repeat,
             &mut text,
@@ -257,13 +400,12 @@ impl ShellApp {
         // every phone link can hold a single one.
         let tones = call.status == CallStatus::Active;
         self.call_keypad &= tones;
+        // The card of a call that waits lies where the first keys are.
+        let keys = tones && call.waiting.is_none();
+        let open = self.call_keypad && keys;
         // The keys take the left half, and the rest moves over.
-        let left = if self.call_keypad {
-            KEYS_RIGHT + 30.0
-        } else {
-            LEFT
-        };
-        let side = area(left, 0.0, pen.g.width - EDGE - left, pen.g.height);
+        let left = if open { KEYS_RIGHT + TOUCH_GAP } else { LEFT };
+        let side = area(left, 0.0, rows::right(&pen.g) - left, pen.g.height);
         let command = |command| UiAction::Send(ShellCommand::Call(command));
 
         if call.status == CallStatus::Incoming {
@@ -294,11 +436,11 @@ impl ShellApp {
 
         // From the left: mute, keypad, hold, sound, and red at the end.
         let muted = call.muted;
-        let hold = hold_label(call).filter(|_| !self.call_keypad);
-        let audio = call.audio_in_car.filter(|_| tones && !self.call_keypad);
+        let hold = hold_label(call).filter(|_| !open);
+        let audio = call.audio_in_car.filter(|_| tones && !open);
         let two = call.held.is_some();
         let count = 2
-            + usize::from(tones)
+            + usize::from(keys)
             + usize::from(hold.is_some())
             + usize::from(audio.is_some())
             + usize::from(two);
@@ -312,7 +454,7 @@ impl ShellApp {
 
         let last = count - 1;
         let end = if two { last - 1 } else { last };
-        if round(end, "Hang up", IconKind::HangUp, Look::Danger) {
+        if round(end, "End call", IconKind::HangUp, Look::Danger) {
             a.push(command(CallCommand::HangUp));
         }
         if two && round(last, "End all", IconKind::Close, Look::Danger) {
@@ -329,7 +471,7 @@ impl ShellApp {
             next - 1
         };
         let mut keypad = self.call_keypad;
-        if tones {
+        if keys {
             let look = toggle(keypad);
             if round(place_next(), "Keypad", IconKind::Keyboard, look) {
                 keypad = !keypad;
@@ -351,7 +493,7 @@ impl ShellApp {
                 a.push(command(CallCommand::SetAudio { in_car: !in_car }));
             }
         }
-        if self.call_keypad {
+        if open {
             self.draw_keys(pen, a, CALL_KEYS_TOP, true);
         }
         self.call_keypad = keypad;
@@ -383,7 +525,7 @@ impl ShellApp {
         }
 
         let left = KEYS_RIGHT + 40.0;
-        let room = pen.g.width - EDGE * 2.0 - left;
+        let room = rows::right(&pen.g) - left;
         let (cx, middle) = (left + room / 2.0, Align2::CENTER_CENTER);
         let cy = KEYS_TOP + KEY_PITCH.y;
         if digits.is_empty() {
@@ -391,20 +533,17 @@ impl ShellApp {
             pen.text(cx, cy, middle, text, CONTROL, p.text_dim, room);
         } else {
             // The last digits stay in sight.
-            let mut shown = digits.as_str();
-            while pen.width_bold(shown, TITLE) > room && shown.len() > 1 {
-                shown = &shown[1..];
+            let whole = format::phone_number(&digits);
+            let mut shown = whole.as_str();
+            while pen.width_bold(shown, DIGIT) > room && shown.len() > 1 {
+                let mut rest = shown.chars();
+                rest.next();
+                shown = rest.as_str();
             }
-            pen.bold(cx, cy, middle, shown, TITLE, p.text, room + 2.0);
-            let contact = self.state.contacts.iter().find(|c| {
-                let number = format::phone_digits(&digits);
-                let same =
-                    |n: &carlink_core::PhoneNumber| format::phone_digits(&n.number) == number;
-                c.numbers.iter().any(same)
-            });
-            if let Some(contact) = contact {
+            pen.bold(cx, cy, middle, shown, DIGIT, p.text, room + 2.0);
+            if let Some(contact) = contact_of(&self.state.contacts, &digits) {
                 let cy = cy + 64.0;
-                pen.text(cx, cy, middle, &contact.name, BODY, p.text_dim, room);
+                pen.text(cx, cy, middle, &contact.name, CONTROL, p.text_dim, room);
             }
         }
     }
@@ -445,6 +584,7 @@ impl ShellApp {
         self.contact_filter_open = false;
         self.list_offset = 0;
         self.repeat.release();
+        self.state.no_contacts = false;
         self.search_contacts(a);
     }
 
@@ -462,7 +602,7 @@ impl ShellApp {
 
 /// Centre of a column of keys.
 fn key_cx(column: usize) -> f32 {
-    LEFT + KEY_PITCH.x * (column as f32 + 0.5)
+    LEFT + KEY / 2.0 + KEY_PITCH.x * column as f32
 }
 
 /// A round key with a digit or a sign. One that is off stays, greyed out.
@@ -486,7 +626,7 @@ fn key(
     }
     pen.fill(r, KEY / 2.0, fill);
     if enabled {
-        pen.press(r, KEY / 2.0, &response);
+        pen.press_on(r, KEY / 2.0, &response, fill);
     }
     match icon {
         Some(icon) => pen.icon(icon, cx, cy, 60.0, ink),
@@ -515,7 +655,7 @@ fn round_button(
         fill
     };
     pen.fill(r, KEY / 2.0, fill);
-    pen.press(r, KEY / 2.0, &response);
+    pen.press_on(r, KEY / 2.0, &response, fill);
     pen.icon(icon, cx, cy, 60.0, ink);
     let (cy, middle) = (r.bottom() + 32.0, Align2::CENTER_CENTER);
     let (size, room) = (SMALL_TEXT, step - 8.0);
@@ -533,27 +673,96 @@ fn draw_party(pen: &Pen<'_>, side: Rect, call: &CallState) {
     if call.audio_in_car == Some(false) {
         status.push_str(" · on phone");
     }
-    let colour = if call.status == CallStatus::Active {
-        p.ok
-    } else {
-        p.text
-    };
     let (cx, room, middle) = (side.center().x, side.width() - 40.0, Align2::CENTER_CENTER);
-    pen.fill(around(cx, 170.0, 170.0, 170.0), 85.0, p.raised);
-    pen.icon(IconKind::Artist, cx, 170.0, 90.0, p.text);
-    let name = party_name(call.name.as_deref(), call.number.as_deref());
-    pen.bold(cx, 316.0, middle, name, TITLE, p.text, room);
-    pen.text(cx, 382.0, middle, &status, BODY, colour, room);
+    // The card of a call that waits lies there.
+    if call.waiting.is_none() {
+        pen.fill(around(cx, 170.0, 170.0, 170.0), 85.0, p.raised);
+        pen.icon(IconKind::Artist, cx, 170.0, 90.0, p.text);
+    }
+    let name = who(
+        call.name.as_deref(),
+        call.number.as_deref(),
+        "Unknown number",
+    );
+    let two = rows::hero(pen, cx, NAME_CY, LONG_NAME_CY, &name, room);
+    let cy = if two { 418.0 } else { 382.0 };
+    let font = FontId::proportional(pen.g.text(SMALL_TEXT));
+    if widgets::figures_width(&pen.painter, &status, &font) <= pen.g.px(room) {
+        pen.figures(cx, cy, middle, &status, SMALL_TEXT, p.text);
+    } else {
+        pen.text(cx, cy, middle, &status, SMALL_TEXT, p.text, room);
+    }
     if let Some(held) = &call.held {
-        let name = party_name(held.name.as_deref(), held.number.as_deref());
-        let text = format!("{name} is on hold");
-        pen.text(cx, 434.0, middle, &text, SMALL_TEXT, p.text_dim, room);
+        let (name, number) = (held.name.as_deref(), held.number.as_deref());
+        let text = format!("{} is on hold", who(name, number, "Unknown number"));
+        pen.text(cx, cy + 50.0, middle, &text, SMALL_TEXT, p.text_dim, room);
     }
 }
 
-/// The name of the other side, else the number.
-pub(crate) fn party_name<'a>(name: Option<&'a str>, number: Option<&'a str>) -> &'a str {
-    name.or(number).unwrap_or("Unknown number")
+/// The name of the other side, else the number in the form one reads it.
+fn who(name: Option<&str>, number: Option<&str>, nobody: &str) -> String {
+    let some = |text: &str| !text.trim().is_empty();
+    match (name.filter(|n| some(n)), number.filter(|n| some(n))) {
+        (Some(name), _) => name.to_owned(),
+        (None, Some(number)) => format::phone_number(number),
+        (None, None) => nobody.to_owned(),
+    }
+}
+
+/// The contact with this number, with or without the code of the country.
+fn contact_of<'c>(contacts: &'c [Contact], number: &str) -> Option<&'c Contact> {
+    let plain = |number: &str| format::phone_digits(&format::phone_number(number));
+    let wanted = plain(number);
+    contacts
+        .iter()
+        .find(|c| !wanted.is_empty() && c.numbers.iter().any(|n| plain(&n.number) == wanted))
+}
+
+/// The numbers of a contact that can be called, each once.
+fn numbers_of(contact: &Contact) -> Vec<&PhoneNumber> {
+    let mut seen = Vec::new();
+    let mut numbers = Vec::new();
+    for number in &contact.numbers {
+        let digits = format::phone_digits(&format::phone_number(&number.number));
+        if !digits.is_empty() && !seen.contains(&digits) {
+            seen.push(digits);
+            numbers.push(number);
+        }
+    }
+    numbers
+}
+
+/// Which phones a contact has: "Mobile", or "Mobile and 1 more".
+fn phones(numbers: &[&PhoneNumber]) -> Option<String> {
+    let label = first_large(&numbers.first()?.label);
+    Some(match numbers.len() - 1 {
+        0 => label,
+        _ if label.is_empty() => format!("{} numbers", numbers.len()),
+        more => format!("{label} and {more} more"),
+    })
+}
+
+/// A contact: the name, and which phones it has. The number stands there only for
+/// one without a name.
+fn draw_contact(pen: &Pen<'_>, row: Row, contact: &Contact, index: usize) -> bool {
+    let numbers = numbers_of(contact);
+    let number = numbers.first();
+    let digits = number.map(|n| n.number.as_str());
+    let title = who(Some(&contact.name), digits, "No name");
+    let label = phones(&numbers);
+    let (label, ink) = (label.as_deref(), pen.p.text);
+    if number.is_none() {
+        row.show(pen, &title, Some("No number"), ink, None);
+        return false;
+    }
+    row.draw(pen, &title, label, ink, None, ("row", index, &contact.name))
+}
+
+/// `"mobile"` as `"Mobile"`.
+fn first_large(word: &str) -> String {
+    let mut chars = word.trim().chars();
+    let first = chars.next().map(char::to_uppercase);
+    first.into_iter().flatten().chain(chars).collect()
 }
 
 /// How a call stands, in a word or two.
@@ -746,8 +955,8 @@ mod tests {
         // On the 8 inch panel the keys are at least a touch target wide; in the
         // right-hand pane they were about 38 px.
         let l = Layout::new(800, 480, 0, 12.0, None);
-        let content = l.content_rect();
-        let geometry = l.search(content);
+        let content = rows::content(&l);
+        let geometry = rows::field_screen(&l);
         assert_eq!(geometry.keyboard.width(), content.width());
         let keys = l.keyboard_keys(
             geometry.keyboard,
@@ -761,5 +970,157 @@ mod tests {
         // And there is room for contact rows between the field and the keyboard.
         let room = geometry.keyboard.top() - l.gap - (geometry.field.bottom() + l.gap);
         assert!(room >= l.touch_px * 2.0, "{room}");
+    }
+
+    #[test]
+    fn a_number_is_shown_only_for_somebody_without_a_name() {
+        assert_eq!(who(Some("Ana"), Some("5125550123"), "?"), "Ana");
+        assert_eq!(who(Some(" "), Some("+15125550123"), "?"), "(512) 555-0123");
+        assert_eq!(who(None, Some(""), "Unknown caller"), "Unknown caller");
+        assert_eq!(
+            ["mobile", "", "work"].map(first_large),
+            ["Mobile", "", "Work"]
+        );
+    }
+
+    #[test]
+    fn a_contact_with_more_than_one_number_has_a_list_to_pick_from() {
+        let number = |label: &str, number: &str| PhoneNumber {
+            label: label.into(),
+            number: number.into(),
+        };
+        let mobile = number("mobile", "+1 512-555-0123");
+        let work = number("work", "5125550124");
+        // The same number in another form is no second one.
+        let again = number("home", "(512) 555-0123");
+        for (width, numbers, below) in [
+            (1334, vec![mobile.clone()], "Mobile"),
+            (1334, vec![mobile.clone(), again], "Mobile"),
+            (
+                1334,
+                vec![mobile.clone(), work.clone()],
+                "Mobile and 1 more",
+            ),
+            (1920, vec![mobile, work], "Mobile and 1 more"),
+        ] {
+            let contact = Contact {
+                name: "Ana".into(),
+                numbers,
+                address: None,
+            };
+            assert_eq!(phones(&numbers_of(&contact)).as_deref(), Some(below));
+            let mut app = crate::ui::testing::demo();
+            app.open(Screen::Phone);
+            app.state.contacts = vec![contact];
+            let (l, palette) = (app.layout(width, 882), app.palette());
+            let touch = |app: &mut ShellApp, what: &str| {
+                let mut at = pos2(-9.0, -9.0);
+                let mut actions = Vec::new();
+                for _ in 0..2 {
+                    crate::ui::testing::take_targets();
+                    actions = crate::ui::testing::tap(&l, at, |ui, a| {
+                        app.draw_phone(ui, &l, &palette, a, 0);
+                    });
+                    let all = crate::ui::testing::take_targets();
+                    if let Some((r, _)) = all.iter().find(|(_, name)| name.contains(what)) {
+                        at = r.center();
+                    }
+                }
+                actions.retain(|a| {
+                    matches!(
+                        a,
+                        UiAction::Send(ShellCommand::Call(CallCommand::Dial { .. }))
+                    )
+                });
+                actions
+            };
+            let call = |number: &str| {
+                let number = number.to_owned();
+                [UiAction::Send(ShellCommand::Call(CallCommand::Dial {
+                    number,
+                }))]
+            };
+            let first = touch(&mut app, "\"row\"");
+            if below == "Mobile" {
+                assert_eq!(first, call("+15125550123"));
+                assert!(app.contact_shown.is_none());
+                continue;
+            }
+            assert!(first.is_empty() && app.contact_shown.is_some());
+            assert_eq!(touch(&mut app, "(\"number\", 1)"), call("5125550124"));
+            app.apply(UiAction::Back);
+            assert!(app.contact_shown.is_none());
+            assert_eq!(app.stack.current(), Screen::Phone, "one step only");
+        }
+    }
+
+    #[test]
+    fn the_first_caller_has_no_circle_under_the_card_of_a_second_call() {
+        for width in [1334, 1920] {
+            for waits in [false, true] {
+                let mut app = crate::ui::testing::demo();
+                app.open(Screen::Phone);
+                app.state.call.status = CallStatus::Active;
+                app.state.call.name = Some("Dr. Bartholomew Featherstonehaugh".into());
+                app.state.call.waiting = waits.then(WaitingCall::default);
+                app.call_keypad = waits;
+                let (l, palette) = (app.layout(width, 882), app.palette());
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.draw_phone(ui, &l, &palette, &mut Vec::new(), 0);
+                });
+                out.textures_delta.clear();
+                let bottom = crate::sizes::card::CALL.top() + crate::sizes::card::CALL_HIGH;
+                let shapes = out.shapes.iter().map(|s| s.shape.visual_bounding_rect());
+                let above = shapes.filter(|r| r.is_positive() && r.top() < bottom + 32.0);
+                // The ground of the screen itself does not count.
+                let above = above.filter(|r| r.width() < 800.0).count();
+                assert_eq!(above == 0, waits, "{width} {above}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_contact_is_found_with_and_without_the_code_of_the_country() {
+        let contact = |name: &str, number: &str| Contact {
+            name: name.into(),
+            numbers: vec![carlink_core::PhoneNumber {
+                label: "mobile".into(),
+                number: number.into(),
+            }],
+            address: None,
+        };
+        let all = [
+            contact("Ana", "+1 512-555-0123"),
+            contact("Bo", "5125550124"),
+        ];
+        let found = |number| contact_of(&all, number).map(|c| c.name.as_str());
+        assert_eq!(found("(512) 555-0123"), Some("Ana"));
+        assert_eq!(found("+15125550124"), Some("Bo"));
+        assert_eq!(found("555"), None);
+        assert_eq!(found(""), None);
+    }
+
+    #[test]
+    fn contacts_are_asked_for_again_without_a_tap() {
+        let mut page = ContactsPage::default();
+        // Empty and connected: every 15 s, while the waiting goes on.
+        assert!(!page.watch(Some(1), true, true, 1_000));
+        for s in 2..16 {
+            assert!(!page.watch(Some(1), true, true, s * 1_000));
+        }
+        assert!(page.watch(Some(1), true, true, 16_000));
+        assert!(!page.watch(Some(2), true, true, 16_100));
+        assert_eq!(page.empty_ms, 1_000, "the new question starts no new wait");
+        // With names every 5 min, and without a phone never.
+        let start = 17_000;
+        for s in 0..=600 {
+            let now = start + s * 1_000;
+            assert!(!page.watch(Some(2), false, false, now));
+        }
+        let start = start + 601_000;
+        assert!(page.watch(Some(2), false, true, start));
+        assert!(!page.watch(Some(3), false, true, start + 1_000));
+        assert!(!page.watch(Some(3), false, true, start + 2_000));
     }
 }

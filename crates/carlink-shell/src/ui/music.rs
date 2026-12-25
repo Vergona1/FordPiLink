@@ -1,18 +1,21 @@
 //! Spotify: what plays now, and the pages behind it (start page, artist, album,
 //! playlist, search).
 //!
-//! It is laid out as in CarPlay: the player on a still, blurred copy of the cover,
-//! the lists on a dark ground with tabs above them. Pages move under the finger and
-//! roll on when it is lifted; nothing else moves.
+//! It is laid out as in CarPlay: the player on one dark colour of the cover, the
+//! lists with tabs above them in the colours of day and night. Pages move under the
+//! finger and roll on when it is lifted; nothing else moves.
+
+#[cfg(test)]
+pub(crate) mod frame_tests;
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Mesh, Painter, Pos2, Rect, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Ui, Vec2, pos2, vec2};
 
 use carlink_core::ipc::MusicCommand;
 use carlink_core::{
     MediaSource, MusicItem, MusicKind, MusicPage, MusicSection, MusicTarget, NowPlaying,
-    RepeatMode, SeekTo, ShellCommand,
+    RepeatMode, SeekTo, ShellCommand, ToastLevel,
 };
 
 use crate::app::{ShellApp, UiAction};
@@ -21,20 +24,19 @@ use crate::dictation::Target;
 use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::{Layout, TAP_SLOP_FACTOR};
-use crate::screen::grid::{EDGE, Pen, area, around, letters};
+use crate::screen::grid::{EDGE, Grid, Pen, area, around, letters};
 use crate::sizes::search::FIELD_HEIGHT;
 use crate::sizes::{
-    BODY, CONTROL, HEADING, MAIN_TOUCH, MIN_TEXT, MIN_TOUCH, SMALL_TEXT, TITLE, lists, playing,
+    BODY, CONTROL, HEADING, HERO, MAIN_TOUCH, MIN_TOUCH, SMALL_TEXT, frame, lists, playing,
 };
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
+use crate::ui::search::rows::{self, Row, Wait};
 use crate::ui::widgets::{self, Look};
 
 /// Pages behind each other that Back goes through.
 const DEPTH: usize = 12;
-/// How long a page may take, ms.
-const PAGE_MS: u64 = 15_000;
-/// How long "Starting" stays when nothing starts, ms.
-const STARTING_MS: u64 = 10_000;
+/// How long the name of what was asked for stays when nothing starts, ms.
+const STARTING_MS: u64 = 15_000;
 /// How long the player stays when nothing is loaded any more, ms.
 const EMPTY_MS: u64 = 4_000;
 /// Heading of what was played last, as the daemon calls it.
@@ -42,19 +44,25 @@ const RECENTS: &str = "Recently played";
 /// Stands before the name of a section in a URI of our own, and after it.
 const PART: char = '\u{1}';
 /// Lower edge of the tabs and the small player.
-const TOP_BAR: f32 = lists::TABS_MIN.y + lists::TABS_HEIGHT + 4.0;
+const TOP_BAR: f32 = frame::TITLE_CY + lists::MINI_HEIGHT / 2.0 + 3.0;
 /// Where the lists begin.
-const LIST_TOP: f32 = lists::TILE_FIRST_CY - lists::TILE_HEIGHT / 2.0;
+const LIST_TOP: f32 = frame::TOP;
 /// Height of a section heading.
 const HEADING_H: f32 = (lists::SHELF_TOP - lists::HEADING_CY) * 2.0;
+/// How far the target of a heading goes up above it.
+const HEADING_UP: f32 = MIN_TOUCH - HEADING_H;
 /// Between a section and the heading of the next one: three rows of tiles put it
 /// where [`lists::HEADING_CY`] says.
 const SECTION_GAP: f32 =
     lists::SHELF_TOP - HEADING_H - (LIST_TOP + lists::TILE_PITCH * 2.0 + lists::TILE_HEIGHT);
 /// Height of a shelf: the cover and two lines below it.
-const SHELF_H: f32 = lists::SHELF_COVER + 86.0;
+const SHELF_H: f32 = lists::SHELF_COVER + 92.0;
 /// Height of a song in a list.
 const ROW: f32 = 110.0;
+/// A song in a list of this width or more shows how long it is.
+const TIMED: f32 = 640.0;
+/// Said when an answer takes too long.
+const SLOW: &str = "Spotify has not answered yet.";
 /// Room for the sign that a name leads on.
 const CHEVRON: f32 = 40.0;
 /// From one control of the lower row to the next.
@@ -65,9 +73,8 @@ const SKIP_SIDE: f32 = playing::SKIP_WIDTH * 1.3;
 const PLAY_SIDE: f32 = playing::PAUSE.y * 1.55;
 /// The knob on the progress bar.
 const KNOB: Vec2 = vec2(18.0, 42.0);
-/// Between the bar and the times at its ends, and the room for one.
+/// Between the bar and the times at its ends.
 const TIME_GAP: f32 = 18.0;
-const TIME_ROOM: f32 = 124.0;
 /// A roll slower than this has ended, design px/s.
 const REST: f32 = 20.0;
 /// How fast a roll slows down, per second.
@@ -119,6 +126,17 @@ struct Motion {
     speed: f32,
 }
 
+/// Something was asked to play and does not play yet.
+#[derive(Debug, Clone, PartialEq)]
+struct Starting {
+    title: String,
+    since_ms: u64,
+    since_unix_ms: u64,
+    /// The song before, and whether it played.
+    before: Option<String>,
+    played: bool,
+}
+
 /// The music screen's own state.
 #[derive(Debug, Default)]
 pub(crate) struct MusicView {
@@ -127,13 +145,13 @@ pub(crate) struct MusicView {
     /// The finger that is down stopped a roll: it taps nothing.
     caught: bool,
     last_ms: u64,
-    /// The cover behind the player. It stays until the one of the next song is
+    /// The colour behind the player. It stays until the cover of the next song is
     /// there, so that the screen does not go black in between.
-    backdrop: Option<Cover>,
+    backdrop: Option<Color32>,
     /// Since when nothing is loaded.
     empty_since: Option<u64>,
-    /// What was asked to play, since when, and what played before.
-    starting: Option<(String, u64, Option<String>)>,
+    /// What was asked to play last, until it does.
+    starting: Option<Starting>,
 }
 
 impl MusicView {
@@ -183,16 +201,11 @@ impl MusicView {
     }
 }
 
-/// Always the colours of the night, for the covers; what is on is green.
-fn colours() -> Palette {
-    let (green, on_green) = theme::app_colours(&carlink_core::AppId::Spotify);
-    Palette {
-        text_dim: Color32::from_rgb(0xC8, 0xCA, 0xCE),
-        accent: green,
-        on_accent: on_green,
-        ..Palette::DARK
-    }
-}
+/// The player has the colours of the night by day too, for the covers.
+const PLAYER: Palette = Palette {
+    text_dim: Color32::from_rgb(0xC8, 0xCA, 0xCE),
+    ..Palette::DARK
+};
 
 fn kind_word(kind: MusicKind) -> &'static str {
     match kind {
@@ -212,10 +225,11 @@ fn is_row(item: &MusicItem) -> bool {
 
 /// Stands for a cover: a sign on a rounded tile.
 fn paint_mark(pen: &Pen<'_>, r: Rect, icon: IconKind, radius: f32) {
-    pen.fill(r, radius, pen.p.surface);
-    pen.fill(r, radius, pen.p.raised);
-    let c = r.center();
-    pen.icon(icon, c.x, c.y, r.width() * 0.42, pen.p.text_dim);
+    // Rows and tiles are raised: on that ground it must still be seen.
+    pen.fill(r, radius, pen.p.surface_hi);
+    let (c, small) = (r.center(), r.width() <= lists::TILE_COVER);
+    let share = if small { 0.5 } else { 0.42 };
+    pen.icon(icon, c.x, c.y, r.width() * share, pen.p.text_dim);
 }
 
 /// Draws the cover, or something in its place.
@@ -276,12 +290,12 @@ fn paint_liked_cover(painter: &Painter, rect: Rect, radius: f32) {
     icons::paint(painter, IconKind::Heart, mark, Color32::WHITE);
 }
 
-/// A tick on green when the song is liked, else a plus in a ring.
+/// A tick on a disc when the song is liked, else a plus in a ring.
 fn paint_liked(pen: &Pen<'_>, cx: f32, cy: f32, side: f32, liked: bool) {
     let (centre, radius) = (pen.g.at(cx, cy), pen.g.px(side / 2.0));
     if liked {
-        pen.painter.circle_filled(centre, radius, pen.p.accent);
-        pen.icon(IconKind::Check, cx, cy, side * 0.62, Color32::BLACK);
+        pen.painter.circle_filled(centre, radius, pen.p.text);
+        pen.icon(IconKind::Check, cx, cy, side * 0.62, pen.p.background);
     } else {
         let ring = egui::Stroke::new((radius * 0.14).max(1.5), pen.p.text);
         let radius = radius - ring.width / 2.0;
@@ -370,6 +384,15 @@ impl ShellApp {
         }
     }
 
+    /// The player is shown, or will be in the next picture, and not a list. It is
+    /// dark by day too.
+    pub(crate) fn player_shown(&self) -> bool {
+        match self.music.spots.last() {
+            Some(spot) => *spot == Spot::Player,
+            None => self.song().is_some(),
+        }
+    }
+
     /// The song that is loaded in Spotify or on the phone, if any.
     pub(crate) fn song(&self) -> Option<&NowPlaying> {
         self.state
@@ -380,16 +403,50 @@ impl ShellApp {
 
     /// Notes that something was asked to play, and shows the player.
     fn show_starting(&mut self, title: &str, now_ms: u64) {
-        let before = self.song().and_then(|t| t.uri.clone());
-        self.music.starting = Some((title.to_owned(), now_ms, before));
+        self.music.starting = Some(Starting {
+            title: title.to_owned(),
+            since_ms: now_ms,
+            since_unix_ms: crate::app::unix_ms(),
+            before: song_of(self),
+            played: self.song().is_some_and(|t| t.playing),
+        });
         self.music.push(Spot::Player);
     }
 
-    /// The music screen.
+    /// The same for one song. The one that is loaded already has its player.
+    fn show_song(&mut self, item: &MusicItem, now_ms: u64) {
+        if song_of(self).as_deref() == Some(item.uri.as_str()) {
+            self.music.starting = None;
+            self.music.push(Spot::Player);
+        } else {
+            self.show_starting(&item.title, now_ms);
+        }
+    }
+
+    /// It plays, it failed, or it takes too long.
+    fn has_started(&self, starting: &Starting, now_ms: u64) -> bool {
+        let waited = now_ms.saturating_sub(starting.since_ms);
+        if waited > STARTING_MS || song_of(self) != starting.before {
+            return true;
+        }
+        let mut news = self.state.toasts.iter();
+        if news.any(|t| t.level == ToastLevel::Error && t.at_ms >= starting.since_ms) {
+            return true;
+        }
+        // The same song from its beginning, as the first one of the list it is in.
+        self.song().is_some_and(|t| {
+            let since = t.updated_unix_ms.saturating_sub(starting.since_unix_ms);
+            let fresh = t.position_ms.is_some_and(|at| at <= since + 1_500);
+            t.playing && since > 0 && (!starting.played || fresh)
+        })
+    }
+
+    /// The music screen. `p` has the colours of its lists.
     pub(crate) fn draw_music(
         &mut self,
         ui: &mut Ui,
         l: &Layout,
+        p: &Palette,
         a: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
@@ -398,10 +455,8 @@ impl ShellApp {
         }
         let dt = now_ms.saturating_sub(self.music.last_ms).min(250) as f32 / 1000.0;
         self.music.last_ms = now_ms;
-        let playing = song_of(self);
-        if self.music.starting.as_ref().is_some_and(|(_, since, was)| {
-            *was != playing || now_ms.saturating_sub(*since) > STARTING_MS
-        }) {
+        let starting = self.music.starting.as_ref();
+        if starting.is_some_and(|starting| self.has_started(starting, now_ms)) {
             self.music.starting = None;
         }
         let idle = self.song().is_none() && self.music.starting.is_none();
@@ -413,12 +468,15 @@ impl ShellApp {
                     self.music.spots.clear();
                     self.open_music_page(MusicPage::HOME);
                 }
+                // `p` was chosen for the player.
+                ui.ctx().request_repaint();
             }
         } else {
             self.music.empty_since = None;
         }
-        self.draw_backdrop(ui.painter(), l, now_ms);
-        let pen = &Pen::new(ui, l, &colours());
+        self.draw_backdrop(ui.painter(), l, p, now_ms);
+        let palette = if self.player_shown() { PLAYER } else { *p };
+        let pen = &Pen::new(ui, l, &palette);
         match self.music.spot().clone() {
             Spot::Player => self.draw_player(pen, a, now_ms),
             Spot::Page { uri, .. } => self.draw_page(pen, l, a, &uri, now_ms, dt),
@@ -426,106 +484,158 @@ impl ShellApp {
         }
     }
 
-    /// Behind the player the blurred cover, as large as the screen and always
-    /// still; behind a list the plain ground. The side bar can stand on it too.
-    pub(crate) fn draw_backdrop(&mut self, painter: &Painter, l: &Layout, now_ms: u64) {
+    /// Behind the player a dark colour of the cover, behind a list the plain ground.
+    /// The side bar can stand on it too.
+    pub(crate) fn draw_backdrop(
+        &mut self,
+        painter: &Painter,
+        l: &Layout,
+        p: &Palette,
+        now_ms: u64,
+    ) {
         let area = l.screen();
-        painter.rect_filled(area, 0.0, colours().background);
-        if *self.music.spot() != Spot::Player {
+        if !self.player_shown() {
+            painter.rect_filled(area, 0.0, p.background);
             return;
         }
         let url = self.song().and_then(|t| t.image_url.clone());
         let url = url.unwrap_or_default();
         let cover = self.covers.get(&url, now_ms);
         if cover.is_some() || !self.covers.waiting(&url) {
-            self.music.backdrop = cover;
+            self.music.backdrop = cover.map(|c| c.ground);
         }
-        let Some(cover) = &self.music.backdrop else {
-            return;
-        };
-        let aspect = area.width() / area.height().max(1.0);
-        let uv = covers::crop(&cover.soft, aspect);
-        painter.image(cover.soft.id(), area, uv, Color32::WHITE);
+        let ground = self.music.backdrop.unwrap_or(PLAYER.background);
+        painter.rect_filled(area, 0.0, ground);
     }
 
     /// What plays now, laid out as in CarPlay: the cover on the right, the words,
     /// the buttons and the progress beside it.
     fn draw_player(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, now_ms: u64) {
-        let (p, s) = (&pen.p, pen.g.sizes);
+        let s = pen.g.sizes;
+        if pen.back_circle() && !self.music.back() {
+            self.open_music_page(MusicPage::HOME);
+        }
         let track = self.song().cloned();
-        let loaded = track.is_some();
+        if let Some(starting) = self.music.starting.clone() {
+            let (title, since) = (&starting.title, starting.since_ms);
+            return self.draw_starting(pen, track.as_ref(), title, since, a, now_ms);
+        }
+        let Some(track) = track else {
+            // Only the way to some music: the rest would do nothing.
+            let cx = (frame::LEFT + rows::right(&pen.g)) / 2.0;
+            let cy = pen.g.height / 2.0 - 80.0;
+            let middle = Align2::CENTER_CENTER;
+            pen.bold(
+                cx,
+                cy,
+                middle,
+                "Nothing is playing",
+                HERO,
+                pen.p.text,
+                900.0,
+            );
+            let r = around(cx, cy + 130.0, 380.0, MAIN_TOUCH);
+            if pen.button(r, "Choose music", None, Look::Primary, true) {
+                self.open_music_page(MusicPage::HOME);
+            }
+            return;
+        };
         // The phone offers fewer buttons, and no pictures.
-        let phone = track
-            .as_ref()
-            .is_some_and(|t| t.source == MediaSource::Phone);
-
-        let url = track.as_ref().and_then(|t| t.image_url.clone());
-        let cover = url.and_then(|url| self.covers.get(&url, now_ms));
+        let phone = track.source == MediaSource::Phone;
         let radius = playing::COVER_RADIUS;
         if phone {
             paint_mark(pen, s.cover, IconKind::Smartphone, radius);
         } else {
+            let url = track.image_url.clone().unwrap_or_default();
+            let cover = self.covers.get(&url, now_ms);
             paint_cover(pen, cover.as_ref(), MusicKind::Track, "", s.cover, radius);
         }
 
-        if pen.back_circle() && !self.music.back() {
-            self.open_music_page(MusicPage::HOME);
-        }
         // The list it plays from is what comes next; else its album.
         let list = track
-            .as_ref()
-            .and_then(|t| t.context_uri.clone().or_else(|| t.album_uri.clone()));
+            .context_uri
+            .clone()
+            .or_else(|| track.album_uri.clone());
         if let Some(uri) = list.filter(|_| !phone) {
-            let size = playing::QUEUE;
-            let left = pen.g.width - playing::QUEUE_RIGHT - size.x;
-            let r = area(left, playing::QUEUE_CY - size.y / 2.0, size.x, size.y);
+            let (cx, side) = (
+                pen.g.width - playing::QUEUE_ROUND_RIGHT,
+                playing::QUEUE_ROUND,
+            );
+            let r = around(cx, frame::TITLE_CY, side, side);
             let response = pen.hit(r, "queue-page");
-            pen.glass(r, size.y / 2.0);
-            pen.press(r, size.y / 2.0, &response);
-            let (c, middle) = (r.center(), Align2::CENTER_CENTER);
-            pen.bold(c.x, c.y, middle, "Queue", CONTROL, p.text, size.x);
+            pen.glass(r, side / 2.0);
+            pen.press(r, side / 2.0, &response);
+            pen.icon(IconKind::Queue, cx, frame::TITLE_CY, 52.0, pen.p.text);
             if response.clicked() {
                 self.open_music_page(&uri);
             }
         }
 
-        self.draw_words(pen, track.as_ref(), phone);
-        draw_transport(pen, track.as_ref(), a);
-        self.draw_progress(pen, track.as_ref(), phone, a);
-        if let Some(track) = track.as_ref().filter(|_| !phone)
-            && let Some((radio, uri)) = draw_lower_row(pen, track, a)
-        {
-            a.push(send(MusicCommand::Radio { uri }));
-            let before = song_of(self);
-            self.music.starting = Some((radio.to_owned(), now_ms, before));
+        self.draw_words(pen, &track, phone);
+        draw_transport(pen, &track, a);
+        self.draw_progress(pen, &track, phone, a);
+        if !phone {
+            draw_lower_row(pen, &track, a);
         }
-        if !loaded && self.music.starting.is_none() {
-            let (cx, cy) = (s.text_cx, s.text_cy[1]);
-            let text = "Choose something from the music lists";
-            let size = playing::ARTIST;
-            let middle = Align2::CENTER_CENTER;
-            pen.text(cx, cy, middle, text, size, p.text_dim, s.text_width);
+    }
+
+    /// The player from the tap on something until it plays: its name at once. What
+    /// is shown of a song and works on one waits for the new one.
+    fn draw_starting(
+        &mut self,
+        pen: &Pen<'_>,
+        before: Option<&NowPlaying>,
+        title: &str,
+        since: u64,
+        a: &mut Vec<UiAction>,
+        now_ms: u64,
+    ) {
+        let s = pen.g.sizes;
+        let wait = Wait::follow(pen.ui.ctx(), now_ms.saturating_sub(since));
+        let two = [s.long_text_cy[0], s.long_text_cy[1]];
+        let long = rows::hero(pen, s.text_cx, s.text_cy[0], two, title, s.text_width);
+        let cy = if long {
+            s.long_text_cy[2]
+        } else {
+            s.text_cy[1]
+        };
+        // What plays until then can still be stopped.
+        if let Some(track) = before {
+            draw_transport(pen, track, a);
+        }
+        let [left, right] = s.bar_x;
+        let thick = playing::BAR_HEIGHT;
+        let bar = area(left, s.bar_cy - thick / 2.0, right - left, thick);
+        pen.fill(bar, thick / 2.0, Color32::from_white_alpha(70));
+        if wait == Wait::Nothing {
+            return;
+        }
+        rows::shapes(pen, [s.cover], playing::COVER_RADIUS);
+        let (cx, middle) = (s.text_cx, Align2::CENTER_CENTER);
+        if wait == Wait::Shapes {
+            return rows::shapes(pen, [around(cx, cy, 260.0, 30.0)], 15.0);
+        }
+        let (size, ink) = (playing::ARTIST, pen.p.text_dim);
+        pen.text(cx, cy, middle, "Starting…", size, ink, s.text_width);
+        let r = area(cx - 190.0, cy + 26.0, 380.0, MIN_TOUCH);
+        if wait == Wait::Button && pen.button(r, "Back to the list", None, Look::Ghost, true) {
+            self.music.starting = None;
+            if !self.music.back() {
+                self.open_music_page(MusicPage::HOME);
+            }
         }
     }
 
     /// Title, artist and album.
-    fn draw_words(&mut self, pen: &Pen<'_>, track: Option<&NowPlaying>, phone: bool) {
-        let (p, s) = (&pen.p, pen.g.sizes);
-        let (cx, room, middle) = (s.text_cx, s.text_width, Align2::CENTER_CENTER);
-        let [title_cy, artist_cy, album_cy] = s.text_cy;
-        let starting = self.music.starting.as_ref().map(|s| s.0.clone());
-        let title = match (&starting, track) {
-            (Some(title), _) => title.as_str(),
-            (None, Some(track)) => track.title.as_str(),
-            (None, None) => "Nothing is playing",
-        };
-        pen.bold(cx, title_cy, middle, title, TITLE, p.text, room);
-        if starting.is_some() {
-            let size = playing::ARTIST;
-            return pen.text(cx, artist_cy, middle, "Starting…", size, p.text_dim, room);
-        }
-        let Some(track) = track else {
-            return;
+    fn draw_words(&mut self, pen: &Pen<'_>, track: &NowPlaying, phone: bool) {
+        let s = pen.g.sizes;
+        let (cx, room) = (s.text_cx, s.text_width);
+        let two = [s.long_text_cy[0], s.long_text_cy[1]];
+        let long = rows::hero(pen, cx, s.text_cy[0], two, &track.title, room);
+        let [artist_cy, album_cy] = if long {
+            [s.long_text_cy[2], s.long_text_cy[3]]
+        } else {
+            [s.text_cy[1], s.text_cy[2]]
         };
         let named = |name: &Option<String>| name.clone().filter(|n| !n.trim().is_empty());
         // The two lines are close: each takes the taps on its side of the middle.
@@ -587,19 +697,18 @@ impl ShellApp {
     fn draw_progress(
         &mut self,
         pen: &Pen<'_>,
-        track: Option<&NowPlaying>,
+        track: &NowPlaying,
         phone: bool,
         a: &mut Vec<UiAction>,
     ) {
         let (p, s) = (&pen.p, pen.g.sizes);
-        let duration = track.and_then(|t| t.duration_ms).unwrap_or(0);
+        let duration = track.duration_ms.unwrap_or(0);
         let position = self
             .state
             .now_position_ms(crate::app::unix_ms())
-            .filter(|_| track.is_some())
             .unwrap_or(0)
             .min(duration);
-        let [left, right] = s.bar_x;
+        let [left, right] = bar_ends(pen, duration);
         let (width, thick) = (right - left, playing::BAR_HEIGHT);
         let bar = area(left, s.bar_cy - thick / 2.0, width, thick);
         pen.fill(bar, thick / 2.0, Color32::from_white_alpha(70));
@@ -635,7 +744,7 @@ impl ShellApp {
             (left - TIME_GAP, Align2::RIGHT_CENTER, gone),
             (right + TIME_GAP, Align2::LEFT_CENTER, rest),
         ] {
-            pen.text(x, s.bar_cy, align, &time, playing::TIME, p.text, TIME_ROOM);
+            pen.figures(x, s.bar_cy, align, &time, playing::TIME, p.text);
         }
         if seek.clicked()
             && !phone
@@ -648,14 +757,6 @@ impl ShellApp {
                 to: SeekTo::Absolute { seconds },
             }));
         }
-    }
-
-    /// The start page is there and knows what was played last.
-    fn has_recents(&self) -> bool {
-        self.state
-            .music_page(MusicPage::HOME)
-            .and_then(|page| page.as_ref().ok())
-            .is_some_and(|page| page.sections.iter().any(|s| s.title == RECENTS))
     }
 
     /// The page at `uri`, or the section of a page that it names.
@@ -690,7 +791,7 @@ impl ShellApp {
         now_ms: u64,
     ) {
         let s = pen.g.sizes;
-        let mini = pen.g.width - EDGE - s.mini_width;
+        let mini = rows::right(&pen.g) - s.mini_width;
         if let Some(title) = title {
             if pen.back_circle() && !self.music.back() {
                 self.music.spots.clear();
@@ -698,20 +799,16 @@ impl ShellApp {
             }
             pen.title(title, true, mini - 30.0);
         } else {
-            let mut places = vec!["Home"];
-            if self.has_recents() {
-                places.push("Recents");
-            }
-            places.extend(["Search", "Library"]);
+            // Always all of them: nothing moves under a finger.
+            let places = ["Home", "Recents", "Search", "Library"];
             let here = match self.music.spot() {
                 Spot::Search { .. } => "Search",
                 Spot::Page { uri, .. } if uri == MusicPage::LIBRARY => "Library",
                 Spot::Page { uri, .. } if part_of(uri).is_some() => "Recents",
                 _ => "Home",
             };
-            let width = s.tabs_width * places.len() as f32 / 4.0;
             let chosen = places.iter().position(|place| *place == here);
-            if let Some(tapped) = pen.tabs(&places, chosen, width) {
+            if let Some(tapped) = pen.tabs(&places, chosen, s.tabs_width) {
                 match places[tapped] {
                     "Search" => self.open_music_search(),
                     // Tapped where it is already: back to the top.
@@ -726,8 +823,9 @@ impl ShellApp {
                 }
             }
         }
-        let r = area(mini, lists::MINI_TOP, s.mini_width, lists::MINI_HEIGHT);
-        self.draw_mini(pen, r, s.mini_title, a, now_ms);
+        let top = frame::TITLE_CY - lists::MINI_HEIGHT / 2.0;
+        let r = area(mini, top, s.mini_width, lists::MINI_HEIGHT);
+        self.draw_mini(pen, r, s.mini_next, a, now_ms);
     }
 
     /// What plays, to get back to it.
@@ -735,7 +833,7 @@ impl ShellApp {
         &mut self,
         pen: &Pen<'_>,
         r: Rect,
-        titled: bool,
+        skips: bool,
         a: &mut Vec<UiAction>,
         now_ms: u64,
     ) {
@@ -747,12 +845,13 @@ impl ShellApp {
             let response = pen.hit(r, "continue");
             pen.press(r, radius, &response);
             pen.icon(IconKind::Play, r.left() + 62.0, cy, 48.0, p.text);
-            let words = if titled {
-                "Continue listening"
+            let (x, room) = (r.left() + 104.0, r.width() - 134.0);
+            let whole = "Continue listening";
+            let words = if pen.width_bold(whole, BODY) <= room {
+                whole
             } else {
                 "Continue"
             };
-            let (x, room) = (r.left() + 104.0, r.width() - 134.0);
             pen.bold(x, cy, Align2::LEFT_CENTER, words, BODY, p.text, room);
             if response.clicked() {
                 a.push(send(MusicCommand::Resume));
@@ -760,8 +859,12 @@ impl ShellApp {
             }
             return;
         };
-        let button = 120.0;
-        let buttons = if titled { 2.0 } else { 1.0 };
+        // With one button only the title has all the rest.
+        let (button, buttons, inset, space) = if skips {
+            (120.0, 2.0, 34.0, 22.0)
+        } else {
+            (MAIN_TOUCH, 1.0, 26.0, 18.0)
+        };
         let body = area(
             r.left(),
             r.top(),
@@ -771,18 +874,17 @@ impl ShellApp {
         let response = pen.hit(body, "mini-player");
         pen.press(body, radius, &response);
         let side = lists::MINI_COVER;
-        let art = around(r.left() + 34.0 + side / 2.0, cy, side, side);
+        let art = around(r.left() + inset + side / 2.0, cy, side, side);
         if track.source == MediaSource::Phone {
-            paint_mark(pen, art, IconKind::Smartphone, 8.0);
+            paint_mark(pen, art, IconKind::Smartphone, playing::COVER_RADIUS);
         } else {
             let url = track.image_url.clone().unwrap_or_default();
             let cover = self.covers.get(&url, now_ms);
-            paint_cover(pen, cover.as_ref(), MusicKind::Track, "", art, 8.0);
+            let radius = playing::COVER_RADIUS;
+            paint_cover(pen, cover.as_ref(), MusicKind::Track, "", art, radius);
         }
-        if titled {
-            let (x, left) = (art.right() + 22.0, Align2::LEFT_CENTER);
-            pen.text(x, cy, left, &track.title, BODY, p.text, body.right() - x);
-        }
+        let (x, left) = (art.right() + space, Align2::LEFT_CENTER);
+        pen.text(x, cy, left, &track.title, BODY, p.text, body.right() - x);
         let place = |i: f32| area(body.right() + button * i, r.top(), button, r.height());
         let pause = pen.hit(place(0.0), "mini-play");
         pen.press(place(0.0), radius, &pause);
@@ -790,7 +892,7 @@ impl ShellApp {
         if pause.clicked() {
             a.push(send(play_or_pause(&track)));
         }
-        if titled {
+        if skips {
             let next = pen.hit(place(1.0), "mini-next");
             pen.press(place(1.0), radius, &next);
             let cx = place(1.0).center().x - 6.0;
@@ -841,31 +943,58 @@ impl ShellApp {
             self.draw_page_panel(pen, a, page, panel, now_ms);
             list.min.x = panel.right() + 40.0;
         }
-        let p = &pen.p;
-        match page {
+        let say = |sentence: &str, button: Option<&str>| {
+            rows::notice(pen, list.left(), list.top(), list.width(), sentence, button)
+        };
+        let again = match page {
             Some(Ok(page)) if page.sections.iter().all(|s| s.items.is_empty()) => {
-                pen.paragraph(list, "There is nothing here yet.", BODY, p.text_dim);
-            }
-            Some(Ok(page)) => self.draw_sections(pen, l, a, &page, list, now_ms, dt),
-            None if self.state.page_pending(whole, now_ms, PAGE_MS) => {
-                let (at, middle) = (list.center(), Align2::CENTER_CENTER);
-                pen.text(at.x, at.y, middle, "Loading…", BODY, p.text_dim, 400.0);
-            }
-            failed => {
-                let why = match failed {
-                    Some(Err(why)) => why,
-                    _ => "Spotify did not answer.".to_owned(),
+                let recents = part_of(uri).is_some_and(|(title, _)| title == RECENTS);
+                let sentence = if recents {
+                    "Nothing played yet."
+                } else {
+                    "There is nothing here yet."
                 };
-                let text = area(list.left(), list.top(), list.width(), 150.0);
-                pen.paragraph(text, &why, BODY, p.text);
-                let again = area(list.left(), text.bottom() + 20.0, 320.0, MAIN_TOUCH);
-                let icon = Some(IconKind::Refresh);
-                if pen.button(again, "Try again", icon, Look::Primary, true) {
-                    self.state.forget_music_page(whole);
-                    self.ask_music_page(whole);
+                if say(sentence, Some("Search for music")) {
+                    self.open_music_search();
                 }
+                false
             }
+            Some(Ok(page)) => {
+                self.draw_sections(pen, l, a, &page, list, now_ms, dt);
+                false
+            }
+            Some(Err(why)) => say(&sentence(&why), Some("Try again")),
+            None => match self.page_wait(pen, whole, now_ms) {
+                Wait::Nothing => false,
+                Wait::Shapes => {
+                    if tab {
+                        rows::shapes(pen, tile_places(&pen.g), lists::TILE_RADIUS);
+                    } else {
+                        rows::row_shapes(pen, LIST_TOP);
+                    }
+                    false
+                }
+                Wait::Words => say("Waiting for Spotify.", None),
+                Wait::Button => say(SLOW, Some("Try again")),
+            },
+        };
+        if again {
+            self.state.forget_music_page(whole);
+            self.ask_music_page(whole);
         }
+    }
+
+    /// How long the page at `uri` has been on its way.
+    fn page_wait(&self, pen: &Pen<'_>, uri: &str, now_ms: u64) -> Wait {
+        let within = |ms: &u64| self.state.page_pending(uri, now_ms, *ms);
+        let since = match Wait::FROM.iter().position(within) {
+            Some(0) => 0,
+            Some(step) => Wait::FROM[step - 1],
+            None => return Wait::Button,
+        };
+        let soon = std::time::Duration::from_millis(if since == 0 { 100 } else { 500 });
+        pen.ui.ctx().request_repaint_after(soon);
+        Wait::after(since)
     }
 
     /// The left side of a page: its picture, what it is and what starts it.
@@ -915,7 +1044,14 @@ impl ShellApp {
         if start.is_some() {
             more.push(IconKind::Shuffle);
         }
-        if page.radio {
+        // The radio of the page itself, else of who made it.
+        let radio = if page.radio {
+            Some((page.uri.clone(), format!("{} radio", page.title)))
+        } else {
+            let by = artist_uri.clone();
+            by.map(|uri| (uri, "Artist radio".to_owned()))
+        };
+        if radio.is_some() {
             more.push(IconKind::Radio);
         }
         if artist_uri.is_some() {
@@ -926,13 +1062,14 @@ impl ShellApp {
         for (i, icon) in more.into_iter().enumerate() {
             let r = area(
                 panel.left() + step * i as f32,
-                top + MAIN_TOUCH + 12.0,
+                top + MAIN_TOUCH + frame::TILE_GAP,
                 step - 8.0,
                 MAIN_TOUCH,
             );
             let response = pen.hit(r, ("page", icon));
             let on = icon == IconKind::Shuffle && shuffled;
-            paint_control(pen, r.center().x, r.center().y, icon, on, &response);
+            let c = r.center();
+            paint_control(pen, c.x, c.y, r.width(), icon, on, &response);
             if !response.clicked() {
                 continue;
             }
@@ -943,9 +1080,11 @@ impl ShellApp {
                     self.show_starting(&page.title, now_ms);
                 }
                 (IconKind::Radio, ..) => {
-                    let uri = page.uri.clone();
+                    let Some((uri, name)) = radio.clone() else {
+                        continue;
+                    };
                     a.push(send(MusicCommand::Radio { uri }));
-                    self.show_starting(&format!("{} radio", page.title), now_ms);
+                    self.show_starting(&name, now_ms);
                 }
                 (IconKind::Artist, _, Some(uri)) => self.open_music_page(uri),
                 _ => {}
@@ -1052,8 +1191,18 @@ impl ShellApp {
         // Two columns of tiles where the list has the whole width.
         let s = pen.g.sizes;
         let whole = list.width() > s.tile_width * 1.8;
-        let columns = if whole { 2 } else { 1 };
-        let tile_w = if whole { s.tile_width } else { list.width() };
+        let columns = |songs: bool| match (whole, songs) {
+            (false, _) => 1,
+            (true, false) => 2,
+            (true, true) => s.song_columns,
+        };
+        let wide = |columns| {
+            if columns > 1 {
+                s.tile_width
+            } else {
+                list.width()
+            }
+        };
         let column = |n: usize| list.left() + (s.tile_x[1] - s.tile_x[0]) * n as f32;
         // The things without a heading that are no songs: tiles beside each other.
         let is_grid = |s: &MusicSection| s.title.is_empty() && !s.items.iter().all(is_row);
@@ -1067,10 +1216,10 @@ impl ShellApp {
                 y += HEADING_H;
             }
             y += if is_grid(section) {
-                let rows = section.items.len().div_ceil(columns) as f32;
+                let rows = section.items.len().div_ceil(columns(false)) as f32;
                 lists::TILE_PITCH * rows - (lists::TILE_PITCH - lists::TILE_HEIGHT)
             } else if section.items.iter().all(is_row) {
-                ROW * section.items.len() as f32
+                ROW * section.items.len().div_ceil(columns(true)) as f32
             } else {
                 SHELF_H
             };
@@ -1085,12 +1234,16 @@ impl ShellApp {
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.items.iter().all(is_row) && !is_grid(s))
-            .map(|(i, s)| {
-                let head = if s.title.is_empty() { 0.0 } else { HEADING_H };
+            .map(|(i, section)| {
+                let head = if section.title.is_empty() {
+                    0.0
+                } else {
+                    HEADING_H
+                };
                 let top = list.top() + tops[i] + head - was;
                 let r = area(list.left(), top, edge - list.left(), SHELF_H);
-                let all = lists::SHELF_PITCH * s.items.len() as f32;
-                let most = all - (lists::SHELF_PITCH - lists::SHELF_COVER) - r.width();
+                let all = s.shelf_pitch * section.items.len() as f32;
+                let most = all - (s.shelf_pitch - lists::SHELF_COVER) - r.width();
                 (i, r, most)
             })
             .collect();
@@ -1108,12 +1261,14 @@ impl ShellApp {
         }
         let at = self.music.scroll().cloned().unwrap_or_default();
 
-        let p = &pen.p;
         let clip = Rect::from_min_max(
             pos2(list.left() - EDGE, list.top().min(TOP_BAR)),
             pos2(edge, pen.g.height),
         );
         let ink = &pen.clipped(clip);
+        // With a title above there are three sizes of text without this one.
+        let titled = !page.title.is_empty() && !whole;
+        let heading = if titled { CONTROL } else { HEADING };
         let playing = song_of(self);
         let caught = self.music.caught;
         // Targets that are cut too short are left out: move the page to reach them.
@@ -1127,12 +1282,14 @@ impl ShellApp {
             let mut y = list.top() + tops[i] - at.y;
             let rows = section.items.iter().all(is_row);
             if !section.title.is_empty() {
-                let r = area(list.left(), y - 15.0, list.width(), HEADING_H + 15.0);
+                let r = area(list.left(), y - HEADING_UP, list.width(), MIN_TOUCH);
                 if !gone(r) {
-                    self.draw_heading(ink, page, section, r, !rows, &reach);
+                    self.draw_heading(ink, page, section, r, heading, !rows, &reach);
                 }
                 y += HEADING_H;
             }
+            let columns = columns(rows);
+            let tile_w = wide(columns);
             if is_grid(section) {
                 for (n, item) in section.items.iter().enumerate() {
                     let top = y + lists::TILE_PITCH * (n / columns) as f32;
@@ -1144,13 +1301,20 @@ impl ShellApp {
                 continue;
             }
             if rows {
+                // A card for each column.
+                let all = section.items.len();
+                let high = |side: usize| (all + columns - 1 - side) / columns;
+                let cards: Vec<Rect> = (0..columns)
+                    .map(|n| rows::card(ink, column(n), y, tile_w, ROW * high(n) as f32))
+                    .collect();
                 for (n, item) in section.items.iter().enumerate() {
-                    let r = area(list.left(), y + ROW * n as f32, list.width(), ROW);
-                    if gone(r) {
+                    let side = n % columns;
+                    let row = Row::of(cards[side], ROW, n / columns, high(side));
+                    if gone(row.rect) {
                         continue;
                     }
                     let on = playing.as_deref() == Some(item.uri.as_str());
-                    self.draw_song(ink, a, page, item, (i, n), r, on, &reach, now_ms);
+                    self.draw_song(ink, a, page, item, (i, n), row, on, &reach, now_ms);
                 }
                 continue;
             }
@@ -1160,7 +1324,7 @@ impl ShellApp {
             let shift = at.x.get(i).copied().unwrap_or(0.0);
             let side = lists::SHELF_COVER;
             for (n, item) in section.items.iter().enumerate() {
-                let left = list.left() + lists::SHELF_PITCH * n as f32 - shift;
+                let left = list.left() + s.shelf_pitch * n as f32 - shift;
                 let art = area(left, y, side, side);
                 if art.right() < clip.left() || left > clip.right() {
                     continue;
@@ -1171,12 +1335,10 @@ impl ShellApp {
                 let cover = self.covers.get(&url, now_ms);
                 let radius = playing::COVER_RADIUS;
                 paint_cover(ink, cover.as_ref(), item.kind, &item.uri, art, radius);
-                let below = item.subtitle.as_deref();
-                let below = below.unwrap_or_else(|| kind_word(item.kind));
-                let (align, cy) = (Align2::LEFT_CENTER, art.bottom());
-                let title = &item.title;
-                ink.text(left, cy + 26.0, align, title, SMALL_TEXT, p.text, side);
-                ink.text(left, cy + 62.0, align, below, MIN_TEXT, p.text_dim, side);
+                // Half a name says nothing.
+                if left >= clip.left() && art.right() <= clip.right() + 0.5 {
+                    draw_caption(ink, art, s.shelf_pitch, item, &section.title);
+                }
                 let Some(response) = response else {
                     continue;
                 };
@@ -1184,7 +1346,7 @@ impl ShellApp {
                 if response.clicked() {
                     if is_row(item) {
                         a.push(play(uri_target(&item.uri)));
-                        self.show_starting(&item.title, now_ms);
+                        self.show_song(item, now_ms);
                     } else {
                         self.open_music_page(&item.uri);
                     }
@@ -1194,20 +1356,22 @@ impl ShellApp {
     }
 
     /// The heading of a section. That of a shelf opens all of it as tiles.
+    #[allow(clippy::too_many_arguments)]
     fn draw_heading(
         &mut self,
         ink: &Pen<'_>,
         page: &MusicPage,
         section: &MusicSection,
         r: Rect,
+        size: f32,
         opens: bool,
         reach: &dyn Fn(Rect) -> Option<Rect>,
     ) {
         let p = &ink.p;
-        let cy = r.top() + 15.0 + HEADING_H / 2.0;
+        let cy = r.top() + HEADING_UP + HEADING_H / 2.0;
         let title = &section.title;
         let room = r.width() - CHEVRON * 2.0;
-        let words = ink.width_bold(title, HEADING).min(room);
+        let words = ink.width_bold(title, size).min(room);
         // Search results are no page that could be opened in part.
         let opens = opens && !page.uri.is_empty();
         if opens {
@@ -1221,7 +1385,7 @@ impl ShellApp {
             ink.leads_on(r.left() + words + CHEVRON * 0.8, cy + 2.0, p.text);
         }
         let left = Align2::LEFT_CENTER;
-        ink.bold(r.left(), cy, left, title, HEADING, p.text, room);
+        ink.bold(r.left(), cy, left, title, size, p.text, room);
     }
 
     fn draw_tile(
@@ -1240,12 +1404,13 @@ impl ShellApp {
         let art = area(r.left() + inset, r.top() + inset, side, side);
         let url = item.image_url.clone().unwrap_or_default();
         let cover = self.covers.get(&url, now_ms);
-        paint_cover(ink, cover.as_ref(), item.kind, &item.uri, art, 10.0);
+        let radius = playing::COVER_RADIUS;
+        paint_cover(ink, cover.as_ref(), item.kind, &item.uri, art, radius);
         let words = Rect::from_min_max(
             pos2(art.right() + 24.0, r.top()),
             pos2(r.right() - 20.0, r.bottom()),
         );
-        let (at, size) = (ink.g.rect(words), ink.g.text(BODY));
+        let (at, size) = (ink.g.rect(words), ink.g.text(CONTROL));
         widgets::bold_lines(&ink.painter, at, &item.title, size, ink.p.text);
         if let Some(response) = response {
             ink.press(r, lists::TILE_RADIUS, &response);
@@ -1264,19 +1429,20 @@ impl ShellApp {
         page: &MusicPage,
         item: &MusicItem,
         salt: (usize, usize),
-        r: Rect,
+        row: Row,
         on: bool,
         reach: &dyn Fn(Rect) -> Option<Rect>,
         now_ms: u64,
     ) {
-        let p = &ink.p;
+        let (p, r) = (&ink.p, row.rect);
+        row.line(ink);
         let line = area(r.left(), r.top(), r.width() - MAIN_TOUCH, r.height());
         let queue = Rect::from_min_max(line.right_top(), r.max);
         let tapped = reach(line).map(|seen| ink.hit(seen, ("song", salt)));
         let queued = reach(queue).map(|seen| ink.hit(seen, ("queue", salt)));
         for (place, response) in [(line, &tapped), (queue, &queued)] {
             if let Some(response) = response {
-                ink.press(place, lists::TILE_RADIUS, response);
+                row.press(ink, place, response);
             }
         }
         let (cy, left) = (line.center().y, Align2::LEFT_CENTER);
@@ -1292,11 +1458,12 @@ impl ShellApp {
             let art = area(x, cy - side / 2.0, side, side);
             let url = item.image_url.clone().unwrap_or_default();
             let cover = self.covers.get(&url, now_ms);
-            paint_cover(ink, cover.as_ref(), item.kind, &item.uri, art, 10.0);
+            let radius = playing::COVER_RADIUS;
+            paint_cover(ink, cover.as_ref(), item.kind, &item.uri, art, radius);
             x = art.right() + 24.0;
         }
         let mut room = line.right() - 12.0 - x;
-        if let Some(ms) = item.duration_ms {
+        if let Some(ms) = item.duration_ms.filter(|_| r.width() >= TIMED) {
             let time = format::duration_ms(ms);
             let (right, align) = (line.right() - 12.0, Align2::RIGHT_CENTER);
             ink.text(right, cy, align, &time, SMALL_TEXT, p.text_dim, 120.0);
@@ -1326,7 +1493,7 @@ impl ShellApp {
                 None => uri_target(&item.uri),
             };
             a.push(play(target));
-            self.show_starting(&item.title, now_ms);
+            self.show_song(item, now_ms);
         }
     }
 
@@ -1342,9 +1509,8 @@ impl ShellApp {
     ) {
         let (p, s) = (&pen.p, pen.g.sizes);
         self.draw_page_bar(pen, None, a, now_ms);
-        let right = s.tile_x[1] + s.tile_width;
-        let wide = right - s.tile_x[0];
-        let field = area(s.tile_x[0], TOP_BAR + 8.0, wide, FIELD_HEIGHT);
+        let wide = rows::right(&pen.g) - frame::LEFT;
+        let field = area(frame::LEFT, frame::TOP, wide, FIELD_HEIGHT);
         let mut input = pen.g.rect(field);
         let query = self.music_query.clone();
         self.draw_mic(pen.ui, l, p, &mut input, Target::Music, &query, now_ms);
@@ -1355,32 +1521,28 @@ impl ShellApp {
             self.set_typing(true);
         }
 
-        let keyboard = l.search(l.content_rect()).keyboard;
+        let keyboard = l.search(rows::content(l)).keyboard;
         let bottom = if typing {
             pen.g.back(keyboard).top() - EDGE
         } else {
             pen.g.height
         };
         let top = field.bottom() + 24.0;
-        let list = area(s.tile_x[0], top, wide, bottom - top);
+        let right = s.tile_x[1] + s.tile_width;
+        let list = area(frame::LEFT, top, right - frame::LEFT, bottom - top);
         let results = self.state.music_results.clone();
         if !typing && !results.is_empty() {
             let page = results_page(results);
             self.draw_sections(pen, l, a, &page, list, now_ms, dt);
         } else if !typing {
-            let text = if self.state.expected.music.is_some() {
-                "Searching…"
-            } else {
-                "Nothing found. Try other words."
-            };
-            let (at, middle) = (list.center(), Align2::CENTER_CENTER);
-            pen.text(at.x, at.y, middle, text, BODY, p.text_dim, wide);
+            self.draw_no_results(pen, a, list, now_ms);
         }
         if !typing {
             return;
         }
 
         let mut text = self.music_query.clone();
+        self.keyboard.confirm = "Search";
         let out = widgets::gated_keyboard(
             pen.ui,
             keyboard,
@@ -1395,15 +1557,43 @@ impl ShellApp {
         if out.edited {
             self.music_query = text;
         }
-        let query = self.music_query.trim().to_owned();
-        if out.submit && !query.is_empty() {
-            let request_id = self.request_id();
-            self.state.music_results.clear();
-            a.push(UiAction::Send(ShellCommand::Music(MusicCommand::Search {
-                request_id,
-                query,
-            })));
+        if out.submit && !self.music_query.trim().is_empty() {
+            self.search_music(a);
             self.set_typing(false);
+        }
+    }
+
+    fn search_music(&mut self, a: &mut Vec<UiAction>) {
+        let request_id = self.request_id();
+        let query = self.music_query.trim().to_owned();
+        self.state.music_results.clear();
+        a.push(send(MusicCommand::Search { request_id, query }));
+    }
+
+    /// The search while its answer is on its way, or without any result.
+    fn draw_no_results(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>, list: Rect, now_ms: u64) {
+        let (left, top, width) = (list.left(), list.top(), list.width());
+        let ctx = pen.ui.ctx();
+        let asked = self.state.expected.music;
+        let since = rows::asked_ms(ctx, "music", asked, now_ms);
+        if asked.is_none() {
+            let (none, again) = ("Nothing found. Try other words.", Some("Search again"));
+            if rows::notice(pen, left, top, width, none, again) {
+                self.set_typing(true);
+            }
+            return;
+        }
+        match Wait::follow(ctx, now_ms.saturating_sub(since)) {
+            Wait::Nothing => {}
+            Wait::Shapes => rows::row_shapes(pen, top),
+            Wait::Words => {
+                rows::notice(pen, left, top, width, "Searching…", None);
+            }
+            Wait::Button => {
+                if rows::notice(pen, left, top, width, SLOW, Some("Try again")) {
+                    self.search_music(a);
+                }
+            }
         }
     }
 
@@ -1438,6 +1628,33 @@ fn play_or_pause(track: &NowPlaying) -> MusicCommand {
     }
 }
 
+/// The second line of something on a shelf, unless it only repeats what it is or
+/// where it stands.
+fn below_name<'i>(item: &'i MusicItem, shelf: &str) -> Option<&'i str> {
+    let below = item.subtitle.as_deref()?.trim();
+    let known = [kind_word(item.kind), shelf.trim()];
+    let repeats = known.iter().any(|word| word.eq_ignore_ascii_case(below));
+    (!below.is_empty() && !repeats).then_some(below)
+}
+
+/// The words below a cover of a shelf: a name and a line, or a name on two lines.
+fn draw_caption(ink: &Pen<'_>, art: Rect, pitch: f32, item: &MusicItem, shelf: &str) {
+    let (left, room) = (art.left(), pitch - lists::SHELF_NAME_GAP);
+    let (align, p) = (Align2::LEFT_CENTER, &ink.p);
+    let line = |y: f32, text: &str, size: f32, colour: Color32| {
+        ink.text(left, art.bottom() + y, align, text, size, colour, room);
+    };
+    if let Some(below) = below_name(item, shelf) {
+        line(28.0, &item.title, CONTROL, p.text);
+        return line(68.0, below, SMALL_TEXT, p.text_dim);
+    }
+    let title = widgets::one_line(item.title.chars());
+    let fits = |text: &str| ink.width(text, CONTROL) <= room;
+    let (first, rest) = rows::split_line(title.trim(), fits);
+    line(28.0, first, CONTROL, p.text);
+    line(70.0, rest, CONTROL, p.text);
+}
+
 /// Two bars, or a triangle; `size` 1 is that of the player.
 fn paint_pause(pen: &Pen<'_>, cx: f32, cy: f32, size: f32, playing: bool, ink: Color32) {
     if !playing {
@@ -1450,126 +1667,139 @@ fn paint_pause(pen: &Pen<'_>, cx: f32, cy: f32, size: f32, playing: bool, ink: C
 }
 
 /// Previous, pause and next.
-fn draw_transport(pen: &Pen<'_>, track: Option<&NowPlaying>, a: &mut Vec<UiAction>) {
-    let s = pen.g.sizes;
-    let ink = if track.is_some() {
-        pen.p.text
-    } else {
-        pen.p.text_dim.gamma_multiply(0.45)
-    };
+fn draw_transport(pen: &Pen<'_>, track: &NowPlaying, a: &mut Vec<UiAction>) {
+    let (s, ink) = (pen.g.sizes, pen.p.text);
     let hit = playing::TRANSPORT_HIT;
     for (i, name) in ["previous", "play", "next"].into_iter().enumerate() {
         let (cx, cy) = (s.transport_cx[i], s.transport_cy);
-        let r = around(cx, cy, hit.x, hit.y);
-        let response = pen.hit(r, name);
-        if track.is_some() {
-            pen.press(r, hit.y / 2.0, &response);
-        }
+        let response = pen.hit(around(cx, cy, hit.x, hit.y), name);
+        pen.press_sign(cx, cy, &response);
         let command = match i {
             0 => {
                 pen.icon(IconKind::Rewind, cx, cy, SKIP_SIDE, ink);
                 MusicCommand::Previous
             }
             1 => {
-                paint_pause(pen, cx, cy, 1.0, track.is_some_and(|t| t.playing), ink);
-                track.map_or(MusicCommand::Resume, play_or_pause)
+                paint_pause(pen, cx, cy, 1.0, track.playing, ink);
+                play_or_pause(track)
             }
             _ => {
                 pen.icon(IconKind::Forward, cx, cy, SKIP_SIDE, ink);
                 MusicCommand::Next
             }
         };
-        if track.is_some() && response.clicked() {
+        if response.clicked() {
             a.push(send(command));
         }
     }
 }
 
-/// A control of the lower row: the active one is dark on a light pill.
+/// The ends of the time bar. They move in where the times of something long need
+/// more room.
+fn bar_ends(pen: &Pen<'_>, duration: u64) -> [f32; 2] {
+    let s = pen.g.sizes;
+    let font = FontId::proportional(pen.g.text(playing::TIME));
+    let width = |time: &str| {
+        let wide = widgets::figures_width(&pen.painter, time, &font);
+        wide / pen.g.px(1.0) + TIME_GAP
+    };
+    let time = format::duration_ms(duration);
+    let end = if s.cover.y_range().contains(s.bar_cy) {
+        s.cover.left() - frame::TILE_GAP
+    } else {
+        rows::right(&pen.g)
+    };
+    [
+        s.bar_x[0].max(frame::LEFT + width(&time)),
+        s.bar_x[1].min(end - width(&format!("-{time}"))),
+    ]
+}
+
+/// A control without words, on a pill no wider than `room`: the active one is dark
+/// on a light pill, and the other way round by day.
 fn paint_control(
     pen: &Pen<'_>,
     cx: f32,
     cy: f32,
+    room: f32,
     icon: IconKind,
     on: bool,
     response: &egui::Response,
 ) {
-    let pill = around(cx, cy, playing::LOWER.x, playing::LOWER.y);
+    let pill = around(cx, cy, playing::LOWER.x.min(room), playing::LOWER.y);
     let radius = playing::LOWER.y / 2.0;
-    let ink = if on {
-        pen.fill(pill, radius, Color32::from_gray(232));
-        Color32::BLACK
+    let (fill, ink) = if on {
+        pen.fill(pill, radius, pen.p.text);
+        (pen.p.text, pen.p.background)
     } else {
-        pen.p.text
+        (pen.p.background, pen.p.text)
     };
-    pen.press(pill, radius, response);
+    pen.press_on(pill, radius, response, fill);
     pen.icon(icon, cx, cy, 52.0, ink);
 }
 
-/// Like, shuffle, repeat and radio. Returns the name and the seed of a radio that
-/// was asked for.
-fn draw_lower_row(
-    pen: &Pen<'_>,
-    track: &NowPlaying,
-    a: &mut Vec<UiAction>,
-) -> Option<(&'static str, String)> {
+/// Like, shuffle and repeat.
+fn draw_lower_row(pen: &Pen<'_>, track: &NowPlaying, a: &mut Vec<UiAction>) {
     let s = pen.g.sizes;
-    let seed = match (&track.artist_uri, &track.uri) {
-        (Some(uri), _) => Some(("Artist radio", uri.clone())),
-        (None, Some(uri)) => Some(("Song radio", uri.clone())),
-        (None, None) => None,
-    };
     let shuffle = track.shuffle == Some(true);
     let repeat = track.repeat.unwrap_or_default();
     let liked = track.liked == Some(true);
-    let mut row = vec![
+    let row = [
         (IconKind::Heart, liked),
         (IconKind::Shuffle, shuffle),
         (IconKind::Repeat, repeat != RepeatMode::Off),
     ];
-    if seed.is_some() {
-        row.push((IconKind::Radio, false));
-    }
-    let middle = (s.bar_x[0] + s.bar_x[1]) / 2.0;
-    let first = middle - LOWER_STEP * (row.len() - 1) as f32 / 2.0;
-    let mut radio = false;
+    let first = (s.bar_x[0] + s.bar_x[1]) / 2.0 - LOWER_STEP;
+    let (cy, room) = (s.lower_cy, playing::LOWER.x);
     for (i, (icon, on)) in row.into_iter().enumerate() {
         let cx = first + LOWER_STEP * i as f32;
-        let hit = around(cx, s.lower_cy, playing::LOWER_PITCH, MIN_TOUCH);
+        let hit = around(cx, cy, playing::LOWER_PITCH, MIN_TOUCH);
         let response = pen.hit(hit, ("lower", icon));
+        if icon == IconKind::Heart {
+            pen.press_sign(cx, cy, &response);
+            paint_liked(pen, cx, cy, 60.0, on);
+        } else {
+            paint_control(pen, cx, cy, room, icon, on, &response);
+        }
         if icon == IconKind::Repeat && repeat == RepeatMode::One {
             // The one song is told by a number, not by a sign too small to read.
-            paint_control(pen, cx, s.lower_cy, icon, true, &response);
             let (x, middle) = (cx + 44.0, Align2::CENTER_CENTER);
-            pen.bold(x, s.lower_cy, middle, "1", BODY, Color32::BLACK, 40.0);
-        } else if icon == IconKind::Heart {
-            let pill = around(cx, s.lower_cy, playing::LOWER.x, playing::LOWER.y);
-            pen.press(pill, playing::LOWER.y / 2.0, &response);
-            paint_liked(pen, cx, s.lower_cy, 60.0, on);
-        } else {
-            paint_control(pen, cx, s.lower_cy, icon, on, &response);
+            pen.bold(x, cy, middle, "1", BODY, pen.p.background, 40.0);
         }
         if !response.clicked() {
             continue;
         }
-        let command = match icon {
+        a.push(send(match icon {
             IconKind::Shuffle => MusicCommand::SetShuffle { on: !shuffle },
-            IconKind::Repeat => MusicCommand::SetRepeat {
+            IconKind::Heart => MusicCommand::SetLiked { liked: !liked },
+            _ => MusicCommand::SetRepeat {
                 mode: match repeat {
                     RepeatMode::Off => RepeatMode::All,
                     RepeatMode::All => RepeatMode::One,
                     RepeatMode::One => RepeatMode::Off,
                 },
             },
-            IconKind::Heart => MusicCommand::SetLiked { liked: !liked },
-            _ => {
-                radio = true;
-                continue;
-            }
-        };
-        a.push(send(command));
+        }));
     }
-    seed.filter(|_| radio)
+}
+
+/// The places of the first tiles of a page.
+fn tile_places(g: &Grid) -> impl Iterator<Item = Rect> {
+    let s = g.sizes;
+    (0..6).map(move |n| {
+        let top = LIST_TOP + lists::TILE_PITCH * (n / 2) as f32;
+        area(s.tile_x[n % 2], top, s.tile_width, lists::TILE_HEIGHT)
+    })
+}
+
+/// A reason as one sentence.
+fn sentence(why: &str) -> String {
+    let why = why.trim();
+    if why.ends_with(['.', '!', '?']) {
+        why.to_owned()
+    } else {
+        format!("{why}.")
+    }
 }
 
 fn song_of(app: &ShellApp) -> Option<String> {

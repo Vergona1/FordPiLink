@@ -113,6 +113,8 @@ challenge_ladder_rsa = [
     32,
     16,
 ]
+guidance = false
+guidance_demo = false
 trace_packets = false
 trace_messages = true
 

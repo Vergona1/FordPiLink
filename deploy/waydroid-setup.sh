@@ -22,7 +22,8 @@ usage: sudo deploy/waydroid-setup.sh [--dry-run] <command>
   init gapps|vanilla          download the Android images (about 1 GB). "gapps" has
                               Google Play; Google's terms are between you and Google
   configure [--density N] [--software-gl]
-                              one full-screen window, screen density, slow GPU fallback
+                              one full-screen window without zoom effects, screen
+                              density, slow GPU fallback
   location [APK]              install the app that gives Waze and Maps the car's position
                               (default: the one built in android/location-helper)
   certify                     show the Android ID to register with Google, and how
@@ -172,6 +173,10 @@ EOF
         # The thin line and the swipes of a phone instead of three buttons.
         run waydroid shell -- cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
         run waydroid shell -- cmd uimode night yes
+        # Apps come and go without a zoom. animator_duration_scale stays as it is:
+        # the apps move their own content with it.
+        run waydroid shell -- settings put global window_animation_scale 0
+        run waydroid shell -- settings put global transition_animation_scale 0
         as_carlink waydroid session stop
         say "Done. Next, for Google Play: sudo deploy/waydroid-setup.sh certify"
         ;;

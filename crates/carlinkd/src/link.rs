@@ -336,6 +336,7 @@ async fn listen(
         .unwrap_or_else(|| DisplayInfo::new(1920, 720, 30));
     let mut hid = CarHidDecoder::new(link.cfg.carplay.voice, display);
     let mut reports: Option<JoinHandle<()>> = None;
+    let turns_wanted = watch::Sender::new(false);
     loop {
         tokio::select! {
             event = events.recv() => match event {
@@ -352,14 +353,30 @@ async fn listen(
                     if let Some(old) = reports.take() {
                         old.abort();
                     }
-                    reports = Some(tokio::spawn(report::run(link.hub.clone(), commands.clone())));
+                    let report = report::run(link.hub.clone(), commands.clone());
+                    let demo = link.cfg.iap2.guidance_demo.then(|| {
+                        let bus = link.vehicle_bus.clone();
+                        report::demo(bus, turns_wanted.subscribe(), commands.clone())
+                    });
+                    reports = Some(tokio::spawn(async move {
+                        match demo {
+                            Some(demo) => {
+                                tokio::join!(report, demo);
+                            }
+                            None => report.await,
+                        }
+                    }));
                 }
                 Some(Iap2Event::CarPlayStart(told)) => {
                     if link.fixed_hint.is_none() {
                         signals.hint.send_replace(Some(told));
                     }
                 }
+                Some(Iap2Event::RouteGuidance { wanted }) => {
+                    turns_wanted.send_replace(wanted);
+                }
                 Some(Iap2Event::LinkRestarted) => {
+                    turns_wanted.send_replace(false);
                     // The old address may be wrong now; the car tells it again.
                     signals.hint.send_replace(None);
                     signals.ready.send_replace(None);
@@ -474,6 +491,7 @@ fn on_event(link: &Arc<Link>, event: Iap2Event) {
         Iap2Event::Ready { .. }
         | Iap2Event::CarPlayStart(_)
         | Iap2Event::LinkRestarted
+        | Iap2Event::RouteGuidance { .. }
         | Iap2Event::Hid(_) => {}
     }
 }
@@ -728,6 +746,68 @@ mod tests {
         .unwrap();
         rig.stop.trigger();
         running.await.unwrap();
+    }
+
+    /// The first state the car's displays are told in a whole link, with the
+    /// demo route on and a car that stands still.
+    async fn first_turns(guidance_demo: bool) -> Option<carlink_iap2::csm::Message> {
+        let mut rig = rig().await;
+        let link = Arc::get_mut(&mut rig.link).unwrap();
+        Arc::make_mut(&mut link.cfg).iap2.guidance_demo = guidance_demo;
+        rig.link
+            .vehicle_bus
+            .apply(&carlink_core::VehicleReading::now(
+                DataSource::Mock,
+                carlink_core::VehicleSample::SpeedMps(0.0),
+            ));
+        let (phone, mut far) = BytePipe::pair(BYTE_PIPE_DEPTH);
+        let (sessions_tx, sessions) = mpsc::channel(1);
+        let running = tokio::spawn(run(rig.link.clone(), sessions, rig.shutdown.clone()));
+        let (session, _ended, _again) = session(phone);
+        sessions_tx.send(session).await.unwrap();
+        let _up = next(&mut rig.links).await;
+
+        // The location of the fake car has a speed; only ours counts here.
+        let mut car = FakeCar::new(FakeCarOptions {
+            route_guidance: true,
+            location: false,
+            ..FakeCarOptions::default()
+        });
+        for block in car.connect() {
+            far.tx.send(block).await.unwrap();
+        }
+        let mut asked = false;
+        let turns = async {
+            loop {
+                let block = far.rx.recv().await?;
+                for reply in car.handle_bytes(&block) {
+                    far.tx.send(reply).await.ok()?;
+                }
+                if car.authenticated && !asked {
+                    asked = true;
+                    car.ask_for_turns(&[1, 2]);
+                    for block in car.take_output() {
+                        far.tx.send(block).await.ok()?;
+                    }
+                }
+                let update = car.received.iter().find(|m| m.id == 0x5201);
+                if update.is_some() {
+                    return update.cloned();
+                }
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(2), turns).await;
+        rig.stop.trigger();
+        running.await.unwrap();
+        told.ok().flatten()
+    }
+
+    #[tokio::test]
+    async fn the_demo_route_reaches_the_car_only_when_it_is_on() {
+        let told = first_turns(true).await.expect("the demo route");
+        assert_eq!(told.u8_value(1), Some(1));
+        assert_eq!(told.text_value(3).as_deref(), Some("TEST Start"));
+        assert_eq!(first_turns(false).await, None);
     }
 
     #[tokio::test]

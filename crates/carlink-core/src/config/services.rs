@@ -726,6 +726,10 @@ pub struct PhoneConfig {
     pub auto_accept_pairing: bool,
     /// Bluetooth itself. Off switches the adapter off. Settings can change it.
     pub bluetooth: bool,
+    /// Bluetooth is on only while CarPlay runs in the car, and for a minute after,
+    /// or while a phone is being paired. Else the phone neither sees nor joins the
+    /// Pi, for example at home.
+    pub bluetooth_with_car: bool,
     /// Connect the paired phones by itself, the last one first. Settings can
     /// change it.
     pub auto_connect: bool,
@@ -766,6 +770,7 @@ impl Default for PhoneConfig {
             pairing_timeout_s: 180,
             auto_accept_pairing: false,
             bluetooth: true,
+            bluetooth_with_car: false,
             auto_connect: true,
             play_audio: true,
             reconnect_interval_s: 10,

@@ -54,6 +54,8 @@ pub(crate) struct Guard {
     slot_ms: Option<u64>,
     dialled: Option<Dialled>,
     answered_ms: Option<u64>,
+    /// `ShellState::call_failures` at the last picture.
+    failures: u64,
 }
 
 fn is_new(since: Option<u64>, now_ms: u64, ms: u64) -> bool {
@@ -122,6 +124,10 @@ impl ShellApp {
         let was = guard.call.replace(call);
         if was.is_some_and(|was| was != call) {
             guard.call_ms = Some(now_ms);
+            guard.answered_ms = None;
+        }
+        // It still rings: the next tap must count.
+        if std::mem::replace(&mut guard.failures, state.call_failures) != state.call_failures {
             guard.answered_ms = None;
         }
         if std::mem::replace(&mut guard.contacts, state.contacts_changed) != state.contacts_changed
@@ -338,6 +344,25 @@ mod tests {
         // Ending is always possible.
         let end = car.place("End call");
         assert_eq!(car.tap(end), [ShellCommand::Call(CallCommand::HangUp)]);
+    }
+
+    #[test]
+    fn an_answer_that_failed_can_be_tried_again_at_once() {
+        for command in ["call.answer", "call"] {
+            let mut car = Car::new(1334);
+            car.app.open(Screen::Phone);
+            car.call(CallStatus::Incoming);
+            car.pass(1_000);
+            let answer = car.place("Answer");
+            assert_eq!(car.tap(answer).len(), 1);
+            assert_eq!(car.tap(answer), []);
+            car.app.show_event(ShellEvent::CommandFailed {
+                command: command.into(),
+                error: ServiceError::timeout("Could not answer the call"),
+            });
+            car.pass(33);
+            assert_eq!(car.tap(answer), [ShellCommand::Call(CallCommand::Answer)]);
+        }
     }
 
     #[test]

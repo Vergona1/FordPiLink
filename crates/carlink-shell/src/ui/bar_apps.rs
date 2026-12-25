@@ -247,13 +247,25 @@ mod wanted_tests {
         assert_eq!(app.front_app(), Some(maps));
         assert!(app.wanted.is_none());
 
-        let (mut app, _) = tapped();
-        app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+        // One that is still asked for. The demo daemon has opened its app by now.
+        let asked = || {
+            let (mut app, maps) = tapped();
+            app.pump(1_100);
+            app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+            app.wanted = Some((maps.clone(), 1_100, app.state.launch_failures));
+            app.pump(6_000);
+            assert_eq!(app.front_app(), Some(maps), "it is still waited for");
+            app
+        };
+        let mut app = asked();
         app.show_event(ShellEvent::CommandFailed {
             command: "launch".into(),
             error: carlink_core::ServiceError::unavailable("no"),
         });
-        app.pump(1_600);
+        app.pump(6_100);
         assert_eq!(app.front_app(), Some(AppId::Waze), "it did not open");
+        let mut app = asked();
+        app.pump(13_100);
+        assert_eq!(app.front_app(), Some(AppId::Waze), "nobody said more");
     }
 }

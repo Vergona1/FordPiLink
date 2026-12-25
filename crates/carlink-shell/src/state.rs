@@ -223,6 +223,8 @@ pub struct ShellState {
     pub launch_failures: u64,
     /// The same for calls that were not placed.
     pub dial_failures: u64,
+    /// The same for the other call commands, such as an answer.
+    pub call_failures: u64,
     /// How often the list of the contacts became another one.
     pub contacts_changed: u64,
     /// The daemon sent a `Foreground` on this connection (its replay after `Hello`).
@@ -328,6 +330,7 @@ impl Default for ShellState {
             android_since: 0,
             launch_failures: 0,
             dial_failures: 0,
+            call_failures: 0,
             contacts_changed: 0,
             foreground_known: false,
             last_disconnect: None,
@@ -553,6 +556,8 @@ impl ShellState {
                 }
                 self.launch_failures += u64::from(command == "launch");
                 self.dial_failures += u64::from(command == "call.dial" || command == "call");
+                self.call_failures +=
+                    u64::from(command.starts_with("call") && command != "call.read_lists");
                 if command == "call.read_lists" {
                     self.asked = Asked::default();
                 }

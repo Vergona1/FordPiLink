@@ -463,11 +463,9 @@ async fn a_refused_start_is_served_by_the_pipeline_with_what_was_said() {
     assert_eq!(car.pauses(), 1, "the request was served");
     assert_eq!(car.pipeline_requests(), 2);
     assert!(car.heard_ms() > 0);
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("GPT-Live")))
-    );
+    // It was answered the other way: the driver has nothing to read or do.
+    let told = |e: &CoreEvent| matches!(e, CoreEvent::Toast { .. });
+    assert!(!events.iter().any(told), "{events:?}");
     assert_eq!(car.h.closes.load(Ordering::SeqCst), 1);
 
     // The refusal is remembered: the next press does not try again.
@@ -961,7 +959,7 @@ async fn endless_tool_rounds_and_endless_held_audio_are_cut_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_realtime_setting_says_so_and_uses_the_pipeline() {
+async fn the_realtime_setting_uses_the_pipeline_without_a_message() {
     install_crypto();
     let dir = tempfile::tempdir().expect("temp dir");
     let (mut h, _, _) = assistant_with_key_file(Mock::default(), dir.path()).await;
@@ -985,9 +983,8 @@ async fn the_realtime_setting_says_so_and_uses_the_pipeline() {
     stop.trigger();
     run.await.unwrap().unwrap();
     assert_eq!(h.music.pauses.load(Ordering::SeqCst), 1);
-    assert!(drain(&mut events).iter().any(
-        |e| matches!(e, CoreEvent::Toast { text, .. } if text.contains("realtime") && text.contains("pipeline"))
-    ));
+    let told = |e: &CoreEvent| matches!(e, CoreEvent::Toast { .. });
+    assert!(!drain(&mut events).iter().any(told));
 }
 
 /// Long enough for a turn end after 600 ms to be noticed.

@@ -356,7 +356,7 @@ pub async fn start(
     }
     if let Some(turns) = &turns {
         turns.follow_route(nav.route_app());
-        nav = nav.with_turns(turns.watch());
+        nav = nav.with_turns(turns.watch()).with_signs(turns.signs());
     }
     let nav = Arc::new(nav);
     let turns = turns.map(|turns| turns.watch());

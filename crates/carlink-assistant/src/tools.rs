@@ -516,8 +516,14 @@ fn build_definitions() -> Vec<ToolDef> {
         t(
             "trip_progress",
             Group::Navigation,
-            "Report the arrival time, the minutes and distance left and the next turn.",
-            empty(),
+            "Report the arrival time, the minutes and distance left and the next turn, also of a route the driver started by hand.",
+            object(
+                vec![(
+                    "only_turn",
+                    boolean("true when the driver asks only for the next turn; answers at once."),
+                )],
+                &[],
+            ),
         ),
         t(
             "report_road",
@@ -1069,18 +1075,22 @@ impl CarTools {
                 Ok(done(taken, |route| json!({"taken": route_json(&route)})))
             }
             "route_preferences" => self.route_preferences(args).await,
-            "trip_progress" => self.trip_progress().await,
+            "trip_progress" => self.trip_progress(args).await,
             "report_road" => self.report_road(args).await,
             "search_places" => self.search_places(args).await,
             "find_fuel" => self.find_fuel(args).await,
             "cancel_navigation" => self.nav_op(self.deps.navigator.cancel().await).await,
             "navigation_status" => {
                 let st = self.deps.navigator.status().await?;
+                let by_hand = st.navigating && st.destination.is_none();
                 Ok(ok_with(json!({
                     "ready": st.ready,
                     "navigating": st.navigating,
                     "app": st.app.map(NavApp::display_name),
                     "destination": st.destination.map(|d| d.label),
+                    "note": by_hand.then_some(
+                        "The driver started this route in the app; its destination is not known here."
+                    ),
                 })))
             }
             "phone_call" => self.phone_call(args).await,
@@ -1374,8 +1384,14 @@ impl CarTools {
         Ok(done(set, |()| json!({"set": without_nulls(json!(roads))})))
     }
 
-    async fn trip_progress(&self) -> ServiceResult<Value> {
-        let progress = match self.deps.navigator.progress().await {
+    async fn trip_progress(&self, args: &Value) -> ServiceResult<Value> {
+        let navigator = &self.deps.navigator;
+        let read = if flag(args, "only_turn") == Some(true) {
+            navigator.next_turn().await
+        } else {
+            navigator.progress().await
+        };
+        let progress = match read {
             Ok(p) if p == RouteProgress::default() => {
                 Err(ServiceError::not_found("the app shows no trip"))
             }

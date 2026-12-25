@@ -30,6 +30,8 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 axum.workspace = true
 if-addrs = "0.13"
+# The time of arrival in words.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 # In-process Spotify Connect device (cargo feature `librespot`, off by
 # default). librespot 0.8.0 checked on crates.io on 2026-12-23. Its TLS stack

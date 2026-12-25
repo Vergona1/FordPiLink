@@ -326,7 +326,8 @@ the table without a new build. It presses nothing when two elements fit equally 
   link.
 * **Waze comes to the front only when it has to**: not for the state of the drive when its notification
   has it. Google Maps comes to the front for that when the notification does not have it.
-* **`NavStatus`**: a route started by hand becomes known when an operation sees it (without its
+* **`NavStatus`**: a route started by hand becomes known at once from the live guidance
+  (`nav.control.turns`), else when an operation sees it (without its
   destination). It ends when an operation finds no route, when a look before the next destination finds
   none, or 10 minutes after it was last seen. If no app is known to guide, a cancel says so.
 * **Cancel** brings Waze to the front and presses its own Stop. When that does not work, the driver is told

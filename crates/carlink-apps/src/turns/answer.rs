@@ -3,6 +3,7 @@
 use carlink_core::ServiceResult;
 use carlink_core::config::Units;
 use carlink_core::nav::{Guidance, RouteProgress, Turn, TurnKind};
+use chrono::{DateTime, Local};
 
 /// Puts the turn as it is now in place of the one in `read`, which may be from an
 /// older screen. When the app could not be read, the turn is still an answer.
@@ -11,20 +12,42 @@ pub(crate) fn answer(
     now: &Guidance,
     units: Units,
 ) -> ServiceResult<RouteProgress> {
-    let Some(turn) = now.turns.first().and_then(words) else {
+    let Some(turn) = from_memory(now, units) else {
         return read;
     };
-    let mut told = read.unwrap_or_else(|_| RouteProgress {
+    Ok(match read {
+        Ok(read) => RouteProgress {
+            next_turn: turn.next_turn,
+            // Without one, the old distance would belong to another turn.
+            next_turn_distance: turn.next_turn_distance,
+            ..read
+        },
+        Err(_) => turn,
+    })
+}
+
+/// The next turn and what is known of the rest of the drive, without a look at the
+/// app. `None` without a turn.
+pub(crate) fn from_memory(now: &Guidance, units: Units) -> Option<RouteProgress> {
+    Some(RouteProgress {
+        next_turn: Some(now.turns.first().and_then(words)?),
+        next_turn_distance: now.metres_to_turn.map(|m| far(m, units)),
+        arrival: now.arrival.and_then(|at| clock(at, units)),
         minutes_left: now
             .seconds_left
             .and_then(|s| u32::try_from(s.div_ceil(60)).ok()),
         distance_left: now.metres_left.map(|m| far(m, units)),
-        ..RouteProgress::default()
-    });
-    told.next_turn = Some(turn);
-    // Without one, the old distance would belong to another turn.
-    told.next_turn_distance = now.metres_to_turn.map(|m| far(m, units));
-    Ok(told)
+    })
+}
+
+/// "5:42 PM", or "17:42" where distances are metric, as on the car screen.
+fn clock(unix_s: u64, units: Units) -> Option<String> {
+    let at = DateTime::from_timestamp(i64::try_from(unix_s).ok()?, 0)?;
+    let form = match units {
+        Units::Imperial => "%-I:%M %p",
+        Units::Metric => "%H:%M",
+    };
+    Some(at.with_timezone(&Local).format(form).to_string())
 }
 
 /// "Turn left onto Elm Ave"; only the road when the direction is not known.
@@ -122,6 +145,30 @@ mod tests {
             assert_eq!(far(metres, Units::Imperial), imperial);
             assert_eq!(far(metres, Units::Metric), metric);
         }
+    }
+
+    #[test]
+    fn the_memory_answers_with_all_it_knows() {
+        let mut now = Guidance {
+            turns: vec![turn(TurnKind::Left, "Elm Ave")],
+            metres_to_turn: Some(300),
+            metres_left: Some(3_862),
+            seconds_left: Some(910),
+            arrival: Some(1_700_000_000),
+            ..Guidance::default()
+        };
+        let told = from_memory(&now, Units::Metric).unwrap();
+        assert_eq!(told.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+        assert_eq!(told.next_turn_distance.as_deref(), Some("300 m"));
+        assert_eq!(told.distance_left.as_deref(), Some("3.9 km"));
+        assert_eq!(told.minutes_left, Some(16));
+        // The hour depends on where the test runs.
+        assert_eq!(told.arrival.as_deref().map(str::len), Some(5));
+        let imperial = from_memory(&now, Units::Imperial).unwrap().arrival.unwrap();
+        assert!(imperial.ends_with(" AM") || imperial.ends_with(" PM"));
+        assert!(!imperial.starts_with('0'));
+        now.turns.clear();
+        assert_eq!(from_memory(&now, Units::Metric), None);
     }
 
     #[test]

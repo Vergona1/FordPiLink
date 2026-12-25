@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use carlink_core::fsutil;
-use carlink_core::nav::{Guidance, NavApp};
+use carlink_core::nav::{Guidance, GuidanceState, NavApp};
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
 use carlink_core::vehicle::VehicleBus;
@@ -56,7 +56,7 @@ mod read;
 mod shapes;
 
 use crate::waze::TurnLabels;
-pub(crate) use answer::answer;
+pub(crate) use answer::{answer, from_memory};
 use grid::Grid;
 use panel::{Away, Piece, Trust, read_panel};
 pub use read::{IconTable, Nothing, read};
@@ -97,6 +97,47 @@ pub const ICONS_FILE: &str = "turn-icons.json";
 
 /// Name of the diagnostic in `general.data_dir`.
 pub const SHAPES_FILE: &str = "turn-shapes.txt";
+
+/// A notification or panel older than this is no sign of a route any more. Waze is
+/// not seen behind another app, and nobody tells when its route ends there.
+const SIGN_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Whether an app shows that a route runs in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sign {
+    #[default]
+    None,
+    /// What it showed last still stands, but nothing new came for a while.
+    Old,
+    Fresh,
+}
+
+/// The apps with a route, whoever started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Signs {
+    pub waze: Sign,
+    pub maps: Sign,
+}
+
+impl Signs {
+    /// The sign of one app.
+    pub fn of(self, app: NavApp) -> Sign {
+        match app {
+            NavApp::Waze => self.waze,
+            NavApp::GoogleMaps => self.maps,
+        }
+    }
+
+    /// The app that guides, when `known` is the one so far. An old sign begins
+    /// nothing, and never wins over a fresh one.
+    pub fn leader(self, known: Option<NavApp>) -> Option<NavApp> {
+        match (self.waze, self.maps) {
+            (Sign::Fresh, Sign::None | Sign::Old) => Some(NavApp::Waze),
+            (Sign::None | Sign::Old, Sign::Fresh) => Some(NavApp::GoogleMaps),
+            _ => known.filter(|app| self.of(*app) != Sign::None),
+        }
+    }
+}
 
 /// What a notification shows.
 pub struct Notice {
@@ -338,6 +379,7 @@ pub struct Turns {
     state: Mutex<State>,
     news: Notify,
     out: watch::Sender<Option<Guidance>>,
+    signs: watch::Sender<Signs>,
 }
 
 impl fmt::Debug for Turns {
@@ -380,6 +422,7 @@ impl Turns {
             }),
             news: Notify::new(),
             out: watch::Sender::new(None),
+            signs: watch::Sender::new(Signs::default()),
         }
     }
 
@@ -399,6 +442,13 @@ impl Turns {
     /// old. While there is one, it is sent again each second, also unchanged.
     pub fn watch(&self) -> watch::Receiver<Option<Guidance>> {
         self.out.subscribe()
+    }
+
+    /// Which apps have a route. Unlike [`Self::watch`] this does not depend on
+    /// [`Self::follow_route`], and an app that says nothing new at a light keeps its
+    /// sign for as long as its notification is there.
+    pub fn signs(&self) -> watch::Receiver<Signs> {
+        self.signs.subscribe()
     }
 
     /// `app` tells whose route is in use; the turns of the other app are not
@@ -541,6 +591,24 @@ impl Turns {
             let heading = v.heading_deg.filter(|h| h.is_fresh(stamp, SPEED_AGE_MS));
             (speed.map(|s| f64::from(s.value)), heading.map(|h| h.value))
         });
+        let mut signs = Signs::default();
+        for ((app, _), reading) in &state.readings {
+            let age = now.duration_since(reading.at);
+            if age >= SIGN_FOR || reading.guidance.state == GuidanceState::Arrived {
+                continue;
+            }
+            let sign = match app {
+                NavApp::Waze => &mut signs.waze,
+                NavApp::GoogleMaps => &mut signs.maps,
+            };
+            if age <= Guidance::FRESH + Guidance::COUNT_DOWN {
+                *sign = Sign::Fresh;
+            } else if *sign == Sign::None {
+                *sign = Sign::Old;
+            }
+        }
+        self.signs
+            .send_if_modified(|told| std::mem::replace(told, signs) != signs);
         let route = self.route.get().and_then(|app| app());
         let mut apps = state.readings.keys().map(|(app, _)| *app);
         let first = apps.next();
@@ -915,6 +983,63 @@ mod tests {
         turns.hear(&gone("a"));
         assert_eq!(metres(&turns), Some(900));
         assert_eq!(from(), Some(NavApp::GoogleMaps));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_with_a_route_shows_a_sign_until_its_notification_goes() {
+        const MAPS: &str = "com.google.android.apps.maps";
+        let turns = turns(None);
+        let (_handle, stop) = ShutdownHandle::new();
+        tokio::spawn(turns.clone().keep_pace(stop));
+        let signs = turns.signs();
+        let now = || *signs.borrow();
+        assert_eq!(now(), Signs::default());
+        // Also the app whose turns are not handed out.
+        turns.follow_route(|| Some(NavApp::Waze));
+        turns.hear(&shown(MAPS, "m", "900 m", 0));
+        assert_eq!((now().maps, now().waze), (Sign::Fresh, Sign::None));
+        assert_eq!(metres(&turns), None);
+        // At a light nothing new comes.
+        sleep(PACE * 60).await;
+        assert_eq!(now().maps, Sign::Old);
+        turns.hear(&panel("names", &HALF_A_MILE));
+        assert_eq!((now().maps, now().waze), (Sign::Old, Sign::Fresh));
+        turns.hear(&panel("away", &[]));
+        sleep(PACE * 542).await;
+        assert_eq!((now().maps, now().waze), (Sign::None, Sign::Old));
+        turns.hear(&gone("a"));
+        assert_eq!(now(), Signs::default());
+        // One that was there long before the link.
+        turns.hear(&shown(MAPS, "m", "900 m", 3_600_000));
+        assert_eq!(now(), Signs::default());
+        turns.hear(&shown(MAPS, "m", "900 m", 0));
+        turns.forget();
+        assert_eq!(now(), Signs::default());
+    }
+
+    #[test]
+    fn a_stale_sign_begins_nothing_and_never_wins() {
+        use NavApp::{GoogleMaps, Waze};
+        use Sign::{Fresh, None as No, Old};
+        for (waze, maps, known, leads) in [
+            (No, No, Some(Waze), None),
+            (Old, No, None, None),
+            (Old, No, Some(Waze), Some(Waze)),
+            (Old, No, Some(GoogleMaps), None),
+            (Fresh, No, None, Some(Waze)),
+            (Old, Fresh, Some(Waze), Some(GoogleMaps)),
+            (Fresh, Old, Some(GoogleMaps), Some(Waze)),
+            (Fresh, Fresh, None, None),
+            (Fresh, Fresh, Some(GoogleMaps), Some(GoogleMaps)),
+            (Old, Old, Some(Waze), Some(Waze)),
+            (Old, Old, None, None),
+        ] {
+            assert_eq!(
+                Signs { waze, maps }.leader(known),
+                leads,
+                "{waze:?} {maps:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

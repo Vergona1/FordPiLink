@@ -1024,6 +1024,154 @@ async fn the_turn_that_is_read_all_the_time_goes_before_old_lines() {
     assert!(b.nav.progress().await.is_err());
 }
 
+/// A bench with the live guidance, and what feeds it.
+fn guided() -> (Bench, watch::Sender<Option<Guidance>>, watch::Sender<Signs>) {
+    let mut b = bench(None);
+    let (turns, turns_rx) = watch::channel(None);
+    let (signs, signs_rx) = watch::channel(Signs::default());
+    let nav = Arc::into_inner(b.nav).unwrap();
+    b.nav = Arc::new(nav.with_turns(turns_rx).with_signs(signs_rx));
+    (b, turns, signs)
+}
+
+fn sign(app: NavApp, sign: Sign) -> Signs {
+    let mut signs = Signs::default();
+    match app {
+        NavApp::Waze => signs.waze = sign,
+        NavApp::GoogleMaps => signs.maps = sign,
+    }
+    signs
+}
+
+fn turn_of(app: NavApp) -> Guidance {
+    use carlink_core::nav::{Turn, TurnKind};
+    Guidance {
+        app: Some(app),
+        turns: vec![Turn {
+            kind: TurnKind::Left,
+            road: Some("Elm Ave".into()),
+            metres: None,
+        }],
+        metres_to_turn: Some(152),
+        ..Guidance::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_started_by_hand_is_known_answered_and_ended() {
+    let (b, turns, signs) = guided();
+    let now = Instant::now();
+    b.nav.follow_signs(now);
+    assert!(!b.nav.is_navigating());
+    // An old notification begins nothing.
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Old));
+    b.nav.follow_signs(now);
+    assert!(!b.nav.is_navigating());
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Fresh));
+    turns.send_replace(Some(Guidance {
+        metres_left: Some(3_862),
+        seconds_left: Some(910),
+        ..turn_of(NavApp::GoogleMaps)
+    }));
+    b.nav.follow_signs(now);
+    let status = b.nav.status().await.unwrap();
+    assert!(status.navigating && status.destination.is_none());
+    assert_eq!(status.app, Some(NavApp::GoogleMaps));
+    assert_eq!(b.nav.route_app()(), Some(NavApp::GoogleMaps));
+    // Android does not even answer, and nothing comes to the front.
+    b.car.state().linked = false;
+    let drive = b.nav.progress().await.unwrap();
+    assert_eq!(drive.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+    assert_eq!(drive.minutes_left, Some(16));
+    assert_eq!(drive.distance_left.as_deref(), Some("2.4 mi"));
+    assert!(b.car.state().launched.is_empty());
+    b.car.state().linked = true;
+    // A change that needs the destination says why it cannot be made.
+    let avoid = RoutePreferences {
+        avoid_tolls: Some(true),
+        ..RoutePreferences::default()
+    };
+    let refused = b.nav.set_route_preferences(avoid).await.unwrap_err();
+    assert!(refused.message().contains("by hand"));
+    // It ends like any other, and the notification that is still there does not
+    // bring it back.
+    b.nav.cancel().await.unwrap();
+    assert_eq!(b.car.state().stopped, [NavApp::GoogleMaps.package()]);
+    b.nav.follow_signs(now);
+    assert!(!b.nav.is_navigating());
+    signs.send_replace(Signs::default());
+    b.nav.follow_signs(now);
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Fresh));
+    b.nav.follow_signs(now);
+    assert!(b.nav.is_navigating(), "the next one counts again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_guidance_ends_a_route_started_by_hand_only() {
+    let (b, _turns, signs) = guided();
+    let start = Instant::now();
+    let after = |s: u64| start + Duration::from_secs(s);
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Fresh));
+    b.nav.follow_signs(start);
+    // A long light, and a notification that is gone for a moment.
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Old));
+    b.nav.follow_signs(after(300));
+    signs.send_replace(Signs::default());
+    b.nav.follow_signs(after(310));
+    assert!(b.nav.is_navigating());
+    b.nav.follow_signs(after(321));
+    assert!(!b.nav.is_navigating());
+    // The driver goes on in the other app: the old sign does not hold him.
+    signs.send_replace(sign(NavApp::GoogleMaps, Sign::Fresh));
+    b.nav.follow_signs(after(330));
+    signs.send_replace(Signs {
+        waze: Sign::Fresh,
+        maps: Sign::Old,
+    });
+    b.nav.follow_signs(after(340));
+    assert_eq!(b.nav.route_app()(), Some(NavApp::Waze));
+    // A route from here keeps its app and its destination.
+    b.drive(NavApp::Waze, at("Lake", 30.5, -97.5)).await;
+    for now in [sign(NavApp::GoogleMaps, Sign::Fresh), Signs::default()] {
+        signs.send_replace(now);
+        b.nav.follow_signs(after(1_000));
+        b.nav.follow_signs(after(2_000));
+        let s = lock(&b.nav.status).clone();
+        assert_eq!((s.app, s.navigating), (Some(NavApp::Waze), true));
+        assert_eq!(s.destination.unwrap().label, "Lake");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_about_the_turn_leaves_waze_where_it_is() {
+    let (b, turns, signs) = guided();
+    b.car.state().page = Page::Away;
+    signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+    b.nav.follow_signs(Instant::now());
+    // The panel of Waze has the turn, and nothing of the rest of the drive.
+    turns.send_replace(Some(turn_of(NavApp::Waze)));
+    let told = b.nav.next_turn().await.unwrap();
+    assert_eq!(told.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+    assert_eq!(told.next_turn_distance.as_deref(), Some("500 ft"));
+    assert_eq!(b.car.state().page, Page::Away);
+    // The turn of another app is no answer: then Waze is looked at.
+    turns.send_replace(Some(turn_of(NavApp::GoogleMaps)));
+    let told = b.nav.next_turn().await.unwrap();
+    assert_ne!(told.next_turn.as_deref(), Some("Turn left onto Elm Ave"));
+    assert_ne!(b.car.state().page, Page::Away);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watch_follows_the_guidance_at_once() {
+    let (b, _turns, signs) = guided();
+    let (_handle, stop) = carlink_core::ShutdownHandle::new();
+    spawn_arrival_watch(b.nav.clone(), VehicleBus::new(5_000), stop);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    signs.send_replace(sign(NavApp::Waze, Sign::Fresh));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(b.nav.is_navigating());
+}
+
 #[test]
 fn a_stop_goes_where_it_costs_least() {
     let car = Some(GeoPoint::new(30.0, -97.0));

@@ -11,6 +11,10 @@
 //! and nothing announces it. Then it is done again and again at a calm pace, as long as
 //! there is something worth it.
 //!
+//! In P the files of Waze that hold a sign-in are copied as well ([`keep`]), at once and
+//! again when they have changed. No app is paused or closed for it, and with the next gear
+//! it simply ends.
+//!
 //! It makes a damage rarer and cannot rule it out: an app may write right after it.
 
 use std::path::{Path, PathBuf};
@@ -102,6 +106,56 @@ impl Moments {
     /// The truck is parked or the car is gone.
     fn ends(&self) -> bool {
         self.motion == Some(MotionState::Parked) || !self.session
+    }
+}
+
+/// When the good copies are made. The time is passed in.
+#[derive(Debug, Default)]
+struct Copies {
+    /// The next one, while the truck is parked.
+    next: Option<Instant>,
+}
+
+impl Copies {
+    /// Whether one is due, and whether it is the first of this stay in P.
+    fn see(&mut self, motion: MotionState, now: Instant) -> Option<bool> {
+        match motion {
+            MotionState::Moving | MotionState::Stopped => self.next = None,
+            MotionState::Parked if self.next.is_none() => {
+                self.next = Some(now);
+                return Some(true);
+            }
+            // A truck that is switched off tells no gear any more, and is still parked.
+            MotionState::Parked | MotionState::Unknown => {}
+        }
+        self.next.is_some_and(|at| at <= now).then_some(false)
+    }
+}
+
+/// Has good copies made while the truck is parked, until the daemon stops. `copy` tells
+/// how long to wait for the next.
+pub async fn keep<F: Future<Output = Duration>>(
+    cfg: CurrentConfig,
+    vehicle: VehicleBus,
+    copy: impl Fn(bool) -> F,
+    mut stop: Shutdown,
+) {
+    let work = async {
+        let mut tick = tokio::time::interval(LOOK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut copies = Copies::default();
+        loop {
+            tick.tick().await;
+            let motion = cfg.get().motion(&vehicle.snapshot(), Stamp::now());
+            if let Some(anew) = copies.see(motion, Instant::now()) {
+                let pause = copy(anew).await;
+                copies.next = Some(Instant::now() + pause);
+            }
+        }
+    };
+    tokio::select! {
+        () = stop.wait() => {}
+        () = work => {}
     }
 }
 
@@ -270,6 +324,30 @@ mod tests {
         assert_eq!(writes(&mut m, start, Some(4000)), 100);
         m.see_link(LinkPhase::Streaming, start);
         assert_eq!(writes(&mut m, start, Some(4000)), 0, "it is back");
+    }
+
+    #[test]
+    fn good_copies_are_made_in_p_only_and_at_once() {
+        let (mut c, start) = (Copies::default(), Instant::now());
+        // Nothing is known yet, and on the road.
+        for motion in [
+            MotionState::Unknown,
+            MotionState::Moving,
+            MotionState::Stopped,
+        ] {
+            assert_eq!(c.see(motion, start), None);
+        }
+        assert_eq!(c.see(MotionState::Parked, start), Some(true));
+        c.next = Some(after(start, 5));
+        assert_eq!(c.see(MotionState::Parked, after(start, 4)), None);
+        assert_eq!(c.see(MotionState::Parked, after(start, 5)), Some(false));
+        // Switched off: the gear is not told any more.
+        c.next = Some(after(start, 10));
+        assert_eq!(c.see(MotionState::Unknown, after(start, 10)), Some(false));
+        // He drives on, and parks again.
+        assert_eq!(c.see(MotionState::Moving, after(start, 20)), None);
+        assert_eq!(c.see(MotionState::Unknown, after(start, 21)), None);
+        assert_eq!(c.see(MotionState::Parked, after(start, 22)), Some(true));
     }
 
     #[test]

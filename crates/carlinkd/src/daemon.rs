@@ -557,6 +557,16 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             stop_rx.clone(),
         )
     });
+    let (seen, stop_rx) = (settings.watch(), shutdown.clone());
+    let (truck, android) = (vehicle_bus.clone(), apps.android.clone());
+    restarting("good copies", &shutdown, move || {
+        let android = android.clone();
+        let copy = move |anew| {
+            let android = android.clone();
+            async move { android.keep_files(anew).await }
+        };
+        flush::keep(seen.clone(), truck.clone(), copy, stop_rx.clone())
+    });
     let last_drive = Resume::new(resume::Deps {
         hub: hub.clone(),
         events: events.clone(),

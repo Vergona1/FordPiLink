@@ -11,6 +11,9 @@
 //!   damaged. Such a file is never just removed, and one that is gone takes no copy
 //!   with it
 //!
+//! While the truck is parked the last copy is made again as soon as such a file has
+//! changed, also when the app runs ([`keep`]): the next thing may be the power cut.
+//!
 //! Nothing here opens the file of an app with SQLite. It is copied together with its
 //! `-wal` and `-journal`, and the copy is checked: SQLite first finishes there what the
 //! power cut left open, as the app would, and the original stays as it is. The check is
@@ -55,6 +58,11 @@ const ENDS: Duration = Duration::from_millis(1500);
 /// Larger caches, and larger files of the other kind, are not looked at.
 const MAX_CACHE: u64 = 256 << 20;
 const MAX_KEPT: u64 = 32 << 20;
+/// So much is written to the card in a second at most while the truck is parked. A file
+/// of 600 kB may follow each change after 5 s, a larger one waits longer.
+const KEEP_PACE: u64 = 128 << 10;
+/// After a check without an answer it is not made again before this, in seconds.
+const KEEP_BREATH: u64 = 30;
 /// What SQLite puts beside a database.
 const BESIDE: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// What Android leaves in the folder of an app whose data the owner cleared.
@@ -462,10 +470,20 @@ pub fn heal(package: &str) -> Result<String> {
 
 /// Checks the caches of an app that runs, and changes nothing.
 pub fn look(package: &str) -> Result<String> {
-    // The picture for the car goes first.
+    step_back();
+    on_the_pi(|places| places.look(package))
+}
+
+/// Makes the good copies of an app that may run, and changes nothing of the app.
+pub fn keep(package: &str) -> Result<String> {
+    step_back();
+    on_the_pi(|places| places.keep(package))
+}
+
+/// The picture for the car goes first.
+fn step_back() {
     #[cfg(target_os = "linux")]
     let _ = rustix::process::nice(10);
-    on_the_pi(|places| places.look(package))
 }
 
 fn on_the_pi(work: impl FnOnce(&Places<'_>) -> Result<String>) -> Result<String> {
@@ -537,6 +555,8 @@ impl Places<'_> {
         if self.stays(uid) {
             return Ok("busy\n".to_owned());
         }
+        // A `keep` that is at work ends soon. Without the turn it is still right to mend.
+        let _turn = self.turn(self.until);
         Ok(answers(files_of(package), |file| {
             self.heal_one(package, &app, uid, file)
         }))
@@ -566,6 +586,93 @@ impl Places<'_> {
         }))
     }
 
+    /// Only one call at a time writes good copies. `None` when another one still does then.
+    fn turn(&self, until: Instant) -> Option<File> {
+        own_folder(self.kept).ok()?;
+        let mut open = File::options();
+        let lock = open.write(true).create(true).truncate(false);
+        let lock = lock.open(self.kept.join("lock")).ok()?;
+        while lock.try_lock().is_err() {
+            if Instant::now() >= until {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Some(lock)
+    }
+
+    fn keep(&self, package: &str) -> Result<String> {
+        let Some((app, uid)) = self.app(package)? else {
+            return Ok("absent\n".to_owned());
+        };
+        let Some(_turn) = self.turn(Instant::now()) else {
+            return Ok("busy\n".to_owned());
+        };
+        let mut rest = 0;
+        let files = files_of(package).iter().filter(|f| f.kind == Kind::Kept);
+        let mut answer = answers(files, |file| {
+            let done = self.keep_one(package, &app, uid, file);
+            rest += match &done {
+                Ok(("saved", written)) => written / KEEP_PACE,
+                Ok(("unknown", _)) | Err(_) => KEEP_BREATH,
+                Ok(_) => 0,
+            };
+            Ok(done?.0)
+        });
+        if rest > 0 {
+            answer.push_str(&format!("rest={rest}\n"));
+        }
+        Ok(answer)
+    }
+
+    /// The word for one file, and how large its good copy is.
+    fn keep_one(
+        &self,
+        package: &str,
+        app: &Folder,
+        uid: u32,
+        file: &Known,
+    ) -> Result<(&'static str, u64)> {
+        // One that is gone is for `heal`: it can tell why.
+        let Some(folder) = app.again()?.below(file.folder)? else {
+            return Ok(("missing", 0));
+        };
+        let live = folder.stamp(file.file);
+        if live[0].is_none() {
+            return Ok(("missing", 0));
+        }
+        let (kept, name) = (self.kept_folder(package)?, format!("{}.db", file.name));
+        // In memory: it is forgotten with each start of the Pi.
+        let note = self.work.join(format!("{package}.{}.seen", file.name));
+        let seen = std::fs::read_to_string(&note).unwrap_or_default();
+        let (aged, seen) = seen.split_once('\n').unwrap_or_default();
+        let mut aged = aged == "aged";
+        if seen == format!("{live:?} {:?}", kept.stamp(&name)) {
+            return Ok(("same", 0));
+        }
+        let Some((found, bench)) = self.examine(&folder, file, uid)? else {
+            return Ok(("missing", 0));
+        };
+        // A copy that was made while the app wrote says nothing.
+        if folder.stamp(file.file) != live {
+            return Ok(("changing", 0));
+        }
+        let word = match found {
+            Found::Unknown => return Ok(("unknown", 0)),
+            Found::Damaged => "damaged",
+            // The older copy is from an earlier stay in P, not from some seconds ago.
+            Found::Good => {
+                let word = self.save(package, &folder, file, uid, &bench, Some(!aged))?;
+                aged |= word == "saved";
+                word
+            }
+        };
+        let last = kept.stamp(&name);
+        let first = if aged { "aged" } else { "" };
+        std::fs::write(&note, format!("{first}\n{live:?} {last:?}"))?;
+        Ok((word, last[0].map_or(0, |(size, _)| size)))
+    }
+
     fn heal_one(
         &self,
         package: &str,
@@ -589,8 +696,7 @@ impl Places<'_> {
             (Found::Unknown, _) => return Ok("unknown"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
-                let saved = self.save(package, &folder, file, uid, &bench)?;
-                return Ok(if saved { "saved" } else { "ok" });
+                return self.save(package, &folder, file, uid, &bench, None);
             }
             (Found::Damaged, _) => drop(bench),
         }
@@ -728,8 +834,12 @@ impl Places<'_> {
         Ok(())
     }
 
-    /// Keeps the checked copy. `false` when it is there already: the card is not written
-    /// for nothing.
+    /// Keeps the checked copy: `saved`, or `ok` when it is there already, because the card
+    /// is not written for nothing.
+    ///
+    /// `parked` is set while the app may run, and says whether the last copy may become the
+    /// older one. A file that has lost much since then is `poorer` and not taken: the next
+    /// start does that, and keeps the richer one as the older copy.
     fn save(
         &self,
         package: &str,
@@ -737,29 +847,40 @@ impl Places<'_> {
         file: &Known,
         uid: u32,
         bench: &Bench,
-    ) -> Result<bool> {
+        parked: Option<bool>,
+    ) -> Result<&'static str> {
         let Some((_, owner)) = live.file_of(file.file, uid)? else {
-            return Ok(false);
+            return Ok("missing");
         };
-        let bench = Folder::open(&bench.0)?.context("the copy is gone")?;
-        let good = bench.file_of("good.db", uid)?;
+        let checked = Folder::open(&bench.0)?.context("the copy is gone")?;
+        let good = checked.file_of("good.db", uid)?;
         let good = whole(good.context("SQLite made no copy")?.0)?;
         let (kept, name) = (self.kept_folder(package)?, format!("{}.db", file.name));
         if let Some(last) = kept.read(&name)? {
             let of = Owner::of(&last.metadata()?);
             let last = whole(last)?;
             if of == owner && last == good {
-                return Ok(false);
+                return Ok("ok");
             }
             if of.uid != uid {
                 // Of an app that was there before this one.
                 self.forget(package, file)?;
-            } else if last != good && self.may_age(&kept, file, &last, of)? {
-                kept.put(&format!("{}.old.db", file.name), &last, of)?;
+            } else if last != good {
+                if parked.is_some() {
+                    fill(bench, "old.db", &last, owner)?;
+                    match self.ask(bench, owner, "compare")?.as_str() {
+                        "ok" => {}
+                        "poorer" => return Ok("poorer"),
+                        _ => bail!("the copies could not be compared"),
+                    }
+                }
+                if parked != Some(false) && self.may_age(&kept, file, &last, of)? {
+                    kept.put(&format!("{}.old.db", file.name), &last, of)?;
+                }
             }
         }
         kept.put(&name, &good, owner)?;
-        Ok(true)
+        Ok("saved")
     }
 
     /// Whether the last copy becomes the older one. Not when the card has damaged it, and

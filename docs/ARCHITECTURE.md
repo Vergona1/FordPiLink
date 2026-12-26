@@ -471,7 +471,7 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
 * The `-wal`, `-shm` and `-journal` of a file that goes are removed first and written to the card, because a new
   file would take them for its own.
 * The good copies are in `/var/lib/carlink-keep` (root, 0700) with the owner and the rights of the original. SQLite's
-  backup makes them from the checked copy, at a start and only when something changed. There are two of each: the last
+  backup makes them from the checked copy, at a start and in P (see below), and only when something changed. There are two of each: the last
   one (`user.db`), and an older one (`user.old.db`). The last one becomes the older one at the next change, but not when it is damaged or poorer: a
   table is gone or has lost all its rows, or less than half of the rows or pages is left. So a new file without a
   sign-in, which an app may make when it has lost the old one, never drives out the older copy. When the live file is damaged
@@ -486,7 +486,7 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
 * When the map is gray and the log says `tiles=ok`, the tile file has to go by hand: stop Waze, remove `tiles_nt.db` and what is beside it, open Waze.
   *Proposal, not built:* a button "Load Waze's map again" in Settings under Apps, which does that. To remove the file by itself because it was
   written shortly before a cut would be wrong: Waze writes it on most drives, and without internet there would be no map at all.
-* The good copy is from the last start: what was changed in Waze during the last drive is lost when it is needed.
+* The good copy is from the last stay in P: what Waze changed after that is lost when the copy is needed.
 * Google Maps has no file in the list: none was seen damaged, and which of its files is only a cache is not known.
 * UNCONFIRMED: where `user.db` and `waze_config.db` are (two places are tried, one that is not there says
   `missing`), that the user of an app has the same number outside the container, and the time all this takes on the Pi. The log
@@ -508,6 +508,21 @@ again 4 s later, for what the apps write then), and before `carlinkd` gives the 
 signal in the project; these are the nearest ones. An engine that is switched off right after P may be faster.
 In P, and after a session has ended, nothing announces the cut. There it writes again every 6 s, but only while `Dirty` in `/proc/meminfo` is
 256 kB or more, so that a truck that stands with nothing to do does not wear the card. Less than that waits for the kernel, some 13 s at most.
+
+**Good copies in P.** The owner chose gear P as the moment to be ready for the cut. With it (within a second) `carlinkd` asks for
+`carlink-intent keep-files waze`, and again every 5 s until the truck drives on. No app is closed or paused, and nothing is shown.
+
+* It only reads the files of Waze, which goes on running, and it runs with low priority. A copy counts only when the file, its `-wal` and its
+  `-journal` were the same before and after it, and when `quick_check` finds it whole; what Waze has not finished is not in it.
+* A file that has not changed since the last look costs one look at its size and time (kept in `/run/carlink-db`), without Python.
+* A larger file waits longer after each copy: 128 kB are written in a second on average, so that the card is not worn.
+* A file that has lost much (the rule of the older copy above) does not replace the good one while the truck is parked: `poorer`. The next start
+  takes it and keeps the richer one as the older copy. The older copy changes once at most for each start of the Pi here, so it is not from some seconds ago.
+* A truck that is switched off tells no gear any more. That counts as still parked.
+* The tiles are not copied: they are large, only a cache, and Waze loads them again.
+* Not covered: a cut in the middle of Waze's own write. For that there are the check at the start and these copies.
+* UNCONFIRMED on the Pi: the time it takes, and that nobody sees it in the picture. The log line "good copies of the files of Waze" has `took_ms`.
+
 `deploy/sysctl/90-carlink.conf` has the kernel write changed data after 10 s in place of 30 s.
 
 *Not changed: ext4 `commit` (5 s).* It says how often the file system's own journal is closed. In the mode of the

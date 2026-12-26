@@ -49,6 +49,11 @@
 //!   `unknown`; or only `busy` or `absent`
 //! - `look-files <waze|gmaps>`: checks the caches of an app that may run, and changes
 //!   nothing; prints `ok`, `damaged`, `changing`, `missing` or `unknown` for each
+//! - `keep-files <waze|gmaps>`: makes good copies of the files with a sign-in while the
+//!   app may run, and changes nothing of the app; prints `same` (not changed since the
+//!   last call), `saved`, `ok`, `poorer` (much is gone, so the copy stays), `damaged`,
+//!   `changing`, `missing` or `unknown` for each, and `rest=<s>` when the next call should
+//!   wait so long; or only `busy` or `absent`
 //! - `night <yes|no>`: dark or light colours for the apps that follow Android
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
@@ -216,6 +221,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["keep"] => keep().map(Some),
         ["heal-files", tag] => files::heal(app_of(tag)?.1).map(Some),
         ["look-files", tag] => files::look(app_of(tag)?.1).map(Some),
+        ["keep-files", tag] => files::keep(app_of(tag)?.1).map(Some),
         ["night", dark] => night(dark).map(|()| None),
         ["location", lat, lon, acc] => location(lat, lon, acc).map(Some),
         ["companion", host] => companion(host, std::io::stdin()).map(Some),
@@ -224,7 +230,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["turns", "off"] => turns(false).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | heal-files <waze|gmaps> | look-files <waze|gmaps> | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | heal-files <waze|gmaps> | look-files <waze|gmaps> | keep-files <waze|gmaps> | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | has-companion"
         ),
     }
 }

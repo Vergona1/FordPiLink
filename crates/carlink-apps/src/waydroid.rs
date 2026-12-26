@@ -353,6 +353,12 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     fn may_have_run(&self, _app: NavApp) -> bool {
         true
     }
+    /// Makes good copies of the files of the map apps that hold a sign-in, for the day a
+    /// power cut damages them. No app notices. `anew` is the first time in this stay in P.
+    /// Tells when it is worth the next look.
+    async fn keep_files(&self, _anew: bool) -> Duration {
+        Duration::from_secs(3600)
+    }
     /// Presses a key in the focused field.
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
     /// What the Spotify app does. Android tells no position in the song.
@@ -458,6 +464,8 @@ struct State {
     /// The files of Waze were checked, see `files.rs`.
     mended: bool,
     mend_tries: u32,
+    /// What the log says already of their good copies in this stay in P.
+    kept_words: String,
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,
@@ -1763,6 +1771,10 @@ impl AndroidHost for Waydroid {
         Waydroid::may_have_run(self, app)
     }
 
+    async fn keep_files(&self, anew: bool) -> Duration {
+        Waydroid::keep_files(self, anew).await
+    }
+
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
         Waydroid::press(self, key).await
     }
@@ -2249,6 +2261,8 @@ pub(crate) mod tests {
                      if \"%1\"==\"look-files\" if exist \"%~dp0blind\" exit /b 1\r\n\
                      if \"%1\"==\"heal-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
                      if \"%1\"==\"look-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
+                     if \"%1\"==\"keep-files\" if exist \"%~dp0blind\" goto old\r\n\
+                     if \"%1\"==\"keep-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
                      if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
                      if \"%1\"==\"drawn\" if exist \"%~dp0picture\" type \"%~dp0picture\"\r\n\
@@ -2298,6 +2312,8 @@ pub(crate) mod tests {
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
                      redraw) if [ -e \"$d/redraws\" ]; then cat \"$d/redraws\"; fi;;\n\
                      heal-files|look-files) [ ! -e \"$d/blind\" ] || exit 1\n\
+                     if [ -e \"$d/files\" ]; then cat \"$d/files\"; fi;;\n\
+                     keep-files) [ ! -e \"$d/blind\" ] || { echo usage: >&2; exit 1; }\n\
                      if [ -e \"$d/files\" ]; then cat \"$d/files\"; fi;;\n\
                      open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
                      drawn) if [ -e \"$d/picture\" ]; then cat \"$d/picture\"; \

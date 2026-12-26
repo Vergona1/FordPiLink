@@ -72,6 +72,14 @@ impl Phone {
         word(&self.with(|p| p.look(APP)).unwrap(), "tiles")
     }
 
+    /// The word for the sign-in file, while the app runs.
+    fn keep(&self) -> String {
+        self.runs.set(u32::MAX);
+        let answer = self.with(|p| p.keep(APP)).unwrap();
+        self.runs.set(0);
+        word(&answer, "user")
+    }
+
     fn sql(&self, file: &str, script: &str) {
         let code = "import sqlite3, os, sys\n\
                     c = sqlite3.connect(sys.argv[1], isolation_level=None)\n\
@@ -256,6 +264,117 @@ fn a_new_empty_file_of_the_app_does_not_replace_the_older_copy() {
     assert_eq!(older().unwrap(), before);
 }
 
+#[test]
+fn in_p_the_copy_follows_each_change_while_the_app_runs() {
+    let Some(phone) = Phone::new() else { return };
+    let last = || std::fs::read(phone.kept("user.db")).unwrap();
+    let older = || std::fs::read(phone.kept("user.old.db"));
+    let change = |n: u32| {
+        let sql = format!("c.execute('delete from t where id = {n}')\nc.close()");
+        phone.sql(USER, &sql);
+        std::fs::read(phone.at(USER)).unwrap()
+    };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    let start = last();
+    assert_eq!(phone.keep(), "ok", "it is there from the start");
+    assert_eq!(phone.keep(), "same");
+    let live = change(1);
+    assert_eq!(phone.keep(), "saved");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), live, "only copied");
+    assert_ne!(last(), start);
+    assert_eq!(phone.keep(), "same", "nothing is written for nothing");
+    // The older one stays the one of the start, however often the file changes.
+    for n in 2..5 {
+        change(n);
+        assert_eq!(phone.keep(), "saved");
+        assert_eq!(older().unwrap(), start);
+    }
+    // A copy that went away is made again.
+    std::fs::remove_file(phone.kept("user.db")).unwrap();
+    assert_eq!(phone.keep(), "saved");
+    // It is what comes back after a cut.
+    let kept = last();
+    std::fs::write(phone.at(USER), &kept[..9000]).unwrap();
+    assert_eq!(phone.keep(), "damaged");
+    assert_eq!(last(), kept);
+    assert_eq!(phone.heal("user"), "restored");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), kept);
+}
+
+#[test]
+fn in_p_a_file_that_lost_its_content_replaces_nothing() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    assert_eq!(phone.keep(), "saved");
+    let rich = std::fs::read(phone.kept("user.db")).unwrap();
+    std::fs::remove_file(phone.at(USER)).unwrap();
+    assert_eq!(phone.keep(), "missing");
+    phone.sql(
+        USER,
+        "c.execute('create table t(id integer primary key, b blob)')\nc.close()",
+    );
+    assert_eq!(phone.keep(), "poorer");
+    assert_eq!(phone.keep(), "same");
+    assert_eq!(std::fs::read(phone.kept("user.db")).unwrap(), rich);
+    // The next start takes it, and the richer one becomes the older one.
+    assert_eq!(phone.heal("user"), "saved");
+    assert_eq!(std::fs::read(phone.kept("user.old.db")).unwrap(), rich);
+}
+
+#[test]
+fn in_p_what_a_running_app_has_not_finished_is_not_in_the_copy() {
+    let Some(phone) = Phone::new() else { return };
+    for mode in ["wal", "delete"] {
+        phone.make(USER);
+        let _ = std::fs::remove_file(phone.kept("user.db"));
+        // The app holds the file open, in the middle of a change.
+        let code = "import sqlite3, sys\n\
+                    c = sqlite3.connect(sys.argv[1], isolation_level=None)\n\
+                    c.execute('pragma journal_mode=' + sys.argv[2])\n\
+                    c.execute('insert into t(b) values(1)')\n\
+                    c.execute('pragma cache_size=2')\n\
+                    c.execute('begin')\n\
+                    c.execute('update t set b = zeroblob(900)')\n\
+                    print('open', flush=True)\n\
+                    sys.stdin.read()";
+        let mut app = Command::new(phone.python);
+        app.args(["-c", code]).arg(phone.at(USER)).arg(mode);
+        app.stdin(std::process::Stdio::piped());
+        app.stdout(std::process::Stdio::piped());
+        let mut app = app.spawn().unwrap();
+        let mut said = [0; 4];
+        let mut stdout = app.stdout.take().unwrap();
+        stdout.read_exact(&mut said).unwrap();
+        let word = phone.keep();
+        drop(app.stdin.take());
+        app.wait().unwrap();
+        assert_eq!(word, "saved", "{mode}");
+        std::fs::copy(phone.kept("user.db"), phone.at("look.db")).unwrap();
+        phone.sql(
+            "look.db",
+            "assert c.execute('select count(*) from t').fetchone()[0] == 1001\n\
+             assert c.execute('select count(*) from t where length(b) = 900').fetchone()[0] == 0",
+        );
+    }
+}
+
+#[test]
+fn only_one_call_at_a_time_makes_copies_and_a_large_one_asks_for_a_rest() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    let turn = phone.with(|p| p.turn(Instant::now()));
+    assert!(turn.is_some());
+    assert_eq!(phone.keep(), "busy");
+    drop(turn);
+    let answer = phone.with(|p| p.keep(APP)).unwrap();
+    let size = std::fs::metadata(phone.kept("user.db")).unwrap().len();
+    assert!(size > KEEP_PACE);
+    assert_eq!(word(&answer, "rest"), (size / KEEP_PACE).to_string());
+    assert_eq!(word(&answer, "config"), "missing");
+    assert!(!answer.contains("tiles"), "a cache is not kept");
+}
+
 /// Records what the check can and cannot see: one page of 4 KB that never got to the card.
 #[test]
 fn a_lost_page_is_found_unless_it_only_holds_the_end_of_a_value() {
@@ -272,7 +391,8 @@ fn a_lost_page_is_found_unless_it_only_holds_the_end_of_a_value() {
     let last = |p: &[u8]| p[..4] == [0; 4] && p[4..].iter().all(|b| *b == b'x');
     let middle = |p: &[u8]| p[..4] != [0; 4] && p[4..].iter().all(|b| *b == b'x');
     let leaf = |p: &[u8]| p[0] == 13;
-    let kinds: [(&str, &dyn Fn(&[u8]) -> bool, &str); 3] = [
+    type Is<'a> = &'a dyn Fn(&[u8]) -> bool;
+    let kinds: [(&str, Is<'_>, &str); 3] = [
         ("a page of the tree", &leaf, "damaged"),
         ("the middle of a value", &middle, "damaged"),
         // A limit and no wish: when this changes, change the docs.

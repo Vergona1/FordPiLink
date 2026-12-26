@@ -305,7 +305,8 @@ impl PhoneSound {
     fn apps(&self) -> Apps {
         self.hub.read(|s| Apps {
             music: s.local.as_ref().is_some_and(|n| n.playing),
-            video: s.video.playing,
+            // A muted preview takes nothing from the phone.
+            video: s.video.is_heard(),
             title: s.local.as_ref().map(|n| n.title.clone()),
         })
     }
@@ -1080,6 +1081,35 @@ mod tests {
         spotify.online.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(spotify.done().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_video_that_is_heard_takes_the_car_from_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = crate::ipc::tests::services(dir.path()).await;
+        let hub = Hub::new(20);
+        let sound = PhoneSound::new(
+            hub.clone(),
+            PhoneMusic::channel().0,
+            to.music.clone(),
+            to.video.clone(),
+            Arc::new(FakeAndroid::default()),
+            Wishes::default(),
+            EventBus::default(),
+        );
+        sound.arbiter().phone_plays = true;
+        for (muted, volume, phone_plays) in
+            [(true, 100, true), (false, 0, true), (false, 50, false)]
+        {
+            hub.on_core(CoreEvent::Video(carlink_core::apps::VideoStatus {
+                open: true,
+                playing: true,
+                muted,
+                volume_pct: Some(volume),
+                ..Default::default()
+            }));
+            assert_eq!(sound.turn(&phone("A"), false), phone_plays);
+        }
     }
 
     #[tokio::test]

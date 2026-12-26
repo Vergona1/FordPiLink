@@ -6,6 +6,7 @@
 //! the state that its events build up; it knows nothing of librespot, so it is
 //! tested in every build. `connect.rs` implements it.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,110 @@ pub trait LocalPlayer: Send + Sync {
     fn playing_list(&self, _list: Option<PlayedList>) {}
     /// A song was liked, or not any more.
     fn liked(&self, _uri: &str, _liked: bool) {}
+    /// What another device of the same account plays, as Spotify last told.
+    fn elsewhere(&self) -> Option<Elsewhere> {
+        None
+    }
+    /// Loads this song, so that it can start at once. Nothing is heard of it.
+    fn prepare(&self, _uri: &str) {}
+    /// What plays without the internet.
+    fn stock(&self) -> Stock {
+        Stock::default()
+    }
+}
+
+/// What another device of the account plays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// The song or episode.
+    pub uri: String,
+    /// The list it is from.
+    pub context_uri: Option<String>,
+    /// It is not paused.
+    pub playing: bool,
+}
+
+/// A song the player holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    /// `spotify:track:…`
+    pub uri: String,
+    /// Its name.
+    pub title: String,
+    /// It is there to its end.
+    pub whole: bool,
+}
+
+/// The songs the player holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stock {
+    /// The one that plays or is paused.
+    pub playing: Option<Loaded>,
+    /// The next ones, in their order.
+    pub ahead: Vec<Loaded>,
+    /// The connection is gone, and what was loaded is over.
+    pub dry: bool,
+}
+
+impl Stock {
+    /// Another song can follow without the internet.
+    pub fn goes_on(&self) -> bool {
+        self.ahead.iter().any(|song| song.whole)
+    }
+
+    /// This song is there to its end.
+    pub fn has(&self, uri: &str) -> bool {
+        let all = self.playing.iter().chain(&self.ahead);
+        all.into_iter().any(|song| song.uri == uri && song.whole)
+    }
+}
+
+/// The songs to go on with after the connection to Spotify is lost, until Spotify has
+/// the queue again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coast {
+    /// The list they are from.
+    pub context: Option<String>,
+    next: VecDeque<String>,
+    /// Nothing more was there to play.
+    pub dry: bool,
+}
+
+impl Coast {
+    /// Goes on with these songs of a list.
+    pub fn new(context: Option<String>, next: Vec<String>) -> Self {
+        Self {
+            context,
+            next: next.into(),
+            dry: false,
+        }
+    }
+
+    /// The song that comes next, loaded or not.
+    pub fn following(&self) -> Option<&String> {
+        self.next.front()
+    }
+
+    /// This song is the next one.
+    pub fn first(&mut self, uri: String) {
+        self.next.push_front(uri);
+    }
+
+    /// Goes to the next song that is there to its end. Without one the player is dry, and
+    /// the next song stays the next.
+    pub fn advance(&mut self, stock: &Stock) -> Option<String> {
+        let whole = |uri: &String| stock.ahead.iter().any(|s| s.uri == *uri && s.whole);
+        match self.next.iter().position(whole) {
+            Some(at) => {
+                self.dry = false;
+                self.next.drain(..=at).next_back()
+            }
+            None => {
+                self.dry = true;
+                None
+            }
+        }
+    }
 }
 
 /// A list that was started from the car.
@@ -477,6 +582,33 @@ mod tests {
         assert!(now.artist_uri.is_some());
         track.uri = "spotify:track:b".into();
         assert!(state.learned(&track).is_none());
+    }
+
+    #[test]
+    fn without_a_connection_the_loaded_songs_play_in_their_order() {
+        let song = |uri: &str, whole| Loaded {
+            uri: uri.into(),
+            whole,
+            ..Loaded::default()
+        };
+        let stock = Stock {
+            playing: Some(song("a", true)),
+            ahead: vec![song("b", true), song("c", true), song("d", false)],
+            dry: false,
+        };
+        assert!(stock.has("a") && !stock.has("d") && stock.goes_on());
+        let next = ["b", "c", "d", "e"].map(String::from).to_vec();
+        let mut coast = Coast::new(Some("list".into()), next);
+        assert_eq!(coast.advance(&stock).as_deref(), Some("b"));
+        assert_eq!(coast.advance(&stock).as_deref(), Some("c"));
+        // Half a song is no song. It is the first one when the connection is back.
+        assert_eq!(coast.advance(&stock), None);
+        assert!(coast.dry);
+        assert_eq!(coast.following().map(String::as_str), Some("d"));
+        // A song that cannot be had at all is left out.
+        let mut coast = Coast::new(None, vec!["x".into(), "c".into(), "d".into()]);
+        assert_eq!(coast.advance(&stock).as_deref(), Some("c"));
+        assert_eq!(coast.following().map(String::as_str), Some("d"));
     }
 
     #[test]

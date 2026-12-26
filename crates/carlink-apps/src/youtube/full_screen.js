@@ -57,16 +57,42 @@
       const [h, m] = [Math.floor(s / 3600), Math.floor(s / 60) % 60];
       return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
     },
-    // Where the button to full screen goes: beside an upright picture when there is
-    // room, else in the upper right corner of the picture. `null`: it is off the screen.
-    spot: (r, w, h, size, gap) => {
+    // Where the button to full screen goes: beside an upright picture, from its lower
+    // end up, else in the picture, from the upper right corner. It covers nothing of
+    // `taken`, or as little as can be, and stays where it is (`now`) while that is free.
+    // `null`: the picture is off the screen.
+    spot: (r, w, h, size, gap, taken = [], now = null) => {
       const top = Math.max(r.top, 0);
       const bottom = Math.min(r.bottom, h);
       if (r.width < size * 2 || bottom - top < size + 2 * gap) { return null; }
-      if (r.height > r.width && r.left >= size + 2 * gap) {
-        return { x: r.left - gap - size, y: bottom - gap - size };
+      const covered = ({ x, y }) => taken.reduce((sum, t) => {
+        const wide = Math.min(x + size + gap / 2, t.right) - Math.max(x - gap / 2, t.left);
+        const high = Math.min(y + size + gap / 2, t.bottom) - Math.max(y - gap / 2, t.top);
+        return sum + Math.max(wide, 0) * Math.max(high, 0);
+      }, 0);
+      if (now && covered(now) === 0) { return now; }
+      const spots = [];
+      const [low, step] = [bottom - gap - size, size / 4];
+      const column = x => {
+        for (let y = low; y >= top + gap; y -= step) { spots.push({ x, y }); }
+      };
+      if (r.height > r.width) {
+        if (r.left >= size + 2 * gap) { column(r.left - gap - size); }
+        for (let x = r.right + gap; x + size + gap <= w; x += step) { column(x); }
       }
-      return { x: Math.min(r.right, w) - gap - size, y: top + gap };
+      const left = Math.max(r.left, 0) + gap;
+      for (let y = top + gap; y <= low; y += step) {
+        for (let x = Math.min(r.right, w) - gap - size; x >= left; x -= step) {
+          spots.push({ x, y });
+        }
+      }
+      let [best, least] = [null, Infinity];
+      for (const s of spots) {
+        const c = covered(s);
+        if (c < least) { [best, least] = [s, c]; }
+        if (c === 0) { break; }
+      }
+      return best;
     },
     // Which of the videos is the one that shows. The present one stays unless it has
     // stopped and another one plays.
@@ -718,13 +744,68 @@
     if (all.style.zoom !== zoom) { all.style.zoom = zoom; }
   };
 
-  // The button over the page.
-  const offer = () => {
+  // Where the page has words, or something to tap, that can be seen now.
+  const PRESS = 'a, button, input, textarea, select, [role=button], [role=link], [role=slider]';
+  const occupied = r => {
+    const list = [];
+    const add = t => {
+      if (t.width > 0 && t.height > 0 && t.bottom > 0 && t.top < innerHeight
+          && t.right > 0 && t.left < innerWidth) { list.push(t); }
+    };
+    const shown = e => e.checkVisibility({ visibilityProperty: true });
+    for (const e of document.querySelectorAll(PRESS)) {
+      const t = e.getBoundingClientRect();
+      // The whole picture may be a link: that is no button.
+      const surface = t.width >= r.width * 0.9 && t.height >= r.height * 0.5;
+      if (!surface && shown(e)) { add(t); }
+    }
+    const words = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    while (words.nextNode()) {
+      const [text, e] = [words.currentNode, words.currentNode.parentElement];
+      if (!text.data.trim()) { continue; }
+      const box = e.getBoundingClientRect();
+      if (box.top > innerHeight || box.bottom < 0 || !shown(e)) { continue; }
+      // A long title is cut off by one of the elements around it.
+      let [x0, y0, x1, y1] = [0, 0, innerWidth, innerHeight];
+      for (let [p, i] = [e, 0]; p && i < 4; p = p.parentElement, i += 1) {
+        const { overflowX, display } = getComputedStyle(p);
+        if (overflowX === 'visible' || display === 'inline') { continue; }
+        const c = p.getBoundingClientRect();
+        [x0, y0] = [Math.max(x0, c.left), Math.max(y0, c.top)];
+        [x1, y1] = [Math.min(x1, c.right), Math.min(y1, c.bottom)];
+      }
+      range.selectNodeContents(text);
+      for (const t of range.getClientRects()) {
+        const [left, top] = [Math.max(t.left, x0), Math.max(t.top, y0)];
+        const [right, bottom] = [Math.min(t.right, x1), Math.min(t.bottom, y1)];
+        add({ left, top, right, bottom, width: right - left, height: bottom - top });
+      }
+    }
+    return list;
+  };
+
+  // The button over the page. While the page scrolls it goes with the picture, and it is
+  // looked where there is room when that has come to rest, and once a second.
+  let [slot, seenAt, lookedAt] = [null, '', -1e9];
+  const offer = (rests = true) => {
     let spot = null;
     const v = !full() && kind() ? pick() : null;
     if (v) {
-      const [w, one] = [host.getBoundingClientRect(), 1 / ratio()];
-      spot = pure.spot(v.getBoundingClientRect(), w.width, w.height, 104 * one, 16 * one);
+      const [w, one, r] = [host.getBoundingClientRect(), 1 / ratio(), v.getBoundingClientRect()];
+      const [size, gap] = [104 * one, 16 * one];
+      const at = [location.href, r.left, r.top, r.width, r.height, w.width, w.height].join();
+      const moved = at !== seenAt;
+      spot = slot && { x: r.left + slot.x, y: r.top + slot.y };
+      if (rests && (moved || performance.now() - lookedAt > 1000)) {
+        [seenAt, lookedAt] = [at, performance.now()];
+        const now = moved ? null : spot;
+        spot = pure.spot(r, w.width, w.height, size, gap, occupied(r), now);
+        slot = spot && { x: spot.x - r.left, y: spot.y - r.top };
+      }
+      if (spot && (spot.y < 0 || spot.y + size > w.height)) { spot = null; }
+    } else {
+      [slot, seenAt] = [null, ''];
     }
     const next = spot && `${Math.round(spot.x * ratio())}px ${Math.round(spot.y * ratio())}px`;
     if (next === place) { return; }
@@ -866,7 +947,7 @@
   }, true);
   addEventListener('scroll', () => {
     scrolledAt = performance.now();
-    if (!full()) { offer(); }
+    if (!full()) { offer(false); }
   }, { capture: true, passive: true });
   addEventListener('resize', look);
   setInterval(look, TICK_MS);

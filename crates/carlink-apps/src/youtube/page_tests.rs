@@ -338,7 +338,21 @@ fn the_script_decides_by_these_rules() {
         same('off the screen', at(10, -250, 500, 281), null);
         same('a small preview', at(10, 60, 120, 90), null);
         same('beside a Short', at(230, 0, 330, 588), {{ x: 150, y: 508 }});
-        same('no room beside it', at(40, 0, 330, 588), {{ x: 290, y: 10 }});
+        same('right of it', at(40, 0, 330, 588), {{ x: 380, y: 508 }});
+        same('no room beside it', at(40, 0, 700, 1200), {{ x: 660, y: 10 }});
+        const beside = (taken, now) => {{
+          const s = spot({{ left: 230, top: 0, width: 330, height: 588, right: 560, bottom: 588 }},
+            790, 588, 70, 10, taken, now);
+          return [s.x, s.y];
+        }};
+        const title = {{ left: 80, top: 520, right: 226, bottom: 545 }};
+        same('above the title', beside([title]), [150, 438]);
+        same('it stays there', beside([title], {{ x: 150, y: 300 }}), [150, 300]);
+        same('unless words come', beside([title], {{ x: 150, y: 470 }}), [150, 438]);
+        same('on the other side', beside([{{ left: 0, top: 0, right: 226, bottom: 588 }}]),
+          [570, 508]);
+        same('nothing is free', beside([{{ left: 0, top: 0, right: 790, bottom: 588 }}]),
+          [150, 508]);
         const video = (name, more) =>
           ({{ name, width: 100, height: 50, source: true, playing: false, current: false, ...more }});
         const first = (...list) => choose(list)?.name ?? null;
@@ -728,6 +742,58 @@ async fn a_short_fills_the_screen_and_a_swipe_brings_the_next() {
         assert!(VideoPlayer::back(b.player.as_ref()).await.unwrap());
         b.until(GONE).await;
         assert_eq!(b.js("location.pathname").await, "/shorts/a");
+    }
+    b.end().await;
+}
+
+#[tokio::test]
+async fn our_button_covers_no_words_and_no_button() {
+    let Some(mut b) = Bench::shorts("").await else {
+        return;
+    };
+    // As the real site has it at the left of a Short, with a title that is cut off.
+    b.js(
+        "(() => { const d = document.createElement('div'); d.id = 'about'; d.style.cssText = \
+         'position:fixed;left:20px;bottom:20px;width:calc(50vw - 170px);z-index:5'; \
+         d.innerHTML = '<button>Search \"made-up story\"</button><p>@somebody \
+         <button>Subscribe</button></p><h2 style=\"margin:0;overflow:hidden;white-space:nowrap;\
+         text-overflow:ellipsis\"><span>A made-up title that is much too long for the place that \
+         it has beside the picture</span></h2>'; document.body.append(d); return true; })()",
+    )
+    .await;
+    const CLEAR: &str = "(() => { const at = __carlinkFull.look().offered; if (!at) { return false; } \
+         const [x, y] = at.split(' ').map(n => parseFloat(n) / devicePixelRatio); \
+         const size = 104 / devicePixelRatio; \
+         return [...document.querySelectorAll('#about button, #about h2, .side, .words, \
+         .down button, h1, #site-full')].every(e => { const r = e.getBoundingClientRect(); \
+         return r.right <= x || r.left >= x + size || r.bottom <= y || r.top >= y + size; }); })()";
+    for (name, w, h) in [("small", 1186, 882), ("wide", 1772, 882)] {
+        b.screen(w, h).await;
+        b.until(CLEAR).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(b.js(CLEAR).await, true, "{name}");
+        b.picture(&format!("clear-short-{name}")).await;
+    }
+    // A video with words and a button in its corner.
+    let to = format!("http://127.0.0.1:{}/watch?v=one", b.site);
+    b.page
+        .call("Page.navigate", json!({"url": to}), BUDGET)
+        .await
+        .unwrap();
+    b.until("location.pathname === '/watch' && !!window.ready")
+        .await;
+    b.js("window.ready").await;
+    b.js(
+        "(() => { const d = document.createElement('div'); d.id = 'about'; d.style.cssText = \
+         'position:absolute;right:0;top:0;z-index:70'; d.innerHTML = '<p>Words <button>i\
+         </button></p>'; player.append(d); return true; })()",
+    )
+    .await;
+    for (name, w, h) in [("small", 1186, 882), ("wide", 1772, 882)] {
+        b.screen(w, h).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(b.js(CLEAR).await, true, "{name}");
+        b.picture(&format!("clear-video-{name}")).await;
     }
     b.end().await;
 }

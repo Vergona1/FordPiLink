@@ -285,7 +285,8 @@ but not with `--kiosk`, which is why the browser has that flag. A kiosk starts o
 screen; the first page puts it back beside the side bar. Only if the window does not answer
 within 1.5 s the page uses the API, words and all.
 
-- **In**: the round button over the picture (beside a Short), the site's own button, the
+- **In**: the round button over the picture (beside a Short), which looks once a second where it
+  covers no words and nothing to tap, the site's own button, the
   assistant, `SetFullscreen`. Then it is checked that the picture is as large as the window. If
   not, the video is shown in the browser's layer above the page (`popover`), and if that does
   not help either, the page is back and the caller hears of it.

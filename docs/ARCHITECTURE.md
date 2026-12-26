@@ -967,10 +967,22 @@ answer of the telephony service is looked up again before it counts as over. Whe
 `CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. Only the phone that had
 it (by its Bluetooth address) can bring it back or say that it is over, and no other phone is asked meanwhile. Within
 8 s after it is back it must list the call; how long it takes is in the log ("the phone is back and lists its call").
+A telephony service that started again may not know of a call from before. Such a call is lost, not over, and while the
+phone's audio link is up it is not given up (10 min at most). Its sound is not brought to the car.
 
 An audio link that ends in a call was ended by somebody, on the phone or by another car kit, and is not asked for
 again: two car kits must not pull at one call. It is asked for after a sign of a fault only: Bluetooth was lost, the
 link has the state "error", or the car closed its stream first. While the car plays no call audio the phone gets it.
+
+The phone must have opened call audio once on this hands-free link before it is asked for it (`HfpEvent::AudioUnopened`,
+from the codec of PipeWire). Until then PipeWire 1.4.2 may have no transport, and `Activate` reads it unchecked: that can
+end WirePlumber, which carries all sound and every hands-free link. The button for the sound then answers "Choose the
+car on your iPhone". A request that nobody answers is the last one of the call.
+
+When the car takes the main sound during a call while no call stream of ours is open, its own Bluetooth probably has
+the call (`SpeechAudio::car_has_sound`). It is then not asked for until the car gives the sound back or the owner presses
+the button. A radio that was on before the call says nothing.
+
 `CallState::muted` speaks of the car's microphone and is false while another one is heard. A wish to mute outlives a
 short loss, and ends when the sound stays on the phone.
 
@@ -981,7 +993,10 @@ contacts (`phones-told`, 0600) until the link has worked, so that the note is no
 Each call ends with one line "call over" in the log: why (the words of `carlink-phone/src/call_log.rs`), how
 long it was, and how often the links were lost. Lines with "call state", "call audio link", "audio link of the phone" (with
 the codec), "car link during a call" and "a phone disconnected" (with the reason of BlueZ) tell the rest. None has a
-name or a number.
+name or a number. "asked of the phone from here" and `asked_ms_ago` tell our doing from the phone's. "call audio levels"
+has the peak and the longest silence of both directions. During a call `linux/hci.rs` listens to the kernel's Bluetooth
+monitor: the lines "radio: ..." say who opened and ended an audio link and why, and how many sound packets came. A filter
+in the kernel lets only the head of each sound packet through. It needs `cap_net_raw`, which `carlinkd` has.
 
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.

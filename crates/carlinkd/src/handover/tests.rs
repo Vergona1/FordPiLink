@@ -136,11 +136,13 @@ impl World {
         look.phone_plays = self.phone_plays;
         look.heard = phone.plays;
         look.here = here.song.map(|song| now(song, here.at_ms, here.plays));
-        look.elsewhere = (phone.plays && !phone.foreign && look.online).then(|| Elsewhere {
-            uri: uri(phone.song),
-            context_uri: Some("spotify:album:a".into()),
-            playing: true,
-        });
+        if phone.plays || look.elsewhere.is_none() {
+            look.elsewhere = (phone.plays && !phone.foreign && look.online).then(|| Elsewhere {
+                uri: uri(phone.song),
+                context_uri: Some("spotify:album:a".into()),
+                playing: true,
+            });
+        }
         let loaded = |song: usize| Loaded {
             uri: uri(song),
             title: SONGS[song].into(),
@@ -284,6 +286,7 @@ fn now(song: usize, at_ms: u64, playing: bool) -> NowPlaying {
         duration_ms: Some(LENGTH),
         position_ms: Some(at_ms),
         playing,
+        device: None,
         volume_pct: None,
         liked: None,
         updated_unix_ms: 0,
@@ -441,6 +444,69 @@ fn who_moves_the_music_back_keeps_it_on_the_phone() {
     world.phone_takes();
     world.run(20);
     assert_eq!(world.count(&Act::TakeOver), 1);
+}
+
+#[test]
+fn a_phone_that_is_chosen_while_paused_keeps_the_music_too() {
+    let mut world = World::moved();
+    world.here.song = None;
+    world.here.plays = false;
+    world.phone_plays = true;
+    world.look.elsewhere = Some(Elsewhere::default());
+    world.run(20);
+    world.phone.plays = true;
+    world.run(120);
+    assert!(world.done.is_empty(), "{:?}", world.done);
+}
+
+#[test]
+fn a_new_connection_after_a_loss_is_not_the_driver() {
+    let mut world = World::moved();
+    world.here.at_ms = LENGTH - 30_000;
+    world.lose_internet(0);
+    world.run(60);
+    assert!(world.phone_plays && world.here.song.is_some());
+    world.find_internet();
+    world.run(5);
+    // Spotify says that the phone is the player, and the last song here goes away.
+    world.here.song = None;
+    world.done.clear();
+    world.run(300);
+    assert_eq!(world.count(&Act::TakeOver), 1);
+}
+
+#[test]
+fn a_pause_during_a_move_that_fails_stays_a_pause() {
+    for paused in [false, true] {
+        let mut world = World::new();
+        world.moves = false;
+        while world.count(&Act::TakeOver) == 0 {
+            world.run(1);
+        }
+        world.phone.plays = false;
+        world.look.wishes += u64::from(paused);
+        world.run(20);
+        let again = world.count(&Act::Press(PhoneKey::Play));
+        assert_eq!(again, usize::from(!paused));
+    }
+}
+
+#[test]
+fn a_call_before_the_phone_was_heard_does_not_end_the_music() {
+    let mut world = World::moved();
+    world.here.at_ms = LENGTH - 45_000;
+    world.lose_internet(0);
+    world.run(14);
+    assert!(world.handover.hides_phone());
+    // Everything stops for the call, and the car goes on after it.
+    world.look.busy = true;
+    (world.here.plays, world.phone.plays) = (false, false);
+    world.run(30);
+    assert_eq!(world.count(&Act::Press(PhoneKey::Play)), 1);
+    world.look.busy = false;
+    world.here.plays = true;
+    world.run(60);
+    assert!(world.phone_plays && world.phone.plays, "{:?}", world.done);
 }
 
 #[test]

@@ -202,6 +202,7 @@ fn shown(phone: &PhoneMusicState, sounds: bool) -> NowPlaying {
         duration_ms: named.duration_ms,
         position_ms: named.position_ms,
         playing: phone.playing || sounds,
+        device: None,
         volume_pct: None,
         liked: None,
         updated_unix_ms: named.updated_unix_ms,
@@ -717,6 +718,8 @@ impl MusicPlayer for EitherMusic {
     async fn pause(&self) -> ServiceResult<()> {
         let waited = self.0.goes_on().take().is_some();
         if self.0.plays() {
+            // Nothing that is under way starts it again.
+            self.0.wishes.note();
             return self.0.phone.press(PhoneKey::Pause).await;
         }
         if waited {

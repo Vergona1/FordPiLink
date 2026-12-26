@@ -225,7 +225,7 @@ pub struct Handover {
     order: Vec<String>,
     /// The phone was started once for this loss.
     cued: bool,
-    /// The wishes when it was.
+    /// The wishes when it was, or when its music was asked to move here.
     cue_wishes: u64,
     /// Since when nothing is left to play here, and the wishes then.
     dry: Option<(Instant, u64)>,
@@ -248,6 +248,10 @@ impl Handover {
     pub fn step(&mut self, now: Instant, look: &Look, answer: Option<Answer>) -> Vec<Act> {
         self.follow(now, look);
         if !look.on || look.busy {
+            if self.hides_phone() {
+                // The phone did not get its turn. It is started again after this.
+                self.cued = false;
+            }
             self.stage = Stage::Rest;
             self.yields = false;
             return Vec::new();
@@ -297,7 +301,14 @@ impl Handover {
         if look.plays_here() || !look.on {
             // Spotify was chosen again.
             (self.stays, self.left) = (false, None);
-        } else if self.left.is_some() && look.elsewhere.as_ref().is_some_and(|e| e.playing) {
+            if self.good_for(now) >= SETTLED {
+                // The phone does not stand in for the internet any more.
+                self.lost = false;
+            }
+        } else if self.lost {
+            // The phone has the music because it was started here.
+            self.left = None;
+        } else if self.left.is_some() && look.elsewhere.is_some() {
             if !self.stays {
                 tracing::info!("the driver moved the music to the phone; it stays there");
             }
@@ -458,6 +469,7 @@ impl Handover {
                     return Vec::new();
                 }
                 if look.stock.has(&song.uri) {
+                    self.cue_wishes = look.wishes;
                     self.stage = Stage::Moving {
                         song,
                         since: now,
@@ -514,7 +526,8 @@ impl Handover {
                 }
                 tracing::info!("the music did not move to the car");
                 self.not_before = Some(now + NO_START);
-                if look.heard {
+                if look.heard || look.wishes != self.cue_wishes {
+                    // It never stopped, or the driver stopped it.
                     Vec::new()
                 } else {
                     vec![Act::Press(PhoneKey::Play)]

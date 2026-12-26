@@ -182,10 +182,24 @@ pub fn checked_url(raw: &str, allowed: &[String]) -> ServiceResult<Url> {
     Ok(url)
 }
 
+/// The video the driver means. The site keeps the player of the last page beside
+/// a Short, so the first one is often not the one that plays. The one that was
+/// heard last is remembered, so that it is the one that goes on.
+const VIDEO_JS: &str = r#"(() => {
+  const heard = [...document.querySelectorAll('video')]
+    .find(v => !v.paused && !v.ended && !v.muted && v.volume > 0);
+  if (heard) { window.__carlinkVideo = heard; }
+  const last = window.__carlinkVideo;
+  return last && last.isConnected ? last : document.querySelector('video');
+})()"#;
+
+/// Runs `v.play()` or `v.pause()` on that video.
+fn on_video_js(call: &str) -> String {
+    format!("(() => {{ const v = {VIDEO_JS}; if (v) {{ {call}; }} return true; }})()")
+}
+
 fn status_js() -> String {
-    with_field(
-        r#"
-  const v = document.querySelector('video');
+    let body = r#"
   return {
     open: true,
     title: document.title.replace(/ - YouTube$/, ''),
@@ -198,8 +212,8 @@ fn status_js() -> String {
     fullscreen: !!document.fullscreenElement,
     text_field: report()
   };
-"#,
-    )
+"#;
+    with_field(&format!("const v = {VIDEO_JS};{body}"))
 }
 
 fn results_js(limit: usize) -> String {
@@ -212,6 +226,11 @@ fn results_js(limit: usize) -> String {
            channel: c ? c.textContent.trim() : null, length: len ? len.textContent.trim() : null }};
 }})"#
     )
+}
+
+/// Whether a page is ours, or the blank one a close leaves behind.
+pub(crate) fn is_our_page(url: &str, allowed: &[String]) -> bool {
+    url == "about:blank" || Url::parse(url).is_ok_and(|u| host_allowed(&u, allowed))
 }
 
 #[derive(Debug, Default)]
@@ -415,11 +434,7 @@ impl YouTubePlayer {
         }
         let port = self.cfg.devtools_port;
         let budget = Duration::from_millis(self.cfg.command_timeout_ms);
-        // Our page, or the blank one a close leaves behind.
-        let ours = |url: &str| {
-            url == "about:blank"
-                || Url::parse(url).is_ok_and(|u| host_allowed(&u, &self.cfg.allowed_hosts))
-        };
+        let ours = |url: &str| is_our_page(url, &self.cfg.allowed_hosts);
         let mut page = None;
         if let Ok(body) = cdp::http_get(port, "/json/list", budget).await {
             page = cdp::pick_page(&cdp::parse_targets(&body), ours);
@@ -632,6 +647,14 @@ impl YouTubePlayer {
         }
     }
 
+    /// Publishes what the page does now. A page that is heard is open, also when
+    /// this process did not open it.
+    pub(crate) async fn announce(&self, heard: bool) {
+        let mut inner = self.inner.lock().await;
+        inner.open |= heard;
+        self.publish(&mut inner).await;
+    }
+
     async fn read_status(&self, inner: &mut Inner) -> ServiceResult<VideoStatus> {
         if !inner.open {
             return Ok(VideoStatus::default());
@@ -780,16 +803,14 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn pause(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.script(&mut inner, "(() => { const v = document.querySelector('video'); if (v) { v.pause(); } return true; })()")
-            .await?;
+        self.script(&mut inner, &on_video_js("v.pause()")).await?;
         self.publish(&mut inner).await;
         Ok(())
     }
 
     async fn resume(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.script(&mut inner, "(() => { const v = document.querySelector('video'); if (v) { v.play(); } return true; })()")
-            .await?;
+        self.script(&mut inner, &on_video_js("v.play()")).await?;
         self.publish(&mut inner).await;
         Ok(())
     }

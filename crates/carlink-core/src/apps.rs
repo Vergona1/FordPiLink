@@ -553,6 +553,13 @@ pub struct VideoStatus {
     pub text_field: Option<TextField>,
 }
 
+impl VideoStatus {
+    /// It plays, and with sound. A preview on the start page is muted.
+    pub fn is_heard(&self) -> bool {
+        self.playing && !self.muted && self.volume_pct != Some(0)
+    }
+}
+
 /// Phase of the phone call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -157,6 +157,13 @@ taken for a prompt and goes out as AltAudio, for 12 s at most: what lasts longer
 turn of the assistant nothing is sent. A prompt in the first moments of the radio is lost: until the
 music has stopped the two cannot be told apart. That needs a sink of Android's own. Whether the car lowers its radio for AltAudio is UNCONFIRMED.
 
+**A video and the music.** Whatever starts last plays. `carlink-apps/src/video_sound.rs` has a small
+script in the YouTube page that reports when a video starts to be heard: a tap, a Short, the next video,
+or sound that is turned on. That pauses Spotify and makes the phone give way; the phone is muted at once
+and paused as below. Muted previews count as silence. After the video nothing goes on by itself. A page
+that does not report is followed by the status that `carlinkd` asks for. The Spotify app in Android is
+not stopped by a video.
+
 **After a hole.** Music and calls play with a small lead. Where the sound runs out it fades, and it
 goes on when the lead is there again. What stays more than 80 ms above the lead for 3 s is cut out
 with a cross-fade, so that one stall does not leave all that follows late. Replies of the assistant

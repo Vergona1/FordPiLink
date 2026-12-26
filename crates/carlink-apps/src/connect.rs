@@ -57,7 +57,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use librespot_connect::{
     ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
-    Spirc,
+    Spirc, SpircView,
 };
 use librespot_core::authentication::Credentials;
 use librespot_core::config::DeviceType;
@@ -321,6 +321,8 @@ pub(crate) struct ConnectDevice {
     ended: AtomicBool,
     /// The last play request that was over.
     over: AtomicU64,
+    /// The play request the player is at.
+    request: AtomicU64,
     /// What the player has loaded.
     playback: Mutex<Playback>,
     /// Whether it plays.
@@ -361,6 +363,7 @@ impl ConnectDevice {
             adopting: Mutex::new(None),
             ended: AtomicBool::new(false),
             over: AtomicU64::new(u64::MAX),
+            request: AtomicU64::new(u64::MAX),
             stored: watch::channel(stored).0,
             patience: Mutex::new(Patience::new(NETWORK_PATIENCE)),
             spirc: Mutex::new(None),
@@ -977,19 +980,28 @@ impl ConnectDevice {
                 *coast = back.or(active.map(|view| Coast::new(view.context_uri, view.next)));
             }
             let coasts = coast.is_some();
+            let dry = coast.as_ref().is_some_and(|coast| coast.dry);
             drop(coast);
             if coasts {
                 tracing::info!("Spotify lost its connection; what is loaded plays on");
-                if self.ended.load(Ordering::SeqCst) {
+                // Each try to connect ends here: what is over stays over.
+                if self.ended.load(Ordering::SeqCst) && !dry {
                     self.advance(None);
                 }
                 return;
             }
         }
         *lock(&self.adopting) = None;
-        // Its end waits for its threads. As before it ends with the session.
         let player = lock(&self.player).take();
-        drop(player);
+        if let Some(player) = player {
+            player.stop();
+            // Its end waits for what it still loads, and without a network that can take
+            // minutes. The next session must not wait for it.
+            let end = std::thread::Builder::new().name("spotify-player-end".into());
+            if let Err(e) = end.spawn(move || drop(player)) {
+                tracing::debug!(error = %e, "the old Spotify player ended at once");
+            }
+        }
         self.stopped();
     }
 
@@ -1064,12 +1076,18 @@ impl ConnectDevice {
         if let Some(coast) = late {
             // It answered at first and then did not. What is loaded goes on.
             *lock(&self.coast) = Some(coast);
-            self.advance(None);
+            if self.ended.load(Ordering::SeqCst) {
+                self.advance(None);
+            } else if let Some(player) = lock(&self.player).as_ref() {
+                // It was paused in the middle of a song.
+                player.play();
+            }
             return;
         }
         let Some(view) = lock(&self.spirc).as_ref().map(Spirc::view) else {
             return;
         };
+        self.settle(&view);
         let plays = lock(&self.playback).now().is_some_and(|now| {
             now.playing && now.position_ms.is_some_and(|at| at >= AHEAD_AFTER_MS)
         });
@@ -1085,6 +1103,15 @@ impl ConnectDevice {
         let next = next.iter().filter_map(|uri| SpotifyUri::from_uri(uri).ok());
         if let Some(player) = lock(&self.player).as_ref() {
             player.preload_ahead(next.collect());
+        }
+    }
+
+    /// Forgets the old queue once the player follows Spotify again: also when the phone
+    /// started other music here, which does not come by [`Self::send_coasting`].
+    fn settle(&self, view: &SpircView) {
+        let at = self.request.load(Ordering::SeqCst);
+        if view.active && view.play_request_id.is_some_and(|own| own >= at) {
+            *lock(&self.coast) = None;
         }
     }
 
@@ -1162,6 +1189,17 @@ impl ConnectDevice {
         spirc: Option<&Spirc>,
         command: &LocalCommand,
     ) -> Option<ServiceResult<()>> {
+        if let Some(spirc) = spirc {
+            self.settle(&spirc.view());
+        }
+        if matches!(command, LocalCommand::Pause)
+            && let Some((_, mut coast)) = lock(&self.adopting).take()
+        {
+            // Without this the music would start after the pause, when Spotify is late.
+            coast.pause(self.ended.load(Ordering::SeqCst));
+            *lock(&self.coast) = Some(coast);
+            return None;
+        }
         let player = lock(&self.player).clone()?;
         let (dry, context) = {
             let held = lock(&self.coast);
@@ -1221,6 +1259,9 @@ impl ConnectDevice {
     /// API poll and also without one.
     fn on_player(&self, event: PlayerEvent) {
         match &event {
+            PlayerEvent::PlayRequestIdChanged { play_request_id } => {
+                self.request.store(*play_request_id, Ordering::SeqCst);
+            }
             // A song for later that cannot be had stops nothing.
             PlayerEvent::Unavailable { .. } if self.stock().playing.is_some() => {}
             PlayerEvent::EndOfTrack {
@@ -1233,6 +1274,9 @@ impl ConnectDevice {
                 // A song that breaks off says so again until another one plays.
                 if self.over.swap(*play_request_id, Ordering::SeqCst) != *play_request_id {
                     let spirc = lock(&self.spirc);
+                    if let Some(spirc) = spirc.as_ref() {
+                        self.settle(&spirc.view());
+                    }
                     self.advance(spirc.as_ref());
                 }
             }
@@ -1432,7 +1476,7 @@ impl LocalPlayer for ConnectDevice {
         Stock {
             playing: songs.playing.as_ref().map(loaded),
             ahead: songs.ahead.iter().map(loaded).collect(),
-            dry: lock(&self.coast).as_ref().is_some_and(|coast| coast.dry),
+            dry: lock(&self.coast).as_ref().is_some_and(Coast::is_missed),
         }
     }
 

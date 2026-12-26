@@ -150,6 +150,8 @@ pub struct Coast {
     next: VecDeque<String>,
     /// Nothing more was there to play.
     pub dry: bool,
+    /// The driver wanted silence while nothing played. It does not go on by itself.
+    pub paused: bool,
 }
 
 impl Coast {
@@ -159,12 +161,23 @@ impl Coast {
             context,
             next: next.into(),
             dry: false,
+            paused: false,
         }
     }
 
     /// The song that comes next, loaded or not.
     pub fn following(&self) -> Option<&String> {
         self.next.front()
+    }
+
+    /// The driver pauses. `ended` says that no song is there to go on with.
+    pub fn pause(&mut self, ended: bool) {
+        (self.dry, self.paused) = (ended, true);
+    }
+
+    /// The music ended for want of the internet, and nobody wanted that.
+    pub fn is_missed(&self) -> bool {
+        self.dry && !self.paused
     }
 
     /// This song is the next one.
@@ -175,6 +188,7 @@ impl Coast {
     /// Goes to the next song that is there to its end. Without one the player is dry, and
     /// the next song stays the next.
     pub fn advance(&mut self, stock: &Stock) -> Option<String> {
+        self.paused = false;
         let whole = |uri: &String| stock.ahead.iter().any(|s| s.uri == *uri && s.whole);
         match self.next.iter().position(whole) {
             Some(at) => {
@@ -606,6 +620,12 @@ mod tests {
         assert_eq!(coast.advance(&stock), None);
         assert!(coast.dry);
         assert_eq!(coast.following().map(String::as_str), Some("d"));
+        // A pause is no music that is missed, until the driver goes on.
+        assert!(coast.is_missed());
+        coast.pause(true);
+        assert!(coast.dry && !coast.is_missed());
+        assert_eq!(coast.advance(&stock), None);
+        assert!(coast.is_missed());
         // A song that cannot be had at all is left out.
         let mut coast = Coast::new(None, vec!["x".into(), "c".into(), "d".into()]);
         assert_eq!(coast.advance(&stock).as_deref(), Some("c"));

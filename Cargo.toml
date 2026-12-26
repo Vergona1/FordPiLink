@@ -110,9 +110,10 @@ egui = "0.38"
 openh264 = "0.9"
 librespot = { version = "0.8", default-features = false }
 
-# See vendor/librespot-connect/PATCHES.md.
+# See the PATCHES.md in each.
 [patch.crates-io]
 librespot-connect = { path = "vendor/librespot-connect" }
+librespot-playback = { path = "vendor/librespot-playback" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

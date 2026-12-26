@@ -30,7 +30,7 @@ const FIELD_FN_JS: &str = r#"
   const secretive = e => {
     if (e.type === 'password') { e.__carlinkSecret = true; }
     // The code of a sign-in and what is on a card are no words to dictate either.
-    return e.__carlinkSecret === true
+    return e.__carlinkSecret === true || e.maxLength === 1
       || /^(one-time-code|cc-)/i.test(e.getAttribute('autocomplete') ?? '')
       || ['autocomplete', 'name', 'id'].some(a =>
         /pass|pwd|\botp\b|one.?time|verif\w*.?code|card.?num|cvc|cvv/i.test(e.getAttribute(a) ?? ''));
@@ -41,6 +41,18 @@ const FIELD_FN_JS: &str = r#"
     if (!e) { return null; }
     const secret = secretive(e);
     return { secret, text: secret ? '' : String(e.value ?? e.textContent ?? '').slice(0, 500) };
+  };
+"#;
+
+/// Defines `boxes()` for a script that has `field()`.
+const BOXES_JS: &str = r#"
+  // The boxes of a code: one letter each, and the whole code is typed at once.
+  const boxes = () => {
+    const at = field();
+    if (at && at.maxLength !== 1) { return []; }
+    return [...(at ? at.getRootNode() : document).querySelectorAll('input')].filter(i =>
+      i.maxLength === 1 && (!at || i.form === at.form) && !i.readOnly && !i.disabled
+      && i.getClientRects().length > 0);
   };
 "#;
 
@@ -110,6 +122,9 @@ pub(crate) async fn type_text(
     after: After,
     budget: Duration,
 ) -> Result<bool, CdpError> {
+    if type_code(page, text, budget).await? {
+        return Ok(true);
+    }
     let other = otherwise.unwrap_or("null");
     let select = format!(
         "let e = field();
@@ -142,6 +157,37 @@ pub(crate) async fn type_text(
         }
     }
     // The page may be loading already; the text has been typed either way.
+    let _ = leave(page, budget).await;
+    Ok(true)
+}
+
+/// Types a code into its boxes, one letter into each from the first one on. A page that
+/// goes on to the next box by itself ends at the same one. Nothing is sent off: many of
+/// these pages do it after the last letter, and a code sent twice is refused. `false`:
+/// the focus is not in such a box, or there is no more than one.
+async fn type_code(page: &mut CdpSocket, text: &str, budget: Duration) -> Result<bool, CdpError> {
+    let letters: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if letters.len() < 2 {
+        return Ok(false);
+    }
+    let count = format!("{BOXES_JS} return field() ? boxes().length : 0;");
+    let count = page.evaluate(&with_field(&count), budget).await?;
+    let count = count.as_u64().unwrap_or(0) as usize;
+    if count < 2 {
+        return Ok(false);
+    }
+    for (n, letter) in letters.into_iter().take(count).enumerate() {
+        let next = format!(
+            "{BOXES_JS} const box = boxes()[{n}]; if (!box) {{ return false; }}
+             box.focus(); box.select(); return true;"
+        );
+        if page.evaluate(&with_field(&next), budget).await? != Value::Bool(true) {
+            break;
+        }
+        let letter = json!({"text": letter.to_string()});
+        page.call("Input.insertText", letter, budget).await?;
+    }
+    // The page may be loading already.
     let _ = leave(page, budget).await;
     Ok(true)
 }
@@ -271,8 +317,47 @@ mod tests {
               inputs = [input('text', attrs, {{ value: 'x' }})];
               same('no secret', report(), {{ secret: false, text: 'x' }});
             }}
+            inputs = [input('text', {{}}, {{ value: '7', maxLength: 1 }})];
+            same('box of a code', report(), hidden);
             "#
         ));
+    }
+
+    #[tokio::test]
+    async fn a_code_is_spread_over_its_boxes() {
+        let browser = crate::testkit::FakeBrowser::start(Box::new(|method, params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let value = if script.contains("boxes().length") {
+                json!(6)
+            } else {
+                json!(true)
+            };
+            match method {
+                "Runtime.evaluate" => json!({"result": {"value": value}}),
+                _ => json!({}),
+            }
+        }))
+        .await;
+        let budget = Duration::from_secs(5);
+        let body = crate::cdp::http_get(browser.port(), "/json/list", budget)
+            .await
+            .unwrap();
+        let page = crate::cdp::pick_page(&crate::cdp::parse_targets(&body), |_| true).unwrap();
+        let mut page = CdpSocket::connect(&page).await.unwrap();
+        let after = After::SubmitWhenComplete;
+        assert!(
+            type_text(&mut page, "123 456", None, after, budget)
+                .await
+                .unwrap()
+        );
+        let calls = browser.calls();
+        let typed: Vec<_> = calls
+            .iter()
+            .filter(|(m, _)| m == "Input.insertText")
+            .map(|(_, p)| p["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(typed, ["1", "2", "3", "4", "5", "6"]);
+        assert!(!calls.iter().any(|(_, p)| p["key"] == "Enter"));
     }
 
     #[test]

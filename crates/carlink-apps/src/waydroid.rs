@@ -353,8 +353,9 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     fn may_have_run(&self, _app: NavApp) -> bool {
         true
     }
-    /// Makes good copies of the files of the map apps that hold a sign-in, for the day a
-    /// power cut damages them. No app notices. `anew` is the first time in this stay in P.
+    /// Makes good copies of the small files that hold a sign-in, a key or settings, of the
+    /// apps, the browser and of our own, for the day a power cut damages them. No app
+    /// notices. `anew` is the first time in this stay in P.
     /// Tells when it is worth the next look.
     async fn keep_files(&self, _anew: bool) -> Duration {
         Duration::from_secs(3600)
@@ -466,6 +467,9 @@ struct State {
     mend_tries: u32,
     /// What the log says already of their good copies in this stay in P.
     kept_words: String,
+    /// The same for the files of everything else, and when they are looked at next.
+    others_words: String,
+    others_due: Option<Instant>,
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,

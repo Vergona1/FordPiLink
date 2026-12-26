@@ -269,6 +269,17 @@ fn page(pen: &Pen<'_>, status: &StarlinkStatus, end: f32) -> bool {
     tapped
 }
 
+/// What the rest of the alerts are, and whether a warning is among them.
+fn more_words(rest: &[DishAlert]) -> (String, bool) {
+    let news = rest.iter().filter(|alert| is_mere_news(**alert)).count();
+    let what = match news {
+        0 => "more warnings",
+        n if n == rest.len() => "more notes",
+        _ => "more warnings and notes",
+    };
+    (format!("{} {what}", rest.len()), news < rest.len())
+}
+
 /// The card with what the dish complains about.
 fn warnings(pen: &Pen<'_>, r: Rect, lines: [f32; 2], status: &StarlinkStatus) {
     let p = &pen.p;
@@ -284,15 +295,10 @@ fn warnings(pen: &Pen<'_>, r: Rect, lines: [f32; 2], status: &StarlinkStatus) {
     };
     let cy = r.center().y;
     if status.contact != DishContact::Reached {
-        pen.text(
-            r.left() + PAD,
-            cy,
-            Align2::LEFT_CENTER,
-            NOTHING,
-            CONTROL,
-            p.text_dim,
-            100.0,
-        );
+        let (left, right) = (r.left() + PAD, r.right() - PAD);
+        let (from, to) = (Align2::LEFT_CENTER, Align2::RIGHT_CENTER);
+        pen.text(left, cy, from, "Warnings", BODY, p.text_dim, right - left);
+        pen.text(right, cy, to, NOTHING, BODY, p.text, 100.0);
         return;
     }
     let line = |alert: DishAlert, cy: f32| {
@@ -314,8 +320,13 @@ fn warnings(pen: &Pen<'_>, r: Rect, lines: [f32; 2], status: &StarlinkStatus) {
         }
         [one, rest @ ..] => {
             line(*one, lines[0]);
-            let more = format!("{} more warnings", rest.len());
-            row(lines[1], IconKind::Warning, p.warning, &more, p.text);
+            let (more, bad) = more_words(rest);
+            let (sign, ink) = if bad {
+                (IconKind::Warning, p.warning)
+            } else {
+                (IconKind::Dish, p.text_dim)
+            };
+            row(lines[1], sign, ink, &more, p.text);
         }
     }
 }
@@ -340,6 +351,16 @@ mod tests {
         assert_eq!(runs_for(3 * 3600 + 12 * 60), "3 h 12 min");
         assert_eq!(runs_for(26 * 3600), "1 day 2 h");
         assert_eq!(runs_for(49 * 3600), "2 days 1 h");
+    }
+
+    #[test]
+    fn mere_news_is_not_counted_as_a_warning() {
+        let (news, bad) = (DishAlert::UpdateWaiting, DishAlert::Hot);
+        assert!(is_mere_news(news) && !is_mere_news(bad));
+        assert_eq!(more_words(&[news, news]), ("2 more notes".into(), false));
+        assert_eq!(more_words(&[bad, bad]), ("2 more warnings".into(), true));
+        let both = "2 more warnings and notes".to_owned();
+        assert_eq!(more_words(&[bad, news]), (both, true));
     }
 
     #[test]

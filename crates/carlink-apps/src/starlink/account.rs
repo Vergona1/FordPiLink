@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::process::Child;
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
@@ -593,13 +593,46 @@ fn no_answer(_: CdpError) -> ServiceError {
     ServiceError::unavailable("the Starlink page does not answer")
 }
 
+/// The window, while one has it for himself.
+type Held = OwnedMutexGuard<Option<Window>>;
+
+/// Asks the browser to end, and waits for that.
+async fn end(window: &mut Option<Window>, open: &watch::Sender<bool>) {
+    let Some(old) = window.take() else {
+        return;
+    };
+    old.guard.abort();
+    // Awaited, so it cannot report the next window as closed.
+    let _ = old.guard.await;
+    // Asked first: a browser that is killed loses its newest cookies.
+    let asked = async {
+        let body = cdp::http_get(old.port, "/json/version", END_BUDGET).await?;
+        let version: Value =
+            serde_json::from_str(&body).map_err(|e| CdpError::Protocol(e.to_string()))?;
+        let ws = version["webSocketDebuggerUrl"].as_str();
+        let mut browser = CdpSocket::connect(ws.ok_or(CdpError::Unreachable)?).await?;
+        browser.call("Browser.close", json!({}), END_BUDGET).await
+    };
+    let _ = tokio::time::timeout(END_BUDGET, asked).await;
+    if let Some(mut browser) = old.browser
+        && tokio::time::timeout(END_BUDGET, browser.wait())
+            .await
+            .is_err()
+    {
+        // Waits for the exit: while the old browser holds the profile, a new one
+        // hands its start over to it and ends.
+        let _ = browser.kill().await;
+    }
+    open.send_replace(false);
+}
+
 /// The window with the Starlink account. At most one is open.
 pub struct AccountWindow {
     cfg: StarlinkConfig,
     browser: YouTubeConfig,
     env: ChildEnv,
     events: EventBus,
-    window: Mutex<Option<Window>>,
+    window: Arc<Mutex<Option<Window>>>,
     open: Arc<watch::Sender<bool>>,
 }
 
@@ -624,7 +657,7 @@ impl AccountWindow {
             browser,
             env,
             events,
-            window: Mutex::new(None),
+            window: Arc::default(),
             open: Arc::new(watch::channel(false).0),
         }
     }
@@ -640,11 +673,13 @@ impl AccountWindow {
             return Err(ServiceError::unavailable("Starlink is turned off"));
         }
         let home = checked_home(&self.cfg.account_url)?;
-        let mut window = self.window.lock().await;
+        let mut window = self.window.clone().lock_owned().await;
         if window.is_some() && self.is_open() {
             return Ok(());
         }
-        self.end(&mut window).await;
+        if window.is_some() {
+            window = self.ended(window).await;
+        }
         if let Err(e) = prepare_profile(&self.cfg.profile_dir).await {
             // The browser makes its own, or says what is wrong.
             tracing::warn!(error = %e, "the profile of the Starlink account was not prepared");
@@ -809,38 +844,26 @@ impl AccountWindow {
     }
 
     /// Closes the window; does nothing when none is open. The sign-in stays.
+    ///
+    /// It goes on when the caller is dropped because the driver has tapped something
+    /// else: a browser that is killed loses its newest cookies.
     pub async fn close(&self) {
-        let mut window = self.window.lock().await;
-        self.end(&mut window).await;
+        let (window, open) = (self.window.clone(), self.open.clone());
+        let work = async move { end(&mut *window.lock().await, &open).await };
+        let _ = tokio::spawn(work).await;
     }
 
-    async fn end(&self, window: &mut Option<Window>) {
-        let Some(old) = window.take() else {
-            return;
+    /// The same for one who holds the window already. Nobody else gets it before the end.
+    async fn ended(&self, mut window: Held) -> Held {
+        let open = self.open.clone();
+        let work = async move {
+            end(&mut window, &open).await;
+            window
         };
-        old.guard.abort();
-        // Awaited, so it cannot report the next window as closed.
-        let _ = old.guard.await;
-        // Asked first: a browser that is killed loses its newest cookies.
-        let asked = async {
-            let body = cdp::http_get(old.port, "/json/version", END_BUDGET).await?;
-            let version: Value =
-                serde_json::from_str(&body).map_err(|e| CdpError::Protocol(e.to_string()))?;
-            let ws = version["webSocketDebuggerUrl"].as_str();
-            let mut browser = CdpSocket::connect(ws.ok_or(CdpError::Unreachable)?).await?;
-            browser.call("Browser.close", json!({}), END_BUDGET).await
-        };
-        let _ = tokio::time::timeout(END_BUDGET, asked).await;
-        if let Some(mut browser) = old.browser
-            && tokio::time::timeout(END_BUDGET, browser.wait())
-                .await
-                .is_err()
-        {
-            // Waits for the exit: while the old browser holds the profile, a new one
-            // hands its start over to it and ends.
-            let _ = browser.kill().await;
+        match tokio::spawn(work).await {
+            Ok(window) => window,
+            Err(_) => self.window.clone().lock_owned().await,
         }
-        self.open.send_replace(false);
     }
 
     /// Closes the window when nobody has looked at it for a while, which gives its

@@ -378,6 +378,28 @@ async fn an_unused_window_closes_and_a_lost_one_is_replaced() {
 }
 
 #[tokio::test]
+async fn a_browser_is_asked_to_end_also_when_another_tap_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let browser = FakeBrowser::start(Box::new(reply)).await;
+    let w = opened(dir.path(), &EventBus::new(8), &browser).await;
+    {
+        // "Restart" has begun, and the driver taps Home.
+        tokio::select! {
+            biased;
+            () = w.close() => panic!("the browser takes a while"),
+            () = std::future::ready(()) => {}
+        }
+    }
+    let asked = browser.wait_for(|m, _| m == "Browser.close");
+    let asked = tokio::time::timeout(Duration::from_secs(5), asked).await;
+    assert!(asked.is_ok());
+    let mut open = w.open.subscribe();
+    let gone = tokio::time::timeout(Duration::from_secs(5), open.wait_for(|o| !*o)).await;
+    assert!(gone.is_ok());
+    assert!(w.window.lock().await.is_none());
+}
+
+#[tokio::test]
 async fn without_a_browser_or_turned_off_it_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = window(dir.path(), &EventBus::new(8));

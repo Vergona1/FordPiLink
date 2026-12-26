@@ -47,8 +47,6 @@
   const button = (label, act) => {
     const b = document.createElement('button');
     b.setAttribute('aria-label', label);
-    Object.assign(b.style, { display: 'block', width: '60px', height: '60px', padding: '16px',
-      border: '0', background: 'transparent', color: '#fff' });
     const svg = make('svg', { viewBox: '0 0 24 24', width: '28', height: '28', fill: 'none',
       stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round',
       'stroke-linejoin': 'round' });
@@ -61,7 +59,18 @@
   Object.assign(bar.style, { position: 'fixed', right: '10px', top: '50%', zIndex: '2147483647',
     transform: 'translateY(-50%)', transition: 'opacity .2s', borderRadius: '30px',
     background: 'rgba(28, 30, 32, .92)', boxShadow: '0 0 0 1px rgba(255, 255, 255, .28)' });
-  bar.attachShadow({ mode: 'closed' }).append(
+  const inside = bar.attachShadow({ mode: 'closed' });
+  try {
+    const sheet = new CSSStyleSheet();
+    // On a slow link only the button itself can say that it was touched.
+    sheet.replaceSync(`
+      button { display: block; width: 60px; height: 60px; padding: 16px; border: 0;
+        border-radius: 30px; background: transparent; color: #fff; cursor: none;
+        outline: none; -webkit-tap-highlight-color: transparent }
+      button:active { background: rgba(255, 255, 255, .22) }`);
+    inside.adoptedStyleSheets = [sheet];
+  } catch (e) {}
+  inside.append(
     button('Start page', () => location.assign(__CARLINK_HOME__)),
     button('Load again', () => location.reload()));
   const show = on => {

@@ -733,7 +733,7 @@ mod tests {
     fn a_step_that_brings_next_to_nothing_is_taken_back_also_above_20() {
         let mut drive = Drive::at(75);
         let said = drive.run(600, |scale| if scale == 75 { 19 } else { 20 });
-        assert!(said.iter().any(|s| *s == (70, Why::Smooth)), "{said:?}");
+        assert!(said.contains(&(70, Why::Smooth)), "{said:?}");
         // The same drive with parts of pictures: 19.9 and 20.1.
         let mut drive = Drive::at(75);
         let mut said = Vec::new();

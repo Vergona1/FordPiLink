@@ -1911,7 +1911,6 @@ impl ShellApp {
         let playing = self.stack.current() == Screen::NowPlaying
             && self.state.now_playing.as_ref().is_some_and(|t| t.playing);
         let animating = self.state.arrival.is_some()
-            || self.state.place_card.is_some()
             || self.mic.is_some()
             || playing
             // The running time of a call, which the side bar does not show.
@@ -1926,6 +1925,10 @@ impl ShellApp {
         {
             let left = (since + ASSISTANT_LINGER_MS).saturating_sub(now_ms);
             wait = wait.min(left.max(1));
+        }
+        // It stands still, and goes by itself.
+        if let Some(card) = &self.state.place_card {
+            wait = wait.min(card.left(now_ms).max(1));
         }
         for toast in &self.state.toasts {
             let left = (toast.at_ms + TOAST_TTL_MS).saturating_sub(now_ms);

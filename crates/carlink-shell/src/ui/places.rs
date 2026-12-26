@@ -54,8 +54,14 @@ pub(crate) struct ShownCard {
 }
 
 impl ShownCard {
+    /// How long it still stays, ms.
+    pub(crate) fn left(&self, now_ms: u64) -> u64 {
+        let end = self.at_ms + u64::from(self.card.timeout_s) * 1_000;
+        end.saturating_sub(now_ms)
+    }
+
     fn is_over(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.at_ms) >= u64::from(self.card.timeout_s) * 1_000
+        self.left(now_ms) == 0
     }
 }
 
@@ -184,7 +190,11 @@ impl ShellApp {
             for (i, other) in card.others.iter().take(2).enumerate() {
                 let left = second.left_top() + vec2((width + gap) * i as f32, 0.0);
                 let rect = Rect::from_min_size(left, vec2(width, second.height()));
-                let words = title(&other.name, other.far_m, imperial);
+                let words = match other.guess {
+                    // A tap says that it is this.
+                    Some(kind) => format!("{}?", kind.name()),
+                    None => title(&other.name, other.far_m, imperial),
+                };
                 // Half as wide: smaller letters, so that most names are whole.
                 let small = l.text(sizes::SMALL_TEXT);
                 let words = widgets::fit_text(ui.painter(), &words, small, width - l.px(32.0));

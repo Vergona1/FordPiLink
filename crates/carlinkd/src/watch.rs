@@ -400,6 +400,7 @@ async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pick_up: cfg.general.pick_up,
         play_at_start: cfg.general.play_at_start,
+        suggest_places: cfg.nav.suggest_places,
         look: cfg.shell.look(),
         map_scale_pct: src.android.map_scale(),
     }

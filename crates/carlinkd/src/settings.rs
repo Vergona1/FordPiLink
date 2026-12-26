@@ -35,6 +35,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         }
         "general.pick_up" => cfg.general.pick_up = typed(key, value)?,
         "general.play_at_start" => cfg.general.play_at_start = typed(key, value)?,
+        "nav.suggest_places" => cfg.nav.suggest_places = typed(key, value)?,
         "general.units" => cfg.general.units = typed::<Units>(key, value)?,
         "nav.default_app" => cfg.nav.default_app = typed(key, value)?,
         "phone.bluetooth" => cfg.phone.bluetooth = typed(key, value)?,

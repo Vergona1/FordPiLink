@@ -13,9 +13,16 @@ PAGE = """<!doctype html><html><head><title>{title}</title></head><body>
 <a id="bills" target="_blank" href="/account/bills">Bills</a>
 <a id="other" href="https://www.example.com/">Elsewhere</a>
 <input id="mail" type="email">
+<div>{boxes}</div>
 <iframe src="https://js.stripe.com/card" width="300" height="80"></iframe>
 <p style="height:3000px">Text</p>
-<script>addEventListener('message', e => {{ window.framed = e.data; }});</script>
+<script>addEventListener('message', e => {{ window.framed = e.data; }});
+window.codes = [];
+const boxes = [...document.querySelectorAll('.box')];
+boxes.forEach((b, n) => b.addEventListener('input', () => {{
+  if (boxes[n + 1]) {{ boxes[n + 1].focus(); }}
+  else {{ window.codes.push(boxes.map(b => b.value).join('')); }}
+}}));</script>
 </body></html>"""
 
 CARD = """<!doctype html><input id="card" value="old">
@@ -24,6 +31,8 @@ const card = document.querySelector('#card');
 addEventListener('message', () => card.focus());
 card.addEventListener('input', () => parent.postMessage(card.value, '*'));
 </script>"""
+
+BOX = '<input class="box" maxlength="1" size="1">'
 
 TITLES = {"/account": "Account", "/account/bills": "Bills", "/account/plan": "Plan"}
 
@@ -36,7 +45,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         if self.path == "/card":
             body = CARD
         else:
-            body = PAGE.format(title=TITLES.get(self.path, "Unknown"))
+            body = PAGE.format(title=TITLES.get(self.path, "Unknown"), boxes=BOX * 6)
         body = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

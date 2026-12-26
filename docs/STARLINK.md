@@ -41,8 +41,10 @@ as the numbers of the alerts. Compare the page with the official app on a phone 
   straight to the field; they are never logged, and there is no dictation in such a field. A field in the frame
   of a payment always counts as secret.
 - **Staying signed in**: the cookies are in the profile. Chromium writes them after up to 30 seconds, so a
-  power cut right after signing in can lose it. A cookie that the site sets for one session only is gone when the
-  browser ends; whether Starlink sets such ones is not known.
+  power cut right after signing in can lose it. Cookies that the site sets for one session only are kept too
+  (`--restore-last-session`; tried with Chrome on a PC, also after the browser was killed). How long a sign-in
+  lasts is up to Starlink.
+- **A code in single boxes** is typed at once and spread over them.
 - **Back** goes one page back; from the first page to the page of the dish. The bar at the right edge
   has the start page and "load again"; it goes away while the page moves down.
 - **Other sites** do not open, and a note says so. New windows open in the same one. A payment may leave the site,

@@ -107,6 +107,7 @@ async fn the_command_line_and_the_profile_are_its_own() {
     let has = |wanted: &str| args.iter().any(|a| a == wanted);
     assert!(has(&format!("--app={HOME}")) && has("--force-dark-mode"));
     assert!(has("--password-store=basic") && has("--mute-audio"));
+    assert!(has("--restore-last-session"), "the sign-in outlives it");
     assert!(has("--force-device-scale-factor=1.50") && port != 0);
     let youtube = crate::youtube::chromium_args(&w.browser);
     let profile = |args: &[String]| {
@@ -158,6 +159,17 @@ async fn the_page_is_opened_behind_the_guard() {
     let said = toasts(&mut news);
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("another website") && !said[0].contains("example"));
+
+    // An old address of Starlink goes on over https.
+    let old = paused("R3", "F1", "GET", "http://www.starlink.com/a?b=1");
+    browser.emit("Fetch.requestPaused", old);
+    let safe = of("R3").await;
+    assert_eq!(safe["responseCode"], 307);
+    let to = &safe["responseHeaders"][0]["value"];
+    assert_eq!(to, "https://www.starlink.com/a?b=1");
+    let foreign = paused("R4", "F1", "GET", "http://starlink.com.evil.example/");
+    browser.emit("Fetch.requestPaused", foreign);
+    assert_eq!(of("R4").await["errorReason"], "Aborted");
 
     // Only the first page forgets what was before it.
     for frame in ["SUB", "F1", "F1"] {
@@ -436,6 +448,14 @@ async fn a_real_browser_does_what_the_fake_one_does() {
     assert!(w.back().await.unwrap());
     calm().await;
     assert_eq!(see("document.title").await, "Bills");
+    see("location.assign('http://starlink.com/account/old')").await;
+    calm().await;
+    assert_eq!(
+        see("location.href").await,
+        "https://starlink.com/account/old"
+    );
+    assert!(w.back().await.unwrap());
+    calm().await;
     // Another site does not open, and the page stays.
     toasts(&mut news);
     see("document.querySelector('#other').click()").await;
@@ -451,6 +471,11 @@ async fn a_real_browser_does_what_the_fake_one_does() {
         see("document.querySelector('#mail').value").await,
         "me@example.com"
     );
+    // A code in boxes, on a page that goes on by itself and sends after the last one.
+    see("document.querySelector('.box').focus()").await;
+    assert!(w.field().await.unwrap().unwrap().secret);
+    w.type_text("123456").await.unwrap();
+    assert_eq!(see("window.codes.join()").await, "123456");
     see("document.querySelector('iframe').contentWindow.postMessage('focus', '*')").await;
     see("document.querySelector('iframe').focus()").await;
     calm().await;

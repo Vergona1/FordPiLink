@@ -72,11 +72,10 @@ const PAYMENT_SITES: [&str; 5] = [
 ];
 
 /// What the browser does not offer in the car. Only written into a new profile.
-/// UNPROVEN: that `restore_on_startup` also keeps the cookies of a session.
 const FIRST_PREFERENCES: &str = r#"{"credentials_enable_service":false,
 "profile":{"password_manager_enabled":false},
 "autofill":{"profile_enabled":false,"credit_card_enabled":false},
-"translate":{"enabled":false},"session":{"restore_on_startup":1}}"#;
+"translate":{"enabled":false}}"#;
 
 /// The frame of a payment has the focus. What is in it nobody here can see, so it counts
 /// as a secret.
@@ -135,6 +134,9 @@ pub fn account_args(
         // up every page for ever. The sign-in is kept in the profile (mode 0700).
         "--password-store=basic".into(),
         "--disable-session-crashed-bubble".into(),
+        // A sign-in that the site keeps for one session only lasts too, and over a power
+        // cut. With `--app` no old page comes back.
+        "--restore-last-session".into(),
         // Another window would have no guard.
         "--block-new-web-contents".into(),
         // Nobody could answer a question about the camera or the position.
@@ -219,6 +221,13 @@ struct View {
     asks: bool,
     /// The page could not be loaded.
     offline: bool,
+}
+
+/// The same page of a Starlink site over https, for an address without it. An old link,
+/// or one step of a sign-in, may still have such an address.
+fn made_safe(url: &str) -> Option<String> {
+    let safe = format!("https://{}", url.strip_prefix("http://")?);
+    on_one_of(&safe, &OUR_SITES).then_some(safe)
 }
 
 fn lock<T>(of: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -484,6 +493,16 @@ impl Guard {
                 lock(&self.view).offline = false;
             }
             return Some(go());
+        }
+        if let Some(safe) = made_safe(url).filter(|_| own && method == "GET") {
+            return Some((
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": id,
+                    "responseCode": 307,
+                    "responseHeaders": [{"name": "Location", "value": safe}],
+                }),
+            ));
         }
         match self.fence.decide(url, method, frame) {
             Verdict::Go => Some(go()),

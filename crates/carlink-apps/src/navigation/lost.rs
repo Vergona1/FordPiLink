@@ -150,7 +150,7 @@ impl NavigationService {
     }
 
     fn say_route_over(&self) {
-        let text = "The route has ended. Choose the destination again";
+        let text = "The route has ended. Choose a destination";
         self.events.toast(ToastLevel::Warning, text);
     }
 

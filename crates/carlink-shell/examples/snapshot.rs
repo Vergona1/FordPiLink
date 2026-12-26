@@ -276,7 +276,7 @@ fn main() -> anyhow::Result<()> {
         }
         if i == 12 && screen.starts_with("toast") {
             let words = [
-                "No route in Google Maps. Choose the destination again",
+                "No route in Google Maps. Choose a destination",
                 "Phone connected",
             ];
             let truck = "Your iPhone refuses calls here. See Settings, iPhone";

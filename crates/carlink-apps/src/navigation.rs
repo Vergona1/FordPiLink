@@ -31,7 +31,7 @@ use carlink_core::nav::{
 use carlink_core::services::Navigator;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
-use carlink_core::vehicle::{MotionState, VehicleBus, VehicleState};
+use carlink_core::vehicle::{VehicleBus, VehicleState};
 use carlink_core::{ServiceError, ServiceResult, ToastLevel};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
@@ -49,11 +49,8 @@ use crate::waze::{REPORT_REST, Shows, StopOutcome, Waze, no_route_in};
 mod confirm;
 mod lost;
 
-/// Why the settings of Waze are not opened now.
-const SETTINGS_COVER: &str = "Waze has to open its settings for that. Stop the car first";
 /// The names are those of `waze/labels.rs`.
-const NORTH_UP_BY_HAND: &str =
-    "In the settings of Waze, under Map display, turn off Keep map north up";
+const NORTH_UP_BY_HAND: &str = "In Waze's Map display, turn off Keep map north up";
 
 /// Default result count for place and fuel searches.
 const DEFAULT_LIMIT: usize = 5;
@@ -2004,14 +2001,6 @@ impl Navigator for NavigationService {
                 return Ok(MapTurn::BackToCar);
             }
             // The rest covers the map with the settings of Waze.
-            let (age, limit) = (
-                self.cfg.vehicle.max_age_ms,
-                self.cfg.safety.moving_threshold_mps,
-            );
-            let motion = self.vehicle.read(|s| s.motion(Stamp::now(), age, limit));
-            if motion == MotionState::Moving {
-                return Err(ServiceError::denied(SETTINGS_COVER));
-            }
             let text = "Waze opens its settings for a moment";
             self.events.toast(ToastLevel::Warning, text);
             let turned = waze.north_up_off().await;

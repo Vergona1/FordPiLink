@@ -1215,7 +1215,7 @@ fn the_player_tells_where_the_sound_comes_from() {
         let settings = stage.app.state.settings.as_mut().expect("the settings");
         settings.online = Some(false);
         stage.draw(vec![]);
-        assert!(stage.says("Spotify in the car, from the loaded songs"));
+        assert!(stage.says("Spotify in the car, loaded songs"));
         let now = stage.app.state.now_playing.as_mut().expect("a song");
         now.device = Some("Kitchen".into());
         stage.draw(vec![]);

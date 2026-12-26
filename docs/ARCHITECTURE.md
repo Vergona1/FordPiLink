@@ -916,7 +916,9 @@ and each part of the screen, kept in `map_sharpness.json` in the data directory 
   another scale is another density, and the app builds its screen anew. Whether the route survives was
   never seen on the Pi. Waze is known to go on with its route even after it was ended; of Google Maps nothing is
   known. So the scale changes only for the map in front, with the link to its screen up, not within 500 m of a
-  turn, and in Google Maps only with a known destination. Afterwards its screen is read for up to 24 s. A route
+  turn, and in Google Maps only with a known destination. The screen of the app has to show the route just before:
+  one that the driver ended in the app must not be taken for a lost one, and what he does there is not cut off.
+  Afterwards its screen is read for up to 24 s. A route
   that is gone is started again, and that app never gets another scale during a route from then on.
 - *What one sees.* The picture that covers an opening app is over it for about two seconds
   (`AndroidStatus.fitting`). How long an app really needs is a guess.

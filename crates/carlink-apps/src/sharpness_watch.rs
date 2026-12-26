@@ -5,8 +5,8 @@
 //! it. A switch between the two parts of the car screen is not the same: there the
 //! density stays. Whether a route survives a new density was never seen on the Pi. Waze
 //! kept its route even when it was ended and started again; of Google Maps nothing is
-//! known. So the first change in each app is a trial: its screen is looked at
-//! afterwards, a route that is gone is started again, and an app that lost one keeps
+//! known. So the first change in each app is a trial: its screen has to show the route
+//! before, and is looked at afterwards, a route that is gone is started again, and an app that lost one keeps
 //! its scale from then on until no route runs.
 
 use std::sync::Arc;
@@ -276,8 +276,8 @@ impl Ride {
         let Some(copy) = self.nav.copy_route(route) else {
             return false;
         };
-        let now = Now {
-            route: Some(route),
+        let now = || Now {
+            route: self.nav.route_in(),
             front: self.front(),
             under_way: self.nav.is_under_way(),
             calm: *self.calm.borrow(),
@@ -286,10 +286,30 @@ impl Ride {
             loses: self.android.loses_route(route),
             known: copy.is_known(),
         };
-        let Some(app) = may_change(now) else {
+        let Some(app) = may_change(now()) else {
             copy.runs_on();
             return false;
         };
+        // That a route runs is only believed: the driver may have ended it in the app.
+        // Then the plain map afterwards would look like a lost route, and the route
+        // would be started against his will. He may also be typing something there.
+        let before = self.nav.shows_route(app).await;
+        let ended = before == Some(false) && !self.nav.may_have_route().await;
+        // The looks took a while.
+        let still = may_change(now()) == Some(app);
+        if !still || !(before == Some(true) || ended) {
+            copy.runs_on();
+            return false;
+        }
+        if ended {
+            copy.runs_on();
+            tracing::info!(
+                ?app,
+                "the route was ended in the app: Android takes its new scale"
+            );
+            self.android.take_scale_covered().await;
+            return true;
+        }
         let from = self.android.map_scale();
         self.android.take_scale_covered().await;
         let after = after_change(|| async {
@@ -326,7 +346,17 @@ impl Ride {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_screen::{Action, AppScreen, Node, Screen};
+    use crate::launcher::tests::launcher_on;
+    use crate::nav_control::NavControl;
+    use crate::testkit::RecordingHost;
+    use crate::waydroid::tests::Fakes;
+    use crate::waze::WazeOptions;
     use carlink_core::apps::{AssistantUiState, CallState};
+    use carlink_core::config::MapQuality;
+    use carlink_core::event::EventBus;
+    use carlink_core::services::AppLauncher;
+    use carlink_core::{ServiceError, VehicleBus};
 
     const FREE: Now = Now {
         route: Some(NavApp::Waze),
@@ -397,6 +427,83 @@ mod tests {
             ..in_maps
         };
         assert_eq!(may_change(known), maps);
+    }
+
+    /// Waze with these elements (resource name, text), and Google Maps with a plain map.
+    #[derive(Debug)]
+    struct Shown(Vec<(&'static str, &'static str)>);
+    #[async_trait::async_trait]
+    impl AppScreen for Shown {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn look(&self, app: NavApp) -> Result<Screen, ServiceError> {
+            let shown = match app {
+                NavApp::Waze => self.0.clone(),
+                NavApp::GoogleMaps => vec![("", "Search here")],
+            };
+            let node = |(id, (res, text)): (u32, (&str, &str))| Node {
+                id,
+                res: res.into(),
+                text: text.into(),
+                clickable: true,
+                enabled: true,
+                bounds: [0, 0, 100, 50],
+                ..Node::default()
+            };
+            let nodes = (0..).zip(shown).map(node).collect();
+            Ok(Screen { look: 1, nodes })
+        }
+        async fn act(&self, app: NavApp, _: u64, _: Action) -> Result<Screen, ServiceError> {
+            self.look(app).await
+        }
+        async fn guidance(&self, _: NavApp) -> Result<Vec<String>, ServiceError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_route_that_the_driver_ended_in_the_app_is_not_started_again() {
+        const REPORT: (&str, &str) = ("mapReportButtonView", "Report");
+        const ARRIVAL: (&str, &str) = ("lblArrivalTime", "9:02 PM");
+        // What Waze shows, and whether the scale changes.
+        for (shown, changes) in [
+            (vec![REPORT, ARRIVAL], true),
+            (vec![REPORT], true),
+            // The driver is about to report something.
+            (vec![("", "What do you see?"), ("", "Police")], false),
+        ] {
+            let f = Fakes::new();
+            f.android.set_map_quality(MapQuality::Automatic).await;
+            f.android.set_screen((1920, 882), Some((1920, 882)));
+            f.android.launch("com.waze").await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let events = EventBus::new(64);
+            let host = Arc::new(RecordingHost::ready());
+            let launcher = launcher_on(dir.path(), &events, host.clone());
+            launcher.launch(AppId::Waze).await.unwrap();
+            let nav = NavigationService::new(
+                Arc::new(crate::testkit::config_in(dir.path())),
+                VehicleBus::new(5_000),
+                events.clone(),
+                host.clone(),
+                Arc::new(crate::geocode::GeocoderChain::new(Vec::new(), 3)),
+                None,
+            );
+            let screen = Arc::new(Shown(shown.clone()));
+            let nav = Arc::new(nav.with_control(NavControl::new(screen, WazeOptions::default())));
+            nav.saw_waze_guide();
+            let (_calm, calm) = watch::channel(true);
+            let ride = Ride::new(&f.android, &launcher, &nav, calm);
+            // Another scale is wanted.
+            f.android.set_map_quality(MapQuality::Smooth).await;
+            let steps = host.steps();
+            assert_eq!(ride.changes_now().await, changes, "{shown:?}");
+            assert_eq!(f.android.has_other_scale(), !changes, "{shown:?}");
+            assert!(!f.android.loses_route(NavApp::Waze), "{shown:?}");
+            assert_eq!(host.steps(), steps, "nothing is opened again");
+            assert!(host.fired().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]

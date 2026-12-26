@@ -112,7 +112,7 @@ pub(crate) struct HfpLink {
     /// stays as it is, and only a lost link is connected again.
     pub in_call: bool,
     /// The phone whose call is out of reach, when its address is known. Another phone may
-    /// be up meanwhile.
+    /// be up meanwhile, but never this one.
     pub lost: Option<String>,
 }
 

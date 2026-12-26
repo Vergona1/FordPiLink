@@ -13,6 +13,8 @@ use tokio::net::TcpListener;
 use super::*;
 
 const BUDGET: Duration = Duration::from_secs(10);
+/// The middle of our button that leaves the full screen.
+const BACK: (f64, f64) = (220.0, 76.0);
 /// The page is 1.5 times as large as its own pixels.
 const SCALE: f64 = 1.5;
 
@@ -248,6 +250,36 @@ impl Bench {
         std::fs::write(file, shot["data"].as_str().unwrap()).unwrap();
     }
 
+    /// A page of Shorts, `more` in its address.
+    async fn shorts(more: &str) -> Option<Self> {
+        let path = format!("/shorts/a?by=scroll{more}");
+        Some(Self::start(browser()?, &path).await)
+    }
+
+    async fn fill(&mut self) {
+        VideoPlayer::set_fullscreen(self.player.as_ref(), true)
+            .await
+            .unwrap();
+        self.picture_alone().await;
+    }
+
+    /// What the daemon does twice a second.
+    async fn status(&self) -> VideoStatus {
+        self.player.status().await.unwrap()
+    }
+
+    async fn is_there(&mut self, short: &str) {
+        self.until(&format!("location.pathname === '/shorts/{short}'"))
+            .await;
+    }
+
+    /// Nothing turns meanwhile, and the Short plays.
+    async fn stays_for(&mut self, seconds: u64) {
+        let was = self.js("window.went.join()").await;
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        assert_eq!(self.js("window.went.join()").await, was);
+    }
+
     async fn end(self) {
         self.player.end().await;
     }
@@ -267,7 +299,7 @@ fn the_script_decides_by_these_rules() {
         const [addEventListener, setInterval] = [nothing, nothing];
         class CSSStyleSheet {{ replaceSync() {{}} }}
         {FULL_SCREEN_JS}
-        const {{ site, gesture, clock, spot, choose }} = window.__carlinkFull.pure;
+        const {{ site, swipe, patience, spring, clock, spot, choose }} = window.__carlinkFull.pure;
         const same = (what, got, want) => {{
           if (JSON.stringify(got) !== JSON.stringify(want)) {{
             console.error(what, JSON.stringify(got), JSON.stringify(want)); process.exitCode = 1;
@@ -276,8 +308,16 @@ fn the_script_decides_by_these_rules() {
         same('pages', ['/watch', '/shorts/x', '/live/x', '/', '/shorts', '/watchlist',
           '/feed/history', '/@name/shorts'].map(site),
           ['video', 'short', 'video', null, null, null, null, null]);
-        same('fingers', [[0, 0], [20, -25], [10, -200], [-10, 200], [200, -110], [0, -60]]
-          .map(([x, y]) => gesture(x, y)), ['tap', 'tap', 'next', 'previous', null, null]);
+        same('fingers', [
+            [-110, 200, 0], [110, 200, 0], [-60, 100, 0], // fast and short
+            [-40, 50, 0], [-110, 900, 0], [-200, 900, 0], // too short, or slow
+            [-300, 900, 0], [300, 2000, 0], // slow, and far enough
+            [-300, 900, 0.6], [-110, 900, -0.6], // on its way back; slow, then fast
+          ].map(([dy, ms, speed]) => swipe(dy, ms, speed, 882)),
+          [1, -1, 1, 0, 0, 0, 1, -1, 0, 1]);
+        same('waits', [0, 1, 2, 9].map(patience), [10000, 20000, 40000, 60000]);
+        same('a spring', [0, 60, 290].map(ms => Math.round(spring(-0.2, -0.002, -1, ms) * 100)),
+          [-20, -52, -99]);
         same('times', [0, 65.9, 3600, 36_061, -1].map(clock),
           ['0:00', '1:05', '1:00:00', '10:01:01', '0:00']);
         const at = (left, top, width, height) =>
@@ -320,6 +360,54 @@ fn the_script_decides_by_these_rules() {
             assert!(out.status.success(), "{said}");
         }
         Err(_) => eprintln!("skipped: Node.js is not installed"),
+    }
+}
+
+#[tokio::test]
+async fn the_page_hears_who_has_the_sound() {
+    use carlink_core::apps::{CallState, CallStatus};
+    let browser = crate::testkit::FakeBrowser::start(Box::new(|_, params| {
+        let script = params["expression"].as_str().unwrap_or_default();
+        json!({"result": {"value": script != GUARD_MISSING_JS}})
+    }))
+    .await;
+    let cfg = YouTubeConfig {
+        chromium_command: "carlink-test-no-such-browser".into(),
+        devtools_port: browser.port(),
+        shorts_autoplay: true,
+        ..YouTubeConfig::default()
+    };
+    let events = EventBus::new(8);
+    let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), events.clone());
+    let player = Arc::new(player);
+    player.open().await.unwrap();
+    let (_stop, shutdown) = carlink_core::ShutdownHandle::new();
+    tokio::spawn(crate::shorts_guard(
+        events.clone(),
+        player.clone(),
+        shutdown,
+    ));
+    tokio::task::yield_now().await;
+    let call = |status| {
+        CoreEvent::Call(CallState {
+            status,
+            ..CallState::default()
+        })
+    };
+    for (event, held) in [
+        (CoreEvent::MediaInterrupted(true), true),
+        (call(CallStatus::Active), true),
+        (CoreEvent::MediaInterrupted(false), true),
+        (call(CallStatus::Idle), false),
+        (CoreEvent::CarSound(true), true),
+        (CoreEvent::CarSound(false), false),
+    ] {
+        events.publish(event);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        player.status().await.unwrap();
+        let told = format!("follow?.(true, {held})");
+        let last = browser.calls().pop().unwrap().1;
+        assert!(last.to_string().contains(&told), "{last}");
     }
 }
 
@@ -448,8 +536,10 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     )
     .await;
     assert_eq!(b.js("window.taps").await, taps);
-    // Close, on the right.
-    b.tap(w - 168.0 - 60.0, h - 92.0).await;
+    // The way out is one tap away, also when the row has gone.
+    b.until("!__carlinkFull.look().awake").await;
+    b.picture("alone").await;
+    b.tap(BACK.0, BACK.1).await;
     b.until("!document.fullscreenElement && !document.querySelector('[data-carlink-full]')")
         .await;
     // The page is as it was; the site lets the width of its picture grow slowly.
@@ -595,9 +685,218 @@ async fn a_short_fills_the_screen_and_a_swipe_brings_the_next() {
         b.until("location.pathname === '/shorts/a'").await;
         b.picture_alone().await;
         assert_eq!(b.js("window.taps").await, 0);
+        assert_eq!(
+            b.js("window.went.join()").await,
+            "a,b,c,b,a",
+            "one at a time"
+        );
         assert!(VideoPlayer::back(b.player.as_ref()).await.unwrap());
         b.until("!document.fullscreenElement").await;
         assert_eq!(b.js("location.pathname").await, "/shorts/a");
     }
+    b.end().await;
+}
+
+#[tokio::test]
+async fn shorts_go_on_by_themselves_only_when_it_is_chosen() {
+    let Some(mut b) = Bench::shorts("&fast").await else {
+        return;
+    };
+    // As the site does it: it repeats.
+    b.status().await;
+    b.stays_for(4).await;
+    assert_eq!(b.js("v.paused").await, false);
+    // On the normal page.
+    b.player.set_shorts_autoplay(true);
+    b.status().await;
+    b.is_there("b").await;
+    // In full screen, one after the other, and the last one repeats.
+    b.fill().await;
+    b.is_there("c").await;
+    b.stays_for(5).await;
+    b.until("!v.paused && v.currentTime > 0").await;
+    assert_eq!(b.js("window.went.join()").await, "a,b,c");
+    b.picture_alone().await;
+
+    // Something else has the sound: what the driver starts then repeats.
+    VideoPlayer::previous(b.player.as_ref()).await.unwrap();
+    b.is_there("b").await;
+    b.player.hold(true);
+    b.status().await;
+    b.stays_for(4).await;
+    assert_eq!(b.js("v.paused").await, false);
+    b.player.hold(false);
+    // The driver has paused.
+    b.player.pause().await.unwrap();
+    b.status().await;
+    b.stays_for(4).await;
+    assert!(!b.status().await.playing);
+    // A finger holds it.
+    b.player.resume().await.unwrap();
+    b.touch("touchStart", Some((660.0, 500.0))).await;
+    b.stays_for(4).await;
+    b.touch("touchEnd", None).await;
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_choice_on_the_page_is_kept_and_holds_on_the_next_page() {
+    let Some(mut b) = Bench::shorts("").await else {
+        return;
+    };
+    let mut kept = b.player.shorts_autoplay();
+    b.fill().await;
+    for (name, w, h) in [("small", 1334, 882), ("wide", 1920, 882)] {
+        b.screen(w, h).await;
+        b.picture_alone().await;
+        let switch = (f64::from(w) - 168.0 - 80.0, f64::from(h) - 92.0);
+        b.until("__carlinkFull.look().awake").await;
+        for on in [true, false] {
+            b.tap(switch.0, switch.1).await;
+            b.until(&format!("__carlinkFull.look().autoplay === {on}"))
+                .await;
+            // Before it is kept the old choice does not come back.
+            b.status().await;
+            b.status().await;
+            assert_eq!(b.look().await["autoplay"], on);
+            assert!(kept.has_changed().unwrap());
+            assert_eq!(*kept.borrow_and_update(), on);
+            b.picture(&format!("autoplay-{name}-{on}")).await;
+        }
+        b.tap(BACK.0, BACK.1).await;
+        b.until("!document.fullscreenElement").await;
+        b.fill().await;
+    }
+    assert_eq!(b.js("window.went.join()").await, "a");
+    b.player.set_shorts_autoplay(true);
+    b.page.call("Page.reload", json!({}), BUDGET).await.unwrap();
+    b.until("!!window.ready && !!window.__carlinkFull").await;
+    b.status().await;
+    assert_eq!(b.look().await["autoplay"], true);
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_short_follows_the_finger_and_settles() {
+    let Some(mut b) = Bench::shorts("").await else {
+        return;
+    };
+    b.fill().await;
+    let (x, y) = (660.0, 600.0);
+    let slowly = async |b: &mut Bench, to: f64| {
+        b.touch("touchStart", Some((x, y))).await;
+        for step in 1..=10 {
+            let dy = to * f64::from(step) / 10.0;
+            b.touch("touchMove", Some((x, y + dy))).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    // A little, and it springs back.
+    slowly(&mut b, -200.0).await;
+    let moved = b.look().await["moved"].as_f64().unwrap();
+    assert!((moved + 170.0 / 882.0).abs() < 0.03, "{moved}");
+    assert_eq!(
+        b.look().await["beside"],
+        true,
+        "the picture of the next one"
+    );
+    b.picture("finger").await;
+    b.touch("touchEnd", None).await;
+    b.until("__carlinkFull.look().moved === 0").await;
+    b.stays_for(1).await;
+    b.picture_alone().await;
+    // There is none before the first: it gives way a little.
+    slowly(&mut b, 200.0).await;
+    let moved = b.look().await["moved"].as_f64().unwrap();
+    assert!(moved > 0.02 && moved < 0.1, "{moved}");
+    b.touch("touchEnd", None).await;
+    b.until("__carlinkFull.look().moved === 0").await;
+    // Far enough, slowly.
+    slowly(&mut b, -400.0).await;
+    b.touch("touchEnd", None).await;
+    b.is_there("b").await;
+    b.picture_alone().await;
+    // Let go of by the system: nothing happens.
+    slowly(&mut b, -400.0).await;
+    b.touch("touchCancel", None).await;
+    b.until("__carlinkFull.look().moved === 0").await;
+    b.stays_for(1).await;
+    // Fast, and with only one step between.
+    b.touch("touchStart", Some((x, y))).await;
+    b.touch("touchMove", Some((x, y - 130.0))).await;
+    b.touch("touchEnd", None).await;
+    b.is_there("c").await;
+    b.picture_alone().await;
+    assert_eq!(b.js("window.went.join()").await, "a,b,c");
+    assert_eq!(b.js("v.style.transform").await, "", "no trace");
+    // In the middle of a movement the full screen ends.
+    slowly(&mut b, 100.0).await;
+    VideoPlayer::set_fullscreen(b.player.as_ref(), false)
+        .await
+        .unwrap();
+    assert_eq!(b.js("v.style.transform").await, "");
+    b.touch("touchEnd", None).await;
+    b.end().await;
+}
+
+#[tokio::test]
+async fn an_advertisement_or_a_dead_short_does_not_stop_the_others() {
+    for what in ["dead", "ad"] {
+        let Some(mut b) = Bench::shorts(&format!("&fast&{what}=b")).await else {
+            return;
+        };
+        b.player.set_shorts_autoplay(true);
+        b.status().await;
+        b.fill().await;
+        b.until("window.went.join() === 'a,b'").await;
+        // It gets its time, and no more.
+        b.stays_for(6).await;
+        for _ in 0..3 {
+            if b.js("window.went.length").await == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        assert_eq!(b.js("window.went.join()").await, "a,b,c", "{what}");
+        b.is_there("c").await;
+        b.picture_alone().await;
+        b.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_site_that_goes_on_by_itself_is_not_helped() {
+    let Some(mut b) = Bench::shorts("&fast&own").await else {
+        return;
+    };
+    b.player.set_shorts_autoplay(true);
+    b.status().await;
+    b.fill().await;
+    b.is_there("b").await;
+    b.is_there("c").await;
+    assert_eq!(b.js("window.went.join()").await, "a,b,c");
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_call_that_comes_between_two_shorts_is_not_disturbed() {
+    let Some(mut b) = Bench::shorts("&fast&slow").await else {
+        return;
+    };
+    b.player.set_shorts_autoplay(true);
+    b.status().await;
+    b.is_there("b").await;
+    // The next one is on its way. Nothing plays yet, but that is no silence to rely on.
+    assert_eq!(b.js("v.paused").await, true);
+    assert!(b.status().await.playing);
+    b.player.pause().await.unwrap();
+    b.until("v.readyState === 4").await;
+    b.stays_for(3).await;
+    assert_eq!(b.js("v.paused").await, true);
+    assert!(!b.status().await.playing);
+    // Afterwards it goes on.
+    b.player.resume().await.unwrap();
+    b.until("!v.paused").await;
+    b.is_there("c").await;
     b.end().await;
 }

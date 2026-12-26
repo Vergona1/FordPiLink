@@ -6,6 +6,7 @@
 //! only values interpolated are numbers, or identifiers that were checked
 //! first. Video codecs other than H.264 are refused in the page (spec 06 3.2).
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ use carlink_core::services::VideoPlayer;
 use carlink_core::{ServiceError, ServiceResult};
 use serde_json::Value;
 use tokio::process::Child;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use url::Url;
 
 use crate::cdp::{self, CdpError, CdpSocket};
@@ -24,6 +25,7 @@ use crate::field::{self, After, with_field};
 use crate::process::{self, ChildEnv};
 use crate::uri::host_allowed;
 
+mod autoplay;
 mod full_screen;
 #[cfg(test)]
 mod page_tests;
@@ -80,9 +82,9 @@ const BACK_JS: &str = r#"(() => {
   return can;
 })()"#;
 
-/// The next video, or the next Short while one fills the screen.
+/// The next video, or the next Short on a page of Shorts.
 const NEXT_JS: &str = r#"(async () => {
-  if (window.__carlinkFull?.look().full && __carlinkFull.look().kind === 'short') {
+  if (window.__carlinkFull?.look().kind === 'short') {
     await __carlinkFull.turn(1, 4000);
     return true;
   }
@@ -93,7 +95,7 @@ const NEXT_JS: &str = r#"(async () => {
 
 /// The one before it.
 const PREVIOUS_JS: &str = r#"(async () => {
-  if (window.__carlinkFull?.look().full && __carlinkFull.look().kind === 'short') {
+  if (window.__carlinkFull?.look().kind === 'short') {
     await __carlinkFull.turn(-1, 4000);
     return true;
   }
@@ -301,6 +303,10 @@ pub struct YouTubePlayer {
     env: ChildEnv,
     events: EventBus,
     inner: Mutex<Inner>,
+    /// Whether the next Short comes by itself.
+    autoplay: watch::Sender<bool>,
+    /// Something else has the sound of the car.
+    held: AtomicBool,
 }
 
 impl YouTubePlayer {
@@ -308,6 +314,8 @@ impl YouTubePlayer {
     /// added to its environment (see [`ChildEnv::session`]).
     pub fn new(cfg: YouTubeConfig, env: ChildEnv, events: EventBus) -> Self {
         Self {
+            autoplay: watch::Sender::new(cfg.shorts_autoplay),
+            held: AtomicBool::new(false),
             cfg,
             env,
             events,
@@ -679,10 +687,14 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let v = self.script(inner, &status_js()).await?;
+        let v = self
+            .script(inner, &self.with_autoplay(&status_js()))
+            .await?;
+        let going = self.take_autoplay(&v);
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
             open: true,
+            playing: status.playing || going,
             ..status
         })
     }
@@ -820,8 +832,13 @@ impl VideoPlayer for YouTubePlayer {
         Ok(item)
     }
 
+    fn set_shorts_autoplay(&self, on: bool) {
+        self.keep_autoplay(on);
+    }
+
     async fn pause(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
+        self.hush(&mut inner, true).await?;
         self.script(&mut inner, "(() => { const v = document.querySelector('video'); if (v) { v.pause(); } return true; })()")
             .await?;
         self.publish(&mut inner).await;
@@ -830,6 +847,7 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn resume(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
+        self.hush(&mut inner, false).await?;
         self.script(&mut inner, "(() => { const v = document.querySelector('video'); if (v) { v.play(); } return true; })()")
             .await?;
         self.publish(&mut inner).await;

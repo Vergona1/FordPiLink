@@ -509,6 +509,8 @@ pub struct SettingsSnapshot {
     pub pick_up: bool,
     /// `general.play_at_start`.
     pub play_at_start: bool,
+    /// `apps.youtube.shorts_autoplay`.
+    pub shorts_autoplay: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
 }

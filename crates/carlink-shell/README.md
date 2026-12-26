@@ -75,8 +75,9 @@ The design is in [docs/design/STYLEGUIDE.md](../../docs/design/STYLEGUIDE.md).
   150 percent), the quality of the maps, reduced motion, and a reset of the app layout. `carlinkd` keeps these choices
   (`shell.theme`, `shell.app_size_pct`, `shell.map_quality`, `shell.reduce_motion`, `shell.home`).
 - **Settings, Apps:** ends an app and opens it again. An app with a running route, and all apps at once
-  (Spotify and YouTube too), take a second tap. **Settings, Driving:** "Fix" takes the map of Waze back to the
-  car, and with a second tap off its north lock (not while the car moves: Waze opens its settings for it).
+  (Spotify and YouTube too), take a second tap. The switch below YouTube lets the next Short come by itself
+  (`apps.youtube.shorts_autoplay`). **Settings, Driving:** "Fix" takes the map of Waze back to the
+  car, and with a second tap off its north lock (Waze opens its settings for a moment for it).
 
 To look at a screen without a window (a software-drawn PPM picture):
 

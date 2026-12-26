@@ -445,6 +445,8 @@ pub struct YouTubeConfig {
     pub page_scale_pct: u16,
     /// Cap playback quality at this height in pixels (software decode budget).
     pub max_height: u32,
+    /// When a Short has played to its end the next one comes. Else it repeats, as on the site.
+    pub shorts_autoplay: bool,
     /// DevTools command timeout, ms.
     pub command_timeout_ms: u64,
 }
@@ -469,6 +471,7 @@ impl Default for YouTubeConfig {
             dark: true,
             page_scale_pct: 150,
             max_height: 720,
+            shorts_autoplay: false,
             command_timeout_ms: 4_000,
         }
     }

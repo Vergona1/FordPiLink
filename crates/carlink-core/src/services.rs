@@ -214,6 +214,8 @@ pub trait VideoPlayer: Send + Sync {
     /// Shows the picture alone on the whole screen, or the page again. `NotFound`
     /// without a video.
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()>;
+    /// Whether the next Short comes by itself when one has played to its end.
+    fn set_shorts_autoplay(&self, _on: bool) {}
     /// Stops playback and closes the player.
     async fn close(&self) -> ServiceResult<()>;
     /// Current status.

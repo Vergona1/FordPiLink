@@ -16,6 +16,7 @@ phone-facing destination API with its web page.
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
+| `youtube/autoplay.rs` | Whether the next Short comes by itself: the choice, and when nothing may move |
 | `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
@@ -60,7 +61,8 @@ Read from the `carlink-core` TOML config. Sections used here:
   `render_scale_wide_pct`, `quiet_apps`, `redraw_after_resize`
 - `[shell]` `app_size_pct` (how large Android draws), `map_quality` (how fine)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
-  `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
+  `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `shorts_autoplay`,
+  `command_timeout_ms`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,
   `api_base`, `accounts_base`, `device_name`, `market`, `connect_device`,
   `bitrate_kbps`
@@ -279,17 +281,39 @@ same element with the same H.264 stream.
   assistant, `SetFullscreen`. Then it is checked that the picture is as large as the window. If
   not, the video is shown in the browser's layer above the page (`popover`), and if that does
   not help either, the page is back and the caller hears of it.
-- **There**: a tap shows play, the position and close for 4 s, on a Short it also pauses. A swipe
-  up or down brings the next or the previous Short: the list is scrolled, else the site's
-  button is pressed, else its key, until the address changes. No finger reaches the site. The
-  "Skip" button of an advertisement is the one thing of the site that stays.
-- **Out**: close, Back, `SetFullscreen`, Home, another app, a page without a video. A page that
+- **There**: a tap shows play and the position for 4 s, on a Short also the switch "Autoplay", and
+  it pauses the Short. No finger reaches the site. The "Skip" button of an advertisement is the
+  one thing of the site that stays.
+- **The next or the previous Short**: the picture follows the finger, beside it the still picture
+  the page has for the neighbour. It turns after a fast swipe (55 px, 0.35 px/ms) or beyond 30 %
+  of the height, else it springs back. Then the list is scrolled, else the site's button is
+  pressed, else its key, until the address or the video changes. A second swipe waits for the
+  first one, a third is dropped.
+- **Out**: the round button at the upper left, which is always there, Back, `SetFullscreen`, Home, another app, a page without a video. A page that
   is loaded anew is a normal one; only a video that was asked for by voice or search while
   one filled the screen fills it again.
 - Whether the car stands or moves makes no difference to it.
 
 Found by names of the site, and so the first to break: the "Skip" button (a class with "skip") and
 the second way to the next Short (`#navigation-button-down`). Subtitles are not shown.
+
+### Autoplay of Shorts
+
+`apps.youtube.shorts_autoplay`, off at first. It works on the normal page of Shorts and in full
+screen. The page takes the `loop` from the video and turns when it has ended. If the site
+repeats it by itself, the jump from the end to the start counts as the end; if the site goes on
+by itself, nothing is done.
+
+- The switch in the page and the one in Settings are one: every look at the page (twice a second)
+  tells it what is kept and brings back what a finger chose there. `carlinkd` keeps it in
+  `settings.json`.
+- It repeats instead while a call, the assistant or the car's own sound goes on, and while
+  somebody types on the page. It waits while the driver has paused, or has a finger on the screen.
+- A Short stays for 2 s at least. One that shows nothing for 10 s is passed over, the next such
+  one after 20 s, then 40 and 60, so nothing races without internet. An advertisement that is a
+  picture without a video is passed over like that; meanwhile the last picture stays.
+- Between two Shorts nothing plays for a moment. The status says "playing" all the same, so a
+  call that comes just then pauses the player, and the new Short does not start over it.
 
 ## Testing
 
@@ -342,7 +366,8 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
    fullscreen, next, previous, close. Confirm the page stays on H.264.
    Fill the screen with a video and with a Short, in both sizes of the car's picture;
    swipe, tap, let somebody call. YouTube itself was never seen with this script: look
-   for `lifted`.
+   for `lifted`. Turn Autoplay on and watch five Shorts in a row, in full screen and on the
+   page, with an advertisement between them if one comes. Restart, and look whether it is on.
 7. Start a phone call or the assistant while music plays. Confirm playback
    pauses and resumes afterward. Do the same with the Spotify app in Android, and
    with the radio of the car.

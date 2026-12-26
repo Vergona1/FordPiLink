@@ -63,6 +63,9 @@ const MAX_KEPT: u64 = 32 << 20;
 const KEEP_PACE: u64 = 128 << 10;
 /// After a check without an answer it is not made again before this, in seconds.
 const KEEP_BREATH: u64 = 30;
+/// The kernel tells the time of a change in steps of up to 10 ms. Two changes in one step
+/// look like one, so a copy begins only when a file was left alone for so long.
+const STEP: Duration = Duration::from_millis(20);
 /// What SQLite puts beside a database.
 const BESIDE: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// What Android leaves in the folder of an app whose data the owner cleared.
@@ -190,6 +193,8 @@ enum Found {
     Good,
     Damaged,
     Unknown,
+    /// The app wrote while the copy was made, so it says nothing.
+    Changing,
 }
 
 fn found(stdout: &str) -> Found {
@@ -406,8 +411,8 @@ impl Folder {
         Ok(Some((file, owner)))
     }
 
-    /// Replaces a file as a whole: after a power cut the old or the new one is there.
-    fn put(&self, name: &str, bytes: &[u8], owner: Owner) -> Result<()> {
+    /// Writes the file that will replace another one to the card, beside it.
+    fn lay(&self, name: &str, bytes: &[u8], owner: Owner) -> Result<String> {
         let new = format!("{name}.fpl-new");
         self.remove(&new)?;
         let mut file = self.create(&new)?;
@@ -416,8 +421,22 @@ impl Folder {
             .and_then(|()| owner.give(&file))
             .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(e) = written.and_then(|()| self.rename(&new, name)) {
+        if let Err(e) = written {
             let _ = self.remove(&new);
+            return Err(e.into());
+        }
+        Ok(new)
+    }
+
+    /// Replaces a file as a whole: after a power cut the old or the new one is there.
+    fn put(&self, name: &str, bytes: &[u8], owner: Owner) -> Result<()> {
+        let new = self.lay(name, bytes, owner)?;
+        self.swap(&new, name)
+    }
+
+    fn swap(&self, new: &str, name: &str) -> Result<()> {
+        if let Err(e) = self.rename(new, name) {
+            let _ = self.remove(new);
             return Err(e.into());
         }
         Ok(self.sync()?)
@@ -430,6 +449,14 @@ impl Folder {
             let meta = file.metadata().ok()?;
             Some((meta.len(), meta.modified().ok()))
         })
+    }
+
+    /// The stamp of a database that nobody writes at this moment: each later change is
+    /// seen as another stamp.
+    fn settled(&self, name: &str) -> Option<[Stamp; 3]> {
+        let stamp = self.stamp(name);
+        thread::sleep(STEP);
+        (self.stamp(name) == stamp).then_some(stamp)
     }
 }
 
@@ -571,17 +598,16 @@ impl Places<'_> {
             let Some(folder) = app.again()?.below(file.folder)? else {
                 return Ok("missing");
             };
-            let before = folder.stamp(file.file);
-            let looked = self.examine(&folder, file, uid)?;
-            // A copy that was made while the app wrote says nothing.
-            if folder.stamp(file.file) != before {
+            let Some(before) = folder.settled(file.file) else {
                 return Ok("changing");
-            }
+            };
+            let looked = self.examine(&folder, file, uid, Some(&before))?;
             Ok(match looked {
                 None => "missing",
                 Some((Found::Good, _)) => "ok",
                 Some((Found::Damaged, _)) => "damaged",
                 Some((Found::Unknown, _)) => "unknown",
+                Some((Found::Changing, _)) => "changing",
             })
         }))
     }
@@ -650,14 +676,14 @@ impl Places<'_> {
         if seen == format!("{live:?} {:?}", kept.stamp(&name)) {
             return Ok(("same", 0));
         }
-        let Some((found, bench)) = self.examine(&folder, file, uid)? else {
-            return Ok(("missing", 0));
-        };
-        // A copy that was made while the app wrote says nothing.
-        if folder.stamp(file.file) != live {
+        if folder.settled(file.file) != Some(live) {
             return Ok(("changing", 0));
         }
+        let Some((found, bench)) = self.examine(&folder, file, uid, Some(&live))? else {
+            return Ok(("missing", 0));
+        };
         let word = match found {
+            Found::Changing => return Ok(("changing", 0)),
             Found::Unknown => return Ok(("unknown", 0)),
             Found::Damaged => "damaged",
             // The older copy is from an earlier stay in P, not from some seconds ago.
@@ -682,7 +708,7 @@ impl Places<'_> {
     ) -> Result<&'static str> {
         let folder = app.again()?.below(file.folder)?;
         let looked = match &folder {
-            Some(folder) => self.examine(folder, file, uid)?,
+            Some(folder) => self.examine(folder, file, uid, None)?,
             None => None,
         };
         let (Some(folder), Some((found, bench))) = (folder, looked) else {
@@ -693,7 +719,7 @@ impl Places<'_> {
             return Ok("missing");
         };
         match (found, file.kind) {
-            (Found::Unknown, _) => return Ok("unknown"),
+            (Found::Unknown | Found::Changing, _) => return Ok("unknown"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
                 return self.save(package, &folder, file, uid, &bench, None);
@@ -701,7 +727,7 @@ impl Places<'_> {
             (Found::Damaged, _) => drop(bench),
         }
         // Read a second time: nothing is changed for a slip.
-        let again = self.examine(&folder, file, uid)?;
+        let again = self.examine(&folder, file, uid, None)?;
         if !matches!(again, Some((Found::Damaged, _))) {
             return Ok("unknown");
         }
@@ -720,7 +746,16 @@ impl Places<'_> {
 
     /// Copies a database and checks the copy. `None` when it is not there. The good copy
     /// that SQLite made is in the folder that comes back, for a file that is kept.
-    fn examine(&self, folder: &Folder, file: &Known, uid: u32) -> Result<Option<(Found, Bench)>> {
+    ///
+    /// `still` is the stamp before, for an app that may write. It is compared right after
+    /// the copy: what the app writes during the longer check does no harm to that.
+    fn examine(
+        &self,
+        folder: &Folder,
+        file: &Known,
+        uid: u32,
+        still: Option<&[Stamp; 3]>,
+    ) -> Result<Option<(Found, Bench)>> {
         let Some((live, owner)) = folder.file_of(file.file, uid)? else {
             return Ok(None);
         };
@@ -735,6 +770,9 @@ impl Places<'_> {
                 let to = bench.0.join(format!("x.db{beside}"));
                 self.copy(more, &to, owner, max)?;
             }
+        }
+        if still.is_some_and(|still| folder.stamp(file.file) != *still) {
+            return Ok(Some((Found::Changing, bench)));
         }
         let found = self.check(&bench, owner, file.kind == Kind::Kept)?;
         Ok(Some((found, bench)))
@@ -828,7 +866,10 @@ impl Places<'_> {
     fn forget(&self, package: &str, file: &Known) -> Result<()> {
         if let Some(kept) = Folder::open(&self.kept.join(package))? {
             for end in ["db", "old.db", "broken"] {
-                kept.remove(&format!("{}.{end}", file.name))?;
+                let name = format!("{}.{end}", file.name);
+                kept.remove(&name)?;
+                // A power cut in the middle of `put` leaves this one.
+                kept.remove(&format!("{name}.fpl-new"))?;
             }
         }
         Ok(())
@@ -932,7 +973,7 @@ impl Places<'_> {
                 }
                 Found::Damaged => {}
                 // The older one is not taken because there was no time.
-                Found::Unknown => return Ok("unknown"),
+                Found::Unknown | Found::Changing => return Ok("unknown"),
             }
         }
         let Some((good, owner)) = whole_one else {
@@ -943,12 +984,16 @@ impl Places<'_> {
             let name = format!("{}.broken", file.name);
             let _ = whole(bad).and_then(|bad| kept.put(&name, &bad, owner.alone()));
         }
+        // The slow part comes first, so that the damaged file is without its -journal for
+        // a moment only: without it a cut could leave one that looks whole and is not.
+        let new = live.lay(file.file, &good, owner)?;
         if (self.runs)(uid) {
+            live.remove(&new)?;
             return Ok("busy");
         }
         // They belong to the damaged file: SQLite would write them into the good one.
         remove_beside(live, file.file)?;
-        live.put(file.file, &good, owner)?;
+        live.swap(&new, file.file)?;
         Ok("restored")
     }
 }

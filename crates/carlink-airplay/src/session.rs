@@ -613,7 +613,7 @@ struct Live<'a> {
     voice: VoiceButton,
     hid: Arc<Mutex<HidDecoder>>,
     car_events: mpsc::Receiver<CarEvent>,
-    _events: EventChannel,
+    events: EventChannel,
     screen: Option<ScreenLink>,
     packetizer: ScreenPacketizer,
     display_uuid: String,
@@ -1419,7 +1419,7 @@ impl<'a> Boot<'a> {
             voice,
             hid,
             car_events,
-            _events: events,
+            events,
             screen: Some(screen),
             packetizer,
             display_uuid: digest.display_uuid,
@@ -1674,12 +1674,14 @@ impl Live<'_> {
 
     /// The lift and release reports of a car that is gone never come: nothing
     /// may stay pressed in the UI, and no push-to-talk may hang open.
-    fn release_inputs(&mut self) {
+    async fn release_inputs(&mut self) {
+        self.events.finish_inputs().await;
         let now = mono_ms();
-        // Presses still queued come first, so their release is not lost.
+        // What is still queued comes first, so that no press lacks its release and no
+        // finger its lift.
         while let Ok(event) = self.car_events.try_recv() {
             match event {
-                CarEvent::Input(_) => self.on_car_event(event),
+                CarEvent::Input(_) | CarEvent::Siri(_) => self.on_car_event(event),
                 CarEvent::Modes { cancelled, .. } => {
                     self.on_car_event(CarEvent::Input(cancelled));
                 }
@@ -1939,7 +1941,7 @@ impl Live<'_> {
     /// failed: then nothing is said on the wire.
     async fn close(mut self, graceful: bool) {
         self.video_request(VideoRequest::Stop);
-        self.release_inputs();
+        self.release_inputs().await;
         self.ports.shared.set_audio(None);
         // The screen socket closes before its TEARDOWN is sent.
         self.screen = None;

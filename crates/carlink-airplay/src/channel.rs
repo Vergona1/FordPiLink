@@ -38,6 +38,8 @@ pub(crate) const PAIRING: &str = "application/pairing+tlv8";
 const WRITE_QUEUE: usize = 64;
 /// Car commands waiting for the session (spec: bounded, 1024).
 pub(crate) const CAR_EVENT_QUEUE: usize = 1024;
+/// Longest wait at the end of a session for what the car sent last.
+const FINISH_LIMIT: Duration = Duration::from_millis(200);
 /// Socket read buffer, reused for every read.
 const READ_BUF: usize = 16 * 1024;
 
@@ -498,6 +500,8 @@ pub(crate) struct CarCommands {
     hid: Arc<Mutex<HidDecoder>>,
     first: FirstContact,
     last_siri_ms: Option<u64>,
+    /// The session ends: commands are still answered, but touch no input any more.
+    ending: bool,
 }
 
 impl std::fmt::Debug for CarCommands {
@@ -517,6 +521,7 @@ impl CarCommands {
             hid,
             first,
             last_siri_ms: None,
+            ending: false,
         }
     }
 
@@ -542,6 +547,7 @@ impl CarCommands {
                 let uuid = field("uuid").and_then(Value::as_str);
                 let report = field("hidReport").and_then(Value::as_data);
                 match (uuid, report) {
+                    _ if self.ending => None,
                     (Some(uuid), Some(report)) => {
                         self.first.hid_report(uuid, report);
                         let ours = !lock(&self.arbiter).screen_held_by_car();
@@ -567,7 +573,11 @@ impl CarCommands {
                 let outcome = arbiter.on_change_modes(params);
                 let ours = !arbiter.screen_held_by_car();
                 drop(arbiter);
-                let cancelled = lock(&self.hid).set_touch_enabled(ours, mono_ms());
+                let cancelled = if self.ending {
+                    Vec::new()
+                } else {
+                    lock(&self.hid).set_touch_enabled(ours, mono_ms())
+                };
                 tracing::info!(
                     reason = params.dict_str("reasonStr").unwrap_or(""),
                     // 1 takes, 2 gives back, 3 borrows, 4 returns what was borrowed.
@@ -638,9 +648,18 @@ impl CarCommands {
     }
 }
 
+enum EventJob {
+    /// The reply to a command, and what the session does after it.
+    Reply(Vec<u8>, Option<CarEvent>),
+    /// Told when everything before it is done.
+    Flush(oneshot::Sender<()>),
+}
+
 /// The event connection. Dropping it stops both tasks.
 #[derive(Debug)]
 pub(crate) struct EventChannel {
+    commands: Arc<Mutex<CarCommands>>,
+    tx: mpsc::Sender<EventJob>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
@@ -668,16 +687,39 @@ impl EventChannel {
             None => (None, None),
         };
         let writer = tokio::spawn(event_writer(wr, rx, sealer, events, fatal.clone()));
-        let reader = tokio::spawn(event_reader(rd, opener, commands, tx, fatal));
-        Self { reader, writer }
+        let commands = Arc::new(Mutex::new(commands));
+        let read = event_reader(rd, opener, Arc::clone(&commands), tx.clone(), fatal);
+        let reader = tokio::spawn(read);
+        Self {
+            commands,
+            tx,
+            reader,
+            writer,
+        }
+    }
+
+    /// For the end of a session: leaves the inputs alone from now on, and waits until the
+    /// follow-up of every command before is in the queue. The decoder changes before the
+    /// session hears of it: a lift that is lost between the two would leave a finger down
+    /// in the UI for good. The car still gets its answers, until this is dropped.
+    pub(crate) async fn finish_inputs(&self) {
+        lock(&self.commands).ending = true;
+        let (done, flushed) = oneshot::channel();
+        let flush = async {
+            let _ = self.tx.send(EventJob::Flush(done)).await;
+            let _ = flushed.await;
+        };
+        if timeout(FINISH_LIMIT, flush).await.is_err() {
+            tracing::warn!("the last commands of the car were not finished in time");
+        }
     }
 }
 
 async fn event_reader(
     mut rd: OwnedReadHalf,
     opener: Option<Opener>,
-    mut commands: CarCommands,
-    tx: mpsc::Sender<(Vec<u8>, Option<CarEvent>)>,
+    commands: Arc<Mutex<CarCommands>>,
+    tx: mpsc::Sender<EventJob>,
     fatal: mpsc::Sender<AirPlayError>,
 ) {
     let opener = Mutex::new(opener);
@@ -695,10 +737,13 @@ async fn event_reader(
         loop {
             match parser.next_message() {
                 Ok(Some(Message::Request(request))) => {
-                    let job = commands.handle(&request);
-                    if tx.send(job).await.is_err() {
+                    let Ok(place) = tx.reserve().await else {
                         break 'outer AirPlayError::Closed;
-                    }
+                    };
+                    // Queued under the lock, so that a flush comes after all that was handled.
+                    let mut commands = lock(&commands);
+                    let (reply, follow) = commands.handle(&request);
+                    place.send(EventJob::Reply(reply, follow));
                 }
                 Ok(Some(Message::Response(_))) => {}
                 Ok(None) => break,
@@ -709,27 +754,39 @@ async fn event_reader(
     report(&fatal, "event", error);
 }
 
+async fn write_reply(
+    wr: &mut OwnedWriteHalf,
+    sealer: Option<&mut Sealer>,
+    bytes: Vec<u8>,
+) -> Result<(), AirPlayError> {
+    let out = match sealer {
+        Some(sealer) => sealer.seal(&bytes)?,
+        None => bytes,
+    };
+    wr.write_all(&out).await?;
+    Ok(())
+}
+
 async fn event_writer(
     mut wr: OwnedWriteHalf,
-    mut rx: mpsc::Receiver<(Vec<u8>, Option<CarEvent>)>,
+    mut rx: mpsc::Receiver<EventJob>,
     mut sealer: Option<Sealer>,
     events: mpsc::Sender<CarEvent>,
     fatal: mpsc::Sender<AirPlayError>,
 ) {
-    while let Some((bytes, follow)) = rx.recv().await {
-        let out = match sealer.as_mut() {
-            Some(sealer) => match sealer.seal(&bytes) {
-                Ok(out) => out,
-                Err(error) => {
-                    report(&fatal, "event", error.into());
-                    return;
-                }
-            },
-            None => bytes,
+    // After an error nothing more is written, but what was read still counts.
+    let mut broken = false;
+    while let Some(job) = rx.recv().await {
+        let (bytes, follow) = match job {
+            EventJob::Reply(bytes, follow) => (bytes, follow),
+            EventJob::Flush(done) => {
+                let _ = done.send(());
+                continue;
+            }
         };
-        if let Err(error) = wr.write_all(&out).await {
-            report(&fatal, "event", error.into());
-            return;
+        if !broken && let Err(error) = write_reply(&mut wr, sealer.as_mut(), bytes).await {
+            report(&fatal, "event", error);
+            broken = true;
         }
         // Reply first, follow-up second (spec 03 §9.3).
         if let Some(event) = follow
@@ -842,6 +899,59 @@ mod tests {
         let mut buf = [0u8; 16];
         let read = timeout(limit, car.read(&mut buf)).await.expect("closed");
         assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn what_was_read_reaches_the_session_when_the_reply_cannot_be_written() {
+        let (phone, _car) = pair().await;
+        let (_rd, mut wr) = phone.into_split();
+        wr.shutdown().await.expect("shutdown");
+        let (jobs, rx) = mpsc::channel(4);
+        let (events, mut heard) = mpsc::channel(4);
+        let (fatal, mut fatal_rx) = mpsc::channel(4);
+        for event in [CarEvent::Siri(2), CarEvent::Siri(3)] {
+            let job = EventJob::Reply(vec![1], Some(event));
+            jobs.send(job).await.expect("queued");
+        }
+        drop(jobs);
+        event_writer(wr, rx, None, events, fatal).await;
+        assert_eq!(heard.recv().await, Some(CarEvent::Siri(2)));
+        assert_eq!(heard.recv().await, Some(CarEvent::Siri(3)));
+        assert!(fatal_rx.recv().await.is_some());
+        assert!(fatal_rx.recv().await.is_none(), "told once");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_session_waits_for_what_was_read_and_still_answers() {
+        let (phone, mut car) = pair().await;
+        let (events, mut heard) = mpsc::channel(4);
+        let (fatal, _fatal_rx) = mpsc::channel(4);
+        let (commands, _) = commands();
+        let hid = Arc::clone(&commands.hid);
+        let descriptor = crate::testing::TOUCH_DESCRIPTOR;
+        lock(&hid).register("touch", descriptor).expect("parse");
+        let channel = EventChannel::spawn(phone, None, commands, events, fatal);
+        // On this one thread the writer has not run when the end comes.
+        let job = EventJob::Reply(vec![], Some(CarEvent::Siri(3)));
+        channel.tx.try_send(job).expect("queued");
+        channel.finish_inputs().await;
+        assert_eq!(heard.try_recv(), Ok(CarEvent::Siri(3)));
+        // The finger that comes now is answered, and nobody has to lift it.
+        let touch = Value::dict([
+            ("type", Value::text("hidSendReport")),
+            ("uuid", Value::text("touch")),
+            ("hidReport", Value::Data(vec![1, 0, 64, 0, 64])),
+        ]);
+        let bytes = command(&touch).encode(false);
+        car.write_all(&bytes).await.expect("write");
+        let mut buf = [0u8; 512];
+        let n = timeout(Duration::from_secs(5), car.read(&mut buf))
+            .await
+            .expect("answered")
+            .expect("read");
+        assert_eq!(status_of(&buf[..n]), 200);
+        assert!(heard.try_recv().is_err());
+        assert!(lock(&hid).release_all(1).is_empty());
     }
 
     fn commands() -> (CarCommands, Arc<Mutex<ModesArbiter>>) {

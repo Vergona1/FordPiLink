@@ -792,6 +792,8 @@ impl Actor {
         let unlisted = self.unlisted_link_is_up() && self.backend.moves_audio();
         if unlisted && !in_car {
             tracing::info!("the sound of a call that is not listed is sent to the phone");
+            // It stays there when the call is listed again.
+            self.route.choose_phone(Instant::now());
             self.lost_call.sent_away = true;
             self.note_asked("sound to the phone");
             self.call_backend(reply, |b| async move { b.refuse_audio(true).await });
@@ -3090,6 +3092,12 @@ mod tests {
             let refused = h.telephony.set_audio_in_car(in_car).await.unwrap_err();
             assert!(!refused.message().contains("no phone"), "{in_car}");
         }
+        // Listed again: the sound stays where the driver put it.
+        let listed = added("/ag1/call0", RemoteState::Active, Some("1"));
+        h.events.send(listed).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!h.telephony.watch_calls().borrow().link_lost);
+        assert_eq!(asked(&h), 0);
     }
 
     #[tokio::test(start_paused = true)]

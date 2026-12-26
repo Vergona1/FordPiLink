@@ -70,6 +70,8 @@ pub struct Services {
     pub android: Arc<dyn AndroidHost>,
     pub wifi: Wifi,
     pub places: Arc<Places>,
+    /// Told when the owner has removed something that has good copies.
+    pub removed: Arc<Notify>,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -308,6 +310,17 @@ fn lane(command: &ShellCommand) -> Lane {
 /// Spotify is no app of Android: the player is a part of this daemon.
 fn is_music(app: &AppId) -> bool {
     matches!(app, AppId::Spotify | AppId::NowPlaying)
+}
+
+/// Whether nothing of this shall stay, in the good copies too.
+fn removes(command: &ShellCommand) -> bool {
+    type C = ShellCommand;
+    matches!(
+        command,
+        C::Wifi(WifiCommand::Forget { .. })
+            | C::Pairing(PairingCommand::ForgetBluetoothDevice { .. })
+            | C::Routine(RoutineCommand::Delete { .. } | RoutineCommand::DeleteAll)
+    )
 }
 
 /// Whether a command of another queue brings up an app itself, so that a launch
@@ -656,6 +669,7 @@ async fn run(
     reply: &mpsc::Sender<ShellEvent>,
 ) {
     let what = name(&command);
+    let removes = removes(&command);
     let result = match command {
         // The answers of these carry the failure themselves.
         ShellCommand::Navigate {
@@ -682,6 +696,9 @@ async fn run(
         }
         command => perform(to, command, front, reply).await,
     };
+    if removes && result.is_ok() {
+        to.removed.notify_one();
+    }
     if let Err(error) = result {
         tracing::warn!(command = what, error = %error, "command failed");
         let _ = reply.send(failure(what, error)).await;
@@ -1301,6 +1318,7 @@ pub(crate) mod tests {
             android: apps.android,
             wifi: Wifi::default(),
             places,
+            removed: Arc::default(),
         };
         (Arc::new(services), stop)
     }

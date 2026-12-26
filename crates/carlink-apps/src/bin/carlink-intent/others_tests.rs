@@ -180,6 +180,74 @@ fn what_the_owner_removes_stays_away_with_its_copies() {
 }
 
 #[test]
+fn what_is_removed_before_the_first_copies_of_a_drive_goes_with_its_copies() {
+    let pi = Pi::new("no-such-python");
+    let phone = "var/lib/bluetooth/00:11:22:33:44:55/AA:BB:CC:DD:EE:FF/info";
+    let phone: &str = &phone.replace(':', &BETWEEN.to_string());
+    pi.write(phone, LINK.as_bytes());
+    pi.keep();
+    let removed = [
+        format!("{HOME}/spotify/credentials.json"),
+        "etc/NetworkManager/system-connections/Home.nmconnection".to_owned(),
+    ];
+    let copies = || {
+        let groups = std::fs::read_dir(pi.at("kept")).unwrap().flatten();
+        let groups = groups.filter(|group| group.path().is_dir());
+        let files = groups.flat_map(|group| std::fs::read_dir(group.path()).unwrap());
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let of = |name: &String| ["credentials", "Home", "info"].map(|n| name.contains(n));
+        let left = names.filter(|name| of(name).contains(&true));
+        left.collect::<Vec<_>>()
+    };
+    assert!(copies().len() >= 3);
+    pi.start();
+    pi.heal(Part::Start);
+    for file in removed {
+        std::fs::remove_file(pi.at(&file)).unwrap();
+    }
+    // Bluetooth removes the folder of the phone.
+    std::fs::remove_dir_all(pi.at(phone).parent().unwrap()).unwrap();
+    pi.keep();
+    assert_eq!(copies(), Vec::<String>::new());
+}
+
+#[test]
+fn short_drives_come_to_the_last_app_as_well() {
+    let pi = Pi::new("no-such-python");
+    let app = |n: u32| format!("org.example.app{n:02}");
+    let write = |drive: u8| {
+        for n in 0..30 {
+            pi.write(&format!("{DATA}/app/{}-1/base.apk", app(n)), b"");
+            let filler = vec![b'a' + drive; 250 << 10];
+            let text = format!("<map>{}</map>", String::from_utf8_lossy(&filler));
+            let file = format!("{DATA}/data/{}/shared_prefs/login.xml", app(n));
+            pi.write(&file, text.as_bytes());
+        }
+    };
+    let copy = |n: u32| {
+        let folder = key_of(&app(n));
+        pi.at(&format!("kept/{folder}/shared_prefs!login.xml.db"))
+    };
+    write(0);
+    // One call writes so much at most, and there is one in each drive.
+    assert!(pi.keep().contains("app.waits="));
+    assert!(copy(0).exists() && !copy(29).exists());
+    write(1);
+    pi.start();
+    pi.keep();
+    assert!(copy(29).exists());
+    // What has not changed is not checked again after a start.
+    for _ in 0..3 {
+        pi.keep();
+    }
+    assert!(!pi.at("kept/next").exists());
+    pi.start();
+    let answer = pi.keep();
+    assert!(said(&answer, "app.same=30"), "{answer}");
+    assert!(!answer.contains(".ok=") && !answer.contains(".saved="));
+}
+
+#[test]
 fn a_place_that_the_owner_deletes_stays_in_no_copy() {
     let pi = Pi::new("no-such-python");
     let file = format!("{HOME}/usual_places.json");

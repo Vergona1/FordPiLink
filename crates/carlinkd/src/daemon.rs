@@ -609,13 +609,15 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         )
     });
     let (android, stop_rx) = (apps.android.clone(), shutdown.clone());
+    let removed = Arc::new(tokio::sync::Notify::new());
+    let gone = removed.clone();
     restarting("good copies", &shutdown, move || {
         let android = android.clone();
         let copy = move |anew| {
             let android = android.clone();
             async move { android.keep_files(anew).await }
         };
-        flush::keep(braces.clone(), copy, stop_rx.clone())
+        flush::keep(braces.clone(), gone.clone(), copy, stop_rx.clone())
     });
     let places = Places::new(places::Deps {
         hub: hub.clone(),
@@ -668,6 +670,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         android: apps.android,
         wifi,
         places,
+        removed,
     });
     tasks.needed(
         "screen connection",

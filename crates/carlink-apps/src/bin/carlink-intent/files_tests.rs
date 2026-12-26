@@ -318,8 +318,7 @@ fn in_p_the_copy_follows_each_change_while_the_app_runs() {
     phone.make(USER);
     assert_eq!(phone.heal("user"), "saved");
     let start = last();
-    assert_eq!(phone.keep(), "ok", "it is there from the start");
-    assert_eq!(phone.keep(), "same");
+    assert_eq!(phone.keep(), "same", "it is there from the start");
     let live = change(1);
     assert_eq!(phone.keep(), "saved");
     assert_eq!(std::fs::read(phone.at(USER)).unwrap(), live, "only copied");

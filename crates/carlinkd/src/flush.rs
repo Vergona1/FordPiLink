@@ -30,7 +30,7 @@ use carlink_core::event::LinkPhase;
 use carlink_core::vehicle::{Gear, VehicleState};
 use carlink_core::{CoreEvent, EventBus, MotionState, Shutdown, Stamp, VehicleBus, fsutil};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// How often the motion is looked at. Data gets old without any event.
@@ -52,6 +52,9 @@ const SHIFTING: Duration = Duration::from_secs(30);
 const ON_THE_ROAD: Duration = Duration::from_secs(300);
 /// ... and the smallest pause before those of another stay in P.
 const COPY_GAP: Duration = Duration::from_secs(10);
+/// The copies of what the owner removes on the screen go this long after it. By then the
+/// file itself is gone.
+const REMOVED: Duration = Duration::from_secs(3);
 /// Android still starts, and opens its first app, for so long after the first session of
 /// a truck that has not moved yet. It writes a lot then.
 const STARTS: Duration = Duration::from_secs(60);
@@ -226,9 +229,11 @@ impl Copies {
 }
 
 /// Has good copies made until the daemon stops: often while we brace, which [`run`] tells,
-/// and now and then on the road. `copy` tells how long to wait for the next.
+/// and now and then on the road. `copy` tells how long to wait for the next. `removed`
+/// tells that the owner has removed something, whose copies go too.
 pub async fn keep<F: Future<Output = Duration>>(
     braces: watch::Receiver<bool>,
+    removed: Arc<Notify>,
     copy: impl Fn(bool) -> F,
     mut stop: Shutdown,
 ) {
@@ -236,11 +241,20 @@ pub async fn keep<F: Future<Output = Duration>>(
         let mut tick = tokio::time::interval(LOOK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut copies = Copies::default();
+        let mut gone: Option<Instant> = None;
         loop {
-            tick.tick().await;
-            let braces = *braces.borrow();
-            if let Some(anew) = copies.see(braces, Instant::now()) {
-                let pause = copy(anew).await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = removed.notified() => {
+                    gone = Some(Instant::now() + REMOVED);
+                    continue;
+                }
+            }
+            let (braces, now) = (*braces.borrow(), Instant::now());
+            let due = copies.see(braces, now);
+            let goes = gone.take_if(|at| *at <= now).is_some();
+            if goes || due.is_some() {
+                let pause = copy(goes || due == Some(true)).await;
                 copies.made(pause, Instant::now());
             }
         }
@@ -535,18 +549,23 @@ mod tests {
     async fn the_copies_follow_the_word_and_end_with_the_daemon() {
         let (tell, braces) = watch::channel(false);
         let (stop, wait) = carlink_core::ShutdownHandle::new();
+        let removed = Arc::new(Notify::new());
         let made = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = made.clone();
         let copy = move |anew| {
             seen.lock().unwrap().push(anew);
             async { Duration::from_secs(5) }
         };
-        let work = tokio::spawn(keep(braces, copy, wait));
+        let work = tokio::spawn(keep(braces, removed.clone(), copy, wait));
         tokio::time::sleep(Duration::from_secs(20)).await;
         assert!(made.lock().unwrap().is_empty());
+        // Something is forgotten on the road: its copies do not wait for minutes.
+        removed.notify_one();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(*made.lock().unwrap(), [true]);
         tell.send(true).unwrap();
         tokio::time::sleep(Duration::from_secs(8)).await;
-        assert_eq!(*made.lock().unwrap(), [true, false]);
+        assert_eq!(*made.lock().unwrap(), [true, true, false]);
         stop.trigger();
         work.await.unwrap();
     }

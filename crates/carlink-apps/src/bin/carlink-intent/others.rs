@@ -69,6 +69,8 @@ const OURS: [(&[&str], &str, Form); 13] = [
     (&["spotify"], "credentials.json", Form::Json),
 ];
 
+/// Holds where the last call has stopped.
+const NEXT: &str = "next";
 /// See [`Places::turn`].
 const LOCK: &str = "lock-others";
 
@@ -214,10 +216,15 @@ impl Places<'_> {
                 continue;
             }
             for file in &group.files {
-                count.add(
-                    group.label,
-                    self.word(&group, || self.heal_one(&group, file)),
-                );
+                let word = self.word(&group, || self.heal_one(&group, file));
+                count.add(group.label, word);
+                // When it is gone later in this drive, the owner has removed it.
+                if part == Part::Start && matches!(word, "ok" | "saved" | "restored") {
+                    let note = self.seen(&group, &file.name);
+                    if !note.exists() {
+                        let _ = own_folder(self.work).map(|()| std::fs::write(note, ""));
+                    }
+                }
             }
         }
         Ok(count.answer())
@@ -242,41 +249,64 @@ impl Places<'_> {
         };
         let (mut count, mut written, mut late) = (Count::default(), 0, false);
         let mut rest = LOOK_AGAIN;
+        // On the card: short drives would else never come to the last apps.
+        let next = self.kept.join(NEXT);
+        let first = std::fs::read_to_string(&next).ok();
+        let mut stopped = None;
         // Ours are few and quick, and never wait behind the apps.
         for part in [Part::Start, Part::Later] {
-            for group in self.groups(root, part, false) {
-                for file in &group.files {
-                    late |= Instant::now() >= portion || written >= MAX_CALL;
-                    if late {
-                        count.add(group.label, "waits");
-                        continue;
+            let groups = self.groups(root, part, false);
+            let all = groups.iter();
+            let all = all.flat_map(|group| group.files.iter().map(move |file| (group, file)));
+            let mut all: Vec<_> = all.collect();
+            let place = |(group, file): (&Group, &Known)| format!("{}/{}", group.key, file.name);
+            if part == Part::Later {
+                let at = all.iter().position(|one| first == Some(place(*one)));
+                all.rotate_left(at.unwrap_or(0));
+            }
+            for (group, file) in all {
+                late |= Instant::now() >= portion || written >= MAX_CALL;
+                if late {
+                    if part == Part::Later {
+                        stopped.get_or_insert_with(|| place((group, file)));
                     }
-                    let asked = self.work.join(format!("{}.{}.asked", group.key, file.name));
-                    if is_young(&asked) {
-                        count.add(group.label, "unknown");
-                        continue;
-                    }
-                    let mut size = 0;
-                    let word = self.word(&group, || {
-                        let (word, bytes) = self.keep_one(&group, file, CALM)?;
-                        size = bytes;
-                        Ok(word)
-                    });
-                    match word {
-                        "saved" => written += size,
-                        "unknown" => {
-                            rest = KEEP_BREATH;
-                            let _ = own_folder(self.work).map(|()| std::fs::write(&asked, ""));
-                        }
-                        _ => {}
-                    }
-                    count.add(group.label, word);
+                    count.add(group.label, "waits");
+                    continue;
                 }
+                let asked = self.work.join(format!("{}.{}.asked", group.key, file.name));
+                if is_young(&asked) {
+                    count.add(group.label, "unknown");
+                    continue;
+                }
+                let mut size = 0;
+                let word = self.word(group, || {
+                    let (word, bytes) = self.keep_one(group, file, CALM)?;
+                    size = bytes;
+                    Ok(word)
+                });
+                match word {
+                    "saved" => written += size,
+                    "unknown" => {
+                        rest = KEEP_BREATH;
+                        let _ = own_folder(self.work).map(|()| std::fs::write(&asked, ""));
+                    }
+                    _ => {}
+                }
+                count.add(group.label, word);
+            }
+            for group in &groups {
                 // One damaged folder keeps no other one from its copies.
-                if let Err(e) = self.drop_removed(&group) {
+                if let Err(e) = self.drop_removed(group) {
                     eprintln!("carlink-intent: old copies of {}: {e:#}", group.label);
                 }
             }
+        }
+        if stopped != first {
+            // Without it the next call begins with the first file.
+            let _ = match &stopped {
+                Some(place) => std::fs::write(&next, place),
+                None => std::fs::remove_file(&next),
+            };
         }
         if let Err(e) = self.drop_uninstalled() {
             eprintln!("carlink-intent: old copies of apps: {e:#}");
@@ -452,7 +482,7 @@ impl Places<'_> {
             let Some(name) = name.filter(|n| !there.contains(n)) else {
                 continue;
             };
-            let note = self.work.join(format!("{}.{name}.seen", group.key));
+            let note = self.seen(group, name);
             if note.exists() {
                 let gone = file_in(name.to_owned(), Vec::new(), String::new(), Form::Bytes);
                 self.forget(group, &gone)?;

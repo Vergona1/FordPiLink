@@ -475,9 +475,10 @@ and the words "On your usual way", which are said only while the car is on it. N
 destination and finds its own way, and its link has no way to name one.
 
 *The card* (`ShellEvent::PlaceCard`) comes when Waze or Google Maps came to the front, once the app has its picture
-and nothing else goes on (1.5 s), after `may_have_route` has said no. The time and the position are waited for up to 3
+and nothing else goes on (1.5 s), after `may_have_route_in` has said no: the app in front shows its plain map, and the
+other one, which nobody can see behind it, has no known route and no notification of one. The time and the position are waited for up to 3
 min; 20 s after they are there it does not come any more, nor after a route that ran over the same map. Opening the
-app never waits for it. It stays 20 s, comes twice in a drive at most, and not again after an answer. Go is
+app never waits for it. While it is there Android takes no new map sharpness, which would hide it. It stays 20 s, comes twice in a drive at most, and not again after an answer. Go is
 `Navigator::navigate` in the app that is open. Whether the car moves makes no difference.
 
 *Names.* Home (where the car stands most) and Work (long stays on five working days in four weeks) are guesses until
@@ -491,7 +492,7 @@ known, so that neither of them is asked about.
 counts (80 at most), the drives between them with their local times (600 at most, a year at most), the squares of 40
 ways, and the open drive with its last point. The file is not encrypted: who has the card can read it. "Delete learned
 places" removes it. Its good copy (section 3.10) is the newest state only, without an older one beside it, and goes
-with the file: within some 15 s in P, 5 min on the road. A place that was deleted alone goes with the next copy.
+with the file, some seconds after "Delete", as does a place that was deleted alone.
 A route that runs is in `last_drive.json` until the next one.
 
 *Who gets what.* Logs: that a card came, and how many others were on it. The car screen: names and distances in
@@ -617,12 +618,14 @@ installed tomorrow), Google's services, every folder `chromium*` in `/var/lib/ca
 * Files that are not worth it are left out: names with `cache`, databases over 4 MB, settings over 256 kB, more than 150 files or 16 MB of one app (small ones first).
 * One call begins nothing new after 2 s and the next one goes on, so the first copies of all apps take some stays in P. The same file is copied once in 60 s at most, and
   on average 32 kB are written in a second at most: a call that has written 5 MB begins no other file. A file without an answer (no time, an unknown error) is asked again after 5 min,
-  so that some of them do not take the time of the others. Our own files come first.
+  so that some of them do not take the time of the others. Our own files come first. Where a call has stopped is noted on the card (`carlink-keep/next`), and the next one
+  goes on there, also after a start: so short drives come to the last app too. A file that still has the sums below needs no check in a new drive either.
 * Waze has a lock of its own, so that opening it never waits for the copies or checks of the others.
 * A database that an app encrypts, or that a newer SQLite made, cannot be checked: `foreign`. It gets no copy and is never replaced, also not by a copy from before the update that
   changed it.
 * A file up to 512 kB also gets the older copy.
-* What the owner removes goes with its copies: a forgotten phone or network, a sign-out from Spotify, an app that was uninstalled. In an app
+* What the owner removes goes with its copies: a forgotten phone or network, a sign-out from Spotify, an app that was uninstalled. After "Forget" and
+  "Delete" on the screen that is some 3 s later, else with the next call. What was there at the start is known from `heal-files start`. In an app
   a sign-out makes a file poorer, and then the copy with the sign-in stays until the next start or two. It only comes back when the file is ruined.
 * Databases are checked as above. JSON has to parse, a pairing or a network needs a section, settings of Android a beginning and an end, and no text may have zeros in it. This finds what a cut leaves (nothing, zeros, half
   a file) and not a changed letter.

@@ -824,11 +824,16 @@ impl Places<'_> {
         Ok(answer)
     }
 
+    /// The note that a file was there since this start of the Pi, and what was seen of it.
+    /// In memory: it is forgotten with each start.
+    fn seen(&self, group: &Group, name: &str) -> PathBuf {
+        self.work.join(format!("{}.{name}.seen", group.key))
+    }
+
     /// The word for one file, and how large its good copy is. A copy that is younger than
     /// `calm` is not replaced: `later`.
     fn keep_one(&self, group: &Group, file: &Known, calm: Duration) -> Result<(&'static str, u64)> {
-        // In memory: it is forgotten with each start of the Pi.
-        let note = self.work.join(format!("{}.{}.seen", group.key, file.name));
+        let note = self.seen(group, &file.name);
         // One that is gone is for `heal`: it can tell why.
         let folder = group.home.again()?.below(&file.folder)?;
         let live = folder.as_ref().map(|f| f.stamp(&file.file));
@@ -857,6 +862,15 @@ impl Places<'_> {
         }
         if folder.settled(&file.file) != Some(live) {
             return Ok(("changing", 0));
+        }
+        // Most files have not changed since an earlier drive. To see that needs no Python.
+        if seen.is_empty()
+            && self.is_as_copied(group, &folder, file)
+            && folder.stamp(&file.file) == live
+        {
+            own_folder(self.work)?;
+            std::fs::write(&note, format!("\n{live:?} {last:?}"))?;
+            return Ok(("same", 0));
         }
         let Some(looked) = self.examine(&folder, file, group.uid, Some(&live))? else {
             return Ok(("missing", 0));

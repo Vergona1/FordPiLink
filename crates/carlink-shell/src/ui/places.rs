@@ -81,7 +81,10 @@ fn reason(card: &PlaceCard, imperial: bool) -> String {
         // One tap says both.
         return format!("A guess. Go saves it as {}", kind.name());
     }
-    let far = first.far_m.map(|m| away(m, imperial));
+    // Without "away": the line has to fit on the card with any distance.
+    let far = first
+        .far_m
+        .map(|m| format::distance(f64::from(m), imperial));
     let why = if card.on_the_way {
         "On your usual way"
     } else {
@@ -103,6 +106,16 @@ fn title(name: &str, far: Option<u32>, imperial: bool) -> String {
         _ if !name.is_empty() => name.to_owned(),
         Some(far) => format!("Place {}", away(far, imperial)),
         None => "Unnamed place".to_owned(),
+    }
+}
+
+/// The name on one of the smaller buttons of the card.
+fn short_title(place: &Suggested, imperial: bool) -> String {
+    match (place.guess, place.far_m) {
+        // A tap says that it is this.
+        (Some(kind), _) => format!("{}?", kind.name()),
+        (None, Some(far)) if place.name.is_empty() => away(far, imperial),
+        (None, far) => title(&place.name, far, imperial),
     }
 }
 
@@ -190,11 +203,7 @@ impl ShellApp {
             for (i, other) in card.others.iter().take(2).enumerate() {
                 let left = second.left_top() + vec2((width + gap) * i as f32, 0.0);
                 let rect = Rect::from_min_size(left, vec2(width, second.height()));
-                let words = match other.guess {
-                    // A tap says that it is this.
-                    Some(kind) => format!("{}?", kind.name()),
-                    None => title(&other.name, other.far_m, imperial),
-                };
+                let words = short_title(other, imperial);
                 // Half as wide: smaller letters, so that most names are whole.
                 let small = l.text(sizes::SMALL_TEXT);
                 let words = widgets::fit_text(ui.painter(), &words, small, width - l.px(32.0));
@@ -229,7 +238,7 @@ impl ShellApp {
         let ink = &pen.clipped(list.seen);
 
         let mut group = Group::lying(ink, list, list.top, tops);
-        let hint = Some("Learned in this device from your drives");
+        let hint = Some("Learned on this device from your drives");
         if group.row(ink, "Suggest places", hint, End::Switch(on), true) {
             a.push(set("nav.suggest_places", json!(!on)));
         }
@@ -404,7 +413,9 @@ impl ShellApp {
             pen.paragraph(words, hint, BODY, pen.p.text_dim);
         }
         self.keyboard.confirm = "Save";
-        self.keyboard.ready = true;
+        // Home and Work stay what they are until there is another name.
+        let named = self.chosen_place().is_some_and(|p| p.kind.is_some());
+        self.keyboard.ready = !(named && self.places.name.trim().is_empty());
         let had = self.places.name.clone();
         let keys = self.state.gates.keyboard_allowed;
         let out = widgets::gated_keyboard(
@@ -602,6 +613,59 @@ mod tests {
         assert_eq!(question(&card.first), "Going home?");
         card.first.name.clear();
         assert_eq!(question(&card.first), "Going to your usual place?");
+    }
+
+    #[test]
+    fn what_the_card_says_is_never_cut() {
+        for size in [(1334, 882), (1920, 882)] {
+            let app = demo();
+            let l = app.layout(size.0, size.1);
+            let nowhere = egui::pos2(-50.0, -50.0);
+            tap(&l, nowhere, |ui, _| {
+                let size = l.text(sizes::SMALL_TEXT);
+                let whole = |words: &str, room: f32| {
+                    let shown = widgets::fit_text(ui.painter(), words, size, room);
+                    assert_eq!(shown, words);
+                };
+                let mut card = card();
+                let place = ShellApp::place_question(&l, &card);
+                let button = (place.stacked(&l)[1].width() - l.px(16.0)) / 2.0;
+                card.first.guess = None;
+                for far_m in [40, 850, 6_400, 21_700, 213_000, 1_990_000] {
+                    card.first.far_m = Some(far_m);
+                    for (imperial, on_the_way) in [(true, false), (false, false), (true, true)] {
+                        card.on_the_way = on_the_way;
+                        whole(&reason(&card, imperial), place.rect.width() - l.px(64.0));
+                        let mut other = card.others[0].clone();
+                        other.name.clear();
+                        other.far_m = Some(far_m);
+                        whole(&short_title(&other, imperial), button - l.px(32.0));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn home_is_not_lost_with_an_empty_name() {
+        let mut app = demo();
+        app.show_places_page("places-name");
+        let l = app.layout(1334, 882);
+        let palette = app.palette();
+        let mut ready = |kind, name: &str| {
+            let places = app.state.usual_places.as_mut().expect("places");
+            for place in places.iter_mut().filter(|p| p.id == 3) {
+                place.kind = kind;
+            }
+            app.places.name = name.to_owned();
+            tap(&l, egui::pos2(-50.0, -50.0), |ui, a| {
+                app.draw_settings(ui, &l, &palette, a);
+            });
+            app.keyboard.ready
+        };
+        assert!(!ready(Some(PlaceKind::Home), " "));
+        assert!(ready(Some(PlaceKind::Home), "Cabin"));
+        assert!(ready(None, ""), "the found name comes back");
     }
 
     #[test]

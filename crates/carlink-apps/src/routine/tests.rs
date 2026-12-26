@@ -640,6 +640,10 @@ fn names_come_from_the_owner_first() {
     assert_eq!(name(&car, gym), "Invented Club");
     car.routine.rename(gym, "home");
     assert_eq!(car.routine.named("Home"), Some(gym));
+    assert!(car.routine.rename(gym, " "));
+    assert_eq!(car.routine.named("Home"), Some(gym), "still home");
+    car.routine.rename(gym, "Sports");
+    assert_eq!(car.routine.named("Home"), None);
 }
 
 #[test]

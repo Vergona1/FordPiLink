@@ -497,6 +497,10 @@ impl Routine {
             return false;
         };
         let name = clean(name);
+        if name.is_empty() && place.kind.is_some() {
+            // An empty field says nothing against Home or Work: that has a choice of its own.
+            return true;
+        }
         place.neither |= place.kind.take().is_some();
         place.given = (!name.is_empty()).then_some(name);
         true

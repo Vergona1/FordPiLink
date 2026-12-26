@@ -93,6 +93,8 @@ pub struct SpircView {
     pub context_uri: Option<String>,
     /// The next tracks here, the queue included.
     pub next: Vec<String>,
+    /// The last play request of the player that was made from here.
+    pub play_request_id: Option<u64>,
 }
 
 struct SpircTask {
@@ -757,7 +759,12 @@ impl SpircTask {
 
         // update play_request_id
         if let PlayerEvent::PlayRequestIdChanged { play_request_id } = event {
-            self.play_request_id = Some(play_request_id);
+            // the player outlives a session. What it was told by others is not ours: at the end
+            // of such a track we would stop the player, or skip the track we just loaded
+            if !matches!(self.play_status, SpircPlayStatus::Stopped) {
+                self.play_request_id = Some(play_request_id);
+                self.lock_view().play_request_id = Some(play_request_id);
+            }
             return Ok(());
         }
 
@@ -1936,6 +1943,8 @@ impl SpircTask {
 
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
+        // what still comes of the track before is over
+        self.play_request_id = None;
         self.player.load(id, start_playing, position_ms);
 
         self.connect_state

@@ -33,4 +33,7 @@ was loaded at that moment, and "not found" became index 0.
   loop hung there, and the next song did not start.
 - `spirc.rs`, `handle_connection_id_update`: a device that plays tells so when only the
   dealer was away. It loaded its own older state and jumped back.
+- `spirc.rs`, `handle_player_event`: only follows tracks that were loaded from here. The
+  player outlives a session, and the end of a track it was told by others stopped it or
+  skipped the next one.
 - `ConnectConfig::wait_for_command`: does not take over the last state by itself.

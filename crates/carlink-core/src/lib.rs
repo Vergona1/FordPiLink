@@ -36,6 +36,7 @@ pub mod ipc;
 pub mod media;
 pub mod nav;
 pub mod patience;
+pub mod pictures;
 pub mod secret;
 pub mod services;
 pub mod shutdown;

@@ -171,10 +171,10 @@ const APP_FOLDERS: [&[&str]; 5] = [
 /// What a file in one of these folders is, and `None` for one that is not copied.
 fn form_in(folder: &[String], file: &str) -> Option<Form> {
     let folder: Vec<&str> = folder.iter().map(String::as_str).collect();
-    let beside = |end: &&str| file.ends_with(*end);
+    let beside = BESIDE.iter().any(|end| file.ends_with(end));
     let cache = file.to_ascii_lowercase().contains("cache");
     match folder.as_slice() {
-        ["databases"] if !cache && !BESIDE.iter().any(|end| beside(&end)) => Some(Form::Database),
+        ["databases"] if !cache && !beside => Some(Form::Database),
         ["shared_prefs"] if file.ends_with(".xml") => Some(Form::Xml),
         ["files", "datastore"] if file.ends_with("_pb") => Some(Form::Bytes),
         ["app_webview"] | ["app_webview", "Default"] if file == "Cookies" => Some(Form::Database),

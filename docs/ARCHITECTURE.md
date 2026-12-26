@@ -884,8 +884,9 @@ Android anew (the rest is the way of a broken Android), ends YouTube, and restar
 A restart that stops a route, and that of all apps, needs a second tap; by voice the assistant asks first
 when a route would be lost for good, and always for all apps.
 
-**How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` (the default) draws 10 points
-above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below.
+**How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` draws 10 points
+above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below, and
+`automatic` (the default) looks for the finest one with 30 pictures a second, see below.
 A finer map moves less smoothly: on the Pi 26.6 pictures a second were measured at 80 per cent and 22.7 at 90,
 in the usual part of the screen; the wide part at 75 was not measured. The stream has its own share in how a
 moving map looks: `media.encoder_max_qp` (42) limits how coarse a picture may get, and the bitrate that
@@ -893,6 +894,38 @@ grows with the size ends at 5.5 Mbit/s. Both are chosen, not measured. A new
 scale may end a route, so it waits, like the scale of the other part of the screen, until some looks in a row
 at the map app say that no route runs (`android_watch::fit_scale`). With no map app in front, and no route
 known, it comes at once. After a choice in the settings a message says what it waits for.
+
+**Map quality "Automatic".** `sharpness.rs` decides, `sharpness_watch.rs` tells it what is on the screen and does
+it. It begins like `balanced`, never goes above `sharp` nor below 60 per cent, and has a scale for each map app
+and each part of the screen, kept in `map_sharpness.json` in the data directory (no places, no times).
+
+- *What is measured.* The capture counts pictures that change at least half of the screen (`PictureMeter`), and
+  the time between them. Gaps above 220 ms are a map that stands still (it was seen to change every 250 ms), so
+  they are not slow pictures. Those that the encoder was too late for count as missing. Only seconds with
+  a map in front, a car faster than 3 m/s, no call, no assistant and nothing that opens or changes its size count.
+- *A judgement* needs 4 windows of 30 such seconds; their middle counts, because single minutes at the same scale
+  differed by 3 pictures. 29 is as good as 30. Below that it takes one step of 5 points, below 27 two at once.
+  If a step brings less than one picture a second, also after 8 windows, it goes back to the scale before it and
+  does not go lower again: Waze is often limited by its one thread, not by the size of the picture.
+- *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step, and
+  a step that failed is never tried again. Both kinds of memory are dropped when the limit of the
+  processor clock changes (`performance`), and everything when the driver chooses another quality and then
+  "Automatic" again.
+- *Heat.* 60 s at 79 degrees or more take 10 points once, until the next start, and nothing is learned then.
+- *During a route.* A switch between the two parts of the screen keeps the density, so it proves nothing for this:
+  another scale is another density, and the app builds its screen anew. Whether the route survives was
+  never seen on the Pi. Waze is known to go on with its route even after it was ended; of Google Maps nothing is
+  known. So the scale changes only for the map in front, with the link to its screen up, not within 500 m of a
+  turn, and in Google Maps only with a known destination. Afterwards its screen is read for up to 24 s. A route
+  that is gone is started again, and that app never gets another scale during a route from then on.
+- *What one sees.* The picture that covers an opening app is over it for about two seconds
+  (`AndroidStatus.fitting`). How long an app really needs is a guess.
+- *What it says.* One line `map sharpness` for each judgement, with the scale before and after, the reason, the
+  pictures a second now and before, the seconds, the replaced pictures, temperature and clock limit; one line
+  `the scale of a map changed while a route ran` tells what became of the route.
+
+30 pictures a second cannot be promised: at 70 per cent of the wide part Waze was measured between 19 and
+27.6, with its main thread busy, and a lower scale does not help there.
 
 **A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.
 The cause is not proven. With `redraw_after_resize = true` (off by default), after each change of size while
@@ -1266,7 +1299,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
-| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "sharp"` (or `balanced`, `smooth`), scale, minimum touch target, banner time |
+| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "automatic"` (or `sharp`, `balanced`, `smooth`), scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), `redraw_after_resize = true`, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |

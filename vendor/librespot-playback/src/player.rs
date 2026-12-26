@@ -2386,6 +2386,7 @@ impl PlayerInternal {
             start_playback: play,
             loader,
         };
+        self.show_songs();
 
         Ok(())
     }

@@ -36,7 +36,7 @@ use librespot_protocol::context_page::ContextPage;
 use protobuf::MessageField;
 use std::{
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -71,7 +71,34 @@ impl From<SpircError> for Error {
     }
 }
 
+/// What another device of the account plays, as Spotify last told it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elsewhere {
+    /// The track or episode.
+    pub uri: String,
+    /// The list it is from, when there is one.
+    pub context_uri: Option<String>,
+    /// It plays, and is not paused.
+    pub playing: bool,
+}
+
+/// What the event loop knows, for those outside it.
+#[derive(Clone, Debug, Default)]
+pub struct SpircView {
+    /// What plays on another device, if one is the active device. May be old while `active`.
+    pub elsewhere: Option<Elsewhere>,
+    /// This is the active device.
+    pub active: bool,
+    /// What plays here comes from this list.
+    pub context_uri: Option<String>,
+    /// The next tracks here, the queue included.
+    pub next: Vec<String>,
+}
+
 struct SpircTask {
+    view: Arc<Mutex<SpircView>>,
+    wait_for_command: bool,
+
     player: Arc<Player>,
     mixer: Arc<dyn Mixer>,
 
@@ -148,10 +175,16 @@ const FIND_TRACK_MAX_PAGES: usize = 30;
 const VOLUME_UPDATE_DELAY: Duration = Duration::from_millis(500);
 // to reduce updates to remote, we group some request by waiting for a set amount of time
 const UPDATE_STATE_DELAY: Duration = Duration::from_millis(200);
+// the main loop has to wait for the answer to a state update. Without a network there is none,
+// and the next track has to start nevertheless
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
+// tracks in [SpircView::next]
+const VIEW_NEXT_TRACKS: usize = 20;
 
 /// The spotify connect handle
 pub struct Spirc {
     commands: mpsc::UnboundedSender<SpircCommand>,
+    view: Arc<Mutex<SpircView>>,
 }
 
 impl Spirc {
@@ -179,7 +212,9 @@ impl Spirc {
         let spirc_id = SPIRC_COUNTER.fetch_add(1, Ordering::AcqRel);
         debug!("new Spirc[{spirc_id}]");
 
+        let wait_for_command = config.wait_for_command;
         let connect_state = ConnectState::new(config, &session);
+        let view = Arc::new(Mutex::new(SpircView::default()));
 
         let connection_id_update = session
             .dealer()
@@ -232,6 +267,8 @@ impl Spirc {
         let player_events = player.get_player_event_channel();
 
         let mut task = SpircTask {
+            view: view.clone(),
+            wait_for_command,
             player,
             mixer,
 
@@ -265,7 +302,10 @@ impl Spirc {
             spirc_id,
         };
 
-        let spirc = Spirc { commands: cmd_tx };
+        let spirc = Spirc {
+            commands: cmd_tx,
+            view,
+        };
 
         let initial_volume = task.connect_state.device_info().volume;
         task.connect_state.set_volume(0);
@@ -281,6 +321,11 @@ impl Spirc {
         };
 
         Ok((spirc, task.run()))
+    }
+
+    /// What the event loop knows now.
+    pub fn view(&self) -> SpircView {
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Safely shutdowns the spirc.
@@ -572,17 +617,19 @@ impl SpircTask {
             }
         }
 
-        if !self.shutdown && self.connect_state.is_active() {
-            warn!("unexpected shutdown");
-            if let Err(why) = self.handle_disconnect().await {
-                error!("error during disconnecting: {why}")
+        if self.shutdown {
+            // this should clear the active session id, leaving an empty state
+            let deleted = self.session.spclient().delete_connect_state_request();
+            match tokio::time::timeout(NOTIFY_TIMEOUT, deleted).await {
+                Ok(Ok(_)) => (),
+                Ok(Err(why)) => error!("error during connect state deletion: {why}"),
+                Err(_) => warn!("no answer to the connect state deletion"),
             }
+        } else {
+            // the connection is gone, and nobody could be told. What is loaded plays on: it
+            // is up to the owner of the player what becomes of it
+            warn!("unexpected shutdown");
         }
-
-        // this should clear the active session id, leaving an empty state
-        if let Err(why) = self.session.spclient().delete_connect_state_request().await {
-            error!("error during connect state deletion: {why}")
-        };
 
         self.session.dealer().close().await;
     }
@@ -857,6 +904,17 @@ impl SpircTask {
         );
 
         self.connect_established = true;
+        self.see_cluster(&cluster);
+
+        if self.connect_state.is_active() && self.connect_state.is_playing() {
+            // only the dealer was away. What Spotify remembers is older than what plays
+            self.update_state = true;
+            return Ok(());
+        }
+
+        if self.wait_for_command {
+            return Ok(());
+        }
 
         let same_session = cluster.player_state.session_id == self.session.session_id()
             || cluster.player_state.session_id.is_empty();
@@ -945,6 +1003,7 @@ impl SpircTask {
         );
 
         if let Some(cluster) = cluster_update.cluster.take() {
+            self.see_cluster(&cluster);
             let became_inactive = self.connect_state.is_active()
                 && cluster.active_device_id != self.session.device_id();
             if became_inactive {
@@ -962,6 +1021,39 @@ impl SpircTask {
         }
 
         Ok(())
+    }
+
+    /// Keeps what another device plays.
+    fn see_cluster(&mut self, cluster: &Cluster) {
+        let id = &cluster.active_device_id;
+        let other = !id.is_empty() && id != self.session.device_id();
+        let elsewhere = cluster
+            .player_state
+            .as_ref()
+            .filter(|_| other)
+            .and_then(|state| {
+                let track = state.track.as_ref().filter(|t| !t.uri.is_empty())?;
+                Some(Elsewhere {
+                    uri: track.uri.clone(),
+                    context_uri: Some(state.context_uri.clone()).filter(|uri| !uri.is_empty()),
+                    playing: state.is_playing && !state.is_paused,
+                })
+            });
+        self.lock_view().elsewhere = elsewhere;
+    }
+
+    fn lock_view(&self) -> MutexGuard<'_, SpircView> {
+        self.view.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps what plays here, and what comes after it.
+    fn show_state(&self) {
+        let next = self.connect_state.next_uris(VIEW_NEXT_TRACKS);
+        let context_uri = Some(self.connect_state.context_uri().clone());
+        let mut view = self.lock_view();
+        view.active = self.connect_state.is_active();
+        view.context_uri = context_uri.filter(|uri| !uri.is_empty());
+        view.next = next;
     }
 
     async fn handle_connect_state_request(
@@ -1236,6 +1328,7 @@ impl SpircTask {
         self.notify().await?;
 
         self.connect_state.became_inactive(&self.session).await?;
+        self.show_state();
 
         self.player
             .emit_session_disconnected_event(self.session.connection_id(), self.session.username());
@@ -1859,6 +1952,7 @@ impl SpircTask {
 
     async fn notify(&mut self) -> Result<(), Error> {
         self.connect_state.set_status(&self.play_status);
+        self.show_state();
 
         if self.connect_state.is_playing() {
             self.connect_state
@@ -1867,9 +1961,9 @@ impl SpircTask {
 
         self.connect_state.set_now(self.now_ms() as u64);
 
-        self.connect_state
-            .send_state(&self.session)
+        tokio::time::timeout(NOTIFY_TIMEOUT, self.connect_state.send_state(&self.session))
             .await
+            .map_err(|_| Error::deadline_exceeded("no answer to the state update"))?
             .map(|_| ())
     }
 

@@ -25,3 +25,12 @@ was loaded at that moment, and "not found" became index 0.
   loaded list it stays the current one; it was replaced by the first song.
 - `context_resolver.rs`: a list whose request failed once can be loaded again. It
   stayed blocked, because the time since the failure was always 0.
+- `spirc.rs`, `Spirc::view`: what another device of the account plays, and the next
+  songs here.
+- `spirc.rs`, end of `run`: when the connection is lost the player goes on with what is
+  loaded. It was stopped as if somebody had asked for it.
+- `spirc.rs`, `notify`: waits 3 s for an answer and not for ever. Without a network the
+  loop hung there, and the next song did not start.
+- `spirc.rs`, `handle_connection_id_update`: a device that plays tells so when only the
+  dealer was away. It loaded its own older state and jumped back.
+- `ConnectConfig::wait_for_command`: does not take over the last state by itself.

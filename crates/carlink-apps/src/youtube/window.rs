@@ -42,8 +42,17 @@ impl WindowKeeper {
                     "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {}
                     "Runtime.bindingCalled" if params["name"] == BINDING => {
                         let full = params["payload"] == "full";
-                        if let Err(e) = place(&mut socket, full).await {
-                            tracing::warn!(error = %e, full, "the YouTube window did not change");
+                        match place(&mut socket, full).await {
+                            Ok(()) => {
+                                let js = format!("window.__carlinkFull?.placed?.({full})");
+                                let told = json!({"expression": js});
+                                if socket.send("Runtime.evaluate", told).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, full, "the YouTube window did not change");
+                            }
                         }
                     }
                     _ => continue,

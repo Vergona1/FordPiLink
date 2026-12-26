@@ -122,14 +122,21 @@
   const wide = matchMedia('(display-mode: fullscreen)');
   let [wanted, entering] = [false, null];
   const full = () => wanted && (wide.matches || !!document.fullscreenElement);
-  // It may be busy with something else: asked until it is so.
+  // Asked until it is so. The answer counts, not only what is seen: the window may still
+  // be on its way to where it was asked to be before.
+  // A newer wish ends an older one.
+  let [answer, moves] = [null, 0];
   const move = async (to, ms) => {
+    moves += 1;
+    const mine = moves;
     const since = performance.now();
-    while (wide.matches !== to && performance.now() - since < ms) {
+    const there = () => answer === to && wide.matches === to;
+    answer = null;
+    while (mine === moves && !there() && performance.now() - since < ms) {
       askWindow(to ? 'full' : 'page');
-      for (let i = 0; i < 6 && wide.matches !== to; i += 1) { await later(50); }
+      for (let i = 0; i < 6 && !there(); i += 1) { await later(50); }
     }
-    return wide.matches === to;
+    return mine === moves && there();
   };
 
   let [video, skip, lifted] = [null, null, null];
@@ -277,7 +284,10 @@
   const request = Element.prototype.requestFullscreen;
   const fill = async () => {
     if (!kind() || !pick()) { return 'none'; }
+    const mine = moves + 1;
     if (!full() && !await move(true, 1500)) {
+      // Left again in the meantime.
+      if (moves !== mine) { return 'refused'; }
       try {
         // A window that does not answer must not hold up the one who asked.
         const slow = later(2000).then(() => { throw new Error('slow'); });
@@ -954,6 +964,8 @@
 
   Object.defineProperty(window, '__carlinkFull', { value: Object.freeze({
     pure, enter, leave, turn, full,
+    // From `window.rs`: the window is where it was asked to be.
+    placed: to => { answer = to; },
     // Whether the next Short comes by itself, and whether something else has the sound.
     // Answers what a finger chose here and is not kept yet, and whether a Short is on
     // its way.

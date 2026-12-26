@@ -590,6 +590,12 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     b.js("document.querySelector('.c').removeAttribute('style'); true")
         .await;
 
+    // In again while the window is still on its way out.
+    b.fill().await;
+    b.js("(() => { __carlinkFull.leave(); return __carlinkFull.enter(); })()")
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    b.picture_alone().await;
     // Another app comes to the front: the compositor takes the whole screen away.
     b.fill().await;
     let window = b

@@ -757,6 +757,26 @@ async fn another_wish_for_music_ends_the_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_muted_preview_does_not_keep_the_last_song_quiet() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.events
+        .publish(CoreEvent::Video(carlink_core::VideoStatus {
+            open: true,
+            playing: true,
+            muted: true,
+            ..Default::default()
+        }));
+    b.streams(true);
+    pass(20).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_start_of_the_car_plays_even_when_the_pi_stayed_on() {
     let b = Bench::new();
     let (_stop, _task) = b.start();

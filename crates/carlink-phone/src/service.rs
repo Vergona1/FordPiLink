@@ -797,7 +797,7 @@ impl Actor {
             self.call_backend(reply, |b| async move { b.refuse_audio(true).await });
             return;
         }
-        let refusal = if unlisted {
+        let refusal = if self.tracker.is_away() && self.tracker.phone_is_back() {
             Some(ServiceError::denied("the phone does not list its call"))
         } else if self.tracker.is_away() {
             Some(ServiceError::unavailable("no phone connected"))
@@ -3083,6 +3083,13 @@ mod tests {
         assert!(!refused.message().contains("no phone"), "it is connected");
         tokio::time::sleep(Duration::from_secs(20)).await;
         assert_eq!(refusals(&h).len(), 1, "not told twice");
+        // The phone took it, and is still connected.
+        h.events.send(HfpEvent::AudioLink(false)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for in_car in [true, false] {
+            let refused = h.telephony.set_audio_in_car(in_car).await.unwrap_err();
+            assert!(!refused.message().contains("no phone"), "{in_car}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

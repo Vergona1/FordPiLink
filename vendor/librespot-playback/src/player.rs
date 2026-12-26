@@ -88,6 +88,10 @@ pub struct LoadedSongs {
 /// After a failure a track is loaded ahead again no sooner than this.
 const AHEAD_RETRY: Duration = Duration::from_secs(30);
 
+/// A request without an answer for this long is made again: a network that went away may
+/// never answer it, and the tracks after it wait for it.
+const AHEAD_LIMIT: Duration = Duration::from_secs(45);
+
 type Loader = Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>;
 
 /// A track that is loaded long before it is played.
@@ -98,7 +102,7 @@ struct Ahead {
 
 enum AheadState {
     Waiting,
-    Loading(Loader),
+    Loading(Loader, Instant),
     Ready(Box<PlayerLoadedTrackData>),
     Failed(Instant),
 }
@@ -1686,9 +1690,9 @@ impl PlayerInternal {
         for i in 0..self.ahead.len() {
             if free && matches!(self.ahead[i].state, AheadState::Waiting) {
                 let loader = self.load_track(self.ahead[i].track_id.clone(), 0);
-                self.ahead[i].state = AheadState::Loading(Box::pin(loader));
+                self.ahead[i].state = AheadState::Loading(Box::pin(loader), Instant::now());
             }
-            if let AheadState::Loading(loader) = &mut self.ahead[i].state {
+            if let AheadState::Loading(loader, _) = &mut self.ahead[i].state {
                 match loader.as_mut().poll(cx) {
                     Poll::Ready(Ok(track)) => {
                         self.ahead[i].state = AheadState::Ready(Box::new(track));
@@ -1729,6 +1733,9 @@ impl PlayerInternal {
             let state = match before.iter().position(|a| a.track_id == track_id) {
                 Some(at) => match before.swap_remove(at).state {
                     AheadState::Failed(at) if at.elapsed() >= AHEAD_RETRY => AheadState::Waiting,
+                    AheadState::Loading(_, at) if at.elapsed() >= AHEAD_LIMIT => {
+                        AheadState::Waiting
+                    }
                     state => state,
                 },
                 None => AheadState::Waiting,
@@ -1760,7 +1767,7 @@ impl PlayerInternal {
                     loaded_track,
                 }
             }
-            AheadState::Loading(loader) => {
+            AheadState::Loading(loader, _) => {
                 self.preload = PlayerPreload::Loading { track_id, loader }
             }
             AheadState::Waiting | AheadState::Failed(_) => (),

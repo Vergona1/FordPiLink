@@ -11,4 +11,6 @@ last 30 seconds. In a car the network can be gone by then.
   the one song librespot preloads: the audio lies encrypted in temporary files that go
   away with the song, and the keys stay in the memory of the player. Nothing is written
   anywhere else.
+  A request without an answer for 45 s is made again: librespot itself waits for ever, and
+  no other song would be loaded after it.
 - `player.rs`, `Player::loaded`: which songs are loaded, and whether to their end.

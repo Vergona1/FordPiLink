@@ -436,3 +436,38 @@ fn the_screen_gets_no_coordinates_of_a_usual_place() {
     };
     assert!(without_place(&event).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn after_a_route_or_some_time_in_the_app_it_does_not_ask() {
+    let route = |navigating| {
+        ShellEvent::Nav(NavStatus {
+            navigating,
+            ..NavStatus::default()
+        })
+    };
+    let mut b = bench(&drives(10));
+    b.hub.show(route(true));
+    b.open(AppId::Waze);
+    b.seconds(5, HOME, Gear::Park).await;
+    b.hub.show(route(false));
+    b.seconds(20, HOME, Gear::Park).await;
+    assert_eq!(b.card(), None, "he has just ended one");
+
+    // Nothing to ask at first, and some time later nobody expects it.
+    let mut b = bench(&drives(10));
+    let right = b.clock.0.load(Ordering::SeqCst);
+    b.clock.0.store(right + 5 * 3_600_000, Ordering::SeqCst);
+    b.open(AppId::Waze);
+    b.seconds(40, HOME, Gear::Park).await;
+    b.clock.0.store(right, Ordering::SeqCst);
+    b.seconds(20, HOME, Gear::Park).await;
+    assert_eq!(b.card(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_street_of_home_or_work_is_asked() {
+    let mut b = bench(&drives(10));
+    b.seconds(5, HOME, Gear::Park).await;
+    b.places.ask_street().await;
+    assert_eq!(b.maps.streets.load(Ordering::SeqCst), 0);
+}

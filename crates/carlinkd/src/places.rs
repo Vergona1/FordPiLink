@@ -25,7 +25,7 @@ use carlink_core::{
     NavDelivery, NavOutcome, NavRequest, ServiceError, ServiceResult, ShellEvent, Shutdown, Stamp,
     VehicleBus,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use crate::hub::{Hub, Snapshot};
@@ -40,6 +40,10 @@ const CALM: Duration = Duration::from_millis(1_500);
 /// A card belongs to the opening of the map. Later nobody expects it any more. The time
 /// and the position can come some moments after the start of the car.
 const OPENED: Duration = Duration::from_secs(180);
+
+/// ... and once both are there it comes soon or not at all: then the driver may be busy
+/// in the app.
+const SOON: Duration = Duration::from_secs(20);
 
 /// How long the card stays, s.
 const CARD_S: u32 = 20;
@@ -110,6 +114,8 @@ struct Opened {
     at: Instant,
     /// Since when nothing else goes on.
     calm: Option<Instant>,
+    /// Since when all is known that a guess needs.
+    ready: Option<Instant>,
     /// The card came, or cannot come any more.
     done: bool,
 }
@@ -129,7 +135,14 @@ pub struct Places {
     inner: StdMutex<Inner>,
     /// Held for each access to the file, so that an older state never replaces a newer one.
     file: Mutex<()>,
+    /// A drive ended, and its place may want the name of its street.
+    nameless: Notify,
     started: Instant,
+}
+
+/// A route runs.
+fn routed(s: &Snapshot) -> bool {
+    s.nav.navigating || s.turns.is_some()
 }
 
 /// The map in front, if nothing speaks against a card over it.
@@ -142,8 +155,7 @@ fn calm_map(s: &Snapshot) -> bool {
     s.call.status == CallStatus::Idle
         && s.assistant.phase == AssistantPhase::Idle
         && s.arrival.is_none()
-        && !s.nav.navigating
-        && s.turns.is_none()
+        && !routed(s)
         && !opens
 }
 
@@ -160,6 +172,7 @@ impl Places {
                 told: None,
             }),
             file: Mutex::new(()),
+            nameless: Notify::new(),
             started: Instant::now(),
         })
     }
@@ -223,8 +236,24 @@ impl Places {
         Err(ServiceError::backend("could not write to the card"))
     }
 
-    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+    pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
         self.load().await;
+        tokio::select! {
+            () = self.follow(shutdown) => {}
+            () = self.streets() => {}
+        }
+    }
+
+    /// Asks for streets beside the drive: without a network an answer takes long, and the
+    /// next drive and the card must not wait for it.
+    async fn streets(&self) {
+        loop {
+            self.nameless.notified().await;
+            self.ask_street().await;
+        }
+    }
+
+    async fn follow(&self, mut shutdown: Shutdown) {
         let mut every = tokio::time::interval(LOOK);
         every.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -259,6 +288,9 @@ impl Places {
             // Tried again with the next change.
             let _ = self.save().await;
         }
+        if step.ended {
+            self.nameless.notify_one();
+        }
         self.card(look.local_s).await;
     }
 
@@ -292,8 +324,7 @@ impl Places {
         }
     }
 
-    /// Names for new places: what the driver has called a destination there, else once the
-    /// street.
+    /// Names for new places: what the driver has called a destination there.
     async fn name_places(&self) {
         let known: Vec<(GeoPoint, String)> = self
             .deps
@@ -303,14 +334,15 @@ impl Places {
             .into_iter()
             .filter_map(|d| Some((d.coords?, d.label)))
             .collect();
-        let nameless = {
-            let mut inner = self.lock();
-            inner.routine.find_names(&known);
-            inner.routine.wants_street()
-        };
-        if !self.deps.settings.current().nav.look_up_streets {
+        self.lock().routine.find_names(&known);
+    }
+
+    /// Else the street, once.
+    async fn ask_street(&self) {
+        if !self.is_on() || !self.deps.settings.current().nav.look_up_streets {
             return;
         }
+        let nameless = self.lock().routine.wants_street();
         let Some((id, at)) = nameless else { return };
         let street = match self.deps.maps.street_at(at).await {
             Ok(street) => Some(street),
@@ -318,14 +350,21 @@ impl Places {
             // Without internet it is asked after another drive.
             Err(_) => return,
         };
+        if !self.is_on() {
+            return;
+        }
         self.lock().routine.street_found(id, street.as_deref());
+        let _ = self.save().await;
     }
 
     /// Shows the card, or takes it away.
     async fn card(&self, local_s: Option<i64>) {
         let hub = &self.deps.hub;
-        let free = hub.has_screen() && !self.deps.maps.is_under_way();
-        let (front, calm) = hub.read(|s| (s.front().nav_app(), free && calm_map(s)));
+        let (screen, starts) = (hub.has_screen(), self.deps.maps.is_under_way());
+        let (front, calm, route) = hub.read(|s| {
+            let calm = screen && !starts && calm_map(s);
+            (s.front().nav_app(), calm, starts || routed(s))
+        });
         let now = Instant::now();
         let ask = {
             let mut inner = self.lock();
@@ -345,12 +384,14 @@ impl Places {
                         app,
                         at: now,
                         calm: None,
+                        ready: None,
                         done: false,
                     });
                 }
                 Some(_) => {}
             }
             let may = stays.is_none() && inner.routine.may_ask();
+            let known = local_s.is_some() && inner.routine.is_ready();
             let Some(opened) = &mut inner.opened else {
                 return;
             };
@@ -360,7 +401,13 @@ impl Places {
                 opened.calm = None;
             }
             let ripe = opened.calm.is_some_and(|since| now - since >= CALM);
-            let ask = may && ripe && !opened.done && now - opened.at < OPENED;
+            // Who has just had a route does not want to be asked for the next one.
+            opened.done |= route;
+            if ripe && known {
+                opened.ready.get_or_insert(now);
+            }
+            let soon = opened.ready.is_some_and(|since| now - since < SOON);
+            let ask = may && ripe && soon && !opened.done && now - opened.at < OPENED;
             let app = opened.app;
             let time = local_s.filter(|_| ask);
             time.filter(|time| inner.routine.guess(*time).is_some())

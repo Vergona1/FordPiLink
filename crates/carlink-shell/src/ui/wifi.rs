@@ -41,7 +41,7 @@ const LOCK: f32 = 34.0;
 const BUTTON: f32 = 460.0;
 /// Width of "Show" beside a password, and the height of a field.
 const SHOW: f32 = 170.0;
-const FIELD_HIGH: f32 = 78.0;
+pub(super) const FIELD_HIGH: f32 = 78.0;
 
 /// Where one is in the Wi-Fi settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -804,7 +804,7 @@ fn cy_of(r: Rect) -> f32 {
 }
 
 /// A field with what is typed, its end in sight, and a cursor if it is `chosen`.
-fn field(pen: &Pen<'_>, r: Rect, typed: &str, hint: &str, chosen: bool) {
+pub(super) fn field(pen: &Pen<'_>, r: Rect, typed: &str, hint: &str, chosen: bool) {
     let (p, radius, cy) = (&pen.p, FIELD_HIGH / 2.0, r.center().y);
     let shown = around(r.center().x, cy, r.width(), FIELD_HIGH);
     pen.fill(shown, radius, p.raised);

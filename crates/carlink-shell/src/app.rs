@@ -277,6 +277,8 @@ pub struct ShellApp {
     pub(crate) layout_before: Option<carlink_core::HomeLayout>,
     /// The Wi-Fi settings, and what is typed there.
     pub(crate) wifi: crate::ui::wifi::WifiView,
+    /// The pages of the usual places.
+    pub(crate) places: crate::ui::places::PlacesView,
     /// The device whose button was tapped once to forget it, and when, ms.
     pub(crate) forgets: Option<(String, u64)>,
     /// The finger on Home.
@@ -386,6 +388,7 @@ impl ShellApp {
             bar_place: 0,
             layout_before: None,
             wifi: crate::ui::wifi::WifiView::default(),
+            places: crate::ui::places::PlacesView::default(),
             forgets: None,
             home_press: HomePress::Up,
             turn: crate::ui::turn::TurnWatch::default(),
@@ -637,7 +640,13 @@ impl ShellApp {
         } else {
             SettingsPage::Main
         };
-        let steps = steps + usize::from(page != SettingsPage::Main);
+        let steps = steps
+            + match page {
+                SettingsPage::Main => 0,
+                SettingsPage::Place => 2,
+                SettingsPage::PlaceName => 3,
+                _ => 1,
+            };
         let setup = self.setup.is_some();
         Some(motion::Place {
             depth: (self.stack.depth() + usize::from(setup), steps),
@@ -1277,6 +1286,8 @@ impl ShellApp {
         if self.state.arrival.is_some() && self.state.arrival_remaining_s(now_ms).is_none() {
             self.state.arrival = None;
         }
+        self.watch_place_card(now_ms);
+        self.watch_places();
         self.watch_turn(now_ms);
         self.watch_state(now_ms);
         self.watch_setup(now_ms);
@@ -1481,6 +1492,7 @@ impl ShellApp {
             || ringing_call(&self.state.call).is_some()
             || self.type_sheet.is_some()
             || self.state.arrival.is_some()
+            || self.asks_about_a_place()
             // A warning beside a map must be seen; other news can wait.
             || self
                 .state
@@ -1680,6 +1692,9 @@ impl ShellApp {
         };
         if let Some(phase) = phase {
             self.show_opening(phase);
+            return true;
+        }
+        if self.show_places_page(name) {
             return true;
         }
         let settings = match name {
@@ -1896,6 +1911,7 @@ impl ShellApp {
         let playing = self.stack.current() == Screen::NowPlaying
             && self.state.now_playing.as_ref().is_some_and(|t| t.playing);
         let animating = self.state.arrival.is_some()
+            || self.state.place_card.is_some()
             || self.mic.is_some()
             || playing
             // The running time of a call, which the side bar does not show.

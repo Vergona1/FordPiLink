@@ -21,7 +21,7 @@ use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::motion::{self, CardKey, Edge};
-use crate::screen::Screen;
+use crate::screen::{Screen, SettingsPage};
 use crate::sizes::{self, card, phone};
 use crate::theme::Palette;
 use crate::ui::search::rows;
@@ -82,6 +82,12 @@ impl ShellApp {
             self.draw_arrival(ui, l, p, a, now_ms);
             let key = CardKey::Arrival;
             self.motion.card(ui, key, Edge::Top, mark, still);
+        }
+        if let Some(card) = self.place_card_rect(l) {
+            let mark = motion::mark(ui);
+            self.draw_place_card(ui, l, p, a, now_ms);
+            self.motion.card(ui, CardKey::Place, Edge::Top, mark, still);
+            self.card_rects.push(card);
         }
         if let Some(card) = self.call_card(l) {
             let mark = motion::mark(ui);
@@ -433,6 +439,7 @@ impl ShellApp {
                     Screen::NowPlaying => self.music.typing(),
                     Screen::Phone => self.contact_filter_open,
                     Screen::Wifi => self.wifi.typing(),
+                    Screen::Settings => self.stack.page() == SettingsPage::PlaceName,
                     _ => false,
                 })
     }
@@ -470,6 +477,7 @@ impl ShellApp {
     fn question_height(&self, l: &Layout) -> f32 {
         let call = self.call_card(l).map(|card| card.rect);
         let card = call.or_else(|| self.arrival_card(l));
+        let card = card.or_else(|| self.place_card_rect(l));
         card.map_or(0.0, |card| card.height())
     }
 }
@@ -612,15 +620,15 @@ impl CallCard {
 }
 
 /// The place of a card with buttons at the top: a call over a map or an arrival.
-struct Question {
-    rect: Rect,
+pub(super) struct Question {
+    pub(super) rect: Rect,
     /// Where the buttons begin.
     buttons_top: f32,
 }
 
 impl Question {
     /// `rows` is how many buttons stand below each other.
-    fn new(l: &Layout, rows: usize) -> Self {
+    pub(super) fn new(l: &Layout, rows: usize) -> Self {
         let top = l.origin.y + l.px(card::QUESTION_TOP);
         let buttons_top = top + l.px(138.0);
         let row = if rows > 1 {
@@ -637,7 +645,7 @@ impl Question {
     }
 
     /// The card with its two lines of text.
-    fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, title: &str, below: &str) {
+    pub(super) fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, title: &str, below: &str) {
         let _ = widgets::hit(ui, self.rect, "question");
         let painter = ui.painter();
         paint_card(painter, self.rect, l, p);
@@ -653,7 +661,7 @@ impl Question {
     }
 
     /// Two buttons over the whole width, below each other.
-    fn stacked(&self, l: &Layout) -> [Rect; 2] {
+    pub(super) fn stacked(&self, l: &Layout) -> [Rect; 2] {
         let gap = l.px(16.0);
         let size = vec2(self.rect.width() - gap * 2.0, l.touch(card::BUTTON_HEIGHT));
         let first = Rect::from_min_size(pos2(self.rect.left() + gap, self.buttons_top), size);

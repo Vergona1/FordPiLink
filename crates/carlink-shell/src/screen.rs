@@ -103,6 +103,12 @@ pub enum SettingsPage {
     Apps,
     /// Units, and what is allowed while driving.
     Driving,
+    /// Usual places: the switch, and what was learned.
+    Places,
+    /// One of them, a step behind.
+    Place,
+    /// Its new name, one more.
+    PlaceName,
     /// The two sign-ins.
     Spotify,
     /// What the car reports.
@@ -190,7 +196,11 @@ impl ScreenStack {
     /// Goes back one page or screen. Returns `false` when already on the launcher.
     pub fn back(&mut self) -> bool {
         if self.current() == Screen::Settings && self.page != SettingsPage::Main {
-            self.page = SettingsPage::Main;
+            self.page = match self.page {
+                SettingsPage::PlaceName => SettingsPage::Place,
+                SettingsPage::Place => SettingsPage::Places,
+                _ => SettingsPage::Main,
+            };
             return true;
         }
         if self.stack.len() > 1 {

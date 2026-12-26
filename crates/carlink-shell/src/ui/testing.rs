@@ -101,7 +101,8 @@ mod screens {
                         third of that name, with everything that goes with it";
 
     /// Screens with a list that moves under the finger.
-    const LISTS: [&str; 11] = [
+    const LISTS: [&str; 12] = [
+        "places",
         "settings",
         "wi-fi",
         "music",
@@ -205,6 +206,15 @@ mod screens {
             ("settings", |app| app.open(Screen::Settings)),
             ("apps", |app| page(app, SettingsPage::Apps)),
             ("driving", |app| page(app, SettingsPage::Driving)),
+            ("places", |app| assert!(app.show_page("places"))),
+            ("places to delete", |app| {
+                assert!(app.show_page("places-asks"))
+            }),
+            ("no places", |app| assert!(app.show_page("places-none"))),
+            ("a place", |app| assert!(app.show_page("places-guess"))),
+            ("name of a place", |app| {
+                assert!(app.show_page("places-name"))
+            }),
             ("spotify", |app| page(app, SettingsPage::Spotify)),
             ("vehicle", |app| page(app, SettingsPage::Vehicle)),
             ("about", |app| page(app, SettingsPage::About)),
@@ -506,6 +516,7 @@ mod screens {
             "Spotify player",
             "\"Status\"",
             "\"Security\"",
+            "\"Learned from\"",
             // The field that has the keyboard, and a password without a character.
             "wifi-name",
             "\"Show\"",
@@ -524,7 +535,9 @@ mod screens {
                     let pager = name == "video" && what.contains("\"\"") && r.top() > 250.0;
                     // It is out of range there; a test of the page looks at it.
                     let far = name == "network" && what.contains("\"Join\"");
-                    let holds = what.contains("choice") || pager || far;
+                    // The second tap comes too soon there; `places` has a test.
+                    let soon = name == "places to delete" && what.contains("Delete");
+                    let holds = what.contains("choice") || pager || far || soon;
                     if keys || holds || idle.iter().any(|i| what.contains(i)) {
                         continue;
                     }

@@ -497,6 +497,16 @@ fn situations() -> Vec<Situation> {
                     .push_toast(ToastLevel::Info, format!("{LONG}{now}"), now);
             }
         }),
+        ("a usual place", |b| {
+            b.app.send(ShellCommand::Launch { app: AppId::Waze });
+            b.app.pump(0);
+            let mut card = crate::demo::place_card();
+            card.first.name = LONG.into();
+            card.others[0].name = LONG.into();
+            let card = Some(card);
+            b.app
+                .show_event(carlink_core::ShellEvent::PlaceCard { card });
+        }),
         ("assistant", |b| b.app.assistant_open = true),
         ("assistant over a map", |b| {
             b.app.send(ShellCommand::Launch { app: AppId::Waze });
@@ -741,7 +751,8 @@ fn a_page_that_fails_says_why_and_can_be_asked_for_again() {
 
 /// The situations in which everything on the screen is of the bar, the launcher or
 /// the cards.
-const FRAME: [&str; 7] = [
+const FRAME: [&str; 8] = [
+    "a usual place",
     "home",
     "a waiting call",
     "a call beside another screen",

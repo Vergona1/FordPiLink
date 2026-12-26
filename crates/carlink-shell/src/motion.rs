@@ -314,6 +314,8 @@ pub(crate) enum CardKey {
     Assistant,
     /// The question about a destination.
     Arrival,
+    /// The question about a usual place.
+    Place,
     /// A call that rings.
     Call,
     /// A message, by the time it came and its place among those of that time.

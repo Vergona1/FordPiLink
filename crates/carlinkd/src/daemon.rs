@@ -548,24 +548,26 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     });
     let (seen, bus, stop_rx) = (settings.watch(), events.clone(), shutdown.clone());
     let (truck, folder) = (vehicle_bus.clone(), cfg.general.data_dir.clone());
+    let (tell, braces) = tokio::sync::watch::channel(false);
+    let tell = Arc::new(tell);
     restarting("write out", &shutdown, move || {
         flush::run(
             seen.clone(),
             truck.clone(),
             bus.clone(),
             folder.clone(),
+            tell.clone(),
             stop_rx.clone(),
         )
     });
-    let (seen, stop_rx) = (settings.watch(), shutdown.clone());
-    let (truck, android) = (vehicle_bus.clone(), apps.android.clone());
+    let (android, stop_rx) = (apps.android.clone(), shutdown.clone());
     restarting("good copies", &shutdown, move || {
         let android = android.clone();
         let copy = move |anew| {
             let android = android.clone();
             async move { android.keep_files(anew).await }
         };
-        flush::keep(seen.clone(), truck.clone(), copy, stop_rx.clone())
+        flush::keep(braces.clone(), copy, stop_rx.clone())
     });
     let last_drive = Resume::new(resume::Deps {
         hub: hub.clone(),

@@ -513,12 +513,13 @@ In P, and after a session has ended, nothing announces the cut. There it writes 
 `carlink-intent keep-files waze`, and again every 5 s until the truck drives on. No app is closed or paused, and nothing is shown.
 
 * It only reads the files of Waze, which goes on running, and it runs with low priority. A copy counts only when the file, its `-wal` and its
-  `-journal` were the same before and after it, and when `quick_check` finds it whole; what Waze has not finished is not in it.
+  `-journal` were left alone for 20 ms before it (the kernel tells times in steps) and until it was made, and when `quick_check` finds it whole; what Waze has not finished is not in it.
 * A file that has not changed since the last look costs one look at its size and time (kept in `/run/carlink-db`), without Python.
 * A larger file waits longer after each copy: 128 kB are written in a second on average, so that the card is not worn.
 * A file that has lost much (the rule of the older copy above) does not replace the good one while the truck is parked: `poorer`. The next start
   takes it and keeps the richer one as the older copy. The older copy changes once at most for each start of the Pi here, so it is not from some seconds ago.
-* A truck that is switched off tells no gear any more. That counts as still parked.
+* A truck that is switched off tells no gear any more. That counts as still parked, for the copies and for the writing above, until another
+  gear or a drive is told.
 * The tiles are not copied: they are large, only a cache, and Waze loads them again.
 * Not covered: a cut in the middle of Waze's own write. For that there are the check at the start and these copies.
 * UNCONFIRMED on the Pi: the time it takes, and that nobody sees it in the picture. The log line "good copies of the files of Waze" has `took_ms`.

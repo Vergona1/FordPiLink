@@ -183,6 +183,7 @@ fn a_file_with_a_sign_in_comes_back_and_is_never_just_removed() {
         assert_eq!(phone.heal("user"), "restored", "{what}");
         assert_eq!(std::fs::read(phone.at(USER)).unwrap(), copy, "{what}");
         assert!(!phone.at("user.db-wal").exists());
+        assert!(!phone.at("user.db.fpl-new").exists());
         assert_eq!(std::fs::read(phone.kept("user.broken")).unwrap(), bad);
         assert_eq!(phone.heal("user"), "ok", "{what}");
     }
@@ -204,6 +205,8 @@ fn a_file_that_is_gone_takes_no_good_copy_with_it() {
     assert_eq!(phone.heal("user"), "saved");
     let copy = std::fs::read(phone.kept("user.db")).unwrap();
     std::fs::write(phone.kept("user.old.db"), &copy).unwrap();
+    // And another one left half of a copy.
+    std::fs::write(phone.kept("user.db.fpl-new"), &copy[..5000]).unwrap();
     // A power cut took it. The rest of the app is there.
     std::fs::remove_file(phone.at(USER)).unwrap();
     assert_eq!(phone.heal("user"), "missing");
@@ -213,7 +216,8 @@ fn a_file_that_is_gone_takes_no_good_copy_with_it() {
     std::fs::remove_dir_all(phone.at("waze")).unwrap();
     std::fs::create_dir(phone.at("cache")).unwrap();
     assert_eq!(phone.heal("user"), "missing");
-    assert!(!phone.kept("user.db").exists() && !phone.kept("user.old.db").exists());
+    let left = std::fs::read_dir(phone.kept("")).unwrap().count();
+    assert_eq!(left, 0);
 }
 
 #[test]
@@ -357,6 +361,52 @@ fn in_p_what_a_running_app_has_not_finished_is_not_in_the_copy() {
              assert c.execute('select count(*) from t where length(b) = 900').fetchone()[0] == 0",
         );
     }
+}
+
+#[test]
+fn what_the_app_writes_after_the_copy_does_not_spoil_it() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    let user = WAZE.iter().find(|f| f.name == "user").unwrap();
+    phone.with(|p| {
+        let (app, uid) = p.app(APP).unwrap().unwrap();
+        let before = app.settled(USER).unwrap();
+        // The check itself fails here, and only a copy that is of use gets to it.
+        let blind = Places {
+            python: "no-such-python",
+            users: p.users.clone(),
+            ..*p
+        };
+        assert!(blind.examine(&app, user, uid, Some(&before)).is_err());
+        phone.sql(USER, "c.execute('delete from t where id = 1')\nc.close()");
+        let looked = blind.examine(&app, user, uid, Some(&before)).unwrap();
+        assert!(matches!(looked, Some((Found::Changing, _))));
+    });
+}
+
+#[test]
+fn no_copy_begins_while_the_app_writes() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (path, order) = (phone.at(USER), std::sync::atomic::Ordering::SeqCst);
+    let folder = Folder::open(path.parent().unwrap()).unwrap().unwrap();
+    thread::scope(|s| {
+        let (started, wait) = std::sync::mpsc::channel();
+        let (stop, path) = (&stop, &path);
+        s.spawn(move || {
+            let mut file = File::options().append(true).open(path).unwrap();
+            while !stop.load(order) {
+                file.write_all(b"more").unwrap();
+                let _ = started.send(());
+            }
+        });
+        wait.recv().unwrap();
+        let settled = folder.settled(USER);
+        stop.store(true, order);
+        assert_eq!(settled, None);
+    });
+    assert!(folder.settled(USER).is_some());
 }
 
 #[test]

@@ -470,7 +470,8 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
   file would take them for its own.
 * The good copies are in `/var/lib/carlink-keep` (root, 0700) with the owner and the rights of the original. SQLite's
   backup makes them from the checked copy, at a start and only when something changed. They hold the owner's
-  sign-in, never leave the Pi, and go when the app is cleared or removed. The damaged file is kept beside, once.
+  sign-in, never leave the Pi, and go when the
+  data of Waze was cleared. When Waze itself is removed they stay, until `uninstall.sh --purge` or by hand. The damaged file is kept beside, once.
 * Two limits. `quick_check` does not find a flipped bit inside a picture or a text. And the good copy is from
   the last start: what was changed in Waze during the last drive is lost when it is needed.
 * Google Maps has no file in the list: none was seen damaged, and which of its files is only a cache is not known.

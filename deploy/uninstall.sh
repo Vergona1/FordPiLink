@@ -18,7 +18,7 @@ for a in "$@"; do
         --dry-run) DRY_RUN=1 ;;
         *)
             echo "usage: sudo deploy/uninstall.sh [--purge] [--yes] [--dry-run]"
-            echo "  --purge  also delete /etc/carlink (keys!), /var/lib/carlink and the carlink user"
+            echo "  --purge  also delete /etc/carlink (keys!), /var/lib/carlink, /var/lib/carlink-keep and the carlink user"
             [ "$a" = --help ] || [ "$a" = -h ] || die "unknown option: $a"
             exit 0 ;;
     esac
@@ -110,5 +110,6 @@ else
         mv -f "$STATE" "$STATE.removed-$(date +%Y%m%d-%H%M%S)"
     fi
     say "kept: /etc/carlink (settings and keys), /var/lib/carlink and the carlink user"
+    say "kept: /var/lib/carlink-keep (copies of files of Waze, also of its sign-in)"
 fi
 say "Done. Reboot to finish: sudo reboot"

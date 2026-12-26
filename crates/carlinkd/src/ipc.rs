@@ -283,6 +283,8 @@ fn lane(command: &ShellCommand) -> Lane {
         // It must not wait behind a command that hangs, nor hold up the ones after it.
         C::RestartApp { app } if is_music(app) => Lane::Free,
         C::RestartAll => Lane::Free,
+        // A page that hangs must not hold up anything else.
+        C::AccountBack => Lane::Free,
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
@@ -320,6 +322,7 @@ fn trouble(name: &str) -> &'static str {
         "turn_map_with_car" => "Could not turn the map",
         "zoom" => "Could not change the size of the apps",
         "switch_screen_size" => "Could not change the size",
+        "account_back" => "Could not go back",
         "go_home" => "Could not go to the home screen",
         "suggest" => "Could not look up places",
         "cancel_navigation" => "Could not stop the navigation",
@@ -371,6 +374,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::GoHome => "go_home",
         C::Zoom { .. } => "zoom",
         C::SwitchScreenSize => "switch_screen_size",
+        C::AccountBack => "account_back",
         C::ScreenChanged { .. } => "screen_changed",
         C::Suggest { .. } => "suggest",
         C::Navigate { .. } => "navigate",
@@ -714,6 +718,15 @@ async fn perform(
             return Ok(());
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
+        ShellCommand::AccountBack => {
+            let account = |s: &Snapshot| s.front() == AppId::StarlinkAccount;
+            let went = to.launcher.account_back().await?;
+            // Home may have been tapped while the page took its time.
+            if went || !to.hub.read(account) {
+                return Ok(());
+            }
+            return to.launcher.launch(AppId::Starlink).await;
+        }
         ShellCommand::Zoom { percent } => return zoom(to, percent, front).await,
         ShellCommand::SwitchScreenSize => return to.carplay.request_view_area().await,
         ShellCommand::Suggest {
@@ -848,7 +861,7 @@ async fn navigate(
 /// How large the app in front draws. For the Android apps it is kept.
 async fn zoom(to: &Services, percent: u16, front: &AppId) -> ServiceResult<()> {
     let kept = match front {
-        AppId::YouTube | AppId::Browser => Ok(()),
+        AppId::YouTube | AppId::Browser | AppId::StarlinkAccount => Ok(()),
         _ => {
             let kept = to.settings.set("shell.app_size_pct", percent.into()).await;
             to.refresh.notify_one();
@@ -869,7 +882,7 @@ async fn type_text(to: &Services, text: &str, meant: &AppId) -> ServiceResult<()
     match front {
         AppId::YouTube => to.video.type_text(text).await,
         AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => to.router.type_text(text).await,
-        AppId::Browser => {
+        AppId::Browser | AppId::StarlinkAccount => {
             to.launcher.type_into_sign_in(text).await?;
             to.hub.sign_in_field_left();
             Ok(())
@@ -968,7 +981,7 @@ async fn video(
                 to.launcher.go_home().await
             }
         }
-        VideoCommand::LeaveField if to.hub.read(Snapshot::front) == AppId::Browser => {
+        VideoCommand::LeaveField if to.hub.read(Snapshot::front).is_web_page() => {
             to.launcher.leave_sign_in_field().await?;
             to.hub.sign_in_field_left();
             Ok(())
@@ -1162,6 +1175,9 @@ pub(crate) mod tests {
         async fn type_into_sign_in(&self, _: &str) -> ServiceResult<()> {
             Ok(())
         }
+        async fn account_back(&self) -> ServiceResult<bool> {
+            Ok(false)
+        }
         async fn leave_sign_in_field(&self) -> ServiceResult<()> {
             Ok(())
         }
@@ -1282,6 +1298,34 @@ pub(crate) mod tests {
             run(&to, command, &AppId::Browser, &reply).await;
             assert_eq!(to.hub.read(|s| s.sign_in_field.clone()), None, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_account_page_takes_text_and_only_while_the_keyboard_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let account = AppId::StarlinkAccount;
+        to.hub.show(ShellEvent::Foreground {
+            app: account.clone(),
+        });
+        assert!(type_text(&to, "words", &account).await.is_ok());
+        to.hub.show(ShellEvent::Gates {
+            keyboard_allowed: false,
+            video_allowed: false,
+        });
+        let refused = type_text(&to, "words", &account).await;
+        assert!(matches!(refused, Err(ServiceError::Denied(_))));
+        // The page itself is no video: it may be opened, and left.
+        let (reply, mut replies) = mpsc::channel(8);
+        for command in [
+            ShellCommand::Launch {
+                app: account.clone(),
+            },
+            ShellCommand::AccountBack,
+        ] {
+            run(&to, command, &account, &reply).await;
+        }
+        assert!(replies.try_recv().is_err(), "nothing failed");
     }
 
     #[tokio::test]

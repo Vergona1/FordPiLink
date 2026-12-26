@@ -483,7 +483,7 @@ fn small_moves_are_written_seldom_and_changes_soon() {
 #[test]
 fn pages_and_cards_are_not_where_a_drive_begins() {
     let mut saved = last(AppId::Waze);
-    for app in [AppId::Assistant, AppId::Browser] {
+    for app in [AppId::Assistant, AppId::Browser, AppId::StarlinkAccount] {
         saved.see_front(&app);
         assert_eq!(saved.front, AppId::Waze);
     }

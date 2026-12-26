@@ -9,6 +9,8 @@ ConditionFileIsExecutable=/usr/libexec/carlink-intent
 Type=oneshot
 ExecStart=/usr/libexec/carlink-intent heal-files later
 TimeoutStartSec=30
+# One that does not end then is killed after this, and not after the usual 90 s.
+TimeoutStopSec=1
 Nice=10
 IOSchedulingClass=idle
 LimitCORE=0

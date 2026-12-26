@@ -114,6 +114,7 @@ check "carlinkd has a watchdog" $'WatchdogSec=30\nNotifyAccess=main' "$(grep -xE
 
 # --- the checks after a power cut can hold up nothing for long, and stop nothing ---
 check "the first check ends in time" "TimeoutStartSec=4" "$(grep '^TimeoutStartSec' systemd/carlink-mend.service)"
+check "a check that hangs is killed soon" 2 "$(grep -l '^TimeoutStopSec=1$' systemd/carlink-mend.service systemd/carlink-mend-later.service | wc -l | tr -d ' ')"
 check "nothing requires the checks" "" "$(grep -rlE '^(Requires|BindsTo|Requisite|Wants)=.*carlink-mend' systemd || true)"
 check "the second check holds up nobody" "" "$(grep '^Before=' systemd/carlink-mend-later.service || true)"
 

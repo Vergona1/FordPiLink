@@ -50,8 +50,10 @@ const ASK_AGAIN: Duration = Duration::from_secs(300);
 const START_BUDGET: Duration = Duration::from_secs(2);
 const LATER_BUDGET: Duration = Duration::from_secs(20);
 
+/// Where somebody lives and works. "Delete learned places" is meant for the copies as well.
+const USUAL_PLACES: &str = "usual_places.json";
 /// Our own files that nobody can make anew, with what they hold.
-const OURS: [(&[&str], &str, Form); 12] = [
+const OURS: [(&[&str], &str, Form); 13] = [
     (&[], "settings.json", Form::Json),
     (&[], "phones.json", Form::Json),
     (&[], "pairings.json", Form::Json),
@@ -59,6 +61,7 @@ const OURS: [(&[&str], &str, Form); 12] = [
     (&[], "iap2_strategy.json", Form::Json),
     (&[], "destinations.json", Form::Json),
     (&[], "android_apps.json", Form::Json),
+    (&[], USUAL_PLACES, Form::Json),
     (&[], "last-phone", Form::Text),
     (&[], "known_cars", Form::Text),
     (&[], "usb_serial", Form::Text),
@@ -164,6 +167,7 @@ fn file_in(name: String, folder: Vec<String>, file: String, form: Form) -> Known
         form,
         older: false,
         ours: false,
+        newest: false,
     }
 }
 
@@ -550,12 +554,11 @@ fn own_files(root: &Path) -> Result<Vec<Group>> {
     };
     let files = OURS.into_iter().filter_map(|(folder, file, form)| {
         let folder: Vec<String> = folder.iter().map(|f| (*f).to_owned()).collect();
-        Some(plain(
-            name_of(&folder, file)?,
-            folder,
-            file.to_owned(),
-            form,
-        ))
+        let known = plain(name_of(&folder, file)?, folder, file.to_owned(), form);
+        Some(Known {
+            newest: file == USUAL_PLACES,
+            ..known
+        })
     });
     Ok(vec![Group {
         key: "own".to_owned(),

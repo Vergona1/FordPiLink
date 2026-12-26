@@ -213,16 +213,14 @@ impl ShellApp {
         }
     }
 
-    /// The switch, the way to delete everything, and what was learned.
+    /// The two switches, the way to delete everything, and what was learned.
     pub(crate) fn draw_places(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
-        let on = self
-            .state
-            .settings
-            .as_ref()
-            .is_none_or(|s| s.suggest_places);
+        let settings = self.state.settings.as_ref();
+        let on = settings.is_none_or(|s| s.suggest_places);
+        let streets = settings.is_some_and(|s| s.look_up_streets);
         let places = self.state.usual_places.clone().unwrap_or_default();
         let gap = frame::GROUP_GAP;
-        let tops = 1 + usize::from(!places.is_empty());
+        let tops = 2 + usize::from(!places.is_empty());
         let frame = Frame {
             head: ROW * tops as f32 + gap,
             ..Frame::down(pen, LEFT, TOP_BAR, FIRST).of(ROW, places.len())
@@ -234,6 +232,10 @@ impl ShellApp {
         let hint = Some("Learned in this device from your drives");
         if group.row(ink, "Suggest places", hint, End::Switch(on), true) {
             a.push(set("nav.suggest_places", json!(!on)));
+        }
+        let hint = Some("Sends rounded positions to OpenStreetMap");
+        if group.row(ink, "Look up street names", hint, End::Switch(streets), on) {
+            a.push(set("nav.look_up_streets", json!(!streets)));
         }
         if places.is_empty() {
             // Empty and still loading look the same for a moment; then the answer is there.

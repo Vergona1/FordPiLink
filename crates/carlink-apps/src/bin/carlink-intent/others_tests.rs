@@ -180,6 +180,36 @@ fn what_the_owner_removes_stays_away_with_its_copies() {
 }
 
 #[test]
+fn a_place_that_the_owner_deletes_stays_in_no_copy() {
+    let pi = Pi::new("no-such-python");
+    let file = format!("{HOME}/usual_places.json");
+    let anywhere = |word: &str| {
+        let all = std::fs::read_dir(pi.at("kept/own")).unwrap();
+        let mut all = all.map(|e| std::fs::read(e.unwrap().path()).unwrap());
+        all.any(|copy| String::from_utf8_lossy(&copy).contains(word))
+    };
+    let known = format!("{{\"places\": [\"Climbing\", \"Bakery\", \"{:900}\"]}}", "");
+    pi.write(&file, known.as_bytes());
+    pi.keep();
+    // It is mended like all others, and what was damaged stays nowhere.
+    pi.start();
+    pi.write(&file, &known.as_bytes()[..200]);
+    assert!(said(&pi.heal(Part::Start), "own.restored=1"));
+    assert_eq!(pi.read(&file), known.as_bytes());
+    assert!(!pi.at("kept/own/usual_places.json.broken").exists());
+    // One place goes, and the file is much smaller.
+    pi.write(&file, b"{\"places\": [\"Bakery\"]}");
+    pi.start();
+    pi.keep();
+    assert!(anywhere("Bakery") && !anywhere("Climbing"));
+    // All of them, before anything was copied since this start.
+    pi.start();
+    std::fs::remove_file(pi.at(&file)).unwrap();
+    pi.keep();
+    assert!(!anywhere("Bakery"));
+}
+
+#[test]
 fn every_app_that_the_owner_installs_and_every_browser_is_looked_after() {
     let Some(python) = python() else { return };
     let pi = Pi::new(python);
@@ -273,7 +303,7 @@ fn one_ruined_thing_keeps_nothing_else_from_its_check() {
         };
         places.heal_others(pi.dir.path(), Part::Start).unwrap()
     });
-    assert!(said(&answer, "own.late=12"), "{answer}");
+    assert!(said(&answer, "own.late=13"), "{answer}");
     assert_eq!(pi.read(&format!("{HOME}/settings.json")), b"{\"a\"");
 }
 
@@ -292,7 +322,7 @@ fn a_file_that_changes_all_the_time_is_copied_once_in_a_minute() {
     // With no time left for more the next call comes sooner and goes on.
     let answer = pi.with(|p| p.keep_others(pi.dir.path(), Instant::now()));
     let answer = answer.unwrap();
-    assert!(said(&answer, "own.waits=12") && said(&answer, "rest=5"));
+    assert!(said(&answer, "own.waits=13") && said(&answer, "rest=5"));
 }
 
 #[test]

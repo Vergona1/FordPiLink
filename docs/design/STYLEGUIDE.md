@@ -333,7 +333,8 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   at its top right asks at once and says "Asking" for 6 s; while the page is open it is also asked every 12 s, for
   3 minutes. The note does not come again before the link has worked.
 - Driving has "Play music at startup" below "Pick up where I left off". Neither needs the other.
-- **Places** has the switch "Suggest places", "Delete learned places" (a second tap) and one row for each place, those
+- **Places** has the switches "Suggest places" and "Look up street names" (off at first; it says what is sent, and rests
+  while places are not suggested), "Delete learned places" (a second tap) and one row for each place, those
   with the most drives first. What only looks like Home or Work has a question mark and "Confirm". The page of a place
   says what it is, its name, whether it is suggested, from how many drives it is known, and deletes it.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".

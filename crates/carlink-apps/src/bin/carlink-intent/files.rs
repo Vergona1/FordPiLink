@@ -116,6 +116,9 @@ struct Known {
     /// Its writer replaces it as a whole. One that is empty was emptied on purpose, and one
     /// that goes while the Pi runs was removed on purpose: its copies go too.
     ours: bool,
+    /// Only the newest state is kept: what the owner deletes in it goes from the copy too,
+    /// and with the file the copy goes in any case.
+    newest: bool,
 }
 
 /// The tiles come first. That they are only a cache is proven: Waze made them anew, and
@@ -662,6 +665,7 @@ fn files_of(package: &str) -> Vec<Known> {
         form: Form::Database,
         older: true,
         ours: false,
+        newest: false,
     };
     WAZE.into_iter().map(known).collect()
 }
@@ -832,9 +836,9 @@ impl Places<'_> {
         let (Some(folder), Some(live)) = (folder, live.filter(|l| !gone(&l[0]))) else {
             // Of a file that was there since this start of the Pi nothing is left with us:
             // the owner has signed out, or forgotten a phone or a network.
-            if file.ours && note.exists() {
+            if file.ours && (file.newest || note.exists()) {
                 self.forget(group, file)?;
-                std::fs::remove_file(&note)?;
+                there(std::fs::remove_file(&note))?;
             }
             return Ok(("missing", 0));
         };
@@ -1208,7 +1212,7 @@ impl Places<'_> {
                 // Of an app that was there before this one.
                 self.forget(group, file)?;
             } else if last != *good {
-                if parked.is_some() {
+                if parked.is_some() && !file.newest {
                     match self.compare(file.form, good, &last, owner)?.as_str() {
                         "ok" => {}
                         "poorer" => return Ok("poorer"),
@@ -1216,7 +1220,7 @@ impl Places<'_> {
                     }
                 }
                 let small = last.len() as u64 <= MAX_OLDER;
-                let age = (file.older || small) && parked != Some(false);
+                let age = (file.older || small) && !file.newest && parked != Some(false);
                 if age && self.may_age(&kept, file, &last, of)? {
                     kept.put(&format!("{}.old.db", file.name), &last, of)?;
                 }
@@ -1276,7 +1280,9 @@ impl Places<'_> {
         let Some((good, owner)) = whole_one else {
             return Ok("damaged");
         };
-        if let Some((bad, _)) = live.file_of(&file.file, group.uid)? {
+        if !file.newest
+            && let Some((bad, _)) = live.file_of(&file.file, group.uid)?
+        {
             // Without it the cure is still right.
             let name = format!("{}.broken", file.name);
             let _ = whole(bad).and_then(|bad| kept.put(&name, &bad, owner.alone()));

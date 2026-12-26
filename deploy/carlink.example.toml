@@ -308,7 +308,7 @@ recents_limit = 50
 fuel_search_radius_km = 25.0
 fuel_range_fraction = 0.5
 suggest_places = true
-look_up_streets = true
+look_up_streets = false
 
 [nav.geocoder]
 order = [

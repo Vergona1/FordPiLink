@@ -526,6 +526,8 @@ pub struct SettingsSnapshot {
     pub shorts_autoplay: bool,
     /// `nav.suggest_places`.
     pub suggest_places: bool,
+    /// `nav.look_up_streets`.
+    pub look_up_streets: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
     /// How fine Android draws at the moment, per cent; `None` before it has a size.

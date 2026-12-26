@@ -83,15 +83,17 @@ struct Bench {
 
 /// Drives to work and back on `days` working days.
 fn drives(days: u64) -> Routine {
+    ways(days, &[(0, HOME, WORK), (8, WORK, HOME)])
+}
+
+/// Drives of `days` working days: the hour after noon, from where, and where to.
+fn ways(days: u64, of_a_day: &[(u64, GeoPoint, GeoPoint)]) -> Routine {
     let mut routine = Routine::default();
     let mut up = 0;
-    let mut at_home = true;
     for day in (0..).filter(|d| d % 7 < 5).take(days as usize) {
         // At noon there, and eight hours later back.
-        for hours in [0, 8] {
+        for &(hours, from, to) in of_a_day {
             let start = MONDAY_MS + day * DAY_MS + hours * 3_600_000;
-            let (from, to) = if at_home { (HOME, WORK) } else { (WORK, HOME) };
-            at_home = !at_home;
             let mut now = start - 30_000;
             for step in -6_i32..=160 {
                 let share = f64::from(step.clamp(0, 120)) / 120.0;
@@ -465,9 +467,29 @@ async fn after_a_route_or_some_time_in_the_app_it_does_not_ask() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_street_of_home_or_work_is_asked() {
-    let mut b = bench(&drives(10));
+async fn a_street_is_asked_only_when_it_is_wanted_and_never_of_home_or_work() {
+    let shop = GeoPoint {
+        lat: HOME.lat - 0.05,
+        ..HOME
+    };
+    let day = [
+        (0, HOME, WORK),
+        (8, WORK, HOME),
+        (9, HOME, shop),
+        (10, shop, HOME),
+    ];
+    let want = async |b: &Bench| {
+        let on = json!(true);
+        b.settings.set("nav.look_up_streets", on).await.unwrap();
+        b.places.ask_street().await;
+        b.maps.streets.load(Ordering::SeqCst)
+    };
+    let mut b = bench(&ways(10, &day));
     b.seconds(5, HOME, Gear::Park).await;
     b.places.ask_street().await;
-    assert_eq!(b.maps.streets.load(Ordering::SeqCst), 0);
+    assert_eq!(b.maps.streets.load(Ordering::SeqCst), 0, "off at first");
+    assert_eq!(want(&b).await, 1, "the shop");
+    let mut b = bench(&drives(10));
+    b.seconds(5, HOME, Gear::Park).await;
+    assert_eq!(want(&b).await, 0);
 }

@@ -482,14 +482,17 @@ app never waits for it. It stays 20 s, comes twice in a drive at most, and not a
 
 *Names.* Home (where the car stands most) and Work (long stays on five working days in four weeks) are guesses until
 the owner confirms them, by Go on the card or in the settings. With two homes there is none. Others: the owner's name,
-an earlier destination there, or the street. The street is asked once from `nav.geocoder.nominatim_base`, only for
-places with three visits and no stay of four hours or more, more than 500 m from Home and Work, and only once Home is
-known, so that neither of them is asked about; `nav.look_up_streets = false` ends that.
+or an earlier destination there; else the card says "your usual place". What is learned stays on the Pi. With
+`nav.look_up_streets` ("Look up street names" in Settings, Places; **off** at first) a place can get the name of its
+street: its rounded position is sent once to `nav.geocoder.nominatim_base`, only for places with three visits and no stay of four hours or more, more than 500 m from Home and Work, and only once Home is
+known, so that neither of them is asked about.
 
 *What is kept.* `<data_dir>/usual_places.json` (0600, replaced as a whole): the places with coordinates, names and
 counts (80 at most), the drives between them with their local times (600 at most, a year at most), the squares of 40
 ways, and the open drive with its last point. The file is not encrypted: who has the card can read it. "Delete learned
-places" removes it. A route that runs is in `last_drive.json` until the next one.
+places" removes it. Its good copy (section 3.10) is the newest state only, without an older one beside it, and goes
+with the file: within some 15 s in P, 5 min on the road. A place that was deleted alone goes with the next copy.
+A route that runs is in `last_drive.json` until the next one.
 
 *Who gets what.* Logs: that a card came, and how many others were on it. The car screen: names and distances in
 steps of 100 m, no coordinates (`places::without_place`). The connection of the screen has no password, so a program

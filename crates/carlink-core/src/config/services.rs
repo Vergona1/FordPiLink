@@ -598,7 +598,8 @@ pub struct NavConfig {
     /// Learn on the Pi where drives usually go, and suggest that when a map opens.
     pub suggest_places: bool,
     /// Ask `nav.geocoder.nominatim_base` once for the street of a usual place that has
-    /// no name. Never about Home and Work, nor about what looks like one of them.
+    /// no name. Never about Home and Work, nor about what looks like one of them. Off:
+    /// what the Pi learns stays on it.
     pub look_up_streets: bool,
     /// Operating the apps by voice.
     pub control: NavControlConfig,
@@ -619,7 +620,7 @@ impl Default for NavConfig {
             fuel_search_radius_km: 25.0,
             fuel_range_fraction: 0.5,
             suggest_places: true,
-            look_up_streets: true,
+            look_up_streets: false,
             control: NavControlConfig::default(),
         }
     }

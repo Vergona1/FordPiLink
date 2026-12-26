@@ -785,6 +785,10 @@ async fn perform(
                 let quality = to.settings.current().shell.map_quality;
                 to.android.set_map_quality(quality).await;
             }
+            if key == crate::settings::SHORTS_AUTOPLAY {
+                let on = to.settings.current().apps.youtube.shorts_autoplay;
+                to.video.set_shorts_autoplay(on);
+            }
             to.refresh.notify_one();
             return result;
         }

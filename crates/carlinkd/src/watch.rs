@@ -22,7 +22,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::hub::{Hub, Snapshot};
 use crate::resume::Clock;
-use crate::settings::Settings;
+use crate::settings::{SHORTS_AUTOPLAY, Settings};
 use crate::setup;
 use crate::wifi::Wifi;
 
@@ -272,6 +272,27 @@ pub async fn starlink(hub: Arc<Hub>, addr: String, mut shutdown: Shutdown) {
     }
 }
 
+/// Keeps what the driver chose on the page of YouTube.
+pub async fn shorts_autoplay(
+    settings: Arc<Settings>,
+    refresh: Arc<Notify>,
+    mut chosen: watch::Receiver<bool>,
+    mut shutdown: Shutdown,
+) {
+    loop {
+        tokio::select! {
+            () = shutdown.wait() => return,
+            changed = chosen.changed() => if changed.is_err() { return },
+        }
+        let on = *chosen.borrow_and_update();
+        if settings.current().apps.youtube.shorts_autoplay != on {
+            // One that could not be saved holds until the next start; the log has it.
+            let _ = settings.set(SHORTS_AUTOPLAY, on.into()).await;
+            refresh.notify_one();
+        }
+    }
+}
+
 /// Follows the text field of the web page in front, while there is one.
 pub async fn sign_in(src: Arc<Sources>, mut shutdown: Shutdown) {
     loop {
@@ -448,6 +469,7 @@ async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pick_up: cfg.general.pick_up,
         play_at_start: cfg.general.play_at_start,
+        shorts_autoplay: cfg.apps.youtube.shorts_autoplay,
         look: cfg.shell.look(),
         map_scale_pct: src.android.map_scale(),
     }
@@ -526,6 +548,26 @@ mod tests {
         assert_eq!(asked(), 1);
         stop.trigger();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn autoplay_chosen_on_the_page_is_there_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.general.data_dir = dir.path().into();
+        let settings = Arc::new(Settings::new(Arc::new(cfg.clone()), Default::default()));
+        let (page, chosen) = watch::channel(false);
+        let (_stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let refresh = Arc::new(Notify::new());
+        let task = shorts_autoplay(settings.clone(), refresh.clone(), chosen, shutdown);
+        tokio::spawn(task);
+        page.send_replace(true);
+        // The settings page hears of it once it is saved.
+        let told = tokio::time::timeout(Duration::from_secs(5), refresh.notified());
+        told.await.unwrap();
+        assert!(settings.current().apps.youtube.shorts_autoplay);
+        crate::settings::overlay(&mut cfg);
+        assert!(cfg.apps.youtube.shorts_autoplay);
     }
 
     #[tokio::test]

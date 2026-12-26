@@ -274,6 +274,7 @@ allowed_hosts = [
 dark = true
 page_scale_pct = 150
 max_height = 720
+shorts_autoplay = false
 command_timeout_ms = 4000
 
 [apps.starlink]

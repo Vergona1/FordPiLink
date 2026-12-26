@@ -527,6 +527,15 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     restarting("video state", &shutdown, move || {
         watch::video(src.clone(), stop_rx.clone())
     });
+    let (src, chosen, stop_rx) = (
+        sources.clone(),
+        apps.shorts_autoplay.clone(),
+        shutdown.clone(),
+    );
+    restarting("autoplay of Shorts", &shutdown, move || {
+        let (settings, refresh) = (src.settings.clone(), src.refresh.clone());
+        watch::shorts_autoplay(settings, refresh, chosen.clone(), stop_rx.clone())
+    });
     let (src, stop_rx) = (sources.clone(), shutdown.clone());
     restarting("sign-in state", &shutdown, move || {
         watch::sign_in(src.clone(), stop_rx.clone())

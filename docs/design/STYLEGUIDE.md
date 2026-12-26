@@ -360,7 +360,15 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 - **Full screen** is the picture alone, whole, black around it, for Shorts too. One round button of 104 px
   leads there: in the upper right corner of the picture, beside a Short. The side bar goes at once; a tap on
   the left edge brings it back for five seconds. A tap on the picture shows one row at the bottom for four
-  seconds: play or pause, the position, close. It lies between the two places of the side bar.
+  seconds: play or pause, the position, and for a Short the switch "Autoplay". It lies between the two places
+  of the side bar.
+- **The way out** of it is a round button of 104 px at the upper left (x 168, y 24). It never goes; while the row
+  is away it is a little fainter.
+- **A Short** follows the finger 1:1 and settles with the spring of a page (section 13): over 30 % of the height,
+  or with a fast swipe, on the next or the previous one, else back. At an end of the list it gives way a
+  third. The picture beside it is the still one that the site has, else black.
+- **Autoplay**, off at first: the next Short comes when one has played to its end, else it repeats. The same
+  switch is in Settings > Apps, below YouTube.
 - **Back** goes one page back and the list keeps its scroll position. In fullscreen it first leaves
   fullscreen. On the first page it goes to our home screen. Playback continues when leaving with Home.
 - Tapping a text box on the page opens the keyboard by itself.

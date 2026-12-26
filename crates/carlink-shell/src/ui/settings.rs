@@ -437,7 +437,8 @@ impl ShellApp {
         }
     }
 
-    /// Every app that can hang, and a button that starts it anew. Then all of them.
+    /// Every app that can hang, and a button that starts it anew. Then all of them. Below
+    /// YouTube is the switch that the full screen of a Short has as well.
     fn draw_apps(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let restarts = |app: &AppId| {
             !matches!(
@@ -449,16 +450,18 @@ impl ShellApp {
         let apps: Vec<_> = apps
             .filter(|tile| tile.available && restarts(&tile.id))
             .collect();
+        let shorts = usize::from(apps.iter().any(|tile| tile.id == AppId::YouTube));
+        let rows = apps.len() + shorts;
         let gap = frame::GROUP_GAP;
         // The room between the groups counts as the head of the list.
         let frame = Frame {
             head: gap,
-            ..Frame::down(pen, LEFT, TOP_BAR, FIRST).of(ROW, apps.len() + 1)
+            ..Frame::down(pen, LEFT, TOP_BAR, FIRST).of(ROW, rows + 1)
         };
         let list = self.roll_page(pen, frame, true);
         let pen = &pen.clipped(list.seen);
 
-        let mut group = Group::lying(pen, list, list.top, apps.len());
+        let mut group = Group::lying(pen, list, list.top, rows);
         for tile in &apps {
             let nav = &self.state.nav;
             let guides = nav.app.map(AppId::from_nav_app).as_ref() == Some(&tile.id);
@@ -474,8 +477,19 @@ impl ShellApp {
             if group.button(pen, Some(&tile.id), name, hint, button) && self.sure(name, route) {
                 a.push(UiAction::RestartApp(tile.id.clone()));
             }
+            if tile.id == AppId::YouTube {
+                let on = (self.state.settings.as_ref()).is_some_and(|s| s.shorts_autoplay);
+                let hint = Some(if on {
+                    "The next one comes at the end"
+                } else {
+                    "Each one repeats"
+                });
+                if group.row(pen, "Autoplay Shorts", hint, End::Switch(on), true) {
+                    a.push(set("apps.youtube.shorts_autoplay", json!(!on)));
+                }
+            }
         }
-        let top = list.top + ROW * apps.len() as f32 + gap;
+        let top = list.top + ROW * rows as f32 + gap;
         let mut group = Group::lying(pen, list, top, 1);
         let hint = Some(if self.state.nav.navigating {
             "Your route stops. About a minute"
@@ -1465,6 +1479,13 @@ mod tests {
             let video = !app.state.settings.as_ref().unwrap().allow_video_in_motion;
             let video = set_to("safety.allow_video_in_motion", json!(video));
             assert_eq!(tap_row(&mut app, size, "Video while"), video);
+            app.open(Screen::Settings);
+            app.stack.open_page(SettingsPage::Apps);
+            for on in [true, false] {
+                let chosen = set_to("apps.youtube.shorts_autoplay", json!(on));
+                assert_eq!(tap_row(&mut app, size, "Autoplay"), chosen);
+                app.pump(0);
+            }
             app.open(Screen::Display);
             for (name, theme) in [("Auto", "auto"), ("Day", "light"), ("Night", "dark")] {
                 let chosen = set_to("shell.theme", json!(theme));

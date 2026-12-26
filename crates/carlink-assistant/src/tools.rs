@@ -533,7 +533,7 @@ fn build_definitions() -> Vec<ToolDef> {
             Group::Navigation,
             "Make the map of Waze turn with the car again, when the driver asks for it because it \
              stays with north at the top or was moved away. A call does one step: back to the car, \
-             or, when the car stands, Waze's setting for north up.",
+             or Waze's setting for north up.",
             empty(),
         ),
         t(

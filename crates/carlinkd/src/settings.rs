@@ -15,6 +15,9 @@ use carlink_core::{Config, HomeLayout, ServiceError, ServiceResult};
 use serde_json::Value;
 use tokio::sync::watch;
 
+/// The next Short comes by itself. The driver changes it on the page of YouTube as well.
+pub const SHORTS_AUTOPLAY: &str = "apps.youtube.shorts_autoplay";
+
 type Saved = BTreeMap<String, Value>;
 
 fn path_of(cfg: &Config) -> PathBuf {
@@ -36,6 +39,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "general.pick_up" => cfg.general.pick_up = typed(key, value)?,
         "general.play_at_start" => cfg.general.play_at_start = typed(key, value)?,
         "general.units" => cfg.general.units = typed::<Units>(key, value)?,
+        SHORTS_AUTOPLAY => cfg.apps.youtube.shorts_autoplay = typed(key, value)?,
         "nav.default_app" => cfg.nav.default_app = typed(key, value)?,
         "phone.bluetooth" => cfg.phone.bluetooth = typed(key, value)?,
         "phone.bluetooth_with_car" => cfg.phone.bluetooth_with_car = typed(key, value)?,
@@ -177,12 +181,32 @@ mod tests {
             ..HomeLayout::default()
         };
         settings.set("shell.home", json!(home)).await.unwrap();
+        settings.set(SHORTS_AUTOPLAY, json!(true)).await.unwrap();
 
         let mut next = config(dir.path());
-        assert_eq!(overlay(&mut next).0.len(), 3);
+        assert_eq!(overlay(&mut next).0.len(), 4);
+        assert!(next.apps.youtube.shorts_autoplay);
         assert_eq!(next.shell.home, home);
         assert_eq!(next.nav.default_app, NavApp::GoogleMaps);
         assert!(!next.safety.allow_video_in_motion);
+    }
+
+    #[test]
+    fn damaged_settings_put_no_limit_on_a_car_that_moves() {
+        use carlink_core::MotionState::{Moving, Unknown};
+        let dir = tempfile::tempdir().unwrap();
+        for saved in [
+            "{}",
+            r#"{"safety.allow_video_in_motion":null,"safety.allow_keyboard_in_motion":"no"}"#,
+        ] {
+            let mut cfg = config(dir.path());
+            std::fs::write(path_of(&cfg), saved).unwrap();
+            assert!(overlay(&mut cfg).0.is_empty());
+            for motion in [Moving, Unknown] {
+                assert!(cfg.safety.video_allowed(motion));
+                assert!(cfg.safety.keyboard_allowed(motion));
+            }
+        }
     }
 
     #[test]

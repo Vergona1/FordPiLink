@@ -316,6 +316,10 @@ impl VideoPlayer for FocusedVideo {
         self.video.leave_field().await
     }
 
+    fn set_shorts_autoplay(&self, on: bool) {
+        self.video.set_shorts_autoplay(on);
+    }
+
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()> {
         self.video.set_fullscreen(fullscreen).await
     }

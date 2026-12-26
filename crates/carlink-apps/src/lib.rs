@@ -169,6 +169,9 @@ pub struct Apps {
     pub player: Option<Arc<dyn spotify_local::LocalPlayer>>,
     /// What the driver wants from the players. The daemon notes the phone there.
     pub wishes: Wishes,
+    /// Whether the next Short comes by itself. The driver may change it on the page; the
+    /// daemon keeps it.
+    pub shorts_autoplay: watch::Receiver<bool>,
     /// The setup page; the daemon attaches what it knows of the car.
     pub setup: Setup,
     /// The next turn, sent again each second while there is one; `None` unless
@@ -454,6 +457,12 @@ pub async fn start(
     navigation::spawn_arrival_watch(nav.clone(), deps.vehicle.clone(), shutdown.clone());
     let wishes = Wishes::default();
     {
+        let (video, events, stop) = (youtube.clone(), deps.events.clone(), shutdown.clone());
+        tokio::spawn(keep_running("Shorts guard", shutdown.clone(), move || {
+            shorts_guard(events.clone(), video.clone(), stop.clone())
+        }));
+    }
+    {
         let video = youtube.clone() as Arc<dyn VideoPlayer>;
         let music = spotify.clone() as Arc<dyn MusicPlayer>;
         let (events, stop) = (deps.events.clone(), shutdown.clone());
@@ -659,6 +668,7 @@ pub async fn start(
         android: host,
         player,
         wishes,
+        shorts_autoplay: youtube.shorts_autoplay(),
         setup,
         turns,
         account_window,
@@ -1297,6 +1307,28 @@ impl Holders {
     /// The link did not come back soon. What was paused for it stays so.
     fn give_up_link(&mut self) {
         self.away = false;
+    }
+}
+
+/// Tells the player while a call, the assistant or the car has the sound: no Short
+/// comes by itself then, also when the driver started one meanwhile.
+async fn shorts_guard(events: EventBus, video: Arc<YouTubePlayer>, mut stop: Shutdown) {
+    let mut rx = events.subscribe();
+    let mut holders = Holders::default();
+    loop {
+        let event = tokio::select! {
+            _ = stop.wait() => return,
+            event = rx.recv() => event,
+        };
+        match event {
+            Ok(event) => {
+                if holders.take(&event).is_some() {
+                    video.hold(holders.any());
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
     }
 }
 

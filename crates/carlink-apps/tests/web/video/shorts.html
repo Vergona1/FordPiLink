@@ -1,6 +1,9 @@
 <!DOCTYPE html>
 <!-- Stands in for a page of upright videos. One player wanders from one to the next.
-     `?by=` says how the page goes on: `scroll`, `button` or `key`. -->
+     `?by=` says how the page goes on: `scroll`, `button` or `key`. `dead=b` never loads,
+     `ad=b` is a picture without a video and without an address, `slow` starts late, `own`
+     goes on by itself at the end, `fast` plays four times as fast, `many` has a player for each,
+     `late` names the next one only after 1.6 s. -->
 <html lang="en">
 <meta charset="utf-8">
 <title>Made-up Short</title>
@@ -13,6 +16,8 @@
   .frame { position: relative; width: calc(100vh * 9 / 16); height: 100%; overflow: hidden;
            border-radius: 12px; contain: paint; background: #000; }
   .frame video { width: 100%; height: 100%; object-fit: cover; }
+  .still { position: absolute; inset: 0; background-size: cover; }
+  .frame video { position: relative; }
   .words { position: absolute; z-index: 9; bottom: 0; background: #a00; }
   .side { background: #00a; width: 60px; }
   .down { position: fixed; right: 0; top: 50%; z-index: 99; }
@@ -22,18 +27,35 @@
   <div id="navigation-button-down"><button>down</button></div></div>
 <script>
   window.taps = 0;
-  const by = new URLSearchParams(location.search).get('by') ?? 'scroll';
-  const names = ['a', 'b', 'c'];
+  // Every Short that was there, in this order.
+  window.went = [];
+  const asked = new URLSearchParams(location.search);
+  const by = asked.get('by') ?? 'scroll';
+  const names = ['a', 'b', 'c', 'd'].slice(0, asked.has('own') ? 4 : 3);
   const list = document.getElementById('list');
-  const v = document.createElement('video');
-  v.loop = true;
+  const player = () => {
+    const made = document.createElement('video');
+    made.loop = true;
+    made.defaultPlaybackRate = asked.has('fast') ? 4 : 1;
+    return made;
+  };
+  let v = player();
+  if (asked.has('own')) {
+    v.addEventListener('ended', () => {
+      setTimeout(() => list.scrollBy({ top: list.clientHeight, behavior: 'instant' }), 60);
+    });
+  }
   v.addEventListener('click', () => { window.taps += 1; });
   for (const name of names) {
     const s = document.createElement('section');
     const frame = Object.assign(document.createElement('div'), { className: 'frame' });
     const words = Object.assign(document.createElement('div'), { className: 'words' });
     words.textContent = `Short ${name} of somebody`;
-    frame.append(words);
+    const still = Object.assign(document.createElement('div'), { className: 'still' });
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 160"><rect width="90"
+      height="160" fill="#c60"/><text x="30" y="95" font-size="50">${name}</text></svg>`;
+    still.style.backgroundImage = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+    frame.append(still, words);
     s.append(frame, Object.assign(document.createElement('div'),
       { className: 'side', textContent: 'Like' }));
     list.append(s);
@@ -42,8 +64,16 @@
   const go = async to => {
     if (to === at || !names[to]) { return; }
     at = to;
-    list.children[to].firstChild.prepend(v);
+    if (asked.has('late') && window.went.length) {
+      await new Promise(done => setTimeout(done, 1600));
+    }
+    if (asked.has('many') && window.went.length) { v = player(); }
+    window.went.push(names[to]);
+    if (asked.get('ad') === names[to]) { v.pause(); return; }
+    list.children[to].firstChild.querySelector('.still').after(v);
     history.replaceState({}, '', `/shorts/${names[to]}${location.search}`);
+    if (asked.get('dead') === names[to]) { v.removeAttribute('src'); v.load(); return; }
+    if (asked.has('slow')) { await new Promise(done => setTimeout(done, 700)); }
     v.src = URL.createObjectURL(await (await fetch(to === 1 ? '/square.mp4' : '/tall.mp4')).blob());
     await v.play();
   };

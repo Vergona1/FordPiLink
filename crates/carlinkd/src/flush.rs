@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use carlink_core::config::CurrentConfig;
 use carlink_core::event::LinkPhase;
+use carlink_core::vehicle::{Gear, VehicleState};
 use carlink_core::{CoreEvent, EventBus, MotionState, Shutdown, Stamp, VehicleBus, fsutil};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -44,10 +45,44 @@ const SLOW: Duration = Duration::from_millis(500);
 /// The stop of the daemon waits no longer than this: the USB side needs its time too.
 const AT_STOP: Duration = Duration::from_secs(2);
 
+/// Whether the truck stands in P. One that is switched off tells no gear any more and is
+/// still parked, also when its last speed is a little younger than its last gear: only
+/// another gear or a drive ends the stay.
+#[derive(Debug, Default)]
+struct Stay(bool);
+
+impl Stay {
+    fn see(&mut self, motion: MotionState, other_gear: bool) -> bool {
+        match motion {
+            MotionState::Parked => self.0 = true,
+            MotionState::Moving => self.0 = false,
+            MotionState::Stopped | MotionState::Unknown => self.0 &= !other_gear,
+        }
+        self.0
+    }
+
+    fn look(&mut self, cfg: &CurrentConfig, vehicle: &VehicleBus) -> (MotionState, bool) {
+        let (cfg, state, now) = (cfg.get(), vehicle.snapshot(), Stamp::now());
+        let motion = cfg.motion(&state, now);
+        let other = other_gear(&state, now, cfg.vehicle.max_age_ms);
+        (motion, self.see(motion, other))
+    }
+}
+
+/// The truck says at this moment that it is not in P.
+fn other_gear(state: &VehicleState, now: Stamp, max_age_ms: u64) -> bool {
+    let gear = state.gear.filter(|g| g.is_fresh(now, max_age_ms));
+    let parked = state.parked.filter(|p| p.is_fresh(now, max_age_ms));
+    gear.is_some_and(|g| !matches!(g.value, Gear::Park | Gear::Unknown))
+        || parked.is_some_and(|p| !p.value)
+}
+
 /// Decides when. The time is passed in.
 #[derive(Debug, Default)]
 struct Moments {
     motion: Option<MotionState>,
+    /// See [`Stay`].
+    parked: bool,
     session: bool,
     /// There was a session, and it is over.
     lost: bool,
@@ -98,14 +133,14 @@ impl Moments {
     /// The cut may come at any moment, and there is enough that it would take. Not before
     /// the first session: then Android starts, and the truck was only just switched on.
     fn waits(&self, now: Instant, dirty_kb: impl FnOnce() -> Option<u64>) -> bool {
-        (self.motion == Some(MotionState::Parked) || self.lost)
+        (self.parked || self.lost)
             && self.last.is_none_or(|last| now >= last + WAITING)
             && dirty_kb().is_some_and(|kb| kb >= WORTH_KB)
     }
 
     /// The truck is parked or the car is gone.
     fn ends(&self) -> bool {
-        self.motion == Some(MotionState::Parked) || !self.session
+        self.parked || !self.session
     }
 }
 
@@ -118,17 +153,14 @@ struct Copies {
 
 impl Copies {
     /// Whether one is due, and whether it is the first of this stay in P.
-    fn see(&mut self, motion: MotionState, now: Instant) -> Option<bool> {
-        match motion {
-            MotionState::Moving | MotionState::Stopped => self.next = None,
-            MotionState::Parked if self.next.is_none() => {
-                self.next = Some(now);
-                return Some(true);
-            }
-            // A truck that is switched off tells no gear any more, and is still parked.
-            MotionState::Parked | MotionState::Unknown => {}
+    fn see(&mut self, parked: bool, now: Instant) -> Option<bool> {
+        if !parked {
+            self.next = None;
+            return None;
         }
-        self.next.is_some_and(|at| at <= now).then_some(false)
+        let anew = self.next.is_none();
+        let at = *self.next.get_or_insert(now);
+        (at <= now).then_some(anew)
     }
 }
 
@@ -143,11 +175,11 @@ pub async fn keep<F: Future<Output = Duration>>(
     let work = async {
         let mut tick = tokio::time::interval(LOOK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut copies = Copies::default();
+        let (mut stay, mut copies) = (Stay::default(), Copies::default());
         loop {
             tick.tick().await;
-            let motion = cfg.get().motion(&vehicle.snapshot(), Stamp::now());
-            if let Some(anew) = copies.see(motion, Instant::now()) {
+            let (_, parked) = stay.look(&cfg, &vehicle);
+            if let Some(anew) = copies.see(parked, Instant::now()) {
                 let pause = copy(anew).await;
                 copies.next = Some(Instant::now() + pause);
             }
@@ -170,7 +202,7 @@ pub async fn run(
     let mut events = events.subscribe();
     let mut tick = tokio::time::interval(LOOK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut moments = Moments::default();
+    let (mut stay, mut moments) = (Stay::default(), Moments::default());
     let mut again = None;
     loop {
         tokio::select! {
@@ -182,8 +214,9 @@ pub async fn run(
                 _ => continue,
             }
         }
-        let motion = cfg.get().motion(&vehicle.snapshot(), Stamp::now());
+        let (motion, parked) = stay.look(&cfg, &vehicle);
         let now = Instant::now();
+        moments.parked = parked;
         moments.see_motion(motion, now);
         let asked = moments.take(now);
         let second = again.take_if(|at| *at <= now).is_some();
@@ -237,6 +270,7 @@ async fn write_out(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carlink_core::vehicle::{DataSource, VehicleReading, VehicleSample};
 
     fn after(start: Instant, s: u64) -> Instant {
         start + Duration::from_secs(s)
@@ -270,6 +304,7 @@ mod tests {
         assert!(!m.ends());
         m.see_motion(MotionState::Parked, after(start, 2));
         assert!(!m.take(after(start, 2)));
+        m.parked = true;
         assert!(m.take(after(start, 4)));
         assert!(m.ends());
         m.see_link(LinkPhase::Backoff, after(start, 10));
@@ -300,6 +335,9 @@ mod tests {
             m.see_link(LinkPhase::Streaming, start);
             m.see_motion(MotionState::Moving, start);
             m.see_motion(MotionState::Parked, start);
+            m.parked = true;
+            // Switched off: no gear any more, and no end of the session yet.
+            m.see_motion(MotionState::Unknown, start);
             writes(&mut m, start, dirty)
         };
         assert_eq!(parked(Some(4000)), 100);
@@ -329,25 +367,58 @@ mod tests {
     #[test]
     fn good_copies_are_made_in_p_only_and_at_once() {
         let (mut c, start) = (Copies::default(), Instant::now());
-        // Nothing is known yet, and on the road.
-        for motion in [
-            MotionState::Unknown,
-            MotionState::Moving,
-            MotionState::Stopped,
-        ] {
-            assert_eq!(c.see(motion, start), None);
-        }
-        assert_eq!(c.see(MotionState::Parked, start), Some(true));
+        assert_eq!(c.see(false, start), None);
+        assert_eq!(c.see(true, start), Some(true));
         c.next = Some(after(start, 5));
-        assert_eq!(c.see(MotionState::Parked, after(start, 4)), None);
-        assert_eq!(c.see(MotionState::Parked, after(start, 5)), Some(false));
-        // Switched off: the gear is not told any more.
-        c.next = Some(after(start, 10));
-        assert_eq!(c.see(MotionState::Unknown, after(start, 10)), Some(false));
-        // He drives on, and parks again.
-        assert_eq!(c.see(MotionState::Moving, after(start, 20)), None);
-        assert_eq!(c.see(MotionState::Unknown, after(start, 21)), None);
-        assert_eq!(c.see(MotionState::Parked, after(start, 22)), Some(true));
+        assert_eq!(c.see(true, after(start, 4)), None);
+        assert_eq!(c.see(true, after(start, 5)), Some(false));
+        // He drives on, and parks again before the next one was due.
+        c.next = Some(after(start, 300));
+        assert_eq!(c.see(false, after(start, 20)), None);
+        assert_eq!(c.see(true, after(start, 22)), Some(true));
+    }
+
+    #[test]
+    fn a_truck_that_is_switched_off_in_p_stays_parked() {
+        const AGE: u64 = 10_000;
+        let mut state = VehicleState::default();
+        let mut tell = |sample, ms| {
+            let reading = VehicleReading {
+                source: DataSource::Iap2Location,
+                at: Stamp::new(ms, 0),
+                sample,
+            };
+            state.apply(&reading, AGE);
+            state.clone()
+        };
+        let see = |stay: &mut Stay, state: &VehicleState, ms| {
+            let now = Stamp::new(ms, 0);
+            let motion = state.motion(now, AGE, 0.5);
+            (motion, stay.see(motion, other_gear(state, now, AGE)))
+        };
+        let mut stay = Stay::default();
+        let stands = tell(VehicleSample::SpeedMps(0.0), 1_000);
+        let first = see(&mut stay, &stands, 1_000);
+        assert_eq!(first, (MotionState::Stopped, false));
+        tell(VehicleSample::Gear(Gear::Park), 2_000);
+        // The last word of the truck is a speed, half a second after the last gear.
+        let last = tell(VehicleSample::SpeedMps(0.0), 2_500);
+        for (ms, motion) in [
+            (3_000, MotionState::Parked),
+            (12_300, MotionState::Stopped),
+            (60_000, MotionState::Unknown),
+        ] {
+            assert_eq!(see(&mut stay, &last, ms), (motion, true));
+        }
+        // Another gear ends it at once, before the truck moves.
+        let drive = tell(VehicleSample::Gear(Gear::Drive), 61_000);
+        assert!(!see(&mut stay, &drive, 61_000).1);
+        assert!(!see(&mut stay, &drive, 90_000).1);
+        // So does a drive without any gear.
+        let mut stay = Stay(true);
+        let moving = tell(VehicleSample::SpeedMps(9.0), 91_000);
+        let seen = see(&mut stay, &moving, 91_000);
+        assert_eq!(seen, (MotionState::Moving, false));
     }
 
     #[test]

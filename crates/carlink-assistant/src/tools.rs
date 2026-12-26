@@ -360,7 +360,8 @@ fn build_definitions() -> Vec<ToolDef> {
         t(
             "youtube_fullscreen",
             Group::YouTube,
-            "Enter or leave fullscreen.",
+            "Show only the picture of the YouTube video or Short on the whole screen, or leave that. \
+             Entering works only while the car stands.",
             object(
                 vec![("on", boolean("true for fullscreen, false to leave it."))],
                 &["on"],
@@ -1078,6 +1079,13 @@ impl CarTools {
             "youtube_previous" => self.video_op(self.deps.video.previous().await).await,
             "youtube_fullscreen" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(false);
+                let state = self.deps.vehicle.snapshot();
+                let stands = self.current.get().motion(&state, Stamp::now()).stands();
+                let launcher = &self.deps.launcher;
+                // A window that nobody sees cannot fill the screen.
+                if on && stands && launcher.foreground().await? != AppId::YouTube {
+                    launcher.launch(AppId::YouTube).await?;
+                }
                 self.video_op(self.deps.video.set_fullscreen(on).await)
                     .await
             }

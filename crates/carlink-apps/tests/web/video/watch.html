@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<!-- Stands in for a page with a video. It has everything that keeps a picture inside a
+     page: transforms, clipping, containment, a sized video, layers above it. No name in
+     here is one that our script knows, except the one of the skip button. -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Made-up video</title>
+<style>
+  body { margin: 0; background: #224; color: #fff; font: 20px sans-serif; }
+  header { position: sticky; top: 0; z-index: 2000; height: 56px; background: #a0a; }
+  main { display: flex; gap: 16px; padding: 16px; transform: translateX(0); }
+  .a { width: 500px; filter: saturate(1); }
+  .b { position: relative; overflow: hidden; contain: layout paint; border-radius: 12px;
+       width: 500px; height: 281px; will-change: transform; }
+  .c { position: absolute; inset: 0; clip-path: inset(0 round 12px); perspective: 100px; }
+  .c video { position: absolute; transition: width 1s; border-radius: 12px; }
+  .over { position: absolute; z-index: 60; left: 0; right: 0; bottom: 0; background: #0a0; }
+  aside { background: #0aa; flex: 1; height: 1500px; }
+  .fixed { position: fixed; right: 0; bottom: 0; z-index: 2147483646; background: #aa0; }
+</style>
+<header>Site bar</header>
+<main>
+  <div class="a">
+    <div class="b" id="player"><div class="c">
+      <video id="v" style="width: 500px; height: 281px; left: 0px; top: 0px"></video></div>
+      <div class="over" style="visibility: visible">
+        <button id="site-full">site's own full screen</button></div>
+    </div>
+    <h1>Title of the video</h1><p style="height: 1200px">Comments</p>
+  </div>
+  <aside>Recommendations</aside>
+</main>
+<div class="fixed">Cookie note</div>
+<script>
+  window.taps = 0;
+  const v = document.getElementById('v');
+  const player = document.getElementById('player');
+  const get = async name => URL.createObjectURL(await (await fetch(name)).blob());
+  for (const type of ['click', 'touchstart', 'pointerdown', 'mousedown']) {
+    document.addEventListener(type, () => { window.taps += 1; });
+  }
+  document.getElementById('site-full').onclick = () => player.requestFullscreen().catch(() => {});
+  window.show = async (name, address) => {
+    v.srcObject = null;
+    v.src = await get(name);
+    if (address) { history.pushState({}, '', address); }
+    await v.play();
+    return true;
+  };
+  window.live = () => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 160, height: 90 });
+    const c = canvas.getContext('2d');
+    setInterval(() => { c.fillStyle = `hsl(${Date.now() / 20 % 360} 80% 40%)`;
+                        c.fillRect(0, 0, 160, 90); }, 50);
+    v.removeAttribute('src');
+    v.srcObject = canvas.captureStream(10);
+    return v.play().then(() => true);
+  };
+  window.advert = () => {
+    const b = document.createElement('button');
+    b.className = 'made-up-SKIP-button';
+    b.style.cssText = 'position:absolute;right:4px;bottom:4px;z-index:70;opacity:.4;width:120px;height:40px';
+    b.textContent = 'Skip';
+    b.onclick = () => { window.skipped = true; b.remove(); };
+    player.append(b);
+  };
+  v.loop = true;
+  // Like a site that starts with the sound off when nobody has touched it.
+  window.ready = show('wide.mp4');
+</script>
+</html>

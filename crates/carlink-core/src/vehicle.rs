@@ -191,6 +191,13 @@ pub enum MotionState {
     Unknown,
 }
 
+impl MotionState {
+    /// The car is known to stand. Not when nothing is known.
+    pub const fn stands(self) -> bool {
+        matches!(self, Self::Parked | Self::Stopped)
+    }
+}
+
 /// What the car told us about itself (CarPlay `/info`, iAP2 identification).
 /// Free-form because every head unit differs; unknown keys go to `extra`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -875,6 +882,8 @@ mod tests {
         let now = Stamp::new(1000, 0);
         let mut s = VehicleState::default();
         assert_eq!(s.motion(now, 3000, 1.5), MotionState::Unknown);
+        assert!(!MotionState::Unknown.stands() && !MotionState::Moving.stands());
+        assert!(MotionState::Parked.stands() && MotionState::Stopped.stands());
         s.apply(
             &reading(DataSource::Iap2Location, 900, VehicleSample::SpeedMps(0.2)),
             5000,

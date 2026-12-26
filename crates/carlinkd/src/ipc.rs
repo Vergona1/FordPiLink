@@ -950,7 +950,16 @@ async fn video(
             Ok(())
         }
         VideoCommand::LeaveField => video.leave_field().await,
-        VideoCommand::SetFullscreen { fullscreen } => video.set_fullscreen(fullscreen).await,
+        VideoCommand::SetFullscreen { fullscreen } => {
+            // A window that nobody sees cannot fill the screen.
+            let stands = |s: &Snapshot| s.vehicle.as_ref().is_some_and(|(_, m)| m.stands());
+            let elsewhere = to.hub.read(Snapshot::front) != AppId::YouTube;
+            if fullscreen && elsewhere && to.hub.read(stands) {
+                gate(&to.hub, |g| g.1, "Video")?;
+                to.launcher.launch(AppId::YouTube).await?;
+            }
+            video.set_fullscreen(fullscreen).await
+        }
         // Through the launcher, so that home shows when it was in front.
         VideoCommand::Close => to.launcher.close(AppId::YouTube).await,
     }

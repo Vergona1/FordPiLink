@@ -24,6 +24,12 @@ use crate::field::{self, After, with_field};
 use crate::process::{self, ChildEnv};
 use crate::uri::host_allowed;
 
+mod full_screen;
+#[cfg(test)]
+mod page_tests;
+
+pub use full_screen::FULL_SCREEN_JS;
+
 /// Page-side guard: refuses VP9, VP8 and AV1 so the software decoder only
 /// sees H.264 (spec 06 section 3.2). Injected before any page script runs.
 pub const CODEC_GUARD_JS: &str = r#"
@@ -72,6 +78,25 @@ const BACK_JS: &str = r#"(() => {
   const can = typeof navigation !== 'undefined' ? navigation.canGoBack : history.length > 1;
   if (can) { history.back(); }
   return can;
+})()"#;
+
+/// The next video, or the next Short while one fills the screen.
+const NEXT_JS: &str = r#"(async () => {
+  if (await window.__carlinkFull?.turn(1)) { return true; }
+  const b = document.querySelector('.ytp-next-button');
+  if (b) { b.click(); }
+  return true;
+})()"#;
+
+/// The one before it.
+const PREVIOUS_JS: &str = r#"(async () => {
+  if (window.__carlinkFull?.look().full && __carlinkFull.look().kind === 'short') {
+    await __carlinkFull.turn(-1);
+    return true;
+  }
+  const b = document.querySelector('.ytp-prev-button');
+  if (b) { b.click(); } else { history.back(); }
+  return true;
 })()"#;
 
 /// Where typed words go when no field was tapped: a search on the site.
@@ -182,9 +207,10 @@ pub fn checked_url(raw: &str, allowed: &[String]) -> ServiceResult<Url> {
     Ok(url)
 }
 
-fn status_js() -> String {
-    with_field(
-        r#"
+/// Reads the state of the page, and tells it whether the car stands.
+fn status_js(stands: bool) -> String {
+    let body = r#"
+  const said = window.__carlinkFull?.stand(STANDS) ?? null;
   const v = document.querySelector('video');
   return {
     open: true,
@@ -195,11 +221,12 @@ fn status_js() -> String {
     volume_pct: v ? Math.round(v.volume * 100) : null,
     position_s: v ? v.currentTime : null,
     duration_s: v && isFinite(v.duration) ? v.duration : null,
-    fullscreen: !!document.fullscreenElement,
+    fullscreen: STANDS && !!document.fullscreenElement,
+    full_screen: said,
     text_field: report()
   };
-"#,
-    )
+"#;
+    with_field(&body.replace("STANDS", &stands.to_string()))
 }
 
 fn results_js(limit: usize) -> String {
@@ -272,6 +299,8 @@ pub struct YouTubePlayer {
     /// Session environment (compositor socket) for the browser process.
     env: ChildEnv,
     events: EventBus,
+    /// Whether the car stands; see [`full_screen`].
+    road: Option<full_screen::Road>,
     inner: Mutex<Inner>,
 }
 
@@ -283,6 +312,7 @@ impl YouTubePlayer {
             cfg,
             env,
             events,
+            road: None,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -496,7 +526,7 @@ impl YouTubePlayer {
         socket
             .call(
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}\n{NO_MENU_JS}")}),
+                serde_json::json!({"source": format!("{CODEC_GUARD_JS}\n{PAGE_STYLE_JS}\n{NO_MENU_JS}\n{FULL_SCREEN_JS}")}),
                 budget,
             )
             .await?;
@@ -514,6 +544,15 @@ impl YouTubePlayer {
                 .await?;
         }
         Self::guard_current_page(&mut socket, budget).await?;
+        // The page of a browser that outlived an older version of this program.
+        match socket.evaluate(FULL_SCREEN_JS, budget).await {
+            Err(e @ CdpError::Protocol(_)) => {
+                tracing::warn!(error = %e, "the YouTube page has no full screen of ours");
+            }
+            done => {
+                done?;
+            }
+        }
         Ok(socket)
     }
 
@@ -642,7 +681,8 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let v = self.script(inner, &status_js()).await?;
+        let v = self.script(inner, &status_js(self.motion().stands())).await?;
+        self.tell(&v);
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
             open: true,
@@ -712,6 +752,8 @@ impl YouTubePlayer {
     }
 
     async fn play_inner(&self, inner: &mut Inner, target: VideoTarget) -> ServiceResult<VideoItem> {
+        // A new address ends it; the picture that was asked for has it again.
+        let filled = self.fills(inner).await;
         let (url, id_hint) = match target {
             VideoTarget::Id { id } => {
                 if !valid_video_id(&id) {
@@ -740,6 +782,9 @@ impl YouTubePlayer {
             .await?;
         self.apply_quality(inner).await;
         inner.open = true;
+        if filled && let Err(e) = self.enter_full_screen(inner).await {
+            tracing::info!(error = %e, "the next video stays on its page");
+        }
         let status = self.read_status(inner).await?;
         Ok(VideoItem {
             id: id_hint.unwrap_or_default(),
@@ -844,7 +889,7 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn next(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.script(&mut inner, "(() => { const b = document.querySelector('.ytp-next-button'); if (b) { b.click(); } return true; })()")
+        self.script(&mut inner, NEXT_JS)
             .await?;
         self.publish(&mut inner).await;
         Ok(())
@@ -852,11 +897,7 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn previous(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.script(
-            &mut inner,
-            "(() => { const b = document.querySelector('.ytp-prev-button'); if (b) { b.click(); } else { history.back(); } return true; })()",
-        )
-        .await?;
+        self.script(&mut inner, PREVIOUS_JS).await?;
         self.publish(&mut inner).await;
         Ok(())
     }
@@ -911,11 +952,11 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        let js = format!(
-            "(() => {{ if (!!document.fullscreenElement !== {fullscreen}) {{ \
-             const b = document.querySelector('.ytp-fullscreen-button'); if (b) {{ b.click(); }} }} return true; }})()"
-        );
-        self.script(&mut inner, &js).await?;
+        if fullscreen {
+            self.enter_full_screen(&mut inner).await?;
+        } else {
+            self.leave_full_screen(&mut inner).await?;
+        }
         self.publish(&mut inner).await;
         Ok(())
     }
@@ -1208,9 +1249,11 @@ mod tests {
         assert_eq!(count("Page.navigate"), 0, "playback must not be touched");
         assert_eq!(count("Page.reload"), 0);
         assert_eq!(count("Page.addScriptToEvaluateOnNewDocument"), 1);
+        // Apart from the script that every page gets and that only waits for a finger.
         assert!(
             !calls
                 .iter()
+                .filter(|(m, p)| m == "Runtime.evaluate" && p["expression"] != FULL_SCREEN_JS)
                 .any(|(_, p)| p.to_string().contains(".play()")
                     || p.to_string().contains(".pause()"))
         );

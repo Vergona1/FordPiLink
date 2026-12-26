@@ -62,6 +62,13 @@ impl Window {
         id != "carlink-shell" && !id.starts_with("waydroid")
     }
 
+    /// Raising this window ends the full screen of the one with this `app_id` and
+    /// title. A video that is raised again keeps it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn ends_full_screen_of(&self, app_id: &str, title: &str) -> bool {
+        Self::may_fill(app_id) && !self.matches(app_id, title)
+    }
+
     /// `true` when a window with this `app_id` and title is the one meant.
     ///
     /// Chromium names an `--app=` window after the host of its page
@@ -254,7 +261,7 @@ impl Compositor {
         moved
     }
 
-    /// Raises a window. The browser gives up the whole screen.
+    /// Raises a window. A browser behind it gives up the whole screen.
     async fn request(&self, window: Window) -> bool {
         let Some(socket) = self.socket() else {
             tracing::warn!("no XDG_RUNTIME_DIR: windows cannot be raised");
@@ -356,7 +363,7 @@ mod toplevel {
             queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         }
         for t in &state.toplevels {
-            if t.full && Window::may_fill(&t.app_id) {
+            if t.full && window.ends_full_screen_of(&t.app_id, &t.title) {
                 t.handle.unset_fullscreen();
             }
         }
@@ -532,6 +539,11 @@ mod tests {
         for id in ["Waydroid", "waydroid.com.waze", "carlink-shell"] {
             assert!(!Window::may_fill(id), "{id}");
         }
+        let video = ("chrome-www.youtube.com__-Default", "YouTube");
+        for other in [Window::Shell, Window::SignIn, Window::of(&AppId::Waze)] {
+            assert!(other.ends_full_screen_of(video.0, video.1), "{other:?}");
+        }
+        assert!(!Window::YouTube.ends_full_screen_of(video.0, video.1));
     }
 
     #[test]

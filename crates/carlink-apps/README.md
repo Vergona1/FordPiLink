@@ -287,8 +287,9 @@ same element with the same H.264 stream.
 - **The next or the previous Short**: the picture follows the finger, beside it the still picture
   the page has for the neighbour. It turns after a fast swipe (55 px, 0.35 px/ms) or beyond 30 %
   of the height, else it springs back. Then the list is scrolled, else the site's button is
-  pressed, else its key, until the address or the video changes. A second swipe waits for the
-  first one, a third is dropped.
+  pressed, else its key, until the address or the video changes. The button and the key get 3 s
+  each, so that a slow site does not turn twice. A second swipe waits for the first one, a third
+  is dropped. A finger can take hold of a picture that springs back.
 - **Out**: the round button at the upper left, which is always there, Back, `SetFullscreen`, Home, another app, a page without a video. A page that
   is loaded anew is a normal one; only a video that was asked for by voice or search while
   one filled the screen fills it again.

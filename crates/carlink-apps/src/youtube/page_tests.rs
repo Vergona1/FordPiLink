@@ -735,6 +735,11 @@ async fn shorts_go_on_by_themselves_only_when_it_is_chosen() {
     b.player.resume().await.unwrap();
     b.touch("touchStart", Some((660.0, 500.0))).await;
     b.stays_for(4).await;
+    // It waits at its end. Turned off, it repeats at once.
+    assert_eq!(b.js("v.ended").await, true);
+    b.player.set_shorts_autoplay(false);
+    b.status().await;
+    b.until("!v.paused && v.currentTime > 0").await;
     b.touch("touchEnd", None).await;
     b.end().await;
 }
@@ -816,6 +821,18 @@ async fn a_short_follows_the_finger_and_settles() {
     b.touch("touchEnd", None).await;
     b.is_there("b").await;
     b.picture_alone().await;
+    // Taken hold of again while it springs back: it stays with the finger.
+    slowly(&mut b, 200.0).await;
+    b.touch("touchEnd", None).await;
+    b.touch("touchStart", Some((x, y))).await;
+    let held = b.look().await["moved"].as_f64().unwrap();
+    assert!(held > 0.0, "{held}");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(b.look().await["moved"].as_f64().unwrap(), held);
+    b.touch("touchEnd", None).await;
+    b.until("__carlinkFull.look().moved === 0").await;
+    b.tap(x, y).await;
+    b.until("!v.paused").await;
     // Let go of by the system: nothing happens.
     slowly(&mut b, -400.0).await;
     b.touch("touchCancel", None).await;
@@ -836,6 +853,40 @@ async fn a_short_follows_the_finger_and_settles() {
         .unwrap();
     assert_eq!(b.js("v.style.transform").await, "");
     b.touch("touchEnd", None).await;
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_short_that_was_left_stays_silent() {
+    let Some(mut b) = Bench::shorts("&fast&many").await else {
+        return;
+    };
+    b.player.set_shorts_autoplay(true);
+    b.status().await;
+    b.is_there("b").await;
+    b.until("!v.paused").await;
+    b.stays_for(1).await;
+    let others = "[...document.querySelectorAll('video')].filter(o => o !== v)";
+    assert_eq!(b.js(&format!("{others}.length")).await, 1);
+    assert_eq!(b.js(&format!("{others}.every(o => o.paused)")).await, true);
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_slow_site_is_not_asked_twice() {
+    let Some(program) = browser() else { return };
+    let mut b = Bench::start(program, "/shorts/a?by=button&late").await;
+    // Its button and its key both work.
+    b.js(
+        "document.addEventListener('keydown', e => { if (e.key === 'ArrowDown') { go(at + 1); } }); \
+         true",
+    )
+    .await;
+    b.fill().await;
+    VideoPlayer::next(b.player.as_ref()).await.unwrap();
+    b.is_there("b").await;
+    b.stays_for(3).await;
+    assert_eq!(b.js("window.went.join()").await, "a,b");
     b.end().await;
 }
 

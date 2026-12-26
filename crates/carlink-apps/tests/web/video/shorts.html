@@ -2,7 +2,8 @@
 <!-- Stands in for a page of upright videos. One player wanders from one to the next.
      `?by=` says how the page goes on: `scroll`, `button` or `key`. `dead=b` never loads,
      `ad=b` is a picture without a video and without an address, `slow` starts late, `own`
-     goes on by itself at the end, `fast` plays four times as fast. -->
+     goes on by itself at the end, `fast` plays four times as fast, `many` has a player for each,
+     `late` names the next one only after 1.6 s. -->
 <html lang="en">
 <meta charset="utf-8">
 <title>Made-up Short</title>
@@ -32,9 +33,13 @@
   const by = asked.get('by') ?? 'scroll';
   const names = ['a', 'b', 'c', 'd'].slice(0, asked.has('own') ? 4 : 3);
   const list = document.getElementById('list');
-  const v = document.createElement('video');
-  v.loop = true;
-  v.defaultPlaybackRate = asked.has('fast') ? 4 : 1;
+  const player = () => {
+    const made = document.createElement('video');
+    made.loop = true;
+    made.defaultPlaybackRate = asked.has('fast') ? 4 : 1;
+    return made;
+  };
+  let v = player();
   if (asked.has('own')) {
     v.addEventListener('ended', () => {
       setTimeout(() => list.scrollBy({ top: list.clientHeight, behavior: 'instant' }), 60);
@@ -59,6 +64,10 @@
   const go = async to => {
     if (to === at || !names[to]) { return; }
     at = to;
+    if (asked.has('late') && window.went.length) {
+      await new Promise(done => setTimeout(done, 1600));
+    }
+    if (asked.has('many') && window.went.length) { v = player(); }
     window.went.push(names[to]);
     if (asked.get('ad') === names[to]) { v.pause(); return; }
     list.children[to].firstChild.querySelector('.still').after(v);

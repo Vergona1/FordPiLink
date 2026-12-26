@@ -27,6 +27,8 @@
   // A Short that has ended waits so long for the site, and one stays at least so long.
   const END_MS = 150;
   const STAY_MS = 2000;
+  // After a swipe on the page the site gets this long to name the Short that is there.
+  const SCROLL_MS = 1000;
 
   const pure = {
     // What a page of the site shows, by its address.
@@ -283,15 +285,19 @@
     const slow = setTimeout(done, 50);
     requestAnimationFrame(() => { clearTimeout(slow); done(); });
   });
-  // Lets the picture go to its place, with the speed of the finger.
+  // Lets the picture go to its place, with the speed of the finger. A finger that takes
+  // hold of it, or another movement, ends this one.
+  let slides = 0;
   const slide = async (to, speed = 0) => {
-    const [from, since] = [part, performance.now()];
+    slides += 1;
+    const [mine, from, since] = [slides, part, performance.now()];
     while (full() && video && !document.hidden) {
       const ms = performance.now() - since;
       const at = pure.spring(from, speed, to, ms);
       if (ms > 500 || Math.abs(at - to) < 0.004) { break; }
       shift(Math.max(-1, Math.min(1, at)));
       await frame();
+      if (mine !== slides) { return; }
     }
     shift(full() ? to : 0);
   };
@@ -316,8 +322,9 @@
       if (to === null) { return null; }
       const was = box.scrollTop;
       box.scrollTo({ top: to, behavior: full() ? 'instant' : 'smooth' });
-      // An entry without a video, such as an advertisement, may have no address.
-      const holds = () => snaps(box) && Math.abs(box.scrollTop - to) < 2;
+      // An entry without a video, such as an advertisement, may have no address. The
+      // list stands on it, not always as far as it was sent.
+      const holds = () => snaps(box) && (box.scrollTop - was) * way > box.clientHeight / 2;
       return { undo: () => box.scrollTo({ top: was, behavior: 'instant' }), holds };
     },
     button: way => {
@@ -344,7 +351,8 @@
   const step = async (way, was) => {
     for (const go of [ways.scroll, ways.button, ways.key]) {
       const gone = go(way, was.v);
-      for (let i = 0; gone && i < 30; i += 1) {
+      // What cannot be undone gets more time: a slow site would turn twice.
+      for (let i = 0; gone && i < (gone.undo ? 30 : 75); i += 1) {
         if (turnedFrom(was)) { return true; }
         await later(40);
       }
@@ -436,14 +444,17 @@
   };
   const start = it => { it.play().catch(() => {}); };
   const quiet = () => held || hushed || stopped;
-  // A Short that repeats has no end. All but `v` repeat again.
+  // A Short that repeats has no end. All but `v` repeat again; the one that shows does so
+  // at once if it has ended, one that was left stays silent.
   const unloop = v => {
     for (const other of unlooped) {
       if (other === v) { continue; }
+      // One that repeats never says that it has ended.
+      const { ended } = other;
       other.loop = true;
       unlooped.delete(other);
-      const shows = other.isConnected && kind() === 'short';
-      if (other.ended && shows && !quiet()) { start(other); }
+      const shows = !v && kind() === 'short' && other === pick();
+      if (ended && shows && !quiet()) { start(other); }
     }
     if (v?.loop) {
       v.loop = false;
@@ -482,13 +493,17 @@
     }
     const ended = over !== null && now - over >= END_MS;
     const blank = now - here.still >= pure.patience(blanks);
-    if (!(ended || blank) || now - here.at < STAY_MS || now - scrolledAt < 400) { return; }
+    if (!(ended || blank) || now - here.at < STAY_MS || now - scrolledAt < SCROLL_MS) {
+      return;
+    }
     if (!ended) { blanks += 1; }
     [over, here.still, going] = [null, now, true];
+    const { href } = location;
     turn(1, 60000, 0, true).then(done => {
       [going, wentAt] = [false, performance.now()];
       // It was the last one, or the site is stuck: it repeats, and is tried again.
-      if (!done && v?.ended && !quiet()) { start(v); }
+      const same = v?.isConnected && location.href === href;
+      if (!done && same && v.ended && !quiet()) { start(v); }
     });
   };
 
@@ -702,7 +717,7 @@
     path.push([e.timeStamp, dy]);
     while (path.length > 2 && e.timeStamp - path[1][0] > 80) { path.shift(); }
     if (down.axis !== 'y' || !down.follows || turns > 0) { return; }
-    let to = (dy - down.edge) / innerHeight;
+    let to = down.from + (dy - down.edge) / innerHeight;
     const box = scroller(video);
     // Nothing comes there: it gives way a little.
     if (box && room(box, to < 0 ? 1 : -1) === null) { to *= 0.3; }
@@ -713,6 +728,8 @@
     const { axis, path, at, late, y } = down;
     down = null;
     const short = kind() === 'short';
+    // Taken hold of on its way, and let go again.
+    if ((axis !== 'y' || !short) && turns === 0 && part !== 0) { slide(0); }
     if (!axis) {
       if (short) { toggle(); wake(); } else if (awake()) { hideAt = 0; paint(); } else { wake(); }
       return;
@@ -736,7 +753,9 @@
     if (e.cancelable) { e.preventDefault(); }
     if (!e.isPrimary) { return; }
     if (e.type === 'pointerdown') {
+      if (turns === 0) { slides += 1; }
       down = { x: e.clientX, y: e.clientY, at: e.timeStamp, path: [[e.timeStamp, 0]],
+               from: turns === 0 ? part : 0,
                follows: kind() === 'short' && turns === 0,
                late: going || performance.now() - wentAt < 300 };
     } else if (down && e.type === 'pointermove') {

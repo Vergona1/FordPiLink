@@ -165,6 +165,9 @@ struct Learned {
     /// The one that was used longest ago first.
     ways: Vec<Way>,
     open: Option<Open>,
+    /// Where the last drive ended. When the Pi or its GPS is later than the driver, this
+    /// is where he left.
+    rest: Option<GeoPoint>,
 }
 
 impl Default for Learned {
@@ -176,6 +179,7 @@ impl Default for Learned {
             trips: Vec::new(),
             ways: Vec::new(),
             open: None,
+            rest: None,
         }
     }
 }
@@ -269,7 +273,8 @@ impl Learned {
             way.cells.iter_mut().for_each(|(_, count)| *count /= 2);
             way.cells.retain(|(_, count)| *count > 0);
         }
-        way.cells.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        way.cells
+            .sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         way.cells.truncate(CELLS);
         self.ways.push(way);
     }
@@ -389,6 +394,7 @@ impl Routine {
         }
         all.places.retain(|p| p.at.is_valid());
         all.open = all.open.filter(|o| o.last.is_valid());
+        all.rest = all.rest.filter(GeoPoint::is_valid);
         let known: HashSet<u32> = all.places.iter().map(|p| p.id).collect();
         all.trips.retain(|t| known.contains(&t.to));
         let most = known.iter().max().map_or(1, |id| id.saturating_add(1));
@@ -504,10 +510,11 @@ impl Routine {
         };
         self.all.drop_place(id);
         // Nor does the drive that goes on say where it was.
-        let there = |o: &Open| o.last.distance_m(&at) <= SAME_PLACE_M * 2.0;
-        if self.all.open.as_ref().is_some_and(there) {
+        let there = |p: GeoPoint| p.distance_m(&at) <= SAME_PLACE_M * 2.0;
+        if self.all.open.as_ref().is_some_and(|o| there(o.last)) {
             self.stop();
         }
+        self.all.rest = self.all.rest.filter(|rest| !there(*rest));
         true
     }
 
@@ -586,6 +593,14 @@ impl Routine {
             None => &mut self.drive.asked,
         }
     }
+}
+
+/// The local clock at a time of the world, as [`Look::local_s`] wants it.
+pub fn local_seconds(unix_ms: u64) -> Option<i64> {
+    let ms = i64::try_from(unix_ms).ok()?;
+    let time = chrono::DateTime::from_timestamp_millis(ms)?;
+    let local = time.with_timezone(&chrono::Local).naive_local();
+    Some(local.and_utc().timestamp())
 }
 
 /// Metres in steps of 100.

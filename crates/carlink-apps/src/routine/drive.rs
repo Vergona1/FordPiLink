@@ -28,6 +28,8 @@ const SAVE_S: u64 = 180;
 /// was moved without us.
 const SAME_SPOT_M: f64 = 400.0;
 const SAME_END_M: f64 = 7_000.0;
+/// A car whose gear is not known is parked after this long, not at a traffic light, s.
+const WAITS_S: u64 = 90;
 /// So long the right time is waited for before the end is decided without it, s.
 const CLOCK_S: u64 = 120;
 /// No car is faster, m/s, and GPS is allowed this much on top, m.
@@ -94,6 +96,8 @@ struct Stand {
     at: GeoPoint,
     since: u64,
     seen: u64,
+    /// The car was parked there, and not only seen on its way.
+    parked: bool,
 }
 
 /// Leaves out points that a car cannot have reached.
@@ -160,10 +164,13 @@ impl Routine {
         }
     }
 
-    /// Learning ends at once, and the drive that goes on is forgotten.
-    pub fn stop(&mut self) {
-        self.all.open = None;
+    /// Learning ends at once, and the drive that goes on is forgotten. `true` when that
+    /// is worth a write.
+    pub fn stop(&mut self) -> bool {
+        let had = self.all.open.take().is_some();
+        let stood = self.all.rest.take().is_some();
         self.drive = Drive::default();
+        had || stood
     }
 
     /// Follows the car. To be called about once a second.
@@ -218,11 +225,12 @@ impl Routine {
         if same && short {
             self.drive.runs = true;
             self.drive.saved_at = look.at_s;
+            self.stands(point, look.at_s);
         } else {
             let end = if same { point } else { open.last };
             self.end(&open, end, open.seen, step);
+            self.appears(look, point);
         }
-        self.stands(point, look.at_s);
     }
 
     fn stands(&mut self, at: GeoPoint, now: u64) {
@@ -230,13 +238,27 @@ impl Routine {
             at,
             since: now,
             seen: now,
+            parked: false,
         });
+    }
+
+    /// The first point: is the car still where it was parked, or has it left already?
+    fn appears(&mut self, look: &Look, point: GeoPoint) {
+        self.stands(point, look.at_s);
+        let left = |rest: &GeoPoint| {
+            let far = rest.distance_m(&point);
+            look.in_park != Some(true) && far > STANDS_M && far <= SAME_END_M
+        };
+        if let (Some(rest), Some(stand)) = (self.all.rest.filter(left), &mut self.drive.stand) {
+            stand.at = rest;
+            stand.parked = true;
+        }
     }
 
     fn moved(&mut self, look: &Look, point: GeoPoint, step: &mut Step) {
         let now = look.at_s;
         let Some(stand) = &mut self.drive.stand else {
-            self.stands(point, now);
+            self.appears(look, point);
             return;
         };
         let far = stand.at.distance_m(&point);
@@ -253,15 +275,22 @@ impl Routine {
         }
         if far <= STANDS_M {
             stand.seen = now;
+            stand.parked |= look.in_park == Some(true)
+                || (look.in_park.is_none() && now.saturating_sub(stand.since) >= WAITS_S);
         }
         if far <= LEFT_M || look.in_park == Some(true) {
             return;
         }
-        let (from, left) = (stand.at, stand.seen);
-        let from = self.all.at_or_new(from);
+        let (from, left) = (*stand, stand.seen);
+        // A drive that is first seen on the road has no start that one could learn.
+        let from = if from.parked {
+            Some(self.all.at_or_new(from.at))
+        } else {
+            self.all.at(from.at)
+        };
         let ago = i64::try_from(now.saturating_sub(left)).unwrap_or(0);
         self.all.open = Some(Open {
-            from: Some(from),
+            from,
             left: look.local_s.map(|local| local - ago),
             last: point,
             seen: look.local_s,
@@ -311,6 +340,9 @@ impl Routine {
             let open = open.clone();
             self.end(&open, end, open.seen, step);
             self.stands(end, now);
+            if let Some(stand) = &mut self.drive.stand {
+                stand.parked = true;
+            }
             return;
         }
         // The power may go any moment in P.
@@ -325,6 +357,7 @@ impl Routine {
 
     fn end(&mut self, open: &Open, at: GeoPoint, arrived: Option<i64>, step: &mut Step) {
         self.all.open = None;
+        self.all.rest = Some(at);
         self.all.arrive(open, at, arrived);
         let track = std::mem::take(&mut self.drive.track);
         self.drive = Drive {

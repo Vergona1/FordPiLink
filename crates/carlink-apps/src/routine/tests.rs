@@ -316,7 +316,10 @@ fn a_night_shift_goes_over_midnight() {
         car.drive(at(day + 1, 8, 30), HOME);
     }
     assert!(car.goes_to(at(21, 23, 55), WORK), "Monday night");
-    assert!(car.goes_to(at(23, 0, 10), WORK), "the same shift a day later");
+    assert!(
+        car.goes_to(at(23, 0, 10), WORK),
+        "the same shift a day later"
+    );
     assert_eq!(car.routine.all.guessed().home, Some(car.id(HOME)));
     assert_eq!(car.routine.all.guessed().work, Some(car.id(WORK)));
 }
@@ -352,7 +355,10 @@ fn a_wrong_clock_teaches_nothing_and_one_that_gets_right_does() {
     // The Pi has no clock of its own. The time comes after a kilometre.
     car.clock = false;
     car.start(at(14, 7, 40));
-    assert!(car.routine.guess(0).is_none(), "the last end is not decided");
+    assert!(
+        car.routine.guess(0).is_none(),
+        "the last end is not decided"
+    );
     car.go(WORK, 0.1);
     car.clock = true;
     car.go(WORK, 1.0);
@@ -400,8 +406,14 @@ fn a_stop_for_fuel_does_not_split_a_drive() {
     car.start(at(1, 7, 40));
     let trips = &car.routine.all.trips;
     assert_eq!(trips.len(), 2);
-    assert_eq!((trips[0].from, trips[0].to), (Some(car.id(HOME)), car.id(WORK)));
-    assert_eq!((trips[1].from, trips[1].to), (Some(car.id(WORK)), car.id(HOME)));
+    assert_eq!(
+        (trips[0].from, trips[0].to),
+        (Some(car.id(HOME)), car.id(WORK))
+    );
+    assert_eq!(
+        (trips[1].from, trips[1].to),
+        (Some(car.id(WORK)), car.id(HOME))
+    );
 }
 
 #[test]
@@ -481,6 +493,35 @@ fn gps_that_jumps_or_is_gone_makes_no_places() {
 }
 
 #[test]
+fn a_driver_who_leaves_before_the_pi_is_up_left_from_home() {
+    let mut car = Car::weeks(1);
+    let places = car.routine.places().len();
+    // The first point comes a kilometre away from home, at speed.
+    car.now = at(7, 7, 40);
+    car.up = 0;
+    car.here = (900.0, 600.0);
+    car.routine = Routine::from_bytes(car.file.as_ref().expect("a file")).expect("whole");
+    car.go(WORK, 1.0);
+    car.park();
+    car.start(at(7, 17, 0));
+    let trip = car.routine.all.trips.last().expect("a trip");
+    assert_eq!((trip.from, trip.to), (Some(car.id(HOME)), car.id(WORK)));
+    assert_eq!(car.routine.places().len(), places);
+}
+
+#[test]
+fn a_drive_that_is_first_seen_on_the_road_has_no_start() {
+    let mut car = Car::new();
+    car.here = (3_000.0, 2_000.0);
+    car.stand(30, false);
+    car.go(WORK, 1.0);
+    car.park();
+    car.start(at(0, 17, 0));
+    assert_eq!(car.routine.places().len(), 1);
+    assert_eq!(car.routine.all.trips[0].from, None);
+}
+
+#[test]
 fn moving_the_car_in_the_yard_is_no_drive() {
     let mut car = Car::new();
     car.start(at(0, 9, 0));
@@ -504,7 +545,11 @@ fn the_guess_goes_when_the_drive_goes_elsewhere() {
     assert!(!car.routine.goes_elsewhere(work));
     car.go(NEW_WORK, 0.5);
     assert!(car.routine.goes_elsewhere(work));
-    assert!(car.routine.guess(car.now).is_none_or(|g| g.first.place != work));
+    assert!(
+        car.routine
+            .guess(car.now)
+            .is_none_or(|g| g.first.place != work)
+    );
 }
 
 #[test]
@@ -533,7 +578,11 @@ fn a_hidden_place_is_silent_and_a_deleted_one_is_gone() {
     assert!(car.routine.all.places.iter().all(far));
     assert!(!kept.contains(&format!("\"to\":{work},")));
     assert!(car.routine.all.trips.iter().all(|t| t.from != Some(work)));
-    assert!(car.routine.guess(car.now).is_none_or(|g| g.first.place != work));
+    assert!(
+        car.routine
+            .guess(car.now)
+            .is_none_or(|g| g.first.place != work)
+    );
 }
 
 #[test]
@@ -596,7 +645,10 @@ fn names_come_from_the_owner_first() {
 #[test]
 fn nobody_is_asked_about_a_street_of_home_or_work() {
     let mut car = Car::weeks(1);
-    assert!(car.routine.wants_street().is_none(), "home is not known yet");
+    assert!(
+        car.routine.wants_street().is_none(),
+        "home is not known yet"
+    );
     for week in 1..4 {
         car.week(week);
     }

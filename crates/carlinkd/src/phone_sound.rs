@@ -314,6 +314,7 @@ impl PhoneSound {
         Look {
             on: self.settings.get().phone.to_spotify,
             busy,
+            video,
             internet,
             online: player.online(),
             phone: self.phone.watch().borrow().clone(),
@@ -349,6 +350,7 @@ impl PhoneSound {
             let acts = handover.step(Instant::now(), &look, answer);
             self.hidden.store(handover.hides_phone(), Ordering::SeqCst);
             self.moving.store(handover.moves(), Ordering::SeqCst);
+            self.wishes.moves_since(handover.awaited());
             for act in acts {
                 self.act(player.as_ref(), act, &answers);
             }

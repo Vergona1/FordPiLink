@@ -199,6 +199,7 @@ async fn music_that_starts_during_a_video_wins_and_they_do_not_take_turns() {
     tokio::spawn(crate::focus::yield_to_local(
         on,
         car.video.clone(),
+        car.wishes.clone(),
         car.stop.clone(),
     ));
     car.says(true);
@@ -213,6 +214,31 @@ async fn music_that_starts_during_a_video_wins_and_they_do_not_take_turns() {
     assert!(car.music_plays());
     car.commands("v.pause()", 1).await;
     car.commands("v.play()", 0).await;
+}
+
+#[tokio::test]
+async fn music_of_the_phone_that_arrives_after_the_video_does_not_stop_it() {
+    let car = Car::new().await;
+    let (playing, on) = watch::channel(false);
+    tokio::spawn(crate::focus::yield_to_local(
+        on,
+        car.video.clone(),
+        car.wishes.clone(),
+        car.stop.clone(),
+    ));
+    // Spotify was asked for it, and then the driver starts a video.
+    car.wishes.moves_since(Some(car.wishes.count()));
+    car.says(true);
+    car.until_paused().await;
+    playing.send_replace(true);
+    a_while().await;
+    car.commands("v.pause()", 0).await;
+    // Later music counts again.
+    playing.send_replace(false);
+    a_while().await;
+    car.wishes.moves_since(None);
+    playing.send_replace(true);
+    car.commands("v.pause()", 1).await;
 }
 
 #[tokio::test]

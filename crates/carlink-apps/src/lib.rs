@@ -509,9 +509,10 @@ pub async fn start(
         device_stored = Some(device.stored());
         let playing = spotify_local::LocalPlayer::playing(device.as_ref());
         let video = youtube.clone() as Arc<dyn VideoPlayer>;
+        let noted = wishes.clone();
         let stop = shutdown.clone();
         tokio::spawn(keep_running("one player", shutdown.clone(), move || {
-            focus::yield_to_local(playing.clone(), video.clone(), stop.clone())
+            focus::yield_to_local(playing.clone(), video.clone(), noted.clone(), stop.clone())
         }));
         spotify.attach_local(device.clone());
         player = Some(device.clone());

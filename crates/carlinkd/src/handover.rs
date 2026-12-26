@@ -83,6 +83,8 @@ pub struct Look {
     /// A call, the assistant, a video or the car's own sound; or a player is just being
     /// started by somebody else.
     pub busy: bool,
+    /// A video is heard: one of the reasons to be busy.
+    pub video: bool,
     /// What the Wi-Fi knows about the internet.
     pub internet: Option<bool>,
     /// The Spotify player here has its connection.
@@ -250,6 +252,8 @@ struct Cut {
     since: Instant,
     /// It did, and was paused.
     hushed: bool,
+    /// The wishes when a video came instead: starting it was one of them.
+    video: Option<u64>,
 }
 
 impl Handover {
@@ -261,6 +265,12 @@ impl Handover {
     /// From the first sound here on the phone is not heard any more.
     pub fn moves(&self) -> bool {
         matches!(self.stage, Stage::Moving { .. })
+    }
+
+    /// The wishes when Spotify was asked to move the music, as long as it may still do so.
+    pub fn awaited(&self) -> Option<u64> {
+        let cut = self.cut.is_some_and(|cut| !cut.hushed);
+        (self.moves() || cut).then_some(self.cue_wishes)
     }
 
     /// Looks at everything and says what to do now.
@@ -280,7 +290,12 @@ impl Handover {
                 self.cut = Some(Cut {
                     since: now,
                     hushed: false,
+                    video: None,
                 });
+            }
+            self.cut = self.cut.filter(|cut| cut.hushed || now < cut.since + START);
+            if let Some(cut) = self.cut.as_mut().filter(|_| look.video) {
+                cut.video.get_or_insert(look.wishes);
             }
             self.stage = Stage::Rest;
             self.yields = false;
@@ -288,8 +303,7 @@ impl Handover {
                 && look.busy
                 && !cut.hushed
                 && look.plays_here()
-                && look.wishes == self.cue_wishes
-                && now < cut.since + START
+                && (look.wishes == self.cue_wishes || cut.video == Some(look.wishes))
             {
                 // Who silences the players for a call saw nothing to pause.
                 cut.hushed = true;

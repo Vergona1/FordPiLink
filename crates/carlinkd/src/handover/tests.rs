@@ -367,6 +367,34 @@ fn music_that_arrives_during_a_call_waits_for_its_end() {
 }
 
 #[test]
+fn music_that_arrives_after_a_video_was_started_stays_silent() {
+    for other_music in [false, true] {
+        let mut world = World::new();
+        world.moves = false;
+        while world.count(&Act::TakeOver) == 0 {
+            world.run(1);
+        }
+        assert_eq!(world.handover.awaited(), Some(0));
+        (world.look.busy, world.look.video) = (true, true);
+        // The video itself is a wish.
+        world.look.wishes += 1;
+        world.run(1);
+        assert_eq!(world.handover.awaited(), Some(0));
+        // Music that is chosen after the video is a wish as well, and not ours to stop.
+        world.look.wishes += u64::from(other_music);
+        world.begin(0, 62_000);
+        world.run(1);
+        assert_eq!(world.count(&Act::Hush), usize::from(!other_music));
+        assert_eq!(world.here.plays, other_music);
+        world.run(10);
+        assert_eq!(world.handover.awaited(), None);
+        (world.look.busy, world.look.video) = (false, false);
+        world.run(10);
+        assert_eq!(world.count(&Act::GoOn), 0);
+    }
+}
+
+#[test]
 fn an_unheard_phone_is_stopped_when_something_comes_in_between() {
     for off in [false, true] {
         let mut world = World::moved();

@@ -54,6 +54,12 @@
 //!   last call), `saved`, `ok`, `poorer` (much is gone, so the copy stays), `damaged`,
 //!   `changing`, `missing` or `unknown` for each, and `rest=<s>` when the next call should
 //!   wait so long; or only `busy` or `absent`
+//! - `heal-files <start|later>`: the same for the small files with a sign-in, a key or
+//!   settings of everything else (`others.rs`): `start` before Bluetooth, the network and
+//!   `carlinkd` start, `later` before Chromium and Android do. Prints only how often each
+//!   word was said, `<kind>.<word>=<n>`; `late` when there was no time
+//! - `keep-files others`: the good copies of those files; also `later` for one that was
+//!   copied a moment ago, `waits` for the next call, and always `rest=<s>`
 //! - `night <yes|no>`: dark or light colours for the apps that follow Android
 //! - `location <lat> <lon> <accuracy_m>`: one mock GPS fix through `cmd location`
 //! - `companion <ipv4>`: lets our own location app (and no other package)
@@ -224,6 +230,9 @@ fn run(args: &[String]) -> Result<Option<String>> {
             android::area([width, height, percent, scale]).map(Some)
         }
         ["keep"] => keep().map(Some),
+        ["heal-files", "start"] => files::others::heal(files::others::Part::Start).map(Some),
+        ["heal-files", "later"] => files::others::heal(files::others::Part::Later).map(Some),
+        ["keep-files", "others"] => files::others::keep().map(Some),
         ["heal-files", tag] => files::heal(app_of(tag)?.1).map(Some),
         ["look-files", tag] => files::look(app_of(tag)?.1).map(Some),
         ["keep-files", tag] => files::keep(app_of(tag)?.1).map(Some),
@@ -237,7 +246,7 @@ fn run(args: &[String]) -> Result<Option<String>> {
         ["wifi-forget", id] => wifi::forget(id).map(Some),
         ["has-companion"] => has_companion().map(Some),
         _ => bail!(
-            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | heal-files <waze|gmaps> | look-files <waze|gmaps> | keep-files <waze|gmaps> | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | wifi-add | wifi-forget <uuid> | has-companion"
+            "usage: carlink-intent fire <waze|gmaps> <uri> | open <package> | drawn <package> | redraw <package> | pace <low|normal> | store <package> | stop <package> | type | key <enter|backspace> | music | music-play | music-pause | area <width> <height> <percent> <scale> | density | keep | heal-files <waze|gmaps|start|later> | look-files <waze|gmaps> | keep-files <waze|gmaps|others> | night <yes|no> | quiet-bar | quiet-apps <on|off> | android-state [wait] | android-stop | location <lat> <lon> <acc> | companion <ipv4> | companion-off | turns <on|off> | wifi-add | wifi-forget <uuid> | has-companion"
         ),
     }
 }

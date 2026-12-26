@@ -8,7 +8,43 @@ const APP: &str = WAZE_PACKAGE;
 const TILES: &str = "waze/maps/tiles_nt.db";
 const USER: &str = "user.db";
 
-fn python() -> Option<&'static str> {
+thread_local! {
+    /// So many changes on the card are still made. Then the power is gone.
+    static POWER: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub(super) fn may_go_on() -> std::io::Result<()> {
+    match POWER.get() {
+        None => Ok(()),
+        Some(0) => Err(std::io::Error::other("the power is gone")),
+        Some(left) => {
+            POWER.set(Some(left - 1));
+            Ok(())
+        }
+    }
+}
+
+/// Runs `work` with the power cut before its change number `steps`. `true` when it went.
+pub(super) fn cut_after(steps: u32, work: impl FnOnce()) -> bool {
+    POWER.set(Some(steps));
+    work();
+    POWER.replace(None) == Some(0)
+}
+
+/// What nobody has waited for may be anything after a cut.
+pub(super) fn spoil(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = path.to_string_lossy().into_owned();
+        if path.is_dir() {
+            spoil(&path);
+        } else if name.ends_with(".fpl-new") || name.ends_with(".sum") {
+            std::fs::write(&path, [0; 700]).unwrap();
+        }
+    }
+}
+
+pub(super) fn python() -> Option<&'static str> {
     let has = |name: &&str| {
         let mut ask = Command::new(name);
         ask.args(["-c", "import sqlite3; sqlite3.Connection.backup"]);
@@ -46,7 +82,7 @@ impl Phone {
     }
 
     fn with<T>(&self, work: impl FnOnce(&Places<'_>) -> T) -> T {
-        let runs = |_| {
+        let runs = |_: &Run| {
             let left = self.runs.get();
             self.runs.set(left.saturating_sub(1));
             left > 0
@@ -59,6 +95,7 @@ impl Phone {
             python: self.python,
             users: own..=own,
             runs: &runs,
+            nobody: None,
             until: Instant::now() + Duration::from_secs(30),
         })
     }
@@ -367,9 +404,10 @@ fn in_p_what_a_running_app_has_not_finished_is_not_in_the_copy() {
 fn what_the_app_writes_after_the_copy_does_not_spoil_it() {
     let Some(phone) = Phone::new() else { return };
     phone.make(USER);
-    let user = WAZE.iter().find(|f| f.name == "user").unwrap();
+    let files = files_of(APP);
+    let user = files.iter().find(|f| f.name == "user").unwrap();
     phone.with(|p| {
-        let (app, uid) = p.app(APP).unwrap().unwrap();
+        let Group { home: app, uid, .. } = p.app(APP).unwrap().unwrap();
         let before = app.settled(USER).unwrap();
         // The check itself fails here, and only a copy that is of use gets to it.
         let blind = Places {
@@ -380,7 +418,7 @@ fn what_the_app_writes_after_the_copy_does_not_spoil_it() {
         assert!(blind.examine(&app, user, uid, Some(&before)).is_err());
         phone.sql(USER, "c.execute('delete from t where id = 1')\nc.close()");
         let looked = blind.examine(&app, user, uid, Some(&before)).unwrap();
-        assert!(matches!(looked, Some((Found::Changing, _))));
+        assert_eq!(looked.unwrap().found, Found::Changing);
     });
 }
 
@@ -413,7 +451,7 @@ fn no_copy_begins_while_the_app_writes() {
 fn only_one_call_at_a_time_makes_copies_and_a_large_one_asks_for_a_rest() {
     let Some(phone) = Phone::new() else { return };
     phone.make(USER);
-    let turn = phone.with(|p| p.turn(Instant::now()));
+    let turn = phone.with(|p| p.turn("lock", Instant::now()));
     assert!(turn.is_some());
     assert_eq!(phone.keep(), "busy");
     drop(turn);
@@ -423,6 +461,34 @@ fn only_one_call_at_a_time_makes_copies_and_a_large_one_asks_for_a_rest() {
     assert_eq!(word(&answer, "rest"), (size / KEEP_PACE).to_string());
     assert_eq!(word(&answer, "config"), "missing");
     assert!(!answer.contains("tiles"), "a cache is not kept");
+}
+
+#[test]
+fn a_file_that_an_update_has_encrypted_keeps_its_place() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    // Its first page is as good as chance, and so is all the rest.
+    let encrypted: Vec<u8> = (0..40_960u32)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(phone.at(USER), &encrypted).unwrap();
+    assert_eq!(phone.keep(), "foreign");
+    assert_eq!(phone.keep(), "same", "it is asked once for each change");
+    assert_eq!(phone.heal("user"), "foreign");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), encrypted);
+    // A table that only a newer SQLite understands.
+    std::fs::remove_file(phone.at(USER)).unwrap();
+    phone.sql(
+        USER,
+        "c.execute('create table t(a, b)')\n\
+         c.execute('pragma writable_schema=on')\n\
+         c.execute(\"update sqlite_master set sql='create table t(a, b) newer'\")\n\
+         c.close()",
+    );
+    let newer = std::fs::read(phone.at(USER)).unwrap();
+    assert_eq!(phone.heal("user"), "foreign");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), newer);
 }
 
 /// Records what the check can and cannot see: one page of 4 KB that never got to the card.
@@ -566,8 +632,118 @@ fn a_rule_of_the_app_is_not_a_damage() {
 #[test]
 fn only_known_files_are_named() {
     assert!(files_of("com.google.android.apps.maps").is_empty());
-    for file in &WAZE {
+    for file in files_of(APP) {
         let cache = file.kind == Kind::Cache;
         assert_eq!(cache, file.file == "tiles_nt.db", "{}", file.name);
     }
+}
+
+/// The power goes before each single change on the card, one after the other.
+#[test]
+fn a_cut_at_any_step_of_the_mending_leaves_nothing_worse() {
+    let Some(phone) = Phone::new() else { return };
+    let good = phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    let copy = std::fs::read(phone.kept("user.db")).unwrap();
+    let bad = [&good[..8192], &[0; 8192], &good[16384..]].concat();
+    let mut steps = 0;
+    loop {
+        std::fs::write(phone.at(USER), &bad).unwrap();
+        std::fs::write(phone.at("user.db-wal"), b"old").unwrap();
+        let cut = cut_after(steps, || {
+            phone.heal("user");
+        });
+        spoil(phone.dir.path());
+        let live = std::fs::read(phone.at(USER)).unwrap();
+        assert!(live == bad || live == copy, "step {steps}");
+        // The good file never meets what belongs to the damaged one.
+        assert!(live == bad || !phone.at("user.db-wal").exists());
+        assert_eq!(std::fs::read(phone.kept("user.db")).unwrap(), copy);
+        let word = phone.heal("user");
+        assert!(["ok", "restored"].contains(&word.as_str()), "{word}");
+        assert_eq!(std::fs::read(phone.at(USER)).unwrap(), copy);
+        if !cut {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps >= 8, "{steps}");
+    // The same with a cache: it is there with its damage, or gone with all that is its own.
+    let good = phone.make(TILES);
+    for steps in 0..20 {
+        std::fs::write(phone.at(TILES), &good[..9000]).unwrap();
+        std::fs::write(phone.at(&format!("{TILES}-wal")), b"old").unwrap();
+        let cut = cut_after(steps, || {
+            phone.heal("tiles");
+        });
+        let left = std::fs::read_dir(phone.at("waze/maps")).unwrap().count();
+        assert!(left == 0 || phone.at(TILES).exists());
+        assert_ne!(phone.heal("tiles"), "damaged");
+        assert!(!phone.at(TILES).exists());
+        assert!(cut || steps > 3);
+    }
+}
+
+#[test]
+fn a_cut_at_any_step_of_a_copy_leaves_a_whole_one() {
+    let Some(phone) = Phone::new() else { return };
+    for parked in [true, false] {
+        let mut steps = 0;
+        loop {
+            let _ = std::fs::remove_dir_all(phone.dir.path().join("kept"));
+            let _ = std::fs::remove_dir_all(phone.dir.path().join("work"));
+            phone.make(USER);
+            assert_eq!(phone.heal("user"), "saved");
+            phone.sql(USER, "c.execute('delete from t where id = 1')\nc.close()");
+            let live = std::fs::read(phone.at(USER)).unwrap();
+            let cut = cut_after(steps, || {
+                if parked {
+                    phone.keep();
+                } else {
+                    phone.heal("user");
+                }
+            });
+            spoil(phone.dir.path());
+            assert_eq!(std::fs::read(phone.at(USER)).unwrap(), live);
+            // And this very cut has ruined the file of the app.
+            std::fs::write(phone.at(USER), &live[..9000]).unwrap();
+            assert_eq!(phone.heal("user"), "restored", "step {steps}");
+            if !cut {
+                break;
+            }
+            steps += 1;
+        }
+        assert!(steps >= 6, "{steps}");
+    }
+}
+
+#[test]
+fn a_file_that_is_still_the_copied_one_needs_no_sqlite() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    let blind = || {
+        let answer = phone.with(|p| {
+            let places = Places {
+                python: "no-such-python",
+                users: p.users.clone(),
+                ..*p
+            };
+            places.heal(APP)
+        });
+        word(&answer.unwrap(), "user")
+    };
+    assert_eq!(blind(), "ok");
+    // One bit in the file, or in the copy, and it is checked in full.
+    for path in [phone.at(USER), phone.kept("user.db")] {
+        let before = std::fs::read(&path).unwrap();
+        let mut bytes = before.clone();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(blind(), "unknown");
+        std::fs::write(&path, &before).unwrap();
+        assert_eq!(blind(), "ok");
+    }
+    std::fs::write(phone.at("user.db-wal"), b"more").unwrap();
+    assert_eq!(blind(), "unknown");
 }

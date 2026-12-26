@@ -450,6 +450,31 @@ The music has a switch of its own, `general.play_at_start` ("Play music at start
 
 The truck feeds the Pi through the USB-C cable and cuts it without a word, at the end of every drive. Nothing
 can be saved after that, so files have to survive it, and what does not is mended at the next start.
+**This lowers the risk and cannot take it away**, see "What remains" at the end of this section.
+
+**What is written on the Pi, and what a cut in the middle does to it.** From our code and from how these
+programs are known to write; nothing of it was tried by cutting the power of the Pi on purpose. "Copy" means the good copies
+described below.
+
+| What | How it is written | A cut in the middle | What we do |
+|---|---|---|---|
+| Our settings, phones, pairing with the car, known cars, destinations, Spotify's sign-in | new file, `fsync`, rename, `fsync` of the folder | the old or the new one is there | copy, for a fault of the card |
+| Keys in `/etc/carlink/secrets`, `carlink.toml` | the same; `carlink.toml` as your editor does it | the same | copy |
+| Last drive, heading, phone book, turn shapes, cost of the assistant | the same | the same | no copy: they come again by themselves |
+| Spotify's songs | nothing: the built-in player keeps no songs on the card, so there is no index either | - | - |
+| Cookies of each Chromium profile (YouTube, sign-in window, Starlink, later ones) | SQLite, changed in place | SQLite takes the change back; pages that were lost can ruin it, and Chromium then begins an empty one: signed out | copy |
+| Chromium's local storage, history, caches | LevelDB and others | the last entries are lost, rarely the whole store | no copy: a site that keeps its sign-in only there can ask again |
+| Waze: sign-in, places, settings | SQLite, how carefully is not known | seen ruined once (its tiles) | copy, check before it opens, look while it runs (tiles) |
+| Google Maps and every other app that you install, also later: `databases`, `shared_prefs`, `files/datastore`, cookies of its web pages | SQLite; settings with a `.bak` that Android takes back by itself | as above. Android's own class for databases deletes a ruined one and begins anew | copy of the small ones (4 MB, 256 kB for settings) |
+| Their large files: offline maps, songs of Android's Spotify | the app's own way | the app loads them again, or you do | no copy |
+| Android's accounts and keys (`accounts_ce.db`, `accounts_de.db`, `locksettings.db`, `persistent.sqlite`) | SQLite | every app would be signed out | copy |
+| Android's other system files (`packages.xml` and so on) | new file and a spare one of its own | Android takes its spare one | no copy |
+| Bluetooth pairings | new file and rename, by BlueZ | the old or the new one; a pairing from this very moment can be empty | copy |
+| Wi-Fi networks (`system-connections`, `/etc/netplan`) | new file and rename, by NetworkManager | the same | copy |
+| Journal of systemd | appended | the last seconds are lost; a damaged file is set aside and a new one begun | - |
+| `/boot/firmware` (FAT) | only by the installer and by kernel updates | the worst place: the Pi may not start | nothing of ours writes there on a drive; the installer syncs before and after the rename and leaves a copy beside it |
+| Our programs | by the installer | old or new, each file for itself: a mix of two versions is possible, run it again | its content is synced before it takes its name. Do not install in the truck |
+| `apt` | by itself never (its timers are off) | can leave half-installed packages | do it at home |
 
 **What was seen (proven).** On 25 December Waze drew its buttons and the car, and no roads and no route. Its
 tile file `tiles_nt.db`, an SQLite database, was "malformed", and was written last in the second of a power
@@ -495,7 +520,7 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
   *Proposal, not built:* a button "Load Waze's map again" in Settings under Apps, which does that. To remove the file by itself because it was
   written shortly before a cut would be wrong: Waze writes it on most drives, and without internet there would be no map at all.
 * The good copy is from the last stay in P: what Waze changed after that is lost when the copy is needed.
-* Google Maps has no file in the list: none was seen damaged, and which of its files is only a cache is not known.
+* Google Maps has no file in this list, but its small files get the copies that every app gets (below). Which of its large files is only a cache is not known, so none is ever removed.
 * UNCONFIRMED: where `user.db` and `waze_config.db` are (two places are tried, one that is not there says
   `missing`), that the user of an app has the same number outside the container, and the time all this takes on the Pi. The log
   line "the files of Waze" tells all three.
@@ -517,11 +542,48 @@ signal in the project; these are the nearest ones. An engine that is switched of
 In P, and after a session has ended, nothing announces the cut. There it writes again every 6 s, but only while `Dirty` in `/proc/meminfo` is
 256 kB or more, so that a truck that stands with nothing to do does not wear the card. Less than that waits for the kernel, some 13 s at most.
 
-**Good copies in P.** The owner chose gear P as the moment to be ready for the cut. With it (within a second) `carlinkd` asks for
-`carlink-intent keep-files waze`, and again every 5 s until the truck drives on. No app is closed or paused, and nothing is shown.
+**Bracing.** The owner chose gear P as the moment to be ready for the cut. P is only a hint: he may drive on at once. So we *brace*
+in P, after the end of the CarPlay session, and when a truck that has told its motion tells nothing any more. Bracing
+is the writing above and good copies, and it closes, pauses and slows no app and shows nothing.
+
+* **In and out of P** costs nothing and piles nothing up. There is one piece of work at a time. The copies of another stay come 10 s after the last ones at
+  the earliest, and whoever shifts into P again within 30 s gets the calm pace of the writing (6 s). With another gear the next piece does not begin; one that is at work ends by itself,
+  mostly within 2 s and after 8 s at most (Waze: 12 s), with low priority (`nice` 10). A test shifts every one, two and three seconds for ten minutes.
+* **On the road** the copies are made as well, every 5 min, because the power can also go there.
+* Waze is asked for first and by itself (`keep-files waze`, every 5 s while we brace), then everything else (`keep-files others`, every 15 s).
+
+**Good copies of everything else.** `carlink-intent/others.rs` finds the files, there is no list of apps: every package below Android's `data/app` (so also one that is
+installed tomorrow), Google's services, every folder `chromium*` in `/var/lib/carlink`, every phone, every network, every key.
+
+* Files that are not worth it are left out: names with `cache`, databases over 4 MB, settings over 256 kB, more than 150 files or 16 MB of one app (small ones first).
+* One call begins nothing new after 2 s and the next one goes on, so the first copies of all apps take some stays in P. The same file is copied once in 60 s at most, and
+  on average 32 kB are written in a second at most: a call that has written 5 MB begins no other file. A file without an answer (no time, an unknown error) is asked again after 5 min,
+  so that some of them do not take the time of the others. Our own files come first.
+* Waze has a lock of its own, so that opening it never waits for the copies or checks of the others.
+* A database that an app encrypts, or that a newer SQLite made, cannot be checked: `foreign`. It gets no copy and is never replaced, also not by a copy from before the update that
+  changed it.
+* A file up to 512 kB also gets the older copy.
+* What the owner removes goes with its copies: a forgotten phone or network, a sign-out from Spotify, an app that was uninstalled. In an app
+  a sign-out makes a file poorer, and then the copy with the sign-in stays until the next start or two. It only comes back when the file is ruined.
+* Databases are checked as above. JSON has to parse, a pairing or a network needs a section, settings of Android a beginning and an end, and no text may have zeros in it. This finds what a cut leaves (nothing, zeros, half
+  a file) and not a changed letter.
+* The log and the answers only have numbers, because a file can be named after an account, a phone or a network.
+
+**The checks at a start.** `carlink-mend.service` runs `heal-files start` before Bluetooth, NetworkManager and `carlinkd`: our files, keys, pairings, networks. It needs no Python and
+has 2 s; systemd ends it after 4 s. `carlink-mend-later.service` runs `heal-files later` beside the start of the car's picture: the browser and Android, 20 s at most. Android starts some 12 s after `carlinkd`. Both are only
+an order and no condition: when they fail, everything starts as it did before. A file that somebody has open by then stays as it is until the next start. Each file is judged alone, so the
+damage of one app holds up neither the others nor the start.
+
+Beside each copy are the sums (SHA-256) of the file and of the copy. A file that still has them is whole, and needs no SQLite: most files at most starts.
+
+A network that comes back from `/etc/netplan` is used from the start after that one, because systemd has read that folder by then.
+
+**How the copies are made.** The first two points are about Waze:
 
 * It only reads the files of Waze, which goes on running, and it runs with low priority. A copy counts only when the file, its `-wal` and its
   `-journal` were left alone for 20 ms before it (the kernel tells times in steps) and until it was made, and when `quick_check` finds it whole; what Waze has not finished is not in it.
+* Tests let the power go before each single change on the card, while a copy is made, while a file is mended, and again while that is mended: a whole copy is always left,
+  and a good file never meets the `-wal` of the damaged one. They run on a PC and say nothing of a card that loses what it has confirmed.
 * A file that has not changed since the last look costs one look at its size and time (kept in `/run/carlink-db`), without Python.
 * A larger file waits longer after each copy: 128 kB are written in a second on average, so that the card is not worn.
 * A file that has lost much (the rule of the older copy above) does not replace the good one while the truck is parked: `poorer`. The next start
@@ -543,6 +605,41 @@ would lose more new files.
 folder. Each reader takes an empty, cut or zeroed file for none (settings, last drive, heading, sign-in of Spotify, phones,
 pairing with the car, phone book, tiles, cost of the assistant, turn shapes, USB serial). The size of the last screen was the one that
 was written in place; it is not any more. Logs are appended with `fsync`, and a line that was cut off is ended first.
+
+**A long life for the card.** It is an SD card (`SM128`), ext4 with `noatime` and a journal. What is written in an hour was *not measured*;
+`power-check.sh` shows it per hour and per program. What can be said from the code:
+
+| Who | At most | Why it is like this |
+|---|---|---|
+| Copies of the other files | 115 MB in an hour in P, if files change all the time; nothing when nothing changes | 32 kB a second; 60 s for one file; no caches |
+| Copies of Waze's files | 128 kB a second in P, if they change all the time | they are the ones that were ruined |
+| Last drive | 120 small files in an hour with music, estimated 5 MB with the file system's own part | position every 30 s |
+| Writing everything out | hardly more than the kernel would write some seconds later | in P only from 256 kB on; a page that changes all the time is written more often |
+| Journal of systemd | 200 MB on the card | now synced every 20 s and not every 5 s: each sync makes the file system write its own journal as well |
+| Chromium, Android | not known | measure first |
+
+For scale: 1 GB in an hour and two hours a day are 0.7 TB in a year. How much this card stands is not known.
+
+*Proposals, not built:*
+
+* **Chromium's cache in memory** (`--disk-cache-dir=/run/...` with a limit of 64 MB, possible today with `chromium_args`). Saves writes; but YouTube then loads its page and its scripts anew after
+  each start, which the driver would see. Measure with `power-check.sh 300` and a running video first.
+* **`data=journal` for ext4.** Then data in place goes through the journal too, and a cut leaves fewer torn files. It writes everything twice, and a wrong option at the root
+  file system can keep the Pi from starting.
+* **A card made for constant writing** ("high endurance" or industrial, some with protection against power loss), or an SSD.
+* A read-only root or a partition of its own for the data: the strongest protection for the system itself, but a new layout of the card and a risk for the start.
+
+**What remains.** Software alone cannot rule a damage out:
+
+* A card can lose what it has confirmed, or damage neighbouring data when the power goes while it writes. No `fsync` helps there, and our copies are on the same card. For that only an image of the card at home helps.
+* A cut may come at once after the stop button, before anything was written, and the last seconds before any cut are lost.
+* A copy is from some seconds to some minutes before the cut. An app may not take an old sign-in any more and ask again.
+* A damage that looks whole is not found (above).
+* Everything here is tested on a PC only. The times on the Pi, the paths of Android's files, and that nobody sees it in the picture are UNCONFIRMED. `power-check.sh` tells the times and the files.
+
+**What a small battery would add.** A battery board for the Pi 5 that tells when the power has gone, and holds for some 20 to 30 s: then the apps are ended in order, everything is written and the Pi shuts down
+like any computer. That takes away the cut itself, in P and on the road, and with it nearly all of the above; only faults of the card remain. It would also carry the Pi over a short gap in the power, for example at the role
+switch below. It needs a few lines that listen to its signal, and room and safe temperatures in the truck. It is the one real cure, and the software stays useful beside it.
 
 **Why a restart of `carlinkd` ends in a power cut.** Seen each time in the truck; the step that does it is not
 proven. From the code, a stop does this: `HostEnd::Shutdown`, then `role::revert_to_device`, which writes `device` to

@@ -2,7 +2,8 @@
 //!
 //! The car cuts the power without a word, and an app that writes at that moment can be
 //! left with a damaged SQLite file. Waze then shows no roads, start after start, until
-//! its tiles are deleted. Only the files in [`WAZE`] are ever touched:
+//! its tiles are deleted. Of Waze the files in [`WAZE`] are looked after, of everything
+//! else the small files that hold a sign-in, a key or settings ([`others`]):
 //!
 //! - a **cache** that is damaged is removed. The app loads it anew
 //! - of a file with a sign-in, places or settings two good copies are **kept** in a
@@ -13,6 +14,9 @@
 //!
 //! While the truck is parked the last copy is made again as soon as such a file has
 //! changed, also when the app runs ([`keep`]): the next thing may be the power cut.
+//!
+//! Next to a copy its sums are noted. At a start a file that is still the one that was
+//! copied is known to be whole without SQLite, which would take too long for all apps.
 //!
 //! Nothing here opens the file of an app with SQLite. It is copied together with its
 //! `-wal` and `-journal`, and the copy is checked: SQLite first finishes there what the
@@ -35,8 +39,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use super::{SHELL_DEADLINE, WAZE_PACKAGE, run_script};
+
+#[path = "others.rs"]
+pub mod others;
 
 /// The data of the apps, as the Pi sees them: a part that belongs to root, and what is
 /// below it, where nothing is taken on trust.
@@ -58,6 +66,8 @@ const ENDS: Duration = Duration::from_millis(1500);
 /// Larger caches, and larger files of the other kind, are not looked at.
 const MAX_CACHE: u64 = 256 << 20;
 const MAX_KEPT: u64 = 32 << 20;
+/// Of a larger file of most apps no older copy is kept: it would double what is written.
+const MAX_OLDER: u64 = 512 << 10;
 /// So much is written to the card in a second at most while the truck is parked. A file
 /// of 600 kB may follow each change after 5 s, a larger one waits longer.
 const KEEP_PACE: u64 = 128 << 10;
@@ -77,39 +87,71 @@ enum Kind {
     Kept,
 }
 
-/// A database that is known.
+/// How it is told whether a file is whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// SQLite looks at a copy.
+    Database,
+    Json,
+    /// Sections with a name in brackets.
+    Ini,
+    /// The settings of an Android app, as text or in Android's own form.
+    Xml,
+    Text,
+    /// Nothing is known but that it is not all zeros.
+    Bytes,
+}
+
+/// A file that is looked after.
 #[derive(Debug)]
 struct Known {
     /// Its name in the answer, and that of its good copy.
-    name: &'static str,
-    folder: &'static [&'static str],
-    file: &'static str,
+    name: String,
+    folder: Vec<String>,
+    file: String,
     kind: Kind,
+    form: Form,
+    /// Whether an older copy is kept also when the file is larger than [`MAX_OLDER`].
+    older: bool,
+    /// Its writer replaces it as a whole. One that is empty was emptied on purpose, and one
+    /// that goes while the Pi runs was removed on purpose: its copies go too.
+    ours: bool,
 }
 
 /// The tiles come first. That they are only a cache is proven: Waze made them anew, and
 /// kept its sign-in and its route. Where the other two are is a guess (both places are
 /// looked at); one that is not there is left out.
-const WAZE: [Known; 5] = [
-    known("tiles", &["waze", "maps"], "tiles_nt.db", Kind::Cache),
-    known("user", &[], "user.db", Kind::Kept),
-    known("user-2", &["waze"], "user.db", Kind::Kept),
-    known("config", &[], "waze_config.db", Kind::Kept),
-    known("config-2", &["waze"], "waze_config.db", Kind::Kept),
+const WAZE: [(&str, &[&str], &str, Kind); 5] = [
+    ("tiles", &["waze", "maps"], "tiles_nt.db", Kind::Cache),
+    ("user", &[], "user.db", Kind::Kept),
+    ("user-2", &["waze"], "user.db", Kind::Kept),
+    ("config", &[], "waze_config.db", Kind::Kept),
+    ("config-2", &["waze"], "waze_config.db", Kind::Kept),
 ];
 
-const fn known(
-    name: &'static str,
-    folder: &'static [&'static str],
-    file: &'static str,
-    kind: Kind,
-) -> Known {
-    Known {
-        name,
-        folder,
-        file,
-        kind,
-    }
+/// Who may have a file open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Run {
+    /// Every program of an Android app has this user.
+    User(u32),
+    /// All of Android.
+    Android,
+    /// The Chromium with this profile.
+    Browser(PathBuf),
+    /// Checked before the programs start that use it.
+    Nobody,
+}
+
+/// Files below one folder that belong to one user.
+struct Group {
+    /// The folder of the good copies.
+    key: String,
+    /// The only name of it in an answer: a file can be named after an account.
+    label: &'static str,
+    home: Folder,
+    uid: u32,
+    run: Run,
+    files: Vec<Known>,
 }
 
 /// Prints one word. `empty` is a file without a single table. A row that only says that
@@ -120,6 +162,11 @@ const fn known(
 /// `poorer` when a table is gone or has lost all its rows, or when less than half of the
 /// rows or of the pages is left. So does a new file look that an app made after it lost
 /// the old one.
+///
+/// With `copy` it says `foreign` for a file that is whole for its app and not for us: one
+/// that the app encrypts, or that a newer SQLite made. An app can change to that with an
+/// update, and the old copy must not take the place of the new file then. A cut leaves
+/// zeros or a part of the old file, and never a beginning that looks like chance.
 const CHECK: &str = r#"
 import sqlite3, sys, time
 end = time.monotonic() + float(sys.argv[1])
@@ -163,6 +210,16 @@ def compare(c):
         return "poorer" if poorer(shape(c), shape(old)) else "ok"
     finally:
         old.close()
+def foreign(e):
+    code, text = getattr(e, "sqlite_errorcode", 0) & 255, str(e)
+    if code == 11 and "malformed database schema" in text:
+        return any(w in text for w in (" - near ", " - no such ", " - unknown ", " - unsupported "))
+    if code != 26:
+        return False
+    with open("x.db", "rb") as f:
+        head = f.read(512)
+    same = sum(a == b for a, b in zip(head, b"SQLite format 3\0"))
+    return len(head) == 512 and any(head[:16]) and same < 8
 def work():
     c = connect("x.db")
     try:
@@ -182,7 +239,10 @@ def work():
 try:
     print(work())
 except sqlite3.DatabaseError as e:
-    print("damaged" if getattr(e, "sqlite_errorcode", 0) & 255 in (11, 26) else "unknown")
+    if sys.argv[2] == "copy" and foreign(e):
+        print("foreign")
+    else:
+        print("damaged" if getattr(e, "sqlite_errorcode", 0) & 255 in (11, 26) else "unknown")
 except Exception:
     print("unknown")
 "#;
@@ -193,6 +253,8 @@ enum Found {
     Good,
     Damaged,
     Unknown,
+    /// Not made for our SQLite, see [`CHECK`]. It is neither copied nor mended.
+    Foreign,
     /// The app wrote while the copy was made, so it says nothing.
     Changing,
 }
@@ -201,6 +263,7 @@ fn found(stdout: &str) -> Found {
     match stdout.trim() {
         "ok" => Found::Good,
         "damaged" | "empty" => Found::Damaged,
+        "foreign" => Found::Foreign,
         _ => Found::Unknown,
     }
 }
@@ -296,17 +359,20 @@ impl Folder {
     }
 
     fn create(&self, name: &str) -> std::io::Result<File> {
+        may_go_on()?;
         use rustix::fs::OFlags;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         self.at(name, flags).map(File::from)
     }
 
     fn remove(&self, name: &str) -> std::io::Result<()> {
+        may_go_on()?;
         let gone = rustix::fs::unlinkat(&self.at, name, rustix::fs::AtFlags::empty());
         there(gone.map_err(std::io::Error::from)).map(|_| ())
     }
 
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        may_go_on()?;
         Ok(rustix::fs::renameat(&self.at, from, &self.at, to)?)
     }
 
@@ -322,9 +388,18 @@ impl Folder {
 
     /// Changes of names in it are on the card after this.
     fn sync(&self) -> std::io::Result<()> {
+        may_go_on()?;
         Ok(rustix::fs::fsync(&self.at)?)
     }
 }
+
+/// Before each change on the card. A test can have the power go here.
+#[cfg(not(test))]
+fn may_go_on() -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+use tests::may_go_on;
 
 /// Only for the tests on another computer.
 #[cfg(not(target_os = "linux"))]
@@ -352,14 +427,17 @@ impl Folder {
     }
 
     fn create(&self, name: &str) -> std::io::Result<File> {
+        may_go_on()?;
         File::create_new(self.at.join(name))
     }
 
     fn remove(&self, name: &str) -> std::io::Result<()> {
+        may_go_on()?;
         there(std::fs::remove_file(self.at.join(name))).map(|_| ())
     }
 
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        may_go_on()?;
         std::fs::rename(self.at.join(from), self.at.join(to))
     }
 
@@ -370,6 +448,7 @@ impl Folder {
     }
 
     fn sync(&self) -> std::io::Result<()> {
+        may_go_on()?;
         Ok(())
     }
 }
@@ -387,10 +466,10 @@ fn there<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
 type Stamp = Option<(u64, Option<SystemTime>)>;
 
 impl Folder {
-    fn below(self, names: &[&str]) -> std::io::Result<Option<Self>> {
+    fn below(self, names: &[impl AsRef<str>]) -> std::io::Result<Option<Self>> {
         let mut at = self;
         for name in names {
-            match at.folder(name)? {
+            match at.folder(name.as_ref())? {
                 Some(next) => at = next,
                 None => return Ok(None),
             }
@@ -419,6 +498,7 @@ impl Folder {
         let written = file
             .write_all(bytes)
             .and_then(|()| owner.give(&file))
+            .and_then(|()| may_go_on())
             .and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = written {
@@ -469,6 +549,15 @@ fn own_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What an examination of a file has found.
+struct Looked {
+    found: Found,
+    /// The good copy that SQLite made, or the file itself. Empty for a cache.
+    good: Vec<u8>,
+    /// The sum of the file and of what SQLite has put beside it.
+    sum: String,
+}
+
 /// The folder in which one copy is checked. It goes with this value.
 struct Bench(PathBuf);
 
@@ -485,8 +574,10 @@ struct Places<'a> {
     work: &'a Path,
     python: &'a str,
     users: RangeInclusive<u32>,
-    /// Whether a program of this user runs.
-    runs: &'a dyn Fn(u32) -> bool,
+    /// Whether somebody may have the files open.
+    runs: &'a dyn Fn(&Run) -> bool,
+    /// Who checks the files of Android's system: its users are other people on the Pi.
+    nobody: Option<u32>,
     until: Instant,
 }
 
@@ -520,13 +611,31 @@ fn on_the_pi(work: impl FnOnce(&Places<'_>) -> Result<String>) -> Result<String>
         work: Path::new(WORK),
         python: PYTHON,
         users: APP_USERS,
-        runs: &user_runs,
+        runs: &may_run,
+        nobody: Some(65_534),
         until: Instant::now() + BUDGET,
     })
 }
 
-/// Android's programs are seen from the Pi with their users.
-fn user_runs(uid: u32) -> bool {
+fn may_run(run: &Run) -> bool {
+    match run {
+        // Android's programs are seen from the Pi with their users.
+        Run::User(uid) => {
+            any_program(|program| program.metadata().is_ok_and(|m| Owner::of(&m).uid == *uid))
+        }
+        Run::Android => super::android::is_there(),
+        Run::Browser(profile) => {
+            let wanted = format!("--user-data-dir={}", profile.display());
+            any_program(|program| {
+                let line = std::fs::read(program.join("cmdline")).unwrap_or_default();
+                line.split(|b| *b == 0).any(|a| a == wanted.as_bytes())
+            })
+        }
+        Run::Nobody => false,
+    }
+}
+
+fn any_program(mut is: impl FnMut(&Path) -> bool) -> bool {
     // When nobody can tell, it may run.
     let Ok(all) = std::fs::read_dir("/proc") else {
         return true;
@@ -534,39 +643,88 @@ fn user_runs(uid: u32) -> bool {
     all.flatten().any(|entry| {
         let name = entry.file_name();
         let number = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
-        name.to_str().is_some_and(number)
-            && entry.metadata().is_ok_and(|m| Owner::of(&m).uid == uid)
+        name.to_str().is_some_and(number) && is(&entry.path())
     })
 }
 
 /// The known files of an app.
-fn files_of(package: &str) -> &'static [Known] {
-    if package == WAZE_PACKAGE { &WAZE } else { &[] }
+fn files_of(package: &str) -> Vec<Known> {
+    if package != WAZE_PACKAGE {
+        return Vec::new();
+    }
+    let known = |(name, folder, file, kind): (&str, &[&str], &str, Kind)| Known {
+        name: name.to_owned(),
+        folder: folder.iter().map(|f| (*f).to_owned()).collect(),
+        file: file.to_owned(),
+        kind,
+        form: Form::Database,
+        older: true,
+        ours: false,
+    };
+    WAZE.into_iter().map(known).collect()
+}
+
+/// Whether the content of a file that is no database is whole.
+fn look_at(form: Form, bytes: &[u8]) -> Found {
+    let text = std::str::from_utf8(bytes).ok();
+    let text = text.map(str::trim).filter(|t| !t.contains('\0'));
+    let good = match form {
+        Form::Database => return Found::Unknown,
+        Form::Json => serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok(),
+        Form::Ini => text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with('['))),
+        Form::Xml => {
+            bytes.starts_with(b"ABX\0")
+                || text.is_some_and(|t| t.starts_with('<') && t.ends_with('>'))
+        }
+        Form::Text => text.is_some_and(|t| !t.is_empty()),
+        Form::Bytes => bytes.iter().any(|b| *b != 0),
+    };
+    if good { Found::Good } else { Found::Damaged }
+}
+
+fn sum_of(bytes: &[u8]) -> String {
+    hex(Sha256::new_with_prefix(bytes))
+}
+
+fn hex(sum: Sha256) -> String {
+    sum.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Places<'_> {
-    /// The folder of the app and its user. `None` when the app is not there.
-    fn app(&self, package: &str) -> Result<Option<(Folder, u32)>> {
+    /// The folder with the data of all apps.
+    fn all_apps(&self) -> Result<Option<Folder>> {
         let Some(base) = Folder::open(self.apps.0)? else {
             return Ok(None);
         };
-        let Some(all) = base.below(self.apps.1)? else {
+        Ok(base.below(self.apps.1)?)
+    }
+
+    /// The known files of an app. `None` when the app is not there.
+    fn app(&self, package: &str) -> Result<Option<Group>> {
+        let Some(all) = self.all_apps()? else {
             return Ok(None);
         };
-        let Some(app) = all.folder(package)? else {
+        let Some(home) = all.folder(package)? else {
             return Ok(None);
         };
-        let uid = Owner::of(&app.meta()?).uid;
+        let uid = Owner::of(&home.meta()?).uid;
         if !self.users.contains(&uid) {
             bail!("the folder of the app belongs to somebody else");
         }
-        Ok(Some((app, uid)))
+        Ok(Some(Group {
+            key: package.to_owned(),
+            label: "app",
+            home,
+            uid,
+            run: Run::User(uid),
+            files: files_of(package),
+        }))
     }
 
     /// `true` when the app goes on running for a while.
-    fn stays(&self, uid: u32) -> bool {
+    fn stays(&self, run: &Run) -> bool {
         let until = Instant::now() + ENDS;
-        while (self.runs)(uid) {
+        while (self.runs)(run) {
             if Instant::now() >= until {
                 return true;
             }
@@ -576,48 +734,47 @@ impl Places<'_> {
     }
 
     fn heal(&self, package: &str) -> Result<String> {
-        let Some((app, uid)) = self.app(package)? else {
+        let Some(app) = self.app(package)? else {
             return Ok("absent\n".to_owned());
         };
-        if self.stays(uid) {
+        if self.stays(&app.run) {
             return Ok("busy\n".to_owned());
         }
         // A `keep` that is at work ends soon. Without the turn it is still right to mend.
-        let _turn = self.turn(self.until);
-        Ok(answers(files_of(package), |file| {
-            self.heal_one(package, &app, uid, file)
-        }))
+        let _turn = self.turn("lock", self.until);
+        Ok(answers(&app.files, |file| self.heal_one(&app, file)))
     }
 
     fn look(&self, package: &str) -> Result<String> {
-        let Some((app, uid)) = self.app(package)? else {
+        let Some(app) = self.app(package)? else {
             return Ok("absent\n".to_owned());
         };
-        let caches = files_of(package).iter().filter(|f| f.kind == Kind::Cache);
+        let caches = app.files.iter().filter(|f| f.kind == Kind::Cache);
         Ok(answers(caches, |file| {
-            let Some(folder) = app.again()?.below(file.folder)? else {
+            let Some(folder) = app.home.again()?.below(&file.folder)? else {
                 return Ok("missing");
             };
-            let Some(before) = folder.settled(file.file) else {
+            let Some(before) = folder.settled(&file.file) else {
                 return Ok("changing");
             };
-            let looked = self.examine(&folder, file, uid, Some(&before))?;
-            Ok(match looked {
+            let looked = self.examine(&folder, file, app.uid, Some(&before))?;
+            Ok(match looked.map(|l| l.found) {
                 None => "missing",
-                Some((Found::Good, _)) => "ok",
-                Some((Found::Damaged, _)) => "damaged",
-                Some((Found::Unknown, _)) => "unknown",
-                Some((Found::Changing, _)) => "changing",
+                Some(Found::Good) => "ok",
+                Some(Found::Damaged) => "damaged",
+                Some(Found::Unknown | Found::Foreign) => "unknown",
+                Some(Found::Changing) => "changing",
             })
         }))
     }
 
     /// Only one call at a time writes good copies. `None` when another one still does then.
-    fn turn(&self, until: Instant) -> Option<File> {
+    /// Waze and everything else each have a lock: who opens Waze does not wait for the others.
+    fn turn(&self, lock: &str, until: Instant) -> Option<File> {
         own_folder(self.kept).ok()?;
         let mut open = File::options();
-        let lock = open.write(true).create(true).truncate(false);
-        let lock = lock.open(self.kept.join("lock")).ok()?;
+        let options = open.write(true).create(true).truncate(false);
+        let lock = options.open(self.kept.join(lock)).ok()?;
         while lock.try_lock().is_err() {
             if Instant::now() >= until {
                 return None;
@@ -628,16 +785,16 @@ impl Places<'_> {
     }
 
     fn keep(&self, package: &str) -> Result<String> {
-        let Some((app, uid)) = self.app(package)? else {
+        let Some(app) = self.app(package)? else {
             return Ok("absent\n".to_owned());
         };
-        let Some(_turn) = self.turn(Instant::now()) else {
+        let Some(_turn) = self.turn("lock", Instant::now()) else {
             return Ok("busy\n".to_owned());
         };
         let mut rest = 0;
-        let files = files_of(package).iter().filter(|f| f.kind == Kind::Kept);
+        let files = app.files.iter().filter(|f| f.kind == Kind::Kept);
         let mut answer = answers(files, |file| {
-            let done = self.keep_one(package, &app, uid, file);
+            let done = self.keep_one(&app, file, Duration::ZERO);
             rest += match &done {
                 Ok(("saved", written)) => written / KEEP_PACE,
                 Ok(("unknown", _)) | Err(_) => KEEP_BREATH,
@@ -651,101 +808,134 @@ impl Places<'_> {
         Ok(answer)
     }
 
-    /// The word for one file, and how large its good copy is.
-    fn keep_one(
-        &self,
-        package: &str,
-        app: &Folder,
-        uid: u32,
-        file: &Known,
-    ) -> Result<(&'static str, u64)> {
+    /// The word for one file, and how large its good copy is. A copy that is younger than
+    /// `calm` is not replaced: `later`.
+    fn keep_one(&self, group: &Group, file: &Known, calm: Duration) -> Result<(&'static str, u64)> {
+        // In memory: it is forgotten with each start of the Pi.
+        let note = self.work.join(format!("{}.{}.seen", group.key, file.name));
         // One that is gone is for `heal`: it can tell why.
-        let Some(folder) = app.again()?.below(file.folder)? else {
+        let folder = group.home.again()?.below(&file.folder)?;
+        let live = folder.as_ref().map(|f| f.stamp(&file.file));
+        let gone = |stamp: &Stamp| stamp.is_none_or(|(size, _)| size == 0 && file.ours);
+        let (Some(folder), Some(live)) = (folder, live.filter(|l| !gone(&l[0]))) else {
+            // Of a file that was there since this start of the Pi nothing is left with us:
+            // the owner has signed out, or forgotten a phone or a network.
+            if file.ours && note.exists() {
+                self.forget(group, file)?;
+                std::fs::remove_file(&note)?;
+            }
             return Ok(("missing", 0));
         };
-        let live = folder.stamp(file.file);
-        if live[0].is_none() {
-            return Ok(("missing", 0));
-        }
-        let (kept, name) = (self.kept_folder(package)?, format!("{}.db", file.name));
-        // In memory: it is forgotten with each start of the Pi.
-        let note = self.work.join(format!("{package}.{}.seen", file.name));
+        let (kept, name) = (self.kept_folder(group)?, format!("{}.db", file.name));
         let seen = std::fs::read_to_string(&note).unwrap_or_default();
         let (aged, seen) = seen.split_once('\n').unwrap_or_default();
         let mut aged = aged == "aged";
-        if seen == format!("{live:?} {:?}", kept.stamp(&name)) {
+        let last = kept.stamp(&name);
+        if seen == format!("{live:?} {last:?}") {
             return Ok(("same", 0));
         }
-        if folder.settled(file.file) != Some(live) {
+        // The clock of the Pi may jump: a copy from the future is not a young one.
+        let age = last[0].and_then(|(_, at)| at?.elapsed().ok());
+        if !seen.is_empty() && age.is_some_and(|age| age < calm) {
+            return Ok(("later", 0));
+        }
+        if folder.settled(&file.file) != Some(live) {
             return Ok(("changing", 0));
         }
-        let Some((found, bench)) = self.examine(&folder, file, uid, Some(&live))? else {
+        let Some(looked) = self.examine(&folder, file, group.uid, Some(&live))? else {
             return Ok(("missing", 0));
         };
-        let word = match found {
+        let word = match looked.found {
             Found::Changing => return Ok(("changing", 0)),
             Found::Unknown => return Ok(("unknown", 0)),
             Found::Damaged => "damaged",
+            Found::Foreign => "foreign",
             // The older copy is from an earlier stay in P, not from some seconds ago.
             Found::Good => {
-                let word = self.save(package, &folder, file, uid, &bench, Some(!aged))?;
+                let word = self.save(group, &folder, file, &looked, Some(!aged))?;
                 aged |= word == "saved";
                 word
             }
         };
         let last = kept.stamp(&name);
         let first = if aged { "aged" } else { "" };
+        own_folder(self.work)?;
         std::fs::write(&note, format!("{first}\n{live:?} {last:?}"))?;
         Ok((word, last[0].map_or(0, |(size, _)| size)))
     }
 
-    fn heal_one(
-        &self,
-        package: &str,
-        app: &Folder,
-        uid: u32,
-        file: &Known,
-    ) -> Result<&'static str> {
-        let folder = app.again()?.below(file.folder)?;
+    fn heal_one(&self, group: &Group, file: &Known) -> Result<&'static str> {
+        let folder = group.home.again()?.below(&file.folder)?;
+        if file.kind == Kind::Kept
+            && let Some(folder) = &folder
+            && self.is_as_copied(group, folder, file)
+        {
+            return Ok("ok");
+        }
         let looked = match &folder {
-            Some(folder) => self.examine(folder, file, uid, None)?,
+            Some(folder) => self.examine(folder, file, group.uid, None)?,
             None => None,
         };
-        let (Some(folder), Some((found, bench))) = (folder, looked) else {
+        let (Some(folder), Some(looked)) = (folder, looked) else {
             // A power cut or the app itself can take the file away as well.
-            if file.kind == Kind::Kept && self.was_cleared(package, app, uid, file)? {
-                self.forget(package, file)?;
+            if file.kind == Kind::Kept && self.was_cleared(group, file)? {
+                self.forget(group, file)?;
             }
             return Ok("missing");
         };
-        match (found, file.kind) {
+        match (looked.found, file.kind) {
             (Found::Unknown | Found::Changing, _) => return Ok("unknown"),
+            (Found::Foreign, _) => return Ok("foreign"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
-                return self.save(package, &folder, file, uid, &bench, None);
+                return self.save(group, &folder, file, &looked, None);
             }
-            (Found::Damaged, _) => drop(bench),
+            (Found::Damaged, _) => {}
         }
         // Read a second time: nothing is changed for a slip.
-        let again = self.examine(&folder, file, uid, None)?;
-        if !matches!(again, Some((Found::Damaged, _))) {
+        let again = self.examine(&folder, file, group.uid, None)?;
+        if again.is_none_or(|l| l.found != Found::Damaged) {
             return Ok("unknown");
         }
-        drop(again);
         if file.kind == Kind::Kept {
-            return self.restore(package, &folder, file, uid);
+            return self.restore(group, &folder, file);
         }
-        if (self.runs)(uid) {
+        if (self.runs)(&group.run) {
             return Ok("busy");
         }
-        remove_beside(&folder, file.file)?;
-        folder.remove(file.file)?;
+        remove_beside(&folder, &file.file)?;
+        folder.remove(&file.file)?;
         folder.sync()?;
         Ok("cured")
     }
 
-    /// Copies a database and checks the copy. `None` when it is not there. The good copy
-    /// that SQLite made is in the folder that comes back, for a file that is kept.
+    /// Whether the file is, byte for byte, the one that was found whole when its copy was
+    /// made, and the copy is what it was then. An error is a no: then it is checked.
+    fn is_as_copied(&self, group: &Group, folder: &Folder, file: &Known) -> bool {
+        let same = || -> Result<bool> {
+            let Some(kept) = Folder::open(&self.kept.join(&group.key))? else {
+                return Ok(false);
+            };
+            let Some(noted) = kept.read(&format!("{}.sum", file.name))? else {
+                return Ok(false);
+            };
+            let noted = short(noted)?;
+            let mut sum = Sha256::new();
+            for beside in ["", "-wal", "-journal"] {
+                let name = format!("{}{beside}", file.file);
+                if let Some((part, _)) = folder.file_of(&name, group.uid)? {
+                    self.read_part(part, beside, MAX_KEPT, &mut sum, |_| Ok(()))?;
+                }
+            }
+            let Some((copy, _)) = kept.file_of(&format!("{}.db", file.name), group.uid)? else {
+                return Ok(false);
+            };
+            Ok(noted == sums(group.uid, &hex(sum), &sum_of(&whole(copy)?)))
+        };
+        same().unwrap_or(false)
+    }
+
+    /// Copies a file and checks the copy. `None` when it is not there.
     ///
     /// `still` is the stamp before, for an app that may write. It is compared right after
     /// the copy: what the app writes during the longer check does no harm to that.
@@ -755,27 +945,68 @@ impl Places<'_> {
         file: &Known,
         uid: u32,
         still: Option<&[Stamp; 3]>,
-    ) -> Result<Option<(Found, Bench)>> {
-        let Some((live, owner)) = folder.file_of(file.file, uid)? else {
+    ) -> Result<Option<Looked>> {
+        let Some((live, owner)) = folder.file_of(&file.file, uid)? else {
             return Ok(None);
         };
+        let looked = |found, good, sum| {
+            let sum = hex(sum);
+            Ok(Some(Looked { found, good, sum }))
+        };
+        let changed = || still.is_some_and(|still| folder.stamp(&file.file) != *still);
+        let mut sum = Sha256::new();
+        if file.form != Form::Database {
+            let mut good = Vec::new();
+            self.read_part(live, "", MAX_KEPT, &mut sum, |part| {
+                good.extend_from_slice(part);
+                Ok(())
+            })?;
+            if good.is_empty() && file.ours {
+                return Ok(None);
+            }
+            // Android has not finished a change, and takes this one back by itself.
+            let before = format!("{}.bak", file.file);
+            let open = file.form == Form::Xml && folder.read(&before)?.is_some();
+            if open || changed() {
+                return looked(Found::Changing, good, sum);
+            }
+            return looked(look_at(file.form, &good), good, sum);
+        }
         let max = match file.kind {
             Kind::Cache => MAX_CACHE,
             Kind::Kept => MAX_KEPT,
         };
+        let owner = self.checker(owner);
         let bench = self.bench(uid)?;
-        self.copy(live, &bench.0.join("x.db"), owner, max)?;
+        self.copy(live, &bench, "", owner, max, &mut sum)?;
         for beside in ["-wal", "-journal"] {
             if let Some((more, _)) = folder.file_of(&format!("{}{beside}", file.file), uid)? {
-                let to = bench.0.join(format!("x.db{beside}"));
-                self.copy(more, &to, owner, max)?;
+                self.copy(more, &bench, beside, owner, max, &mut sum)?;
             }
         }
-        if still.is_some_and(|still| folder.stamp(file.file) != *still) {
-            return Ok(Some((Found::Changing, bench)));
+        if changed() {
+            return looked(Found::Changing, Vec::new(), sum);
         }
-        let found = self.check(&bench, owner, file.kind == Kind::Kept)?;
-        Ok(Some((found, bench)))
+        let keep = file.kind == Kind::Kept;
+        let found = self.check(&bench, owner, keep)?;
+        if !keep || found != Found::Good {
+            return looked(found, Vec::new(), sum);
+        }
+        let checked = Folder::open(&bench.0)?.context("the copy is gone")?;
+        let good = checked.file_of("good.db", owner.uid)?;
+        looked(found, whole(good.context("SQLite made no copy")?.0)?, sum)
+    }
+
+    /// Whose rights a check has.
+    fn checker(&self, owner: Owner) -> Owner {
+        match self.nobody {
+            Some(nobody) if others::ANDROID_USERS.contains(&owner.uid) => Owner {
+                uid: nobody,
+                gid: nobody,
+                ..owner
+            },
+            _ => owner,
+        }
     }
 
     /// An empty folder for one check.
@@ -794,21 +1025,43 @@ impl Places<'_> {
         Ok(Bench(path))
     }
 
-    fn copy(&self, from: File, to: &Path, owner: Owner, max: u64) -> Result<()> {
-        let mut to = File::create_new(to)?;
+    /// Reads a file to its end, in parts and into its sum.
+    fn read_part(
+        &self,
+        from: File,
+        name: &str,
+        max: u64,
+        sum: &mut Sha256,
+        mut take: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        sum.update(format!("{name} {}\n", from.metadata()?.len()));
         let mut from = from.take(max + 1);
-        let (mut part, mut size) = (vec![0; 1 << 20], 0);
+        let (mut part, mut size) = (vec![0; 1 << 18], 0);
         loop {
             let read = from.read(&mut part)?;
             if read == 0 {
-                break;
+                return Ok(());
             }
             size += read as u64;
             if size > max || Instant::now() >= self.until {
                 bail!("too large to check");
             }
-            to.write_all(&part[..read])?;
+            sum.update(&part[..read]);
+            take(&part[..read])?;
         }
+    }
+
+    fn copy(
+        &self,
+        from: File,
+        bench: &Bench,
+        beside: &str,
+        owner: Owner,
+        max: u64,
+        sum: &mut Sha256,
+    ) -> Result<()> {
+        let mut to = File::create_new(bench.0.join(format!("x.db{beside}")))?;
+        self.read_part(from, beside, max, sum, |part| Ok(to.write_all(part)?))?;
         Ok(owner.alone().give(&to)?)
     }
 
@@ -841,31 +1094,62 @@ impl Places<'_> {
         Ok(out.stdout.trim().to_owned())
     }
 
-    fn kept_folder(&self, package: &str) -> Result<Folder> {
+    /// Whether a good copy is still whole.
+    fn is_whole(&self, form: Form, bytes: &[u8], owner: Owner) -> Result<Found> {
+        if form != Form::Database {
+            return Ok(look_at(form, bytes));
+        }
+        let owner = self.checker(owner);
+        let bench = self.bench(owner.uid)?;
+        fill(&bench, "x.db", bytes, owner)?;
+        self.check(&bench, owner, false)
+    }
+
+    /// Whether `new` may take the place of `old`: `ok`, `poorer` when much is gone in it,
+    /// or `damaged`.
+    fn compare(&self, form: Form, new: &[u8], old: &[u8], owner: Owner) -> Result<String> {
+        if form != Form::Database {
+            let word = match (look_at(form, new), look_at(form, old)) {
+                (Found::Good, Found::Good) if 2 * new.len() < old.len() => "poorer",
+                (Found::Good, _) => "ok",
+                _ => "damaged",
+            };
+            return Ok(word.to_owned());
+        }
+        let owner = self.checker(owner);
+        let bench = self.bench(owner.uid)?;
+        fill(&bench, "x.db", new, owner)?;
+        fill(&bench, "old.db", old, owner)?;
+        self.ask(&bench, owner, "compare")
+    }
+
+    fn kept_folder(&self, group: &Group) -> Result<Folder> {
         own_folder(self.kept)?;
-        let path = self.kept.join(package);
+        let path = self.kept.join(&group.key);
         own_folder(&path)?;
         Folder::open(&path)?.context("no folder for the good copies")
     }
 
     /// The owner cleared the app, or it was installed anew: his data does not stay behind
     /// with us. A missing file alone does not say that.
-    fn was_cleared(&self, package: &str, app: &Folder, uid: u32, file: &Known) -> Result<bool> {
-        if app.names()?.iter().all(|n| CLEARED.contains(&n.as_str())) {
+    fn was_cleared(&self, group: &Group, file: &Known) -> Result<bool> {
+        let is_app = matches!(group.run, Run::User(_));
+        let names = group.home.names()?;
+        if is_app && names.iter().all(|n| CLEARED.contains(&n.as_str())) {
             return Ok(true);
         }
-        let Some(kept) = Folder::open(&self.kept.join(package))? else {
+        let Some(kept) = Folder::open(&self.kept.join(&group.key))? else {
             return Ok(false);
         };
         Ok(match kept.read(&format!("{}.db", file.name))? {
-            Some(copy) => Owner::of(&copy.metadata()?).uid != uid,
+            Some(copy) => Owner::of(&copy.metadata()?).uid != group.uid,
             None => false,
         })
     }
 
-    fn forget(&self, package: &str, file: &Known) -> Result<()> {
-        if let Some(kept) = Folder::open(&self.kept.join(package))? {
-            for end in ["db", "old.db", "broken"] {
+    fn forget(&self, group: &Group, file: &Known) -> Result<()> {
+        if let Some(kept) = Folder::open(&self.kept.join(&group.key))? {
+            for end in ["db", "old.db", "broken", "sum"] {
                 let name = format!("{}.{end}", file.name);
                 kept.remove(&name)?;
                 // A power cut in the middle of `put` leaves this one.
@@ -883,44 +1167,44 @@ impl Places<'_> {
     /// start does that, and keeps the richer one as the older copy.
     fn save(
         &self,
-        package: &str,
+        group: &Group,
         live: &Folder,
         file: &Known,
-        uid: u32,
-        bench: &Bench,
+        looked: &Looked,
         parked: Option<bool>,
     ) -> Result<&'static str> {
-        let Some((_, owner)) = live.file_of(file.file, uid)? else {
+        let Some((_, owner)) = live.file_of(&file.file, group.uid)? else {
             return Ok("missing");
         };
-        let checked = Folder::open(&bench.0)?.context("the copy is gone")?;
-        let good = checked.file_of("good.db", uid)?;
-        let good = whole(good.context("SQLite made no copy")?.0)?;
-        let (kept, name) = (self.kept_folder(package)?, format!("{}.db", file.name));
+        let good = &looked.good;
+        let (kept, name) = (self.kept_folder(group)?, format!("{}.db", file.name));
         if let Some(last) = kept.read(&name)? {
             let of = Owner::of(&last.metadata()?);
             let last = whole(last)?;
-            if of == owner && last == good {
+            if of == owner && last == *good {
+                note_sums(&kept, group, file, looked);
                 return Ok("ok");
             }
-            if of.uid != uid {
+            if of.uid != group.uid {
                 // Of an app that was there before this one.
-                self.forget(package, file)?;
-            } else if last != good {
+                self.forget(group, file)?;
+            } else if last != *good {
                 if parked.is_some() {
-                    fill(bench, "old.db", &last, owner)?;
-                    match self.ask(bench, owner, "compare")?.as_str() {
+                    match self.compare(file.form, good, &last, owner)?.as_str() {
                         "ok" => {}
                         "poorer" => return Ok("poorer"),
                         _ => bail!("the copies could not be compared"),
                     }
                 }
-                if parked != Some(false) && self.may_age(&kept, file, &last, of)? {
+                let small = last.len() as u64 <= MAX_OLDER;
+                let age = (file.older || small) && parked != Some(false);
+                if age && self.may_age(&kept, file, &last, of)? {
                     kept.put(&format!("{}.old.db", file.name), &last, of)?;
                 }
             }
         }
-        kept.put(&name, &good, owner)?;
+        kept.put(&name, good, owner)?;
+        note_sums(&kept, group, file, looked);
         Ok("saved")
     }
 
@@ -930,72 +1214,93 @@ impl Places<'_> {
     fn may_age(&self, kept: &Folder, file: &Known, last: &[u8], owner: Owner) -> Result<bool> {
         let older = kept.file_of(&format!("{}.old.db", file.name), owner.uid);
         let older = older.ok().flatten().map(|(f, _)| whole(f)).transpose()?;
-        let bench = self.bench(owner.uid)?;
-        fill(&bench, "x.db", last, owner)?;
-        let what = match older {
-            Some(older) => {
-                fill(&bench, "old.db", &older, owner)?;
-                "compare"
+        if let Some(older) = older {
+            return match self.compare(file.form, last, &older, owner)?.as_str() {
+                "ok" => Ok(true),
+                "poorer" | "damaged" | "empty" => Ok(false),
+                _ => bail!("the copies could not be compared"),
+            };
+        }
+        match self.is_whole(file.form, last, owner)? {
+            Found::Good => Ok(true),
+            Found::Damaged => Ok(false),
+            Found::Unknown | Found::Changing | Found::Foreign => {
+                bail!("the last copy could not be checked")
             }
-            None => "check",
-        };
-        match self.ask(&bench, owner, what)?.as_str() {
-            "ok" => Ok(true),
-            "poorer" | "damaged" | "empty" => Ok(false),
-            _ => bail!("the copies could not be compared"),
         }
     }
 
     /// Puts the last good copy back, or the older one. The damaged file is kept beside it, once.
-    fn restore(
-        &self,
-        package: &str,
-        live: &Folder,
-        file: &Known,
-        uid: u32,
-    ) -> Result<&'static str> {
-        let (kept, name) = (self.kept_folder(package)?, format!("{}.db", file.name));
+    fn restore(&self, group: &Group, live: &Folder, file: &Known) -> Result<&'static str> {
+        let (kept, name) = (self.kept_folder(group)?, format!("{}.db", file.name));
         let mut whole_one = None;
         for name in [name, format!("{}.old.db", file.name)] {
             // Nothing old comes back into an app that was installed anew: its user is
             // another.
-            let Ok(Some((good, owner))) = kept.file_of(&name, uid) else {
+            let Ok(Some((good, owner))) = kept.file_of(&name, group.uid) else {
                 continue;
             };
             let good = whole(good)?;
             // The card may have damaged the copy as well.
-            let bench = self.bench(uid)?;
-            fill(&bench, "x.db", &good, owner)?;
-            match self.check(&bench, owner, false)? {
+            match self.is_whole(file.form, &good, owner)? {
                 Found::Good => {
                     whole_one = Some((good, owner));
                     break;
                 }
                 Found::Damaged => {}
                 // The older one is not taken because there was no time.
-                Found::Unknown | Found::Changing => return Ok("unknown"),
+                Found::Unknown | Found::Changing | Found::Foreign => return Ok("unknown"),
             }
         }
         let Some((good, owner)) = whole_one else {
             return Ok("damaged");
         };
-        if let Some((bad, _)) = live.file_of(file.file, uid)? {
+        if let Some((bad, _)) = live.file_of(&file.file, group.uid)? {
             // Without it the cure is still right.
             let name = format!("{}.broken", file.name);
             let _ = whole(bad).and_then(|bad| kept.put(&name, &bad, owner.alone()));
         }
         // The slow part comes first, so that the damaged file is without its -journal for
         // a moment only: without it a cut could leave one that looks whole and is not.
-        let new = live.lay(file.file, &good, owner)?;
-        if (self.runs)(uid) {
+        let new = live.lay(&file.file, &good, owner)?;
+        if (self.runs)(&group.run) {
             live.remove(&new)?;
             return Ok("busy");
         }
         // They belong to the damaged file: SQLite would write them into the good one.
-        remove_beside(live, file.file)?;
-        live.swap(&new, file.file)?;
+        if file.form == Form::Database {
+            remove_beside(live, &file.file)?;
+        }
+        live.swap(&new, &file.file)?;
         Ok("restored")
     }
+}
+
+/// What stands beside a good copy: whose file it is, its sum and that of the copy.
+fn sums(uid: u32, live: &str, copy: &str) -> String {
+    format!("{uid} {live} {copy}\n")
+}
+
+/// Not waited for, and no error is told: a note that is cut off or missing only means that
+/// the file is checked in full.
+fn note_sums(kept: &Folder, group: &Group, file: &Known, looked: &Looked) {
+    let name = format!("{}.sum", file.name);
+    let text = sums(group.uid, &looked.sum, &sum_of(&looked.good));
+    let old = kept.read(&name).ok().flatten().map(short);
+    if old.is_some_and(|old| old.is_ok_and(|old| old == text)) {
+        return;
+    }
+    if kept.remove(&name).is_ok()
+        && let Ok(mut file) = kept.create(&name)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
+}
+
+fn short(file: File) -> Result<String> {
+    let mut text = String::new();
+    file.take(1000).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// On the card before the database itself goes: a new one must not find the `-wal` of the
@@ -1026,7 +1331,7 @@ fn whole(file: File) -> Result<Vec<u8>> {
 /// One line for each file. One that fails does not keep the others from it.
 fn answers<'k>(
     files: impl IntoIterator<Item = &'k Known>,
-    mut one: impl FnMut(&Known) -> Result<&'static str>,
+    mut one: impl FnMut(&'k Known) -> Result<&'static str>,
 ) -> String {
     let mut answer = String::new();
     for file in files {

@@ -1,0 +1,19 @@
+[Unit]
+Description=FordPiLink check of the sign-ins of the browser and of Android after a power cut
+# Beside the start of the car's picture. Android and Chromium start some seconds later; one
+# that runs already is left alone.
+After=carlink-mend.service
+ConditionFileIsExecutable=/usr/libexec/carlink-intent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/carlink-intent heal-files later
+TimeoutStartSec=30
+# One that does not end then is killed after this, and not after the usual 90 s.
+TimeoutStopSec=1
+Nice=10
+IOSchedulingClass=idle
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

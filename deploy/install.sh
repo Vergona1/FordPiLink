@@ -356,14 +356,14 @@ step_units() {
     put 0755 root:root "$DEPLOY/bin/probe-guard" /usr/libexec/carlink/probe-guard
     put 0755 root:root "$DEPLOY/bin/wifi-back" /usr/libexec/carlink/wifi-back
     put 0755 root:root "$DEPLOY/bin/fordpilink" /usr/local/sbin/fordpilink
-    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on; do
+    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on carlink-mend carlink-mend-later; do
         put 0644 root:root "$DEPLOY/systemd/$u.service" "/etc/systemd/system/$u.service"
     done
     for u in system user; do
         put 0644 root:root "$DEPLOY/systemd/slices/weight.conf" "/etc/systemd/system/$u.slice.d/50-carlink.conf"
     done
     run systemctl daemon-reload
-    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on; do
+    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on carlink-mend carlink-mend-later; do
         run systemd-analyze verify "/etc/systemd/system/$u.service" || warn "systemd reports a problem in $u.service (see above)"
     done
 }
@@ -489,6 +489,8 @@ eeprom_conf() { # <root device>; spec 05 section 7
 step_enable() {
     # In probe mode too: it is what brings a Wi-Fi back that was switched off.
     run systemctl enable carlink-wifi-on
+    # Not started now: they check what the last power cut has left, before others start.
+    run systemctl enable carlink-mend carlink-mend-later
     # In probe mode the daemon stays off until "fordpilink normal".
     if ! pretend && systemctl is-enabled --quiet carlink-probe 2>/dev/null; then
         warn "probe mode is on: carlinkd stays disabled (sudo fordpilink normal)"

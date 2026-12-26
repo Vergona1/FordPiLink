@@ -7,17 +7,22 @@
 //! system is written to the card at once. That takes a thread of its own, so the picture
 //! and the sound do not wait for it.
 //!
-//! While the truck stays in P, or after the link has ended, the cut can come at any moment
-//! and nothing announces it. Then it is done again and again at a calm pace, as long as
-//! there is something worth it.
+//! While the truck stays in P, after the link has ended, or when the truck tells nothing any
+//! more, the cut can come at any moment and nothing announces it. Then we *brace*: it is
+//! done again and again at a calm pace, as long as there is something worth it.
 //!
-//! In P the files of Waze that hold a sign-in are copied as well ([`keep`]), at once and
-//! again when they have changed. No app is paused or closed for it, and with the next gear
-//! it simply ends.
+//! While we brace the small files that hold a sign-in, a key or settings are copied as well
+//! ([`keep`]), at once and again when they have changed. On the road that is done every
+//! few minutes, because the power can also go there.
+//!
+//! P is only a hint. No app is paused or closed for it, and with the next gear it simply
+//! ends. Going in and out of P many times makes nothing pile up: there are smallest pauses,
+//! and one piece of work at a time.
 //!
 //! It makes a damage rarer and cannot rule it out: an app may write right after it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use carlink_core::config::CurrentConfig;
@@ -25,6 +30,7 @@ use carlink_core::event::LinkPhase;
 use carlink_core::vehicle::{Gear, VehicleState};
 use carlink_core::{CoreEvent, EventBus, MotionState, Shutdown, Stamp, VehicleBus, fsutil};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// How often the motion is looked at. Data gets old without any event.
@@ -40,6 +46,12 @@ const WAITING: Duration = Duration::from_secs(6);
 /// ... when so much waits in memory. Less goes to the card with the usual limits of the
 /// kernel, so that a truck that stands with nothing to do does not wear it.
 const WORTH_KB: u64 = 256;
+/// Whoever shifts into P again within this time is manoeuvring: [`WAITING`] is enough then.
+const SHIFTING: Duration = Duration::from_secs(30);
+/// Good copies on the road ...
+const ON_THE_ROAD: Duration = Duration::from_secs(300);
+/// ... and the smallest pause before those of another stay in P.
+const COPY_GAP: Duration = Duration::from_secs(10);
 /// One that takes longer is worth a line in the log.
 const SLOW: Duration = Duration::from_millis(500);
 /// The stop of the daemon waits no longer than this: the USB side needs its time too.
@@ -81,6 +93,10 @@ fn other_gear(state: &VehicleState, now: Stamp, max_age_ms: u64) -> bool {
 #[derive(Debug, Default)]
 struct Moments {
     motion: Option<MotionState>,
+    /// The truck has told its motion at some time since the start.
+    told: bool,
+    /// When P came last.
+    parked_at: Option<Instant>,
     /// See [`Stay`].
     parked: bool,
     session: bool,
@@ -102,8 +118,13 @@ impl Moments {
         if was == Some(motion) {
             return;
         }
+        self.told |= motion != MotionState::Unknown;
         match motion {
-            MotionState::Parked => self.want(now, URGENT),
+            MotionState::Parked => {
+                let before = self.parked_at.replace(now);
+                let shifting = before.is_some_and(|at| now < at + SHIFTING);
+                self.want(now, if shifting { WAITING } else { URGENT });
+            }
             // The truck has stopped, or does not tell us any more.
             MotionState::Stopped | MotionState::Unknown if was == Some(MotionState::Moving) => {
                 self.want(now, CALM);
@@ -130,58 +151,81 @@ impl Moments {
         true
     }
 
-    /// The cut may come at any moment, and there is enough that it would take. Not before
-    /// the first session: then Android starts, and the truck was only just switched on.
+    /// The cut may come at any moment: P, the end of the link, or a truck that has told
+    /// where it stands and tells nothing any more. Not before the first session: then
+    /// Android starts, and the truck was only just switched on.
+    fn braces(&self) -> bool {
+        let silent = self.told && self.motion == Some(MotionState::Unknown);
+        self.parked || self.lost || silent
+    }
+
+    /// We brace, and there is enough that a cut would take.
     fn waits(&self, now: Instant, dirty_kb: impl FnOnce() -> Option<u64>) -> bool {
-        (self.parked || self.lost)
+        self.braces()
             && self.last.is_none_or(|last| now >= last + WAITING)
             && dirty_kb().is_some_and(|kb| kb >= WORTH_KB)
     }
 
     /// The truck is parked or the car is gone.
     fn ends(&self) -> bool {
-        self.parked || !self.session
+        self.braces() || !self.session
     }
 }
 
 /// When the good copies are made. The time is passed in.
 #[derive(Debug, Default)]
 struct Copies {
-    /// The next one, while the truck is parked.
+    braced: bool,
     next: Option<Instant>,
+    last: Option<Instant>,
 }
 
 impl Copies {
-    /// Whether one is due, and whether it is the first of this stay in P.
-    fn see(&mut self, parked: bool, now: Instant) -> Option<bool> {
-        if !parked {
-            self.next = None;
-            return None;
+    /// Whether one is due, and whether it is the first since we brace.
+    fn see(&mut self, braces: bool, now: Instant) -> Option<bool> {
+        let anew = braces && !self.braced;
+        if anew {
+            // Of a stay that begins right after the last one the copies are young.
+            self.next = Some(self.last.map_or(now, |last| now.max(last + COPY_GAP)));
+        } else if self.braced && !braces {
+            self.next = Some(self.last.unwrap_or(now) + ON_THE_ROAD);
         }
-        let anew = self.next.is_none();
-        let at = *self.next.get_or_insert(now);
-        (at <= now).then_some(anew)
+        let next = *self.next.get_or_insert(now + ON_THE_ROAD);
+        let due = next <= now;
+        // A first one that has to wait a little is still the first.
+        self.braced = braces && (self.braced || due);
+        due.then_some(anew)
+    }
+
+    /// One was made and wants this pause.
+    fn made(&mut self, pause: Duration, now: Instant) {
+        self.last = Some(now);
+        let pause = if self.braced {
+            pause
+        } else {
+            pause.max(ON_THE_ROAD)
+        };
+        self.next = Some(now + pause);
     }
 }
 
-/// Has good copies made while the truck is parked, until the daemon stops. `copy` tells
-/// how long to wait for the next.
+/// Has good copies made until the daemon stops: often while we brace, which [`run`] tells,
+/// and now and then on the road. `copy` tells how long to wait for the next.
 pub async fn keep<F: Future<Output = Duration>>(
-    cfg: CurrentConfig,
-    vehicle: VehicleBus,
+    braces: watch::Receiver<bool>,
     copy: impl Fn(bool) -> F,
     mut stop: Shutdown,
 ) {
     let work = async {
         let mut tick = tokio::time::interval(LOOK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let (mut stay, mut copies) = (Stay::default(), Copies::default());
+        let mut copies = Copies::default();
         loop {
             tick.tick().await;
-            let (_, parked) = stay.look(&cfg, &vehicle);
-            if let Some(anew) = copies.see(parked, Instant::now()) {
+            let braces = *braces.borrow();
+            if let Some(anew) = copies.see(braces, Instant::now()) {
                 let pause = copy(anew).await;
-                copies.next = Some(Instant::now() + pause);
+                copies.made(pause, Instant::now());
             }
         }
     };
@@ -191,12 +235,13 @@ pub async fn keep<F: Future<Output = Duration>>(
     }
 }
 
-/// Runs until the daemon stops.
+/// Runs until the daemon stops. `braces` tells [`keep`] when a cut may come.
 pub async fn run(
     cfg: CurrentConfig,
     vehicle: VehicleBus,
     events: EventBus,
     folder: PathBuf,
+    braces: Arc<watch::Sender<bool>>,
     mut stop: Shutdown,
 ) {
     let mut events = events.subscribe();
@@ -218,6 +263,12 @@ pub async fn run(
         let now = Instant::now();
         moments.parked = parked;
         moments.see_motion(motion, now);
+        let on = moments.braces();
+        braces.send_if_modified(|was| std::mem::replace(was, on) != on);
+        if !moments.ends() {
+            // The drive goes on.
+            again = None;
+        }
         let asked = moments.take(now);
         let second = again.take_if(|at| *at <= now).is_some();
         if asked && moments.ends() {
@@ -365,17 +416,100 @@ mod tests {
     }
 
     #[test]
-    fn good_copies_are_made_in_p_only_and_at_once() {
+    fn good_copies_are_made_at_once_in_p_and_now_and_then_on_the_road() {
         let (mut c, start) = (Copies::default(), Instant::now());
         assert_eq!(c.see(false, start), None);
-        assert_eq!(c.see(true, start), Some(true));
-        c.next = Some(after(start, 5));
-        assert_eq!(c.see(true, after(start, 4)), None);
-        assert_eq!(c.see(true, after(start, 5)), Some(false));
+        assert_eq!(c.see(true, after(start, 1)), Some(true));
+        c.made(Duration::from_secs(5), after(start, 1));
+        assert_eq!(c.see(true, after(start, 5)), None);
+        assert_eq!(c.see(true, after(start, 6)), Some(false));
         // He drives on, and parks again before the next one was due.
-        c.next = Some(after(start, 300));
+        c.made(Duration::from_secs(200), after(start, 6));
         assert_eq!(c.see(false, after(start, 20)), None);
         assert_eq!(c.see(true, after(start, 22)), Some(true));
+        c.made(Duration::from_secs(5), after(start, 22));
+        // The power can go on the road as well.
+        assert_eq!(c.see(false, after(start, 30)), None);
+        assert_eq!(c.see(false, after(start, 321)), None);
+        assert_eq!(c.see(false, after(start, 322)), Some(false));
+        c.made(Duration::from_secs(5), after(start, 322));
+        assert_eq!(c.see(false, after(start, 621)), None);
+        assert_eq!(c.see(false, after(start, 622)), Some(false));
+    }
+
+    #[test]
+    fn a_first_copy_that_has_to_wait_a_little_is_not_forgotten() {
+        let (mut c, start) = (Copies::default(), Instant::now());
+        assert_eq!(c.see(true, start), Some(true));
+        c.made(Duration::from_secs(300), start);
+        assert_eq!(c.see(false, after(start, 2)), None);
+        for s in 3..10 {
+            assert_eq!(c.see(true, after(start, s)), None);
+        }
+        assert_eq!(c.see(true, after(start, 10)), Some(true));
+    }
+
+    #[test]
+    fn shifting_in_and_out_of_p_all_the_time_piles_nothing_up() {
+        // Every second another gear, for ten minutes, with much to write.
+        for turn in [1, 2, 3] {
+            let (mut m, mut c) = (Moments::default(), Copies::default());
+            let start = Instant::now();
+            m.see_link(LinkPhase::Streaming, start);
+            let (mut writes, mut copies) = (0, 0);
+            for s in 0..600 {
+                let now = after(start, s);
+                m.parked = s / turn % 2 == 0;
+                let motion = [MotionState::Parked, MotionState::Stopped][usize::from(!m.parked)];
+                m.see_motion(motion, now);
+                if m.take(now) || m.waits(now, || Some(100_000)) {
+                    m.last = Some(now);
+                    writes += 1;
+                }
+                if c.see(m.braces(), now).is_some() {
+                    c.made(Duration::from_secs(5), now);
+                    copies += 1;
+                }
+            }
+            assert!((50..=102).contains(&writes), "{turn}: {writes}");
+            assert!((30..=61).contains(&copies), "{turn}: {copies}");
+        }
+    }
+
+    #[test]
+    fn a_truck_that_tells_nothing_any_more_may_be_off() {
+        let (mut m, start) = (Moments::default(), Instant::now());
+        m.see_link(LinkPhase::Streaming, start);
+        m.see_motion(MotionState::Unknown, start);
+        assert!(!m.braces(), "one that never told anything");
+        m.see_motion(MotionState::Moving, start);
+        assert!(!m.braces());
+        m.see_motion(MotionState::Unknown, start);
+        assert!(m.braces());
+        m.see_motion(MotionState::Moving, start);
+        assert!(!m.braces());
+        m.see_link(LinkPhase::Backoff, start);
+        assert!(m.braces());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_copies_follow_the_word_and_end_with_the_daemon() {
+        let (tell, braces) = watch::channel(false);
+        let (stop, wait) = carlink_core::ShutdownHandle::new();
+        let made = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = made.clone();
+        let copy = move |anew| {
+            seen.lock().unwrap().push(anew);
+            async { Duration::from_secs(5) }
+        };
+        let work = tokio::spawn(keep(braces, copy, wait));
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(made.lock().unwrap().is_empty());
+        tell.send(true).unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(*made.lock().unwrap(), [true, false]);
+        stop.trigger();
+        work.await.unwrap();
     }
 
     #[test]

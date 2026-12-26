@@ -396,14 +396,22 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
         ));
     }
     if let Some(in_car) = call.audio_in_car.filter(|_| active) {
-        // Says where the sound goes when tapped. Lit while it is not in the car.
+        // Says where the sound goes when tapped. Lit while it is not in the car. A call that
+        // the car has by itself is well where it is, and a tap takes it from there.
         let (label, icon) = if in_car {
             ("Sound to phone", IconKind::Smartphone)
+        } else if call.car_has_call {
+            ("Sound here", IconKind::Volume)
         } else {
             ("Sound to car", IconKind::Volume)
         };
         let command = CallCommand::SetAudio { in_car: !in_car };
-        quiet.push(CallButton::send(label, icon, on(!in_car), command));
+        quiet.push(CallButton::send(
+            label,
+            icon,
+            on(!in_car && !call.car_has_call),
+            command,
+        ));
     }
     if call.waiting.is_some() {
         // Its card has the top edge, and there are no keys: they get the room of those.
@@ -412,6 +420,7 @@ fn call_row(call: &CallState, open: bool, live: bool) -> (Vec<CallButton>, Vec<C
             button.label = match button.label {
                 "Sound to phone" => "To phone",
                 "Sound to car" => "To car",
+                "Sound here" => "Here",
                 label => label,
             };
         }
@@ -530,6 +539,9 @@ fn beside_time(call: &CallState) -> Option<String> {
     }
     if held_on_phone(call) {
         return Some("Resume it on your iPhone".to_owned());
+    }
+    if call.status == CallStatus::Active && call.car_has_call {
+        return Some("Your car has the call".to_owned());
     }
     if call.status == CallStatus::Active && call.audio_in_car == Some(false) {
         let since = call.active_since_unix_ms;
@@ -874,6 +886,24 @@ mod tests {
             assert_eq!(beside_time(&call), None);
             assert!(call_row(&call, false, true).0[1].enabled);
         }
+    }
+
+    #[test]
+    fn a_call_the_car_has_by_itself_is_not_shown_as_a_fault() {
+        let mut call = CallState {
+            status: CallStatus::Active,
+            active_since_unix_ms: Some(crate::app::unix_ms() - 60_000),
+            audio_in_car: Some(false),
+            car_has_call: true,
+            ..CallState::default()
+        };
+        assert_eq!(beside_time(&call).as_deref(), Some("Your car has the call"));
+        let (row, quiet) = call_row(&call, false, true);
+        assert_eq!((row[1].label, row[1].enabled), ("Mute", false));
+        assert_eq!(quiet[0].label, "Sound here");
+        assert!(matches!(quiet[0].style, Style::Plain), "nothing to repair");
+        call.waiting = Some(WaitingCall::default());
+        assert_eq!(call_row(&call, false, true).0[2].label, "Here");
     }
 
     #[test]

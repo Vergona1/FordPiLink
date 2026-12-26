@@ -146,8 +146,10 @@ stereo chunks from either side are mixed down, with one warning per direction.
 
 The phone is not asked for call audio before it has opened it once on this
 hands-free link (its codec is known then): PipeWire 1.4.2 can crash otherwise.
-It is not asked either while the car's own kit seems to have the call, nor again
-after a request without an answer. `docs/ARCHITECTURE.md` 5.6 has the reasons.
+It is not asked either while the car's own kit seems to have the call or after
+that kit let it go, nor again after a request without an answer. A call that the
+phone does not list after a restart of the telephony service gets its sound back
+on the phone, because nothing here can play it. `docs/ARCHITECTURE.md` 5.6 has the reasons.
 
 `CallState.battery` and `CallState.signal` use the 0 to 5 scale. With oFono both
 come from its `Handsfree` and `NetworkRegistration` interfaces. With PipeWire

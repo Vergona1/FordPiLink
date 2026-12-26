@@ -660,6 +660,9 @@ pub struct CallState {
     /// The sound of the connected call is in the car, not on the phone. `None` when
     /// the phone link cannot move it.
     pub audio_in_car: Option<bool>,
+    /// The car's own Bluetooth seems to have the call. A guess from what the car does with
+    /// its sound. Then `audio_in_car` is `Some(false)`: the sound does not come from us.
+    pub car_has_call: bool,
     /// The link to the phone was lost in this call. It may go on at the phone, which
     /// is being connected again; until then it cannot be ended from here.
     pub link_lost: bool,

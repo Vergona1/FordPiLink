@@ -21,6 +21,8 @@ phone-facing destination API with its web page.
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
 | `signin.rs` | The browser window of a sign-in page: own Chromium process and profile, kept on the sign-in sites |
+| `starlink/dish.rs` | Reads the state of the Starlink dish over gRPC; read only, field numbers unproven |
+| `starlink/account.rs` | The Starlink account website in its own Chromium: fence, Back, fields, offline page, closed when unused |
 | `spotify_local.rs` | `LocalPlayer`: what the player in this process can do without the Web API, and its play state |
 | `discovery.rs` | The car in the device list of the Spotify app (mDNS through avahi). Only with `librespot` |
 | `connect.rs` | The in-process Spotify Connect device on librespot. **Only with the cargo feature `librespot`** |
@@ -61,6 +63,8 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[shell]` `app_size_pct` (how large Android draws), `map_quality` (how fine)
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `command_timeout_ms`
+- `[apps.starlink]` `enabled`, `account_url`, `profile_dir`, `dish_addr`,
+  `page_scale_pct`, `dark`, `close_after_min`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,
   `api_base`, `accounts_base`, `device_name`, `market`, `connect_device`,
   `bitrate_kbps`
@@ -264,7 +268,7 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
    Spotify app finds the car through the same avahi.
 5. Firewall, if there is one: allow the API port on the Wi-Fi interface only, and
    there also the random TCP port of the Spotify discovery.
-6. Create `/var/lib/carlink/` for recents, tokens and the two Chromium profiles
+6. Create `/var/lib/carlink/` for recents, tokens and the three Chromium profiles
    (`profile_dir` and `<profile_dir>-signin`).
 7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 and 2948 in from
    `waydroid0`, and leave gpsd, if used, on 127.0.0.1: the daemon serves the app.

@@ -101,6 +101,7 @@ Apple's icons, fonts and wallpapers are not used.
 | Phone | `#1F9D46` | white handset over a light disc |
 | Assistant | `#6A50E8`, edge of 1 px white 22 % | two white stars |
 | Settings | `#5B6B73` | white gear |
+| Starlink | blue `#1E4FA3` | white dish with a wave, our own, no mark of the company |
 
 - App colours are the same day and night.
 - Icon source, in order: a PNG the owner put in the icon folder; the icon of the app installed in
@@ -361,6 +362,16 @@ Tapping YouTube opens the real website in its own window, not a control screen o
   fullscreen. On the first page it goes to our home screen. Playback continues when leaving with Home.
 - Tapping a text box on the page opens the keyboard by itself.
 - Sign-in is optional and is done by the owner on the page.
+
+## 9a. Starlink
+
+- **The page of the dish**: a card with a round sign, one word and one sentence for the state; three cards with a
+  number (Download, Upload, Delay); the view of the sky and how long it runs; the warnings, two lines at most. The
+  button "Open account" is always there, at the same place while there are numbers.
+- A number that is not known is "–". While the dish is looked for, the page stands already.
+- Without the dish: what can be the reason in plain words, and that the account still works.
+- **The account** is the website, as large as YouTube's, dark where the site can be. A bar at the right edge has
+  the start page and "load again", both 90 or larger; it goes away while the page moves down.
 
 ## 10. Android apps
 

@@ -578,7 +578,7 @@ Routing rules are applied by the shell with explicit PipeWire metadata/links (`t
 
 ### 7.3 Focus
 
-One "media owner" at a time (Spotify or a browser tab). Starting playback in one pauses the other: Spotify through `Spirc::pause()`, Chromium through DevTools (`Runtime.evaluate` calling `pause()` on media elements) or MPRIS (`org.mpris.MediaPlayer2.chromium.*` on the session bus, `Player.Pause`). Calls pause both.
+One "media owner" at a time (Spotify or a browser tab). Starting playback in one pauses the other: Spotify through `Spirc::pause()`, Chromium through DevTools (`Runtime.evaluate` calling `pause()` on media elements) or MPRIS (`org.mpris.MediaPlayer2.chromium.*` on the session bus, `Player.Pause`). Calls pause both. A video that is started on the page itself counts from the moment it is heard.
 
 ---
 

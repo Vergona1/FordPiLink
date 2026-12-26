@@ -70,6 +70,7 @@ pub mod tailnet;
 mod testkit;
 pub mod turns;
 pub mod uri;
+pub mod video_sound;
 pub mod waydroid;
 pub mod waze;
 pub mod windows;
@@ -429,6 +430,20 @@ pub async fn start(
                 wishes.clone(),
                 stop.clone(),
             )
+        }));
+    }
+
+    {
+        let sound = video_sound::VideoSound {
+            cfg: cfg.apps.youtube.clone(),
+            video: youtube.clone(),
+            music: spotify.clone(),
+            wishes: wishes.clone(),
+            events: deps.events.clone(),
+        };
+        let stop = shutdown.clone();
+        tokio::spawn(keep_running("video sound", shutdown.clone(), move || {
+            sound.clone().run(stop.clone())
         }));
     }
 
@@ -1737,9 +1752,11 @@ mod tests {
 
     /// A player in memory that counts how often it was started.
     #[derive(Default)]
-    struct Tape {
-        plays: std::sync::atomic::AtomicBool,
-        starts: std::sync::atomic::AtomicU32,
+    pub(crate) struct Tape {
+        pub(crate) plays: std::sync::atomic::AtomicBool,
+        pub(crate) starts: std::sync::atomic::AtomicU32,
+        /// How many calls of `pause` fail.
+        pub(crate) fail_pauses: std::sync::atomic::AtomicU32,
     }
 
     #[async_trait::async_trait]
@@ -1759,6 +1776,11 @@ mod tests {
             unreachable!()
         }
         async fn pause(&self) -> ServiceResult<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.fail_pauses.load(SeqCst) > 0 {
+                self.fail_pauses.fetch_sub(1, SeqCst);
+                return Err(ServiceError::timeout("no answer"));
+            }
             self.plays.store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }

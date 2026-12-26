@@ -15,6 +15,7 @@ phone-facing destination API with its web page.
 | `links.rs` | Short-link expansion: https only, allow-listed hosts, public IPs only, hop/time/body caps |
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
+| `video_sound.rs`, `video_sound.js` | Pauses the music as soon as a video on the page is heard, however it was started; the page tells it through a DevTools binding |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
@@ -276,9 +277,10 @@ cargo test -p carlink-apps
 cargo clippy -p carlink-apps --all-targets
 cargo check -p carlink-apps --target aarch64-unknown-linux-gnu
 node --test crates/carlink-apps/tests/web/seal.test.mjs
+node --test crates/carlink-apps/tests/web/video_sound.test.mjs
 ```
 
-The last one checks the page's own cryptography against the RFC vectors and
+`seal.test.mjs` checks the page's own cryptography against the RFC vectors and
 `tests/web/vector.json`, which the Rust tests use as well.
 
 With the Connect device (needs a C compiler for the target, so on the Pi or
@@ -323,6 +325,10 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 10. Open YouTube, then Waze, then YouTube, then Home. Each must come to the front
     and the video must go on. If not, compare the `app_id`s in the log line
     "no window to raise" with `windows.rs`.
+11. Play Spotify, then tap a video on the page, a Short, and let the next video
+    start by itself: the music must stop each time within a second, and stay
+    silent after the video. The muted previews of the start page must not stop it.
+    Do the same with music from the phone over Bluetooth.
 11. Sign in to Spotify from Settings, both accounts; also close the page half-way.
 12. With the location helper installed, check the log for `route=Companion`, and
     that Google Maps shows the position with a heading.

@@ -270,7 +270,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   One that does nothing now stays in its place at 35 %.
 - **Below the time of a call** at most one quiet line (34, `text dim`): who is on hold, else "The sound is not coming
   through here" once that lasts 3 s. Where it is instead is not known, so it is not said. The filled pill "Sound to car"
-  brings it back. Mute is off (35 %) meanwhile: the microphone that is heard is not the car's.
+  brings it back. Mute is off (35 %) meanwhile: the microphone that is heard is not ours.
+  When the car's own Bluetooth seems to have the call, nothing is wrong: the line is "Your car has the call", and the
+  pill is not filled and says "Sound here" ("Here" while a second call waits).
 - **A call whose phone is out of reach** stays, up to a minute: "Connecting again…" in the place of the time, "The call
   may continue on your iPhone", and one plain button, Close. It is not red: it ends nothing on the phone. In the side bar
   a plain handset stands in the place of End and opens this page. When it happens beside something else, one note

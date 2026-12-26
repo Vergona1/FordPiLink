@@ -968,7 +968,10 @@ answer of the telephony service is looked up again before it counts as over. Whe
 it (by its Bluetooth address) can bring it back or say that it is over, and no other phone is asked meanwhile. Within
 8 s after it is back it must list the call; how long it takes is in the log ("the phone is back and lists its call").
 A telephony service that started again may not know of a call from before. Such a call is lost, not over, and while the
-phone's audio link is up it is not given up (10 min at most). Its sound is not brought to the car.
+phone's audio link is up it is not given up (10 min at most). Its sound cannot be brought to the car, so after 3 s
+the phone is told once to take it back (`refuse_audio`), until the call is listed again or over. The link that ends then
+says nothing of the call, which stays on the screen for up to 60 s more. The phone counts as here all that time and is
+not connected again. Whether a link that is up falls when it is refused has not been tried in the truck.
 
 An audio link that ends in a call was ended by somebody, on the phone or by another car kit, and is not asked for
 again: two car kits must not pull at one call. It is asked for after a sign of a fault only: Bluetooth was lost, the
@@ -980,8 +983,11 @@ end WirePlumber, which carries all sound and every hands-free link. The button f
 car on your iPhone". A request that nobody answers is the last one of the call.
 
 When the car takes the main sound during a call while no call stream of ours is open, its own Bluetooth probably has
-the call (`SpeechAudio::car_has_sound`). It is then not asked for until the car gives the sound back or the owner presses
-the button. A radio that was on before the call says nothing.
+the call (`SpeechAudio::car_has_sound`, `CallState::car_has_call`). So it has when it took the sound up to 3 s before the
+call was known here: both get a ring at about the same time. The call is then not asked for, unless the owner presses the
+button. When the car gives the sound back after 3 s or more of a connected call, somebody moved the call, perhaps to talk
+in private: it stays on the phone. When the car only rang, the call is asked for as any other. A radio that was on long
+before the call says nothing. All of this is a guess from one call; the times are not measured.
 
 `CallState::muted` speaks of the car's microphone and is false while another one is heard. A wish to mute outlives a
 short loss, and ends when the sound stays on the phone.

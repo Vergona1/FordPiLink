@@ -124,7 +124,7 @@ pub fn write_out(folder: &Path) -> Result<(), CoreError> {
 /// `true` when the last write to this file was cut off in the middle of a line.
 fn ends_inside_a_line(file: &mut fs::File) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let mut last = [b'\n'];
+    let mut last = *b"\n";
     let read = file
         .seek(SeekFrom::End(-1))
         .and_then(|_| file.read_exact(&mut last));

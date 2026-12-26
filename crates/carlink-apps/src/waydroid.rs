@@ -2203,12 +2203,14 @@ pub(crate) mod tests {
         }
 
         fn in_env(screen: bool, change: impl FnOnce(&mut WaydroidConfig)) -> Self {
+            // Two of them may run at once, and Windows lets only one write to the file.
             #[cfg(windows)]
             let scripts = [
                 (
                     "waydroid.cmd",
                     "@echo off\r\n\
-                     >>\"%~dp0calls\" echo %*\r\n\
+                     :log\r\n\
+                     2>nul (>>\"%~dp0calls\" echo %*) || goto log\r\n\
                      if \"%1 %2\"==\"session start\" del \"%~dp0down\" 2>nul\r\n\
                      if \"%1 %2\"==\"session stop\" >\"%~dp0down\" echo x\r\n\
                      if \"%1\"==\"status\" if exist \"%~dp0broken\" exit /b 1\r\n\
@@ -2228,7 +2230,8 @@ pub(crate) mod tests {
                 (
                     "helper.cmd",
                     "@echo off\r\n\
-                     >>\"%~dp0calls\" echo %*\r\n\
+                     :log\r\n\
+                     2>nul (>>\"%~dp0calls\" echo %*) || goto log\r\n\
                      if exist \"%~dp0refuse\" exit /b 1\r\n\
                      if exist \"%~dp0old\" if \"%1\"==\"drawn\" goto old\r\n\
                      if exist \"%~dp0old\" if \"%2\"==\"wait\" goto old\r\n\

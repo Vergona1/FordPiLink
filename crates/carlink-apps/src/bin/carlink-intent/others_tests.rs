@@ -393,3 +393,38 @@ fn names_come_back_from_their_copies_and_nothing_else_does() {
     assert_eq!(package_in("com.waze-Ab-C=="), Some("com.waze"));
     assert_eq!(package_in("~~Ab-C=="), None);
 }
+
+#[test]
+fn the_browser_profiles_of_the_settings_are_among_those_with_copies() {
+    let apps = carlink_core::Config::default().apps;
+    let youtube = apps.youtube.profile_dir;
+    let sign_in = PathBuf::from(format!("{}-signin", youtube.display()));
+    let pi = Pi::new("no-such-python");
+    for profile in [youtube, sign_in, apps.starlink.profile_dir] {
+        let profile = profile.to_str().unwrap().trim_start_matches('/').to_owned();
+        std::fs::create_dir_all(pi.at(&profile)).unwrap();
+        let groups = browsers(pi.dir.path()).unwrap();
+        let run = Run::Browser(pi.dir.path().join(&profile));
+        assert!(groups.iter().any(|g| g.run == run), "{profile}");
+    }
+}
+
+#[test]
+fn no_file_of_waze_is_copied_or_checked_twice() {
+    for (name, folder, file, _) in WAZE {
+        let folder: Vec<String> = folder.iter().map(|f| (*f).to_owned()).collect();
+        assert_eq!(form_in(&folder, file), None, "{name}");
+    }
+    assert_ne!(key_of(WAZE_PACKAGE), WAZE_PACKAGE);
+}
+
+#[test]
+fn half_of_a_new_network_gets_no_copy() {
+    let pi = Pi::new("no-such-python");
+    pi.write(
+        "etc/NetworkManager/system-connections/0a1b.new",
+        b"[connection]\nid=Half\n",
+    );
+    let answer = pi.keep();
+    assert!(said(&answer, "wifi.saved=1"), "{answer}");
+}

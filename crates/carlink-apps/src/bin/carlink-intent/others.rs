@@ -580,7 +580,11 @@ fn all_in(
     };
     let names = home.names()?.into_iter();
     // Half of a new file has a name with a dot in front or an ending like these.
-    let whole = |n: &String| !n.starts_with('.') && !n.ends_with(".tmp") && !n.contains(".fpl-");
+    // `.new` is a network that `wifi-add` has not finished.
+    let halves = [".tmp", ".new"];
+    let whole = |n: &String| {
+        !n.starts_with('.') && !n.contains(".fpl-") && !halves.iter().any(|end| n.ends_with(end))
+    };
     let names = names.filter(|n| whole(n) && wanted(n));
     let files = names.filter_map(|n| Some(plain(name_of(&[], &n)?, Vec::new(), n, form)));
     let mut files: Vec<Known> = files.collect();
@@ -640,8 +644,9 @@ fn bluetooth(root: &Path) -> Result<Vec<Group>> {
     }])
 }
 
-/// The sign-ins of every profile of Chromium: YouTube, the sign-in window, and each one
-/// that comes later beside them.
+/// The sign-ins of every profile of Chromium: YouTube, the sign-in window, Starlink, and each
+/// one that comes later beside them. A cookie for one session only is in the same file; the
+/// folder `Sessions` only has the open pages.
 fn browsers(root: &Path) -> Result<Vec<Group>> {
     let base = root.join("var/lib/carlink");
     let Some(all) = Folder::open(&base)? else {

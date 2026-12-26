@@ -42,7 +42,8 @@ as the numbers of the alerts. Compare the page with the official app on a phone 
   of a payment always counts as secret.
 - **Staying signed in**: the cookies are in the profile. Chromium writes them after up to 30 seconds, so a
   power cut right after signing in can lose it. Cookies that the site sets for one session only are kept too
-  (`--restore-last-session`; tried with Chrome on a PC, also after the browser was killed). How long a sign-in
+  (`--restore-last-session`; tried with Chrome on a PC, also after the browser was killed). They are in the same file
+  `Cookies`, which gets good copies against a power cut (section 3.10 of `ARCHITECTURE.md`). How long a sign-in
   lasts is up to Starlink.
 - **A code in single boxes** is typed at once and spread over them.
 - **Back** goes one page back; from the first page to the page of the dish. The bar at the right edge
@@ -52,7 +53,8 @@ as the numbers of the alerts. Compare the page with the official app on a phone 
 - **Without internet** there is a page of ours; the account loads by itself when the internet is back.
 - **Dark**: Chromium asks the site for dark colours. A site without them stays light.
 - **Memory**: after ten minutes out of sight the browser is closed (`close_after_min`).
-- **While driving** the rules are those of every other page: no typing while the keyboard is locked.
+- **While driving** nothing here is limited. Only an owner who switches off "Keyboard while moving" himself cannot type
+  then, as on every other page.
 - Settings > Apps > Starlink > Restart closes the browser; the sign-in stays.
 
 Settings are in `[apps.starlink]` of `deploy/carlink.example.toml`. `page_scale_pct` makes the page larger,

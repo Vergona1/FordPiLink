@@ -666,7 +666,7 @@ impl Resume {
             let every = if started { ASK_GAP } else { ASK_EVERY };
             let (other, own, front) = self.d.hub.read(|s| {
                 (
-                    s.phone.as_ref().is_some_and(|p| p.playing) || s.video.is_heard(),
+                    s.phone.as_ref().is_some_and(|p| p.playing) || s.video.open && s.video.playing,
                     s.local.as_ref().is_some_and(|n| n.playing),
                     s.front(),
                 )
@@ -918,7 +918,7 @@ impl Resume {
             !Seen::of(s).talks
                 && s.phone.is_none()
                 && !s.now.as_ref().is_some_and(|n| n.playing)
-                && !s.video.is_heard()
+                && !s.video.playing
         });
         quiet
             && !self.d.sounds.load(Ordering::SeqCst)
@@ -976,7 +976,7 @@ impl Resume {
             || self.d.hub.read(|s| {
                 s.phone.is_some()
                     || s.local.as_ref().is_some_and(|n| n.playing)
-                    || s.video.is_heard()
+                    || (s.video.open && s.video.playing)
             })
     }
 
@@ -1196,7 +1196,7 @@ impl Seen {
             front: s.front(),
             here: s.local.clone(),
             phone_plays: s.phone.as_ref().is_some_and(|p| p.playing),
-            video_plays: s.video.is_heard(),
+            video_plays: s.video.open && s.video.playing,
             talks: s.call.status != CallStatus::Idle || s.assistant.phase != AssistantPhase::Idle,
             route: route.map(|d| (nav.app.unwrap_or_default(), d)),
         }

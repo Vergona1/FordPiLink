@@ -15,8 +15,8 @@ phone-facing destination API with its web page.
 | `links.rs` | Short-link expansion: https only, allow-listed hosts, public IPs only, hop/time/body caps |
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
-| `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts, while the car stands |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
+| `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts, while the car stands |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |

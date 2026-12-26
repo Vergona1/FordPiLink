@@ -207,10 +207,9 @@ pub fn checked_url(raw: &str, allowed: &[String]) -> ServiceResult<Url> {
     Ok(url)
 }
 
-/// Reads the state of the page, and tells it whether the car stands.
-fn status_js(stands: bool) -> String {
-    let body = r#"
-  const said = window.__carlinkFull?.stand(STANDS) ?? null;
+fn status_js() -> String {
+    with_field(
+        r#"
   const v = document.querySelector('video');
   return {
     open: true,
@@ -221,12 +220,11 @@ fn status_js(stands: bool) -> String {
     volume_pct: v ? Math.round(v.volume * 100) : null,
     position_s: v ? v.currentTime : null,
     duration_s: v && isFinite(v.duration) ? v.duration : null,
-    fullscreen: STANDS && !!document.fullscreenElement,
-    full_screen: said,
+    fullscreen: !!document.fullscreenElement,
     text_field: report()
   };
-"#;
-    with_field(&body.replace("STANDS", &stands.to_string()))
+"#,
+    )
 }
 
 fn results_js(limit: usize) -> String {
@@ -681,9 +679,8 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let v = self
-            .script(inner, &status_js(self.motion().stands()))
-            .await?;
+        let js = full_screen::with_leave(self.motion().stands(), &status_js());
+        let v = self.script(inner, &js).await?;
         self.tell(&v);
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
@@ -1089,17 +1086,17 @@ mod tests {
             .await;
             let player = player_on(&browser, EventBus::new(8)).await;
             player.open().await.unwrap();
-            player.type_text("it's \"here\"").await.unwrap();
+            player.type_text("it's \"quixotic\"").await.unwrap();
             let calls = browser.calls();
             let count = |m: &str| calls.iter().filter(|(name, _)| name == m).count();
             assert_eq!(count("Input.dispatchKeyEvent"), enters, "{kind}");
             let typed: Vec<_> = calls
                 .iter()
-                .filter(|(_, p)| p.to_string().contains("here"))
+                .filter(|(_, p)| p.to_string().contains("quixotic"))
                 .collect();
             assert_eq!(typed.len(), 1, "the text is in no script");
             assert_eq!(typed[0].0, "Input.insertText");
-            assert_eq!(typed[0].1["text"], "it's \"here\"");
+            assert_eq!(typed[0].1["text"], "it's \"quixotic\"");
         }
     }
 

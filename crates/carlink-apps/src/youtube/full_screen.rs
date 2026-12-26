@@ -42,8 +42,20 @@ const fn refusal(motion: MotionState) -> &'static str {
 const fn farewell(motion: MotionState) -> &'static str {
     match motion {
         MotionState::Unknown => "Full screen ended: the car does not tell its speed",
-        _ => "Full screen ended: the car is moving",
+        MotionState::Moving => "Full screen ended: the car is moving",
+        // It moved for a moment, or the page was not looked at for too long.
+        MotionState::Parked | MotionState::Stopped => "Full screen ended. You can open it again",
     }
+}
+
+/// Tells the page whether the car stands, then reads its state with `status`, a
+/// script expression that gives an object.
+pub(super) fn with_leave(stands: bool, status: &str) -> String {
+    format!(
+        "(() => {{ const said = window.__carlinkFull?.stand({stands}) ?? null; \
+         const now = {status}; \
+         return {{ ...now, fullscreen: {stands} && now.fullscreen, full_screen: said }}; }})()"
+    )
 }
 
 impl YouTubePlayer {
@@ -135,6 +147,20 @@ impl YouTubePlayer {
             if inner.socket.is_some() && self.ensure(&mut inner, Start::Never).await.is_ok() {
                 self.publish(&mut inner).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_moving_car_is_said_to_move() {
+        use MotionState::{Moving, Parked, Stopped, Unknown};
+        assert!(farewell(Moving).contains("moving"));
+        for other in [Parked, Stopped, Unknown] {
+            assert!(!farewell(other).contains("moving"), "{other:?}");
         }
     }
 }

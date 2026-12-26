@@ -1137,6 +1137,7 @@ async fn car_taking_main_audio_preempts_speech_and_media_returns_later() {
         *closed.borrow() == Some(SpeechCloseReason::Preempted)
     })
     .await;
+    until("the car has the sound", || rig.handle.car_has_sound()).await;
     // The turn ends on the wire with the car's audio state, not ours.
     until("speech idle, audio still the car's", || {
         let modes = rig.car.observed().last_modes;
@@ -1172,6 +1173,7 @@ async fn car_taking_main_audio_preempts_speech_and_media_returns_later() {
         rig.car.change_modes(unborrow).await.expect("changeModes").0,
         200
     );
+    until("the sound is back", || !rig.handle.car_has_sound()).await;
     rig.report("media SETUP after the borrow", |r| {
         matches!(
             r,

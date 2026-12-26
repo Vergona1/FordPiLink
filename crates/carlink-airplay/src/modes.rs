@@ -303,6 +303,15 @@ impl ModesArbiter {
         }
     }
 
+    /// The transfer type the car asks for MainAudio, for the log.
+    pub fn audio_transfer(params: &Value) -> Option<i64> {
+        let resources = params.dict_array("resources")?;
+        let mut audio = resources.iter().rev();
+        audio
+            .find(|r| r.dict_i64("resourceID") == Some(2))?
+            .dict_i64("transferType")
+    }
+
     /// `true` when the params mention a resource or an app state, so a fresh
     /// `modesChanged` must follow the reply (spec 03 §9.3).
     pub fn mentions_state(params: &Value) -> bool {
@@ -742,6 +751,8 @@ mod tests {
             ]);
             Value::dict([("resources", Value::Array(vec![transfer]))])
         };
+        assert_eq!(ModesArbiter::audio_transfer(&resource(2, 3)), Some(3));
+        assert_eq!(ModesArbiter::audio_transfer(&resource(1, 3)), None);
         let mut arb = ModesArbiter::new(false);
         arb.begin_voice_turn();
         assert!(!arb.sound_is_cars());

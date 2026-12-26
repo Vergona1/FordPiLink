@@ -630,6 +630,10 @@ impl SpeechAudio for CarPlayHandle {
         self.is_streaming() && usable.load(Ordering::SeqCst)
     }
 
+    fn car_has_sound(&self) -> bool {
+        self.is_streaming() && self.audio_is_cars()
+    }
+
     /// Opens the car's microphone and speakers (spec 07 §4.4): TEARDOWN
     /// media, `modesChanged`, SETUP with `input: true`. `Denied` when a
     /// stream of equal or higher priority is active or the car borrowed

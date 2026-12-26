@@ -570,6 +570,8 @@ impl CarCommands {
                 let cancelled = lock(&self.hid).set_touch_enabled(ours, mono_ms());
                 tracing::info!(
                     reason = params.dict_str("reasonStr").unwrap_or(""),
+                    // 1 takes, 2 gives back, 3 borrows, 4 returns what was borrowed.
+                    audio_transfer = ModesArbiter::audio_transfer(params),
                     audio_taken = outcome.audio_taken_by_car,
                     screen_taken = outcome.screen_taken_by_car,
                     "changeModes from the car"

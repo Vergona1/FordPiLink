@@ -443,6 +443,11 @@ pub trait SpeechAudio: Send + Sync {
     /// `true` when a CarPlay session is streaming and the car lists a usable
     /// PCM format for this kind.
     fn is_available(&self, kind: SpeechKind) -> bool;
+    /// `true` when the car plays its own sound right now: the radio, or a call on its
+    /// own Bluetooth. Also while a stream of ours has it only for a time.
+    fn car_has_sound(&self) -> bool {
+        false
+    }
     /// Pauses/tears down media audio, claims MainAudio, sets up the duplex
     /// stream and returns it. Fails with `Unavailable` without a session,
     /// `Denied` while a higher-priority stream is active, `NotSupported`

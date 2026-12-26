@@ -16,6 +16,7 @@ pub mod overlay;
 mod pages;
 pub(crate) mod people;
 pub mod phone;
+pub(crate) mod places;
 pub(crate) mod roll;
 pub mod search;
 pub mod settings;

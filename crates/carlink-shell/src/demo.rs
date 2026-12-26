@@ -18,6 +18,7 @@ use carlink_core::ipc::{
 use carlink_core::ipc::{PairedDevice, PairingState, SettingsSnapshot};
 use carlink_core::media::DisplayInfo;
 use carlink_core::nav::{Guidance, GuidanceState, NavAction, Turn, TurnKind};
+use carlink_core::routine::{PlaceCard, PlaceKind, RoutineCommand, Suggested, UsualPlace};
 use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
@@ -298,6 +299,7 @@ pub struct FakeDaemon {
     /// Seconds the first call has been connected; `None` once the second one rang.
     waiting_in: Option<u8>,
     spotify: SpotifyStatus,
+    places: Vec<UsualPlace>,
     wifi: WifiState,
     /// The network that is being joined, with its password, and the seconds left.
     wifi_join: Option<(WifiNetwork, Option<WifiPassword>, u8)>,
@@ -348,6 +350,57 @@ fn with_other_size(display: DisplayInfo) -> DisplayInfo {
             .and_then(|i| u8::try_from(i).ok())
             .or(display.other_area),
         ..display
+    }
+}
+
+/// Usual places that somebody could have after some weeks.
+pub fn places() -> Vec<UsualPlace> {
+    let place = |id: u32, name: &str, visits: u32, far_m: u32| UsualPlace {
+        id,
+        name: name.to_owned(),
+        visits,
+        far_m: Some(far_m),
+        ..UsualPlace::default()
+    };
+    vec![
+        UsualPlace {
+            kind: Some(PlaceKind::Home),
+            ..place(1, "Home", 41, 300)
+        },
+        UsualPlace {
+            guess: Some(PlaceKind::Work),
+            ..place(2, "", 19, 13_100)
+        },
+        place(3, "Lakeside Gym", 8, 6_400),
+        place(4, "Example Market", 6, 2_900),
+        place(5, "", 3, 21_700),
+        UsualPlace {
+            hidden: true,
+            ..place(6, "Sample Street", 3, 9_800)
+        },
+    ]
+}
+
+/// The card over the map for a morning with them.
+pub fn place_card() -> PlaceCard {
+    let place = |place: u32, name: &str, far_m: u32| Suggested {
+        place,
+        name: name.to_owned(),
+        guess: None,
+        far_m: Some(far_m),
+    };
+    PlaceCard {
+        id: 1,
+        first: Suggested {
+            guess: Some(PlaceKind::Work),
+            ..place(2, "Work", 13_100)
+        },
+        others: vec![
+            place(3, "Lakeside Gym", 6_400),
+            place(4, "Example Market", 2_900),
+        ],
+        on_the_way: false,
+        timeout_s: 20,
     }
 }
 
@@ -449,9 +502,11 @@ impl FakeDaemon {
                 pick_up: true,
                 play_at_start: true,
                 shorts_autoplay: false,
+                suggest_places: true,
                 look: Default::default(),
                 map_scale_pct: Some(70),
             },
+            places: places(),
             pairing: PairingState::default(),
             pairings: 0,
             recents: vec![Destination::from_coords(
@@ -603,6 +658,39 @@ impl FakeDaemon {
         }
     }
 
+    fn routine_cmd(&mut self, cmd: RoutineCommand) {
+        let find = |places: &mut Vec<UsualPlace>, id: u32| places.iter().position(|p| p.id == id);
+        match cmd {
+            RoutineCommand::Go { .. } | RoutineCommand::Close { .. } => {
+                return self.push(ShellEvent::PlaceCard { card: None });
+            }
+            RoutineCommand::List => {}
+            RoutineCommand::DeleteAll => self.places.clear(),
+            RoutineCommand::Delete { place } => self.places.retain(|p| p.id != place),
+            RoutineCommand::SetKind { place, kind } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    let name = kind.map_or(String::new(), |kind| kind.name().to_owned());
+                    let place = &mut self.places[i];
+                    (place.kind, place.guess, place.name) = (kind, None, name);
+                }
+            }
+            RoutineCommand::Rename { place, name } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    self.places[i].name = name;
+                    self.places[i].guess = None;
+                }
+            }
+            RoutineCommand::Hide { place, hidden } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    self.places[i].hidden = hidden;
+                }
+            }
+        }
+        self.push(ShellEvent::UsualPlaces {
+            items: self.places.clone(),
+        });
+    }
+
     /// Answers one command from the shell.
     pub fn handle(&mut self, cmd: ShellCommand) {
         match cmd {
@@ -697,6 +785,7 @@ impl FakeDaemon {
             }
             ShellCommand::Pairing(cmd) => self.pairing_cmd(cmd),
             ShellCommand::Wifi(cmd) => self.wifi_cmd(cmd),
+            ShellCommand::Routine(cmd) => self.routine_cmd(cmd),
             ShellCommand::Assistant { start } => {
                 if start {
                     self.assistant_active = true;
@@ -1268,6 +1357,7 @@ impl FakeDaemon {
             "general.pick_up" => put(&mut self.settings.pick_up, value),
             "general.play_at_start" => put(&mut self.settings.play_at_start, value),
             "apps.youtube.shorts_autoplay" => put(&mut self.settings.shorts_autoplay, value),
+            "nav.suggest_places" => put(&mut self.settings.suggest_places, value),
             "phone.play_audio" => put(&mut self.settings.phone_audio, value),
             "phone.to_spotify" => put(&mut self.settings.phone_to_spotify, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),

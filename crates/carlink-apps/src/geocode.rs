@@ -761,6 +761,33 @@ impl NominatimGeocoder {
         let v = send_json(self.client.get(url)).await?;
         parse_nominatim(&v).ok_or_else(|| ServiceError::not_found("no place matched"))
     }
+
+    /// The street at a point, which is told to about ten metres.
+    pub async fn street(&self, at: GeoPoint) -> ServiceResult<String> {
+        if !self.gate.wait_turn(ONE_OFF_WAIT).await {
+            return Err(ServiceError::unavailable(
+                "geocoder busy, one request per second",
+            ));
+        }
+        let url = format!(
+            "{}/reverse?lat={:.4}&lon={:.4}&format=jsonv2&zoom=17&accept-language={}",
+            self.base,
+            at.lat,
+            at.lon,
+            enc(&self.language)
+        );
+        let v = send_json(self.client.get(url)).await?;
+        parse_street(&v).ok_or_else(|| ServiceError::not_found("no street there"))
+    }
+}
+
+/// Nominatim `jsonv2` reverse reply: the street, or else the part of the town.
+fn parse_street(v: &Value) -> Option<String> {
+    ["road", "neighbourhood", "suburb", "village", "town"]
+        .iter()
+        .find_map(|key| str_at(v, &["address", key]))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
 }
 
 /// Nominatim `jsonv2` search reply: the first match, with string coordinates.
@@ -1170,6 +1197,12 @@ mod tests {
             "display_name": "Shell, 1 Main St, Austin"}]);
         assert_eq!(parse_nominatim(&unnamed).unwrap().name, "Shell");
         assert!(parse_nominatim(&json!([])).is_none());
+
+        let street = json!({"address": {"house_number": "1", "road": "Invented Street"}});
+        assert_eq!(parse_street(&street).as_deref(), Some("Invented Street"));
+        let suburb = json!({"address": {"suburb": "Nowhere"}});
+        assert_eq!(parse_street(&suburb).as_deref(), Some("Nowhere"));
+        assert!(parse_street(&json!({"error": "Unable to geocode"})).is_none());
         assert!(parse_nominatim(&json!([{"lat": "abc", "lon": "1"}])).is_none());
         assert!(
             parse_nominatim(&json!([{"lat": "0", "lon": "0", "name": "null island"}])).is_none()

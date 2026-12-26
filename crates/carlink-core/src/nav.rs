@@ -133,6 +133,9 @@ pub enum DestinationSource {
     Favourite,
     /// A contact's address.
     Contact,
+    /// A place that was learned from earlier drives. It stays out of the recents and
+    /// of what a phone or the web page is told.
+    Learned,
 }
 
 /// A share URL that only its own app understands.

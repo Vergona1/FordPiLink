@@ -103,6 +103,10 @@ pub trait Navigator: Send + Sync {
     }
     /// Current status.
     async fn status(&self) -> ServiceResult<NavStatus>;
+    /// Names of the places where a drive at this time usually goes, the likeliest first.
+    async fn usual_now(&self) -> ServiceResult<Vec<String>> {
+        Err(ServiceError::not_supported("no places are learned here"))
+    }
     /// Most recent destinations, newest first.
     async fn recents(&self, limit: usize) -> ServiceResult<Vec<Destination>>;
 }

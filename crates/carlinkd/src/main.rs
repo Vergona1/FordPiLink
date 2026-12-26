@@ -16,6 +16,7 @@ mod logging;
 mod media;
 mod pair;
 mod phone_sound;
+mod places;
 mod report;
 mod resume;
 mod settings;

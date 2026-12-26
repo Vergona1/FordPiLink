@@ -470,6 +470,7 @@ async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
         pick_up: cfg.general.pick_up,
         play_at_start: cfg.general.play_at_start,
         shorts_autoplay: cfg.apps.youtube.shorts_autoplay,
+        suggest_places: cfg.nav.suggest_places,
         look: cfg.shell.look(),
         map_scale_pct: src.android.map_scale(),
     }

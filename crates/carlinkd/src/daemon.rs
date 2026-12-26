@@ -30,6 +30,7 @@ use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
 use crate::phone_sound::{self, EitherMusic, PhoneSound};
+use crate::places::{self, Places};
 use crate::resume::{self, Resume};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
@@ -616,6 +617,19 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         };
         flush::keep(braces.clone(), copy, stop_rx.clone())
     });
+    let places = Places::new(places::Deps {
+        hub: hub.clone(),
+        settings: settings.clone(),
+        vehicle: vehicle_bus.clone(),
+        clock: clock.clone(),
+        maps: apps.maps.clone(),
+        file: cfg.general.data_dir.join("usual_places.json"),
+    });
+    apps.maps.learns_from(places.clone());
+    let (learns, stop_rx) = (places.clone(), shutdown.clone());
+    restarting("usual places", &shutdown, move || {
+        learns.clone().run(stop_rx.clone())
+    });
     let last_drive = Resume::new(resume::Deps {
         hub: hub.clone(),
         events: events.clone(),
@@ -653,6 +667,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         spotify: apps.spotify,
         android: apps.android,
         wifi,
+        places,
     });
     tasks.needed(
         "screen connection",

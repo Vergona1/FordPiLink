@@ -277,6 +277,9 @@ Settings:
   not look around while a network is joined. A password is typed only while `keyboard_allowed`; it stays in the shell
   until the network is joined or the page is left, `Debug` does not show it, and its memory is wiped. In the demo
   every password works except `00000000`.
+- Usual places (`ui::places`): the card over a map answers with `RoutineCommand::Go` or `Close`; a card that has just
+  come takes no tap for 0.4 s. The settings ask for the list when their page opens and after each change. Pictures:
+  `place`, `place-named`, `place-alone`, `places` and its pages.
 - One level per page, each with Back: Driving, Spotify, Display, Bluetooth, Vehicle (outside temperature,
   range and fuel, "Not known" when the car says nothing) and About.
 - The Assistant line shows the estimated cost of today and of the month and the daily

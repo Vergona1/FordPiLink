@@ -18,6 +18,7 @@ use carlink_core::ipc::{
     PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
 };
 use carlink_core::nav::MapTurn;
+use carlink_core::routine::RoutineCommand;
 use carlink_core::wifi::WifiCommand;
 use carlink_core::{
     AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
@@ -32,6 +33,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 
 use crate::hub::{Hub, Snapshot};
+use crate::places::{Places, without_place};
 use crate::settings::Settings;
 use crate::watch::gate;
 use crate::wifi::Wifi;
@@ -67,6 +69,7 @@ pub struct Services {
     /// Hears of the colours the owner chose.
     pub android: Arc<dyn AndroidHost>,
     pub wifi: Wifi,
+    pub places: Arc<Places>,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -217,6 +220,8 @@ async fn replay(
 }
 
 async fn write(writer: &mut OwnedWriteHalf, event: &ShellEvent) -> Result<(), CoreError> {
+    let blank = without_place(event);
+    let event = blank.as_ref().unwrap_or(event);
     let line = match encode_line(event) {
         Ok(line) => line,
         Err(e) => {
@@ -293,8 +298,10 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::CancelNavigation
         | C::ResolveArrival { .. }
         | C::TurnMapWithCar
+        | C::Routine(RoutineCommand::Go { .. })
         | C::TypeText { .. } => Lane::Screen,
-        C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
+        C::Routine(_)
+        | C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
     }
 }
 
@@ -309,6 +316,7 @@ fn replaces_launch(command: &ShellCommand) -> bool {
     match command {
         ShellCommand::Navigate { action, .. } => *action != carlink_core::NavAction::Save,
         ShellCommand::ResolveArrival { accept, .. } => *accept,
+        ShellCommand::Routine(RoutineCommand::Go { .. }) => true,
         ShellCommand::Video(VideoCommand::Play { .. }) => true,
         _ => false,
     }
@@ -329,7 +337,8 @@ fn trouble(name: &str) -> &'static str {
         "find_fuel" => "Could not find fuel stations",
         // The answer of `navigate` carries its own failure; what is left is the list.
         "navigate" | "get_recents" => "Could not load the last destinations",
-        "resolve_arrival" => "Could not start the navigation",
+        "resolve_arrival" | "routine.go" => "Could not start the navigation",
+        "routine" => "Could not change the places",
         "type_text" => "Could not type the text",
         "music.search" => "Could not search for music",
         "music.play" | "music.resume" | "music.radio" => "Could not play the music",
@@ -432,6 +441,8 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
         C::Pairing(_) => "pairing",
         C::Wifi(_) => "wifi",
+        C::Routine(RoutineCommand::Go { .. }) => "routine.go",
+        C::Routine(_) => "routine",
         C::Assistant { .. } => "assistant",
         C::Dictate { .. } => "dictate",
         C::SetSetting { .. } => "set_setting",
@@ -772,6 +783,18 @@ async fn perform(
                 // The screen already shows what it asked for.
                 let wifi = to.hub.read(|s| s.wifi.clone());
                 to.hub.tell(ShellEvent::Wifi(wifi));
+            }
+            return done;
+        }
+        ShellCommand::Routine(command) => {
+            // The card asks for no list, and the settings for one after each change.
+            let listed = !matches!(
+                command,
+                RoutineCommand::Go { .. } | RoutineCommand::Close { .. }
+            );
+            let done = to.places.perform(command).await;
+            if listed {
+                let _ = reply.send(to.places.list().await).await;
             }
             return done;
         }
@@ -1249,10 +1272,20 @@ pub(crate) mod tests {
         hub.show(ShellEvent::Foreground {
             app: AppId::Browser,
         });
+        let settings = Arc::new(Settings::new(cfg, std::collections::BTreeMap::new()));
+        let bus = carlink_core::VehicleBus::new(5_000);
+        let places = Places::new(crate::places::Deps {
+            hub: hub.clone(),
+            settings: settings.clone(),
+            clock: Arc::new(crate::resume::CarClock::new(bus.clone(), 5_000)),
+            vehicle: bus,
+            maps: apps.maps.clone(),
+            file: dir.join("usual_places.json"),
+        });
         let services = Services {
             hub,
             events,
-            settings: Arc::new(Settings::new(cfg, std::collections::BTreeMap::new())),
+            settings,
             refresh: Arc::new(Notify::new()),
             triggers: mpsc::channel(1).0,
             navigator: apps.navigator,
@@ -1267,6 +1300,7 @@ pub(crate) mod tests {
             spotify: apps.spotify,
             android: apps.android,
             wifi: Wifi::default(),
+            places,
         };
         (Arc::new(services), stop)
     }

@@ -333,6 +333,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   at its top right asks at once and says "Asking" for 6 s; while the page is open it is also asked every 12 s, for
   3 minutes. The note does not come again before the link has worked.
 - Driving has "Play music at startup" below "Pick up where I left off". Neither needs the other.
+- **Places** has the switch "Suggest places", "Delete learned places" (a second tap) and one row for each place, those
+  with the most drives first. What only looks like Home or Work has a question mark and "Confirm". The page of a place
+  says what it is, its name, whether it is suggested, from how many drives it is known, and deletes it.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.
 
@@ -347,6 +350,11 @@ of the home screen that a card touches is left out with its name.
   Close. A long answer shows its end, after an ellipsis. Over the buttons of a call it has two lines.
 - **Incoming call, arrival**: at the top, with buttons of the full width. They may cover an app until
   they are answered.
+- **Usual place** ("Going to Work?"): over a map only, in the same place and form. Go, up to two other places beside
+  each other in the letters of the second line ("Home?" while that is a guess), and "Not now". The second line says
+  why: "As usual at this time" or "On your usual way" with the distance, or that it is a guess and what Go saves. It
+  goes by itself after 20 s, and never lies over a route, a call, the assistant or another card. For the first 0.4 s
+  it takes no tap: the finger was on its way to the map.
 - **Message**: two lines and two messages at most, 4 s, to the right margin; 620 px over an app, and there only
   when it is a warning or an error. It says what happened and what helps, never why in the words of a program. On the phone
   screen with a call only one, and never over its buttons.

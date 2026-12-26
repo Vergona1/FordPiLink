@@ -26,6 +26,7 @@ use crate::theme::Palette;
 use crate::tiles;
 use crate::ui::calls;
 use crate::ui::home::paint_app;
+use crate::ui::places::page_title;
 use crate::ui::roll::{Frame, Lying, TOP_BAR};
 use crate::ui::widgets::Look;
 
@@ -64,7 +65,7 @@ pub(super) enum End<'a> {
 
 /// What a button in a row is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Button<'a> {
+pub(super) enum Button<'a> {
     /// The word on it.
     Does(&'a str),
     /// It asks for a second tap.
@@ -145,10 +146,23 @@ impl Group {
         end: End<'_>,
         enabled: bool,
     ) -> bool {
+        self.row_of(pen, ("setting", name), name, hint, end, enabled)
+    }
+
+    /// The same for a row whose name is not the only one: `salt` tells it apart.
+    pub(super) fn row_of(
+        &mut self,
+        pen: &Pen<'_>,
+        salt: impl std::hash::Hash + std::fmt::Debug,
+        name: &str,
+        hint: Option<&str>,
+        end: End<'_>,
+        enabled: bool,
+    ) -> bool {
         let (r, p) = (self.place(), &pen.p);
         // Of a row at the edge of a list only the part that one sees takes a tap.
         let reach = self.list.map_or(Some(r), |list| list.reach(r));
-        let response = reach.map(|reach| pen.hit(reach, ("setting", name)));
+        let response = reach.map(|reach| pen.hit(reach, salt));
         if let Some(response) = response.as_ref().filter(|_| enabled) {
             pen.press(r, GROUP_RADIUS, response);
         }
@@ -211,7 +225,7 @@ impl Group {
 
     /// The next row: the icon of an app, a name, words below it, and a button. Only
     /// the button takes a tap: a finger that moves the list must not start a thing.
-    fn button(
+    pub(super) fn button(
         &mut self,
         pen: &Pen<'_>,
         app: Option<&AppId>,
@@ -247,7 +261,7 @@ impl Group {
 
     /// The next row: its name, words below it, and pills to choose from. Returns the one
     /// that was tapped and does not hold already.
-    fn choices(
+    pub(super) fn choices(
         &mut self,
         pen: &Pen<'_>,
         name: &str,
@@ -310,7 +324,7 @@ pub(super) fn column(pen: &Pen<'_>) -> Rect {
     area(LEFT, FIRST, width, pen.g.height - FIRST)
 }
 
-fn set(key: &str, value: serde_json::Value) -> UiAction {
+pub(super) fn set(key: &str, value: serde_json::Value) -> UiAction {
     UiAction::Send(ShellCommand::SetSetting {
         key: key.to_owned(),
         value,
@@ -327,8 +341,12 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
     ) {
         let pen = &Pen::new(ui, l, p);
+        let of_places = page_title(self, self.stack.page());
         let title = match self.stack.page() {
             SettingsPage::Main => return self.draw_settings_main(pen, a),
+            SettingsPage::Places | SettingsPage::Place | SettingsPage::PlaceName => {
+                of_places.as_deref().unwrap_or_default()
+            }
             SettingsPage::Apps => "Apps",
             SettingsPage::Driving => "Driving",
             SettingsPage::Spotify => "Spotify",
@@ -343,6 +361,12 @@ impl ShellApp {
             SettingsPage::Main => {}
             SettingsPage::Apps => self.draw_apps(pen, a),
             SettingsPage::Driving => self.draw_driving(pen, a),
+            SettingsPage::Places => self.draw_places(pen, a),
+            SettingsPage::Place => self.draw_place(pen, a),
+            SettingsPage::PlaceName => {
+                let now_ms = self.now_ms();
+                self.draw_place_name(pen, l, a, now_ms);
+            }
             SettingsPage::Spotify => self.draw_spotify(pen, a),
             SettingsPage::Vehicle => self.draw_vehicle(pen),
             SettingsPage::About => self.draw_about(pen),
@@ -384,6 +408,12 @@ impl ShellApp {
                 "Driving",
                 s.default_nav_app.display_name(),
                 Some(SettingsPage::Driving),
+                None,
+            ),
+            (
+                "Places",
+                if s.suggest_places { "On" } else { "Off" },
+                Some(SettingsPage::Places),
                 None,
             ),
             (
@@ -432,6 +462,9 @@ impl ShellApp {
             }
         }
         if let Some(page) = to {
+            if page == SettingsPage::Places {
+                return self.open_place_page(page);
+            }
             self.list = crate::ui::roll::List::default();
             self.stack.open_page(page);
         }
@@ -1003,12 +1036,12 @@ impl ShellApp {
         waits.then_some(*since)
     }
 
-    fn is_asked(&self, id: &str) -> bool {
+    pub(super) fn is_asked(&self, id: &str) -> bool {
         self.asked_since(id).is_some()
     }
 
     /// Takes a tap on something that needs two. `true` for the second one.
-    fn second_tap(&mut self, id: &str) -> bool {
+    pub(super) fn second_tap(&mut self, id: &str) -> bool {
         let (now_ms, since) = (self.now_ms(), self.asked_since(id));
         // Two taps in a row are one that was meant for something else.
         let sure = since.is_some_and(|s| now_ms.saturating_sub(s) >= FORGET_SOON_MS);

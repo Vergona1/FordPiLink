@@ -79,6 +79,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "search_places",
     "find_fuel",
     "navigation_status",
+    "usual_destinations",
     "trip_progress",
     "phone_find_contact",
     "phone_status",
@@ -635,6 +636,12 @@ fn build_definitions() -> Vec<ToolDef> {
             empty(),
         ),
         t(
+            "usual_destinations",
+            Group::Navigation,
+            "Names of the places where the driver usually goes from here at this time, the likeliest first. Only when he asks for that, for example \"where do I usually go now\". Pass a name on to navigate as it is.",
+            empty(),
+        ),
+        t(
             "phone_call",
             Group::Phone,
             "Call a contact or a number. The first call reads back who will be called; call again with confirmed true only after the driver says yes.",
@@ -1149,8 +1156,14 @@ impl CarTools {
             "find_fuel" => self.find_fuel(args).await,
             "cancel_navigation" => self.nav_op(self.deps.navigator.cancel().await).await,
             "navigation_status" => {
-                let st = self.deps.navigator.status().await?;
+                let mut st = self.deps.navigator.status().await?;
                 let by_hand = st.navigating && st.destination.is_none();
+                if !self.in_session {
+                    // Where he usually goes is for the driver alone.
+                    st.destination = st
+                        .destination
+                        .filter(|d| d.source != DestinationSource::Learned);
+                }
                 Ok(ok_with(json!({
                     "ready": st.ready,
                     "navigating": st.navigating,
@@ -1161,6 +1174,7 @@ impl CarTools {
                     ),
                 })))
             }
+            "usual_destinations" => self.usual_destinations().await,
             "phone_call" => self.phone_call(args).await,
             "phone_answer" => self.phone_op(self.deps.telephony.answer().await).await,
             "phone_hang_up" => {
@@ -1405,6 +1419,20 @@ impl CarTools {
             "candidates": candidate_names(&outcome),
             "note": open_step(outcome.status).map(str::to_owned).or(outcome.reason),
         })))
+    }
+
+    /// Names only: where the places are stays in the car.
+    async fn usual_destinations(&self) -> ServiceResult<Value> {
+        if !self.in_session {
+            return Err(ServiceError::denied(
+                "only the driver can ask for this, by voice",
+            ));
+        }
+        let names = self.deps.navigator.usual_now().await?;
+        let note = names
+            .is_empty()
+            .then_some("Not enough was learned to say where he goes at this time.");
+        Ok(ok_with(json!({"places": names, "note": note})))
     }
 
     async fn add_stop(&self, args: &Value) -> ServiceResult<Value> {
@@ -2260,7 +2288,7 @@ mod tests {
         let defs = definitions();
         let names: HashSet<&str> = defs.iter().map(|d| d.name).collect();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 13 + 10 + 13 + 5 + 1 + 3);
+        assert_eq!(defs.len(), 13 + 10 + 14 + 5 + 1 + 3);
         for d in defs {
             assert_eq!(
                 d.input_schema["additionalProperties"],

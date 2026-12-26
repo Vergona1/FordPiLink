@@ -342,6 +342,9 @@ Implementation (Android app in Waydroid; launch with `waydroid shell am start -a
 - Google Maps: `google.navigation:q=<urlencoded destination or lat,lon>` (append `&avoid=t` for tolls).
 - Bring the app to the foreground on the car screen. Returns `{"ok":true,"app":"waze","destination":"..."}`. No confirmation required. Timeout 5 s.
 - With a text query Waze may show a result picker instead of starting guidance; prefer `search_places` first and pass coordinates.
+- "home", "work" and the owner's names for usual places work as a destination too (ARCHITECTURE 3.9.1). A place that only
+  looks like Home or Work is not driven to: the driver has to confirm it once. `usual_destinations` answers "where do I
+  usually go now" with names, in a voice session only.
 - This same tool is the entry point for "send address from phone" (other spec): any component can call it over the loopback MCP endpoint.
 
 ### 6.2 `search_places`

@@ -79,6 +79,7 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::FindFuel { .. } => "find_fuel",
         ShellCommand::GetRecents => "get_recents",
         ShellCommand::ResolveArrival { .. } => "resolve_arrival",
+        ShellCommand::Routine(_) => "routine",
         ShellCommand::TypeText { .. } => "type_text",
         ShellCommand::Dictate { .. } => "dictate",
         ShellCommand::Music(_) => "music",

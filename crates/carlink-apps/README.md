@@ -53,7 +53,8 @@ phone-facing destination API with its web page.
 Read from the `carlink-core` TOML config. Sections used here:
 
 - `[nav]` `default_app`, `auto_start`, `stale_after_hours`, `recents_path`,
-  `recents_limit`, `home`, `work`, `fuel_search_radius_km`, `fuel_range_fraction`
+  `recents_limit`, `home`, `work`, `fuel_search_radius_km`, `fuel_range_fraction`,
+  `suggest_places`, `look_up_streets` (usual places, `routine`)
 - `[nav.geocoder]` `order`, `min_chars`, `timeout_ms`, `max_results`,
   `google_key_file`, `mapbox_key_file`, and the base URLs (`nominatim_base` is the last resort)
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`

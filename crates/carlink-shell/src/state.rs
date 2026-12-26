@@ -263,6 +263,10 @@ pub struct ShellState {
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
     pub arrival: Option<Arrival>,
+    /// The question about a usual place.
+    pub(crate) place_card: Option<crate::ui::places::ShownCard>,
+    /// The usual places, once the settings have asked for them.
+    pub usual_places: Option<Vec<carlink_core::routine::UsualPlace>>,
     /// An app to open as if it was tapped, until the shell has done so.
     pub open_again: Option<AppId>,
     /// Now playing.
@@ -355,6 +359,8 @@ impl Default for ShellState {
             turns: None,
             recents: Vec::new(),
             arrival: None,
+            place_card: None,
+            usual_places: None,
             open_again: None,
             now_playing: None,
             told_playing: None,
@@ -417,6 +423,7 @@ impl ShellState {
                 // Events and answers are not replayed: a new daemon does not know
                 // this arrival, nor the requests the old one was working on.
                 self.arrival = None;
+                self.place_card = None;
                 // Nobody counts it down any more.
                 self.turns = None;
                 self.suggestions = None;
@@ -497,6 +504,13 @@ impl ShellState {
                     again: false,
                 });
             }
+            ShellEvent::PlaceCard { card } => {
+                self.place_card = card.map(|card| crate::ui::places::ShownCard {
+                    card,
+                    at_ms: now_ms,
+                });
+            }
+            ShellEvent::UsualPlaces { items } => self.usual_places = Some(items),
             ShellEvent::ContinueRoute {
                 destination,
                 timeout_s,

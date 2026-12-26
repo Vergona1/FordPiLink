@@ -56,6 +56,7 @@ pub mod navigation;
 pub mod pairing;
 pub mod process;
 pub mod router;
+pub mod routine;
 pub mod seal;
 pub mod setup;
 pub mod sharpness;
@@ -151,6 +152,8 @@ pub struct AppsDeps {
 pub struct Apps {
     /// Navigation: destinations, places, fuel and cancel.
     pub navigator: Arc<dyn Navigator>,
+    /// The same, for whoever knows the usual places.
+    pub maps: Arc<navigation::NavigationService>,
     /// Spotify, with the one-media-owner rule applied.
     pub music: Arc<dyn MusicPlayer>,
     /// YouTube, with the one-media-owner rule applied.
@@ -658,7 +661,8 @@ pub async fn start(
         wishes.clone(),
     ));
     Ok(Apps {
-        navigator: nav,
+        navigator: nav.clone(),
+        maps: nav,
         music,
         video,
         launcher,

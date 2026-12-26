@@ -446,6 +446,58 @@ The music has a switch of its own, `general.play_at_start` ("Play music at start
 - When only the daemon starts again (same boot id), there is no card and nothing is started behind
   the screen.
 
+### 3.9.1 Usual places
+
+`carlink_apps::routine` (the thinking, without file, clock or network) and `carlinkd::places` (the car, the file and
+the card). Switch `nav.suggest_places` ("Suggest places" in Settings, Places), on. Off ends learning and
+suggesting within a second; what was learned stays until it is deleted.
+
+*Drives.* Once a second: position, gear, the right time. A drive begins 150 m from where the car stood and ends after
+ten minutes in P (20 without a known gear). A shorter stop belongs to the drive, also with the power off. The drive is
+saved at its start, in P and every 3 min, so after a power cut the next start knows the end: where the car is then, or
+the last saved point when it was moved. Points that no car can have reached are left out. Ends within 200 m are one
+place; drives of less than 300 m are none.
+
+*Time.* The Pi has no battery for its clock. Only `resume::Clock` counts (GPS time of the car, or a clock that the
+network has set). A drive that began before that gets its time later; one without any counts for the place only, and
+without the time there is no suggestion.
+
+*The guess.* Each earlier drive speaks for its end by how much it was like this one: hour (75 min), weekday (0.4 for
+another day of the working week, 0.1 for the weekend against it) and start. Newer drives of the same kind take the
+weight of older ones; time alone halves it in 45 days. The first place is named only with 60 % of the weight, at least
+three such drives on three days, and two of the last three going there; or when the drives of the last three such
+weekdays all went to a place that belongs to that day. It is left out when the car is there, drives away from it or is
+much further away than ever before. In the tests a new job is suggested within its first nine working days, and the
+old one is silent after two.
+
+*The usual way.* For each pair of places the squares of about a kilometre that the drives crossed. It serves the guess
+and the words "On your usual way", which are said only while the car is on it. No route is chosen by it: Waze takes a
+destination and finds its own way, and its link has no way to name one.
+
+*The card* (`ShellEvent::PlaceCard`) comes when Waze or Google Maps came to the front, once the app has its picture
+and nothing else goes on (1.5 s), after `may_have_route` has said no. The time and the position are waited for up to 3
+min; 20 s after they are there it does not come any more, nor after a route that ran over the same map. Opening the
+app never waits for it. It stays 20 s, comes twice in a drive at most, and not again after an answer. Go is
+`Navigator::navigate` in the app that is open. Whether the car moves makes no difference.
+
+*Names.* Home (where the car stands most) and Work (long stays on five working days in four weeks) are guesses until
+the owner confirms them, by Go on the card or in the settings. With two homes there is none. Others: the owner's name,
+an earlier destination there, or the street. The street is asked once from `nav.geocoder.nominatim_base`, only for
+places with three visits and no stay of four hours or more, more than 500 m from Home and Work, and only once Home is
+known, so that neither of them is asked about; `nav.look_up_streets = false` ends that.
+
+*What is kept.* `<data_dir>/usual_places.json` (0600, replaced as a whole): the places with coordinates, names and
+counts (80 at most), the drives between them with their local times (600 at most, a year at most), the squares of 40
+ways, and the open drive with its last point. The file is not encrypted: who has the card can read it. "Delete learned
+places" removes it. A route that runs is in `last_drive.json` until the next one.
+
+*Who gets what.* Logs: that a card came, and how many others were on it. The car screen: names and distances in
+steps of 100 m, no coordinates (`places::without_place`). The connection of the screen has no password, so a program
+that runs on the Pi could ask for the same. Phones and the web page: nothing; such a destination
+(`DestinationSource::Learned`) is not in the recents. The service of the assistant: names only, and only when the
+driver asks (`usual_destinations`, or "take me to work"); a client of the MCP server gets none. Waze or Google Maps:
+the destination, when Go is tapped.
+
 ### 3.10 Power cuts
 
 The truck feeds the Pi through the USB-C cable and cuts it without a word, at the end of every drive. Nothing
@@ -1342,7 +1394,7 @@ Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refe
 |---|---|
 | YouTube | `youtube_search`, `youtube_play`, `youtube_pause`, `youtube_resume`, `youtube_mute`, `youtube_unmute`, `youtube_set_volume`, `youtube_seek`, `youtube_next`, `youtube_previous`, `youtube_fullscreen`, `youtube_close`, `youtube_status` |
 | Spotify | `spotify_search`, `spotify_play`, `spotify_pause`, `spotify_resume`, `spotify_next`, `spotify_previous`, `spotify_queue`, `spotify_set_volume`, `spotify_now_playing`, `spotify_like` |
-| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `turn_map_with_car`, `trip_progress`, `report_road` |
+| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `usual_destinations`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `turn_map_with_car`, `trip_progress`, `report_road` |
 | Phone | `phone_call`, `phone_answer`, `phone_hang_up`, `phone_find_contact`, `phone_status` |
 | Vehicle | `get_vehicle_state` |
 | Apps | `open_app`, `restart_app`, `go_home` |

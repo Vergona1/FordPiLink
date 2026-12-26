@@ -37,6 +37,7 @@ pub mod media;
 pub mod nav;
 pub mod patience;
 pub mod pictures;
+pub mod routine;
 pub mod secret;
 pub mod services;
 pub mod shutdown;

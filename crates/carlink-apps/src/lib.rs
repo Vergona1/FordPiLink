@@ -56,6 +56,7 @@ pub mod navigation;
 pub mod pairing;
 pub mod process;
 pub mod router;
+pub mod routine;
 pub mod seal;
 pub mod setup;
 pub mod sharpness;

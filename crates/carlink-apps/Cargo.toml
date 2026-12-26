@@ -54,7 +54,7 @@ librespot-protocol = { version = "0.8.0", default-features = false, optional = t
 protobuf = { version = "3.7.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 wayland-client.workspace = true
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
 

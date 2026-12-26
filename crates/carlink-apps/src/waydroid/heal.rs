@@ -127,6 +127,7 @@ impl Waydroid {
         (st.fitted, st.applied, st.kept) = (false, None, false);
         (st.prepared, st.prepare_tries) = (false, 0);
         (st.quieted, st.quiet_tries) = (false, 0);
+        (st.mended, st.mend_tries) = (false, 0);
         (st.apps, st.waze_pid, st.last) = (None, None, None);
     }
 
@@ -162,7 +163,9 @@ impl Waydroid {
                     "Android does not start. It may need a restart of the Pi",
                 ));
             }
-            match self.bring_up().await {
+            // Before the first app runs, and while Android takes its time.
+            let up = self.mend_beside(self.bring_up()).await;
+            match up {
                 Ok(()) => break,
                 Err(e) if self.health(|h, now| h.due(now)).is_none() => return Err(e),
                 Err(_) => {}

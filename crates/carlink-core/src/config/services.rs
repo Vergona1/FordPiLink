@@ -341,7 +341,8 @@ pub struct WaydroidConfig {
     pub quiet_apps: bool,
     /// After a change of size the map app in front is hidden and shown again inside
     /// Android, so that it draws its map anew. Android's own home screen is seen for that
-    /// moment. Off until it is proven that this brings an empty map back.
+    /// moment. Only for tests: the empty map of Waze it was made for came from a damaged
+    /// file, and this does not help against that.
     pub redraw_after_resize: bool,
 }
 

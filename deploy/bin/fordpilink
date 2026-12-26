@@ -46,7 +46,8 @@ store_key() {
         trap "rm -f $tmp" EXIT
         cat >"$tmp"
         sync "$tmp"
-        mv -f "$tmp" "$1"' sh "$file"
+        mv -f "$tmp" "$1"
+        sync .' sh "$file"
     echo "Stored. It is used from the next request on, no restart needed."
 }
 

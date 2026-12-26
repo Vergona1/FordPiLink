@@ -273,13 +273,13 @@ impl Config {
     }
 
     /// Keeps the size of the car's screen for the next start.
-    pub fn remember_screen(&self, width: u32, height: u32) -> std::io::Result<()> {
+    pub fn remember_screen(&self, width: u32, height: u32) -> Result<(), CoreError> {
         let text = format!("{width}x{height}");
         let path = self.last_screen_path();
         if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
             return Ok(());
         }
-        std::fs::write(path, text)
+        crate::fsutil::write_atomic(&path, text.as_bytes())
     }
 
     /// Parses and validates TOML text.

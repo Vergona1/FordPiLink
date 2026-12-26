@@ -34,7 +34,7 @@ use crate::settings::Settings;
 use crate::tasks::Tasks;
 use crate::watch::Sources;
 use crate::wifi::{self, Wifi};
-use crate::{audio, calls, input, ipc, link, setup, shell, simulate, watch, watchdog};
+use crate::{audio, calls, flush, input, ipc, link, setup, shell, simulate, watch, watchdog};
 
 /// Longest wait for the USB side to give the port back. systemd allows 15 s
 /// for the whole stop.
@@ -562,6 +562,27 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     restarting("hints", &shutdown, move || {
         hints.clone().follow(bus.clone(), stop_rx.clone())
     });
+    let (seen, bus, stop_rx) = (settings.watch(), events.clone(), shutdown.clone());
+    let (truck, folder) = (vehicle_bus.clone(), cfg.general.data_dir.clone());
+    restarting("write out", &shutdown, move || {
+        flush::run(
+            seen.clone(),
+            truck.clone(),
+            bus.clone(),
+            folder.clone(),
+            stop_rx.clone(),
+        )
+    });
+    let (seen, stop_rx) = (settings.watch(), shutdown.clone());
+    let (truck, android) = (vehicle_bus.clone(), apps.android.clone());
+    restarting("good copies", &shutdown, move || {
+        let android = android.clone();
+        let copy = move |anew| {
+            let android = android.clone();
+            async move { android.keep_files(anew).await }
+        };
+        flush::keep(seen.clone(), truck.clone(), copy, stop_rx.clone())
+    });
     let last_drive = Resume::new(resume::Deps {
         hub: hub.clone(),
         events: events.clone(),
@@ -661,6 +682,8 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     };
 
     tracing::info!("stopping");
+    // The truck cuts the power soon after the USB port is given back.
+    flush::at_stop(&cfg.general.data_dir).await;
     stop.trigger();
     finish(usb, vec![host, carplay_task, assistant_task, last_drive]).await;
     if let Some(what) = failure {

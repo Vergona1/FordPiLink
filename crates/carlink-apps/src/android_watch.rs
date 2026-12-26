@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use crate::android_health::Phase;
 use crate::launcher::Launcher;
 use crate::navigation::NavigationService;
+use crate::sharpness_watch::Ride;
 use crate::waydroid::Waydroid;
 
 /// How often Android and its screen are looked after.
@@ -58,6 +59,7 @@ pub fn spawn(
     android: &Arc<Waydroid>,
     launcher: &Arc<Launcher>,
     nav: &Arc<NavigationService>,
+    ride: Ride,
     events: &EventBus,
     shutdown: &Shutdown,
 ) {
@@ -87,7 +89,7 @@ pub fn spawn(
         shutdown.clone(),
     );
     tokio::spawn(task);
-    let scale = fit_scale(android.clone(), nav.clone(), events.clone());
+    let scale = fit_scale(android.clone(), nav.clone(), Some(ride), events.clone());
     let mut stop = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -101,8 +103,16 @@ pub fn spawn(
 /// part of the screen or chooses another map quality, because another scale may end a
 /// route. As soon as there surely is none, Android takes it. After a choice of the driver
 /// he is told what it waits for.
-async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: EventBus) {
+///
+/// With "Automatic" it need not wait for the end of the route, see [`Ride`].
+async fn fit_scale(
+    android: Arc<Waydroid>,
+    nav: Arc<NavigationService>,
+    ride: Option<Ride>,
+    events: EventBus,
+) {
     let (mut place, mut quality) = (android.window_place(), android.quality_news());
+    let mut scale = android.scale_news();
     // The driver chose, and was not told anything yet.
     let mut chosen = false;
     loop {
@@ -114,11 +124,19 @@ async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: 
                 }
                 chosen = true;
             }
+            changed = scale.changed() => if changed.is_err() { return },
             () = tokio::time::sleep(ROUTE_AGAIN), if android.has_other_scale() => {}
         }
         if !android.has_other_scale() {
             chosen = false;
             continue;
+        }
+        if let Some(ride) = ride.as_ref().filter(|_| android.is_automatic()) {
+            // The driver is not told: he did not ask for this one.
+            chosen = false;
+            if ride.changes_now().await {
+                continue;
+            }
         }
         let route = nav.is_navigating() || nav.is_under_way();
         let now = match turn(android.maps_in_front(), route, nav.can_look()) {
@@ -146,7 +164,7 @@ async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: 
                 chosen = false;
                 if android.has_other_scale() {
                     tracing::info!("no route runs: Android takes its new scale");
-                    android.take_scale().await;
+                    android.take_scale_covered().await;
                 }
                 continue;
             }
@@ -156,6 +174,18 @@ async fn fit_scale(android: Arc<Waydroid>, nav: Arc<NavigationService>, events: 
         if std::mem::take(&mut chosen) {
             events.toast(ToastLevel::Info, waits_for);
         }
+    }
+}
+
+/// `true` only when a restart of Waze surely costs no route.
+pub(crate) async fn surely_no_route(android: &Waydroid, nav: &NavigationService) -> bool {
+    let maps = android.maps_in_front();
+    let maps = maps.into_iter().filter(|app| *app == NavApp::Waze);
+    let route = nav.is_navigating() || nav.is_under_way();
+    match turn(maps.collect(), route, nav.can_look()) {
+        Turn::Now => true,
+        Turn::Look(_) => no_route(|| nav.has_route(NavApp::Waze)).await == Some(true),
+        Turn::Route | Turn::Blind => false,
     }
 }
 
@@ -236,14 +266,15 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_screen::{Action, AppScreen, Screen};
     use crate::launcher::tests::launcher_on;
     use crate::testkit::RecordingHost;
-    use carlink_core::AppId;
     use carlink_core::nav::{
         Destination, DestinationSource, GeoPoint, NavAction, NavApp, NavRequest,
     };
     use carlink_core::services::{AppLauncher, Navigator};
     use carlink_core::shutdown::ShutdownHandle;
+    use carlink_core::{AppId, ServiceError};
     use tokio::sync::broadcast::Receiver;
 
     async fn next(events: &mut Receiver<CoreEvent>) -> Option<CoreEvent> {
@@ -424,34 +455,80 @@ mod tests {
         }
     }
 
-    /// The Spotify app of Android was opened last.
+    /// Linked, but another app than the maps is in front.
+    #[derive(Debug)]
+    struct Linked;
+    #[async_trait::async_trait]
+    impl AppScreen for Linked {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn look(&self, _: NavApp) -> Result<Screen, ServiceError> {
+            Err(ServiceError::NotFound("another app is in front".into()))
+        }
+        async fn act(&self, _: NavApp, _: u64, _: Action) -> Result<Screen, ServiceError> {
+            Err(ServiceError::NotFound("another app is in front".into()))
+        }
+        async fn guidance(&self, _: NavApp) -> Result<Vec<String>, ServiceError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Automatic: the other map has a scale of its own, and nothing else wakes the task.
     #[tokio::test]
-    async fn the_driver_is_told_what_a_new_map_quality_waits_for() {
-        use crate::app_screen::{Action, AppScreen, Screen};
+    async fn the_scale_of_another_map_comes_when_no_route_runs() {
         use crate::nav_control::NavControl;
         use crate::waydroid::tests::Fakes;
         use crate::waze::WazeOptions;
+        use carlink_core::VehicleBus;
         use carlink_core::config::MapQuality;
-        use carlink_core::{ServiceError, VehicleBus};
 
-        /// Linked, and never asked in this test.
-        #[derive(Debug)]
-        struct Linked;
-        #[async_trait::async_trait]
-        impl AppScreen for Linked {
-            fn is_ready(&self) -> bool {
-                true
+        let f = Fakes::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sharp.json");
+        let found = r#"{"found":{"waze usual":{"scale":65},"google_maps usual":{"scale":85}}}"#;
+        std::fs::write(&file, found).unwrap();
+        f.android.remember_scales_in(file, NavApp::Waze);
+        f.android.set_map_quality(MapQuality::Automatic).await;
+        f.android.set_screen((1334, 882), Some((1920, 882)));
+        f.android.launch("com.waze").await.unwrap();
+        assert_eq!(f.android.map_scale(), Some(65));
+        let events = EventBus::new(64);
+        let nav = NavigationService::new(
+            Arc::new(crate::testkit::config_in(dir.path())),
+            VehicleBus::new(5_000),
+            events.clone(),
+            Arc::new(RecordingHost::ready()),
+            Arc::new(crate::geocode::GeocoderChain::new(Vec::new(), 3)),
+            None,
+        );
+        let nav = nav.with_control(NavControl::new(Arc::new(Linked), WazeOptions::default()));
+        let task = tokio::spawn(fit_scale(f.android.clone(), Arc::new(nav), None, events));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let maps = NavApp::GoogleMaps.package();
+        f.android.launch_behind(maps).await.unwrap();
+        // With another app in front there is no screen that could hide a route.
+        f.android.launch_behind("com.spotify.music").await.unwrap();
+        let taken = async {
+            while f.android.map_scale() != Some(85) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            async fn look(&self, _: NavApp) -> Result<Screen, ServiceError> {
-                Err(ServiceError::NotFound("another app is in front".into()))
-            }
-            async fn act(&self, _: NavApp, _: u64, _: Action) -> Result<Screen, ServiceError> {
-                Err(ServiceError::NotFound("another app is in front".into()))
-            }
-            async fn guidance(&self, _: NavApp) -> Result<Vec<String>, ServiceError> {
-                Ok(Vec::new())
-            }
-        }
+        };
+        let within = Duration::from_secs(45);
+        tokio::time::timeout(within, taken)
+            .await
+            .expect("it is taken");
+        task.abort();
+    }
+
+    /// The Spotify app of Android was opened last.
+    #[tokio::test]
+    async fn the_driver_is_told_what_a_new_map_quality_waits_for() {
+        use crate::nav_control::NavControl;
+        use crate::waydroid::tests::Fakes;
+        use crate::waze::WazeOptions;
+        use carlink_core::VehicleBus;
+        use carlink_core::config::MapQuality;
 
         for (linked, route, told) in [
             (true, false, None),
@@ -495,7 +572,7 @@ mod tests {
             };
             let mut seen = events.subscribe();
             let nav = Arc::new(nav);
-            let task = tokio::spawn(fit_scale(f.android.clone(), nav, events));
+            let task = tokio::spawn(fit_scale(f.android.clone(), nav, None, events));
             tokio::task::yield_now().await;
             f.android.set_map_quality(MapQuality::Smooth).await;
             if let Some(told) = told {

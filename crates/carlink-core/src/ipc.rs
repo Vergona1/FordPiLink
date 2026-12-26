@@ -14,8 +14,9 @@
 //! * Unknown message types and unknown fields are ignored by both sides
 //!   ([`decode_line`] returns `Ok(None)` for them), so either process can be
 //!   updated first.
-//! * Secrets never travel here. The shell learns only whether a key is
-//!   configured ([`SettingsSnapshot`]).
+//! * Secrets never travel to the shell. It learns only whether a key is
+//!   configured ([`SettingsSnapshot`]). One goes the other way: the password of a
+//!   Wi-Fi network that is typed on the car screen ([`WifiCommand::Join`]).
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,10 @@ use crate::media::DisplayInfo;
 use crate::nav::{
     Destination, Guidance, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion,
 };
+use crate::routine::{PlaceCard, RoutineCommand, UsualPlace};
+use crate::starlink::StarlinkStatus;
 use crate::vehicle::{MotionState, VehicleState};
+use crate::wifi::{WifiCommand, WifiState};
 
 /// Protocol version. Bump the major part on incompatible changes.
 pub const IPC_VERSION: u32 = 1;
@@ -339,6 +343,9 @@ pub enum ShellCommand {
     /// Ask the car for the other size of our picture (`DisplayInfo::other_area`). The
     /// layout changes only with the [`ShellEvent::Display`] that follows.
     SwitchScreenSize,
+    /// One page back on the Starlink account site; from its first page to our Starlink
+    /// page.
+    AccountBack,
     /// The shell switched between its own screens (the daemon keeps track of
     /// the foreground app for audio routing and the motion gates).
     ScreenChanged {
@@ -401,6 +408,10 @@ pub enum ShellCommand {
     Spotify(SpotifyCommand),
     /// Pairing.
     Pairing(PairingCommand),
+    /// Wi-Fi.
+    Wifi(WifiCommand),
+    /// Usual places.
+    Routine(RoutineCommand),
     /// The on-screen microphone button, or the overlay's close button.
     Assistant {
         /// `true` to open or barge in, `false` to close.
@@ -485,6 +496,8 @@ pub struct SettingsSnapshot {
     pub phone_auto_connect: bool,
     /// `phone.play_audio`.
     pub phone_audio: bool,
+    /// `phone.to_spotify`.
+    pub phone_to_spotify: bool,
     /// Imperial units in the UI.
     pub imperial_units: bool,
     /// Assistant enabled.
@@ -511,8 +524,14 @@ pub struct SettingsSnapshot {
     pub play_at_start: bool,
     /// `apps.youtube.shorts_autoplay`.
     pub shorts_autoplay: bool,
+    /// `nav.suggest_places`.
+    pub suggest_places: bool,
+    /// `nav.look_up_streets`.
+    pub look_up_streets: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
+    /// How fine Android draws at the moment, per cent; `None` before it has a size.
+    pub map_scale_pct: Option<u16>,
 }
 
 /// Daemon -> shell.
@@ -611,6 +630,18 @@ pub enum ShellEvent {
         /// Seconds the card stays.
         timeout_s: u32,
     },
+    /// Where this drive may go, as a card over the map; `None` takes it away. After
+    /// `Hello` there is none.
+    PlaceCard {
+        /// The card.
+        card: Option<PlaceCard>,
+    },
+    /// Answer to [`ShellCommand::Routine`]: the places for the settings, those with the
+    /// most drives first.
+    UsualPlaces {
+        /// Rows.
+        items: Vec<UsualPlace>,
+    },
     /// Android starts anew: the shell opens this app again, as if it was tapped.
     OpenAgain {
         /// The app that was in front.
@@ -646,7 +677,10 @@ pub enum ShellEvent {
     },
     /// Video player status.
     Video(VideoStatus),
-    /// The text field the user tapped on the sign-in page.
+    /// The state of the Starlink dish. Only read while its page is shown.
+    Starlink(StarlinkStatus),
+    /// The text field the user tapped on the page of an app for which
+    /// [`AppId::is_web_page`] holds.
     SignInField {
         /// The field; `None` when none has the focus.
         field: Option<TextField>,
@@ -677,6 +711,8 @@ pub enum ShellEvent {
     Spotify(SpotifyStatus),
     /// Pairing state.
     Pairing(PairingState),
+    /// Wi-Fi.
+    Wifi(WifiState),
     /// Settings summary.
     Settings(SettingsSnapshot),
     /// A toast.
@@ -899,7 +935,18 @@ mod tests {
             ShellCommand::Launch {
                 app: AppId::YouTube,
             },
+            ShellCommand::AccountBack,
             ShellCommand::Pairing(PairingCommand::ConfirmBluetoothPasskey { accept: true }),
+            ShellCommand::Wifi(WifiCommand::Look),
+            ShellCommand::Wifi(WifiCommand::SetOn { on: false }),
+            ShellCommand::Wifi(WifiCommand::Join {
+                name: "Truck \"5\"".into(),
+                password: Some(crate::wifi::WifiPassword::new(" [p] \\ \"q\" ")),
+                hidden: true,
+            }),
+            ShellCommand::Wifi(WifiCommand::Forget {
+                name: "Truck".into(),
+            }),
             ShellCommand::SetSetting {
                 key: "nav.default_app".into(),
                 value: serde_json::json!("waze"),
@@ -918,6 +965,19 @@ mod tests {
     fn events_round_trip() {
         let dest = Destination::from_query("coffee", DestinationSource::Shortcut);
         let events = vec![
+            ShellEvent::Wifi(WifiState {
+                available: true,
+                on: true,
+                joined: Some("Truck".into()),
+                failed: Some(("Home".into(), crate::wifi::WifiTrouble::OutOfRange)),
+                networks: vec![crate::wifi::WifiNetwork {
+                    name: "Truck".into(),
+                    bars: 3,
+                    known: true,
+                    ..Default::default()
+                }],
+                ..WifiState::default()
+            }),
             ShellEvent::Hello {
                 version: IPC_VERSION,
             },
@@ -979,10 +1039,18 @@ mod tests {
                 }),
             },
             ShellEvent::OpenAgain { app: AppId::Waze },
+            ShellEvent::Starlink(StarlinkStatus {
+                contact: crate::starlink::DishContact::Reached,
+                state: crate::starlink::DishState::Online,
+                latency_ms: Some(31.5),
+                alerts: vec![crate::starlink::DishAlert::Roaming],
+                ..StarlinkStatus::default()
+            }),
             ShellEvent::Android(crate::android::AndroidStatus {
                 phase: crate::android::AndroidPhase::Restarting,
                 opening: Some(AppId::Waze),
                 drawing: Some(AppId::Android("com.spotify.music".into())),
+                fitting: Some(AppId::GoogleMaps),
             }),
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),

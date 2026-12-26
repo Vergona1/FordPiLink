@@ -28,6 +28,9 @@ RuntimeDirectoryPreserve=yes
 StateDirectory=carlink
 StateDirectoryMode=0750
 ExecStart=/usr/local/bin/carlinkd --config /etc/carlink/carlink.toml
+# While it runs it alone chooses the Wi-Fi network. However it ends, NetworkManager
+# does that again ("+": as root, "-": it does not count as a failure).
+ExecStopPost=-+/usr/libexec/carlink/wifi-back choice
 # Spec 01 section 7: a car that is offered a new "phone" every few seconds stops
 # answering. So the first restart is quick, and repeated ones wait up to 20 s.
 Restart=always

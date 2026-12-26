@@ -6,15 +6,17 @@
 mod audio;
 mod calls;
 mod daemon;
+mod flush;
+mod handover;
 mod hub;
 mod input;
 mod ipc;
 mod link;
 mod logging;
 mod media;
-mod network;
 mod pair;
 mod phone_sound;
+mod places;
 mod report;
 mod resume;
 mod settings;
@@ -25,6 +27,7 @@ mod tasks;
 mod tls;
 mod watch;
 mod watchdog;
+mod wifi;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

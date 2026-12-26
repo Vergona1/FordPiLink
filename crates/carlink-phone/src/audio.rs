@@ -7,9 +7,11 @@
 //! the forwarding logic here is tested without either.
 
 use std::f64::consts::TAU;
+use std::time::Duration;
 
 use carlink_core::{AudioFormat, PcmChunk, SpeechCloseReason};
 use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep_until};
 
 /// Rate of the HFP side of the bridge. The phone codec is mSBC (16 kHz) or
 /// CVSD (8 kHz); PipeWire converts either to this rate, so the bridge does not
@@ -22,7 +24,12 @@ pub const RING_ON_MS: u64 = 2_000;
 pub const RING_OFF_MS: u64 = 4_000;
 
 /// Interval between two level reports during a call.
-pub const LEVEL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+pub const LEVEL_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// The same right after the call audio began or its link changed: a call that goes wrong
+/// often does so then.
+const FIRST_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the reports come that often.
+const FIRST_REPORTS: Duration = Duration::from_secs(10);
 
 /// Taps of the anti-alias filter used before decimation.
 const LP_TAPS: usize = 15;
@@ -154,6 +161,10 @@ pub struct LevelMeter {
     sum_squares: f64,
     samples: u64,
     nonzero: u64,
+    peak: u16,
+    /// Zeros at the end so far, and the most in a row.
+    zeros: u64,
+    longest_zeros: u64,
 }
 
 impl LevelMeter {
@@ -162,9 +173,14 @@ impl LevelMeter {
         for s in samples {
             let v = f64::from(*s);
             self.sum_squares += v * v;
-            if *s != 0 {
+            if *s == 0 {
+                self.zeros += 1;
+                self.longest_zeros = self.longest_zeros.max(self.zeros);
+            } else {
                 self.nonzero += 1;
+                self.zeros = 0;
             }
+            self.peak = self.peak.max(s.unsigned_abs());
         }
         self.samples += samples.len() as u64;
     }
@@ -180,6 +196,24 @@ impl LevelMeter {
         } else {
             20.0 * (rms / 32_768.0).log10()
         })
+    }
+
+    /// What the log says of `rate` samples a second. A link that carries nothing gives
+    /// zeros only, a codec that does not agree or a silent far end gives something small
+    /// all the time, and a gap shows as a long run of zeros.
+    fn describe(&self, rate: u32) -> String {
+        if self.samples == 0 {
+            return "nothing arrived".to_owned();
+        }
+        let ms = |samples: u64| samples * 1000 / u64::from(rate.max(1));
+        format!(
+            "{:.1} dBFS, peak {}, {:.1} % not zero, {} ms of zeros in a row, {} ms in all",
+            self.dbfs().unwrap_or(f64::NEG_INFINITY),
+            self.peak,
+            self.nonzero as f64 * 100.0 / self.samples as f64,
+            ms(self.longest_zeros),
+            ms(self.samples),
+        )
     }
 
     /// `true` when at least one non-zero sample arrived.
@@ -249,6 +283,8 @@ pub struct BridgeIo {
     pub hfp_out: mpsc::Sender<PcmChunk>,
     /// `true` sends silence towards the far end.
     pub muted: watch::Receiver<bool>,
+    /// The audio link to the phone; a change of it is a moment to look at the levels.
+    pub link: watch::Receiver<bool>,
     /// Set to `true` by the service to stop the bridge.
     pub stop: watch::Receiver<bool>,
     /// The car side's close notification.
@@ -314,9 +350,10 @@ pub async fn run_bridge(mut io: BridgeIo) -> BridgeEnd {
     let mut down_mix_warned = false;
     let mut up_mix_warned = false;
     let mut mix = Vec::new();
-    let mut report = tokio::time::interval(LEVEL_REPORT_INTERVAL);
-    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    report.tick().await;
+    let began = Instant::now();
+    let mut often_until = began + FIRST_REPORTS;
+    let mut next_report = began + FIRST_REPORT_INTERVAL;
+    let mut link_is_told = true;
     let mut buf = Vec::new();
 
     let end = loop {
@@ -331,6 +368,29 @@ pub async fn run_bridge(mut io: BridgeIo) -> BridgeEnd {
                 if changed.is_err() || io.closed.borrow().is_some() {
                     break BridgeEnd::CarClosed(*io.closed.borrow());
                 }
+            }
+            changed = io.link.changed(), if link_is_told => {
+                if changed.is_err() {
+                    link_is_told = false;
+                    continue;
+                }
+                let up = *io.link.borrow();
+                tracing::info!(up, "call audio up to a change of the link");
+                log_levels(&mut down_meter, &mut up_meter, down_from, &mut dropped_down, &mut dropped_up);
+                let now = Instant::now();
+                often_until = now + FIRST_REPORTS;
+                next_report = now + FIRST_REPORT_INTERVAL;
+            }
+            // Before the sound, which is always ready again soon.
+            () = sleep_until(next_report) => {
+                let now = Instant::now();
+                let often = now < often_until;
+                next_report = now + if often { FIRST_REPORT_INTERVAL } else { LEVEL_REPORT_INTERVAL };
+                let queued = (io.queued_ms)();
+                if queued > LATENCY_ALARM_MS {
+                    tracing::warn!(queued_ms = queued, "car audio queue is above the latency alarm");
+                }
+                log_levels(&mut down_meter, &mut up_meter, down_from, &mut dropped_down, &mut dropped_up);
             }
             chunk = io.hfp_in.recv() => {
                 let Some(chunk) = chunk else { break BridgeEnd::PhoneEnded };
@@ -352,8 +412,10 @@ pub async fn run_bridge(mut io: BridgeIo) -> BridgeEnd {
                     );
                 }
                 buf.clear();
-                down.process(mono_samples(&chunk, &mut mix), &mut buf);
-                down_meter.add(&buf);
+                let heard = mono_samples(&chunk, &mut mix);
+                // As it came from the phone: converted to another rate, a zero is none.
+                down_meter.add(heard);
+                down.process(heard, &mut buf);
                 if buf.is_empty() { continue; }
                 let out = PcmChunk::new(AudioFormat::new(io.car_rate, 1), std::mem::take(&mut buf));
                 match io.car_speaker.try_send(out) {
@@ -396,18 +458,12 @@ pub async fn run_bridge(mut io: BridgeIo) -> BridgeEnd {
                     Err(mpsc::error::TrySendError::Closed(_)) => break BridgeEnd::PhoneEnded,
                 }
             }
-            _ = report.tick() => {
-                let queued = (io.queued_ms)();
-                if queued > LATENCY_ALARM_MS {
-                    tracing::warn!(queued_ms = queued, "car audio queue is above the latency alarm");
-                }
-                log_levels(&mut down_meter, &mut up_meter, &mut dropped_down, &mut dropped_up);
-            }
         }
     };
     log_levels(
         &mut down_meter,
         &mut up_meter,
+        down_from,
         &mut dropped_down,
         &mut dropped_up,
     );
@@ -419,18 +475,15 @@ pub async fn run_bridge(mut io: BridgeIo) -> BridgeEnd {
 fn log_levels(
     down: &mut LevelMeter,
     up: &mut LevelMeter,
+    far_end_rate: u32,
     dropped_down: &mut u64,
     dropped_up: &mut u64,
 ) {
-    if let (Some(d), Some(u)) = (down.dbfs(), up.dbfs()) {
-        tracing::info!(
-            far_end_dbfs = d,
-            car_mic_dbfs = u,
-            far_end_audio = down.carried_audio(),
-            car_mic_audio = up.carried_audio(),
-            "call audio levels"
-        );
-    }
+    tracing::info!(
+        far_end = down.describe(far_end_rate),
+        car_mic = up.describe(HFP_RATE),
+        "call audio levels"
+    );
     if *dropped_down > 0 {
         tracing::warn!(
             dropped_chunks = *dropped_down,
@@ -543,6 +596,32 @@ mod tests {
     }
 
     #[test]
+    fn silence_a_blip_and_faint_noise_read_differently() {
+        let line = |samples: &[i16]| {
+            let mut meter = LevelMeter::default();
+            for block in samples.chunks(160) {
+                meter.add(block);
+            }
+            meter.describe(16_000)
+        };
+        assert_eq!(line(&[]), "nothing arrived");
+        let mut sound = vec![0; 16_000];
+        let zeros = line(&sound);
+        assert!(zeros.contains("peak 0, 0.0 % not zero, 1000 ms of zeros"));
+        // One blip among zeros, and steady noise of the same level.
+        sound[8_000] = 126;
+        let blip = line(&sound);
+        assert!(blip.contains("peak 126, 0.0 % not zero, 500 ms"), "{blip}");
+        let noise: Vec<i16> = (0..16_000)
+            .map(|i| if i % 2 == 0 { 1 } else { -1 })
+            .collect();
+        let noise = line(&noise);
+        assert!(noise.contains("peak 1, 100.0 % not zero, 0 ms"), "{noise}");
+        let level = |line: &str| line.split(' ').next().map(str::to_owned);
+        assert_eq!(level(&blip), level(&noise), "the level alone does not tell");
+    }
+
+    #[test]
     fn ringtone_follows_the_cadence() {
         let mut ring = RingTone::new(8_000);
         let on = ring.next_chunk(RING_ON_MS as usize * 8);
@@ -574,6 +653,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         };
         let task = tokio::spawn(run_bridge(io));
@@ -620,6 +700,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         car_mic_tx
@@ -657,6 +738,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         closed_tx.send_replace(Some(SpeechCloseReason::Preempted));
@@ -686,6 +768,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         for _ in 0..20 {
@@ -716,6 +799,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         // 100 ms at 8 kHz must become about 100 ms at 24 kHz (2400 frames), not
@@ -750,6 +834,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         // 160 stereo frames: left 1000, right 3000. As mono that is 160 frames
@@ -809,6 +894,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         drop(hfp_out_rx);
@@ -838,6 +924,7 @@ mod tests {
             muted,
             stop,
             closed,
+            link: watch::channel(true).1,
             queued_ms: Box::new(|| 0),
         }));
         for _ in 0..20 {

@@ -813,15 +813,15 @@ mod tests {
     fn a_hidden_app_comes_back_wherever_it_is_tapped() {
         let (mut app, ctx, l, _) = at_home();
         let mut arranging = Arranging::new(HomeLayout::default(), 0);
-        arranging.change(|l| l.hidden.push(AppId::Waze));
+        arranging.change(|l| l.hidden = vec![AppId::Waze, AppId::Starlink]);
         app.home.arranging = Some(arranging);
-        // The hidden app is the last of eight.
+        // The hidden apps are the last ones; one of them is on the next page.
         let at = l.home().icon_rect(7).center();
         play(&mut app, &ctx, &l, 50, vec![]);
         play(&mut app, &ctx, &l, 100, vec![button(at, true)]);
         play(&mut app, &ctx, &l, 150, vec![button(at, false)]);
-        let hidden = app.home.arranging.as_ref().map(|a| a.layout.hidden.len());
-        assert_eq!(hidden, Some(0));
+        let hidden = app.home.arranging.as_ref().map(|a| a.layout.hidden.clone());
+        assert_eq!(hidden, Some(vec![AppId::Starlink]));
         assert!(!launched(&app));
     }
 

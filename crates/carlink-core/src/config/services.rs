@@ -251,8 +251,11 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapQuality {
-    /// The finest picture. It moves less smoothly than the others.
+    /// Begins like [`Self::Sharp`]; `carlink_apps::sharpness` makes a map less fine
+    /// that stays below 20 pictures a second.
     #[default]
+    Automatic,
+    /// The finest picture. It moves less smoothly than the others.
     Sharp,
     /// Between the two.
     Balanced,
@@ -261,8 +264,8 @@ pub enum MapQuality {
 }
 
 impl MapQuality {
-    /// All of them, the finest first.
-    pub const ALL: [Self; 3] = [Self::Sharp, Self::Balanced, Self::Smooth];
+    /// All of them, in the order of the settings.
+    pub const ALL: [Self; 4] = [Self::Automatic, Self::Sharp, Self::Balanced, Self::Smooth];
 
     /// The scales Android draws with in the usual and in the wide part of the screen, per
     /// cent, from those that are configured for [`Self::Balanced`]. The wide part has
@@ -270,7 +273,7 @@ impl MapQuality {
     /// until it is measured.
     pub fn scales(self, usual: u16, wide: u16) -> (u16, u16) {
         let (usual, wide) = match self {
-            Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
+            Self::Automatic | Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
             Self::Balanced => (usual, wide),
             Self::Smooth => (usual.saturating_sub(10), wide.saturating_sub(10)),
         };
@@ -287,6 +290,8 @@ pub struct AppsConfig {
     pub waydroid: WaydroidConfig,
     /// YouTube in Chromium.
     pub youtube: YouTubeConfig,
+    /// Starlink: the dish and the account.
+    pub starlink: StarlinkConfig,
     /// Spotify.
     pub spotify: SpotifyConfig,
 }
@@ -329,8 +334,9 @@ pub struct WaydroidConfig {
     pub car_position_delay_ms: u32,
     /// How large the picture is that Android draws, per cent of its place on the
     /// screen, 60 to 100. Android enlarges it, and everything keeps its size. Less
-    /// makes maps smoother and a little softer. This is for the map quality "Balanced";
-    /// "Sharp" takes more and "Smooth" less, see [`MapQuality`].
+    /// makes maps smoother and a little softer. This is for the map quality "Balanced",
+    /// and where "Automatic" begins; "Sharp" takes more and "Smooth" less, see
+    /// [`MapQuality`].
     #[serde(deserialize_with = "render_scale_pct")]
     pub render_scale_pct: u16,
     /// The same while the car shows the wide part of its screen.
@@ -341,7 +347,8 @@ pub struct WaydroidConfig {
     pub quiet_apps: bool,
     /// After a change of size the map app in front is hidden and shown again inside
     /// Android, so that it draws its map anew. Android's own home screen is seen for that
-    /// moment. Off until it is proven that this brings an empty map back.
+    /// moment. Only for tests: the empty map of Waze it was made for came from a damaged
+    /// file, and this does not help against that.
     pub redraw_after_resize: bool,
 }
 
@@ -477,6 +484,42 @@ impl Default for YouTubeConfig {
     }
 }
 
+/// `[apps.starlink]`: the state of the dish, and the account website in a browser window
+/// of its own. The browser itself is the one of `[apps.youtube]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StarlinkConfig {
+    /// Offer Starlink.
+    pub enabled: bool,
+    /// Where the account opens; https.
+    pub account_url: String,
+    /// Chromium profile of the account. The sign-in is kept in it.
+    pub profile_dir: PathBuf,
+    /// Address and port of the dish in its own network.
+    pub dish_addr: String,
+    /// Size of the account pages in percent, so that their controls suit a finger.
+    pub page_scale_pct: u16,
+    /// Ask the site for its dark look.
+    pub dark: bool,
+    /// The account window is closed after this many minutes behind another app, which
+    /// gives its memory back. The sign-in stays.
+    pub close_after_min: u32,
+}
+
+impl Default for StarlinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            account_url: "https://starlink.com/account".into(),
+            profile_dir: PathBuf::from("/var/lib/carlink/chromium-starlink"),
+            dish_addr: "192.168.100.1:9200".into(),
+            page_scale_pct: 150,
+            dark: true,
+            close_after_min: 10,
+        }
+    }
+}
+
 /// `[apps.spotify]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -552,6 +595,12 @@ pub struct NavConfig {
     pub fuel_search_radius_km: f32,
     /// Share of the remaining range used as fuel search radius.
     pub fuel_range_fraction: f32,
+    /// Learn on the Pi where drives usually go, and suggest that when a map opens.
+    pub suggest_places: bool,
+    /// Ask `nav.geocoder.nominatim_base` once for the street of a usual place that has
+    /// no name. Never about Home and Work, nor about what looks like one of them. Off:
+    /// what the Pi learns stays on it.
+    pub look_up_streets: bool,
     /// Operating the apps by voice.
     pub control: NavControlConfig,
 }
@@ -570,6 +619,8 @@ impl Default for NavConfig {
             link_expansion: LinkExpansionConfig::default(),
             fuel_search_radius_km: 25.0,
             fuel_range_fraction: 0.5,
+            suggest_places: true,
+            look_up_streets: false,
             control: NavControlConfig::default(),
         }
     }
@@ -804,6 +855,10 @@ pub struct PhoneConfig {
     /// Play what the phone plays (music, videos) in the car. Off leaves it on
     /// the phone; calls are not affected. Settings can change it.
     pub play_audio: bool,
+    /// Spotify on the phone moves to the player in this process while there is
+    /// internet, and back before the loaded songs run out without it. Settings can
+    /// change it.
+    pub to_spotify: bool,
     /// Reconnect interval while the phone is away, s (the first two minutes are
     /// denser).
     pub reconnect_interval_s: u32,
@@ -841,6 +896,7 @@ impl Default for PhoneConfig {
             bluetooth_with_car: false,
             auto_connect: true,
             play_audio: true,
+            to_spotify: true,
             reconnect_interval_s: 10,
             pbap_enabled: true,
             contacts_cache_path: PathBuf::from("/var/lib/carlink/contacts.json"),

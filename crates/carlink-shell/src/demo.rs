@@ -18,16 +18,20 @@ use carlink_core::ipc::{
 use carlink_core::ipc::{PairedDevice, PairingState, SettingsSnapshot};
 use carlink_core::media::DisplayInfo;
 use carlink_core::nav::{Guidance, GuidanceState, NavAction, Turn, TurnKind};
+use carlink_core::routine::{PlaceCard, PlaceKind, RoutineCommand, Suggested, UsualPlace};
 use carlink_core::vehicle::{
     CarInfo, DataSource, FixQuality, Gear, GeoFix, MotionState, Sourced, VehicleState,
 };
+use carlink_core::wifi::{
+    WifiCommand, WifiLock, WifiNetwork, WifiPassword, WifiState, WifiTrouble,
+};
 use carlink_core::{
     AppId, AppInfo, AssistantPhase, AssistantSpend, AssistantUiState, CallKind, CallRecord,
-    CallState, Contact, ContactsRead, Destination, DestinationSource, GeoPoint, LinkPhase,
-    LinkStatus, MusicItem, MusicPage, MusicSection, NavApp, NavDelivery, NavOutcome, NavStatus,
-    NowPlaying, PhoneLists, PhoneNumber, Place, PlaceSuggestion, ServiceError, ShellCommand,
-    ShellEvent, SignInState, SpotifyAccount, SpotifyStatus, Stamp, ToastLevel, VideoItem,
-    VideoStatus, VideoTarget, WaitingCall,
+    CallState, Contact, ContactsRead, Destination, DestinationSource, DishContact, DishState,
+    GeoPoint, LinkPhase, LinkStatus, MusicItem, MusicPage, MusicSection, NavApp, NavDelivery,
+    NavOutcome, NavStatus, NowPlaying, PhoneLists, PhoneNumber, Place, PlaceSuggestion,
+    ServiceError, ShellCommand, ShellEvent, SignInState, SpotifyAccount, SpotifyStatus, Stamp,
+    StarlinkStatus, ToastLevel, VideoItem, VideoStatus, VideoTarget, WaitingCall,
 };
 use carlink_core::{DictationPhase, DictationState};
 
@@ -240,6 +244,37 @@ const VIDEOS: &[(&str, &str, u32)] = &[
     ("Relaxing lake sounds", "Calm Water", 3600),
 ];
 
+/// Made-up networks: the name, how strong, what it asks for, and whether it is known.
+const WIFI: &[(&str, u8, WifiLock, bool)] = &[
+    ("demo network", 3, WifiLock::Password, true),
+    ("Demo Phone", 2, WifiLock::Password, true),
+    ("Cabin by the Lake", 0, WifiLock::Password, true),
+    ("Blue Door", 3, WifiLock::Password, false),
+    ("Coffee Place", 2, WifiLock::Open, false),
+    ("Office", 1, WifiLock::Unsupported, false),
+];
+/// How long joining one takes, s.
+const WIFI_JOIN_S: u8 = 3;
+
+fn demo_wifi() -> WifiState {
+    let network = |(name, bars, lock, known): &(&str, u8, WifiLock, bool)| WifiNetwork {
+        name: (*name).to_owned(),
+        bars: *bars,
+        lock: *lock,
+        known: *known,
+        hidden: false,
+    };
+    WifiState {
+        available: true,
+        on: true,
+        joined: Some(WIFI[0].0.to_owned()),
+        online: Some(true),
+        networks: WIFI.iter().map(network).collect(),
+        looked: true,
+        ..WifiState::default()
+    }
+}
+
 /// The fake daemon.
 #[derive(Debug)]
 pub struct FakeDaemon {
@@ -264,6 +299,10 @@ pub struct FakeDaemon {
     /// Seconds the first call has been connected; `None` once the second one rang.
     waiting_in: Option<u8>,
     spotify: SpotifyStatus,
+    places: Vec<UsualPlace>,
+    wifi: WifiState,
+    /// The network that is being joined, with its password, and the seconds left.
+    wifi_join: Option<(WifiNetwork, Option<WifiPassword>, u8)>,
     /// The sign-in whose page is open, and the seconds left.
     sign_in: Option<(SpotifyAccount, u8)>,
     /// The sign-in page is in front.
@@ -311,6 +350,57 @@ fn with_other_size(display: DisplayInfo) -> DisplayInfo {
             .and_then(|i| u8::try_from(i).ok())
             .or(display.other_area),
         ..display
+    }
+}
+
+/// Usual places that somebody could have after some weeks.
+pub fn places() -> Vec<UsualPlace> {
+    let place = |id: u32, name: &str, visits: u32, far_m: u32| UsualPlace {
+        id,
+        name: name.to_owned(),
+        visits,
+        far_m: Some(far_m),
+        ..UsualPlace::default()
+    };
+    vec![
+        UsualPlace {
+            kind: Some(PlaceKind::Home),
+            ..place(1, "Home", 41, 300)
+        },
+        UsualPlace {
+            guess: Some(PlaceKind::Work),
+            ..place(2, "", 19, 13_100)
+        },
+        place(3, "Lakeside Gym", 8, 6_400),
+        place(4, "Example Market", 6, 2_900),
+        place(5, "", 3, 21_700),
+        UsualPlace {
+            hidden: true,
+            ..place(6, "Sample Street", 3, 9_800)
+        },
+    ]
+}
+
+/// The card over the map for a morning with them.
+pub fn place_card() -> PlaceCard {
+    let place = |place: u32, name: &str, far_m: u32| Suggested {
+        place,
+        name: name.to_owned(),
+        guess: None,
+        far_m: Some(far_m),
+    };
+    PlaceCard {
+        id: 1,
+        first: Suggested {
+            guess: Some(PlaceKind::Work),
+            ..place(2, "Work", 13_100)
+        },
+        others: vec![
+            place(3, "Lakeside Gym", 6_400),
+            place(4, "Example Market", 2_900),
+        ],
+        on_the_way: false,
+        timeout_s: 20,
     }
 }
 
@@ -395,6 +485,7 @@ impl FakeDaemon {
                 bluetooth: true,
                 phone_auto_connect: true,
                 phone_audio: true,
+                phone_to_spotify: true,
                 imperial_units: true,
                 assistant_enabled: true,
                 openai_key: Some("not used in demo mode".into()),
@@ -411,8 +502,12 @@ impl FakeDaemon {
                 pick_up: true,
                 play_at_start: true,
                 shorts_autoplay: false,
+                suggest_places: true,
+                look_up_streets: false,
                 look: Default::default(),
+                map_scale_pct: Some(70),
             },
+            places: places(),
             pairing: PairingState::default(),
             pairings: 0,
             recents: vec![Destination::from_coords(
@@ -446,6 +541,8 @@ impl FakeDaemon {
                 connect_device: SignInState::SignedOut,
                 detail: None,
             },
+            wifi: demo_wifi(),
+            wifi_join: None,
             sign_in: None,
             browser_front: false,
             assistant_step: 0,
@@ -482,6 +579,8 @@ impl FakeDaemon {
         daemon.push(ShellEvent::Apps { apps: demo_apps() });
         daemon.push(ShellEvent::Foreground { app: AppId::Home });
         daemon.push(ShellEvent::Settings(daemon.settings.clone()));
+        daemon.push(ShellEvent::Starlink(demo_dish()));
+        daemon.push(ShellEvent::Wifi(daemon.wifi.clone()));
         daemon.push(ShellEvent::Spotify(daemon.spotify.clone()));
         daemon.push(ShellEvent::Pairing(daemon.pairing.clone()));
         daemon.push(ShellEvent::Recents {
@@ -553,10 +652,44 @@ impl FakeDaemon {
             duration_ms: Some(215_000),
             position_ms: Some(self.position_ms),
             playing: self.playing,
+            device: None,
             volume_pct: Some(self.volume),
             liked: Some(self.liked),
             updated_unix_ms: self.unix_ms,
         }
+    }
+
+    fn routine_cmd(&mut self, cmd: RoutineCommand) {
+        let find = |places: &mut Vec<UsualPlace>, id: u32| places.iter().position(|p| p.id == id);
+        match cmd {
+            RoutineCommand::Go { .. } | RoutineCommand::Close { .. } => {
+                return self.push(ShellEvent::PlaceCard { card: None });
+            }
+            RoutineCommand::List => {}
+            RoutineCommand::DeleteAll => self.places.clear(),
+            RoutineCommand::Delete { place } => self.places.retain(|p| p.id != place),
+            RoutineCommand::SetKind { place, kind } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    let name = kind.map_or(String::new(), |kind| kind.name().to_owned());
+                    let place = &mut self.places[i];
+                    (place.kind, place.guess, place.name) = (kind, None, name);
+                }
+            }
+            RoutineCommand::Rename { place, name } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    self.places[i].name = name;
+                    self.places[i].guess = None;
+                }
+            }
+            RoutineCommand::Hide { place, hidden } => {
+                if let Some(i) = find(&mut self.places, place) {
+                    self.places[i].hidden = hidden;
+                }
+            }
+        }
+        self.push(ShellEvent::UsualPlaces {
+            items: self.places.clone(),
+        });
     }
 
     /// Answers one command from the shell.
@@ -582,6 +715,7 @@ impl FakeDaemon {
             }
             ShellCommand::RestartAll => {}
             ShellCommand::TurnMapWithCar => self.launch(AppId::Waze),
+            ShellCommand::AccountBack => self.launch(AppId::Starlink),
             ShellCommand::GoHome => {
                 self.browser_front = false;
                 self.push(ShellEvent::Foreground { app: AppId::Home });
@@ -651,6 +785,8 @@ impl FakeDaemon {
                 self.push(ShellEvent::Spotify(self.spotify.clone()));
             }
             ShellCommand::Pairing(cmd) => self.pairing_cmd(cmd),
+            ShellCommand::Wifi(cmd) => self.wifi_cmd(cmd),
+            ShellCommand::Routine(cmd) => self.routine_cmd(cmd),
             ShellCommand::Assistant { start } => {
                 if start {
                     self.assistant_active = true;
@@ -1071,6 +1207,75 @@ impl FakeDaemon {
         self.push(ShellEvent::Call(self.call.clone()));
     }
 
+    fn wifi_cmd(&mut self, cmd: WifiCommand) {
+        match cmd {
+            WifiCommand::Look => return,
+            WifiCommand::SetOn { on } => {
+                self.wifi.on = on;
+                self.wifi_join = None;
+                self.wifi.joining = None;
+                self.wifi.joined = on.then(|| WIFI[0].0.to_owned());
+                self.wifi.online = Some(on);
+            }
+            WifiCommand::Join {
+                name,
+                password,
+                hidden,
+            } => {
+                self.wifi.joining = Some(name.clone());
+                self.wifi.failed = None;
+                let network = self.wifi.network(&name).cloned();
+                let network = network.unwrap_or(WifiNetwork {
+                    name,
+                    bars: if hidden { 2 } else { 0 },
+                    ..WifiNetwork::default()
+                });
+                self.wifi_join = Some((network, password, WIFI_JOIN_S));
+            }
+            WifiCommand::Forget { name } => {
+                if self.wifi.joined.as_ref() == Some(&name) {
+                    self.wifi.joined = None;
+                    self.wifi.online = Some(false);
+                }
+                self.wifi.networks.retain(|n| n.name != name || n.bars > 0);
+                for network in &mut self.wifi.networks {
+                    network.known &= network.name != name;
+                }
+            }
+        }
+        self.tell_wifi();
+    }
+
+    /// The Wi-Fi, and what the dock shows of it.
+    fn tell_wifi(&mut self) {
+        self.settings.wifi_ssid = self.wifi.joined.clone();
+        self.settings.online = self.wifi.online;
+        self.push(ShellEvent::Wifi(self.wifi.clone()));
+        self.push(ShellEvent::Settings(self.settings.clone()));
+    }
+
+    /// The network is joined, or not: eight zeros are the wrong password of the demo.
+    fn finish_wifi(&mut self, mut network: WifiNetwork, password: Option<WifiPassword>) {
+        self.wifi.joining = None;
+        let trouble = if network.bars == 0 {
+            Some(WifiTrouble::OutOfRange)
+        } else if password.is_some_and(|p| p.expose() == "00000000") {
+            Some(WifiTrouble::WrongPassword)
+        } else {
+            None
+        };
+        if let Some(trouble) = trouble {
+            self.wifi.failed = Some((network.name, trouble));
+        } else {
+            self.wifi.joined = Some(network.name.clone());
+            network.known = true;
+            self.wifi.networks.retain(|n| n.name != network.name);
+            self.wifi.networks.insert(0, network);
+            self.wifi.online = Some(true);
+        }
+        self.tell_wifi();
+    }
+
     fn pairing_cmd(&mut self, cmd: PairingCommand) {
         match cmd {
             PairingCommand::StartHttpPairing => {
@@ -1153,7 +1358,10 @@ impl FakeDaemon {
             "general.pick_up" => put(&mut self.settings.pick_up, value),
             "general.play_at_start" => put(&mut self.settings.play_at_start, value),
             "apps.youtube.shorts_autoplay" => put(&mut self.settings.shorts_autoplay, value),
+            "nav.suggest_places" => put(&mut self.settings.suggest_places, value),
+            "nav.look_up_streets" => put(&mut self.settings.look_up_streets, value),
             "phone.play_audio" => put(&mut self.settings.phone_audio, value),
+            "phone.to_spotify" => put(&mut self.settings.phone_to_spotify, value),
             "shell.theme" => put(&mut self.settings.look.theme, value),
             "shell.map_quality" => put(&mut self.settings.look.map_quality, value),
             "shell.reduce_motion" => put(&mut self.settings.look.reduce_motion, value),
@@ -1301,6 +1509,13 @@ impl FakeDaemon {
                 self.push(ShellEvent::Call(self.call.clone()));
             }
         }
+        if let Some((network, password, left)) = self.wifi_join.take() {
+            if left > 1 {
+                self.wifi_join = Some((network, password, left - 1));
+            } else {
+                self.finish_wifi(network, password);
+            }
+        }
         if let Some((account, left)) = self.sign_in {
             if left > 1 {
                 self.sign_in = Some((account, left - 1));
@@ -1376,6 +1591,21 @@ impl FakeDaemon {
     }
 }
 
+/// A dish that works well.
+fn demo_dish() -> StarlinkStatus {
+    StarlinkStatus {
+        contact: DishContact::Reached,
+        state: DishState::Online,
+        obstructed: Some(false),
+        obstructed_pct: Some(0.0),
+        down_bps: Some(124_000_000.0),
+        up_bps: Some(14_200_000.0),
+        latency_ms: Some(31.0),
+        uptime_s: Some(3 * 3600 + 12 * 60),
+        alerts: Vec::new(),
+    }
+}
+
 fn demo_apps() -> Vec<AppInfo> {
     let entries = [
         (AppId::Search, "Destination"),
@@ -1386,6 +1616,7 @@ fn demo_apps() -> Vec<AppInfo> {
         (AppId::Phone, "Phone"),
         (AppId::Assistant, "Assistant"),
         (AppId::Settings, "Settings"),
+        (AppId::Starlink, "Starlink"),
     ];
     entries
         .into_iter()
@@ -1647,6 +1878,21 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_of_the_demo_follows_the_wifi() {
+        let mut daemon = daemon();
+        for on in [false, true] {
+            daemon.wifi_cmd(WifiCommand::SetOn { on });
+            let mut settings = drain(&mut daemon).into_iter().filter_map(|e| match e {
+                ShellEvent::Settings(s) => Some(s),
+                _ => None,
+            });
+            let last = settings.next_back().unwrap();
+            assert_eq!(last.wifi_ssid.is_some(), on);
+            assert_eq!(last.online, Some(on));
+        }
+    }
+
+    #[test]
     fn the_demo_car_switches_between_its_two_sizes() {
         let mut daemon = FakeDaemon::new(DisplayInfo::new(1334, 882, 30), 0);
         let mut switched = |tap: bool| {
@@ -1690,7 +1936,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ShellEvent::Apps { apps } if apps.len() == 8))
+                .any(|e| matches!(e, ShellEvent::Apps { apps } if apps.len() == 9))
         );
         assert_eq!(d.pending(), 0);
     }

@@ -114,6 +114,9 @@ pub struct HfpSnapshot {
     pub codec: Option<u8>,
     /// That link is down because of an error, not because somebody ended it.
     pub audio_failed: bool,
+    /// The phone has not opened call audio since it connected, so it must not be asked
+    /// for it.
+    pub unopened: bool,
 }
 
 /// A change reported by a backend.
@@ -136,6 +139,9 @@ pub enum HfpEvent {
     AudioLink(bool),
     /// The call audio link broke. [`HfpEvent::AudioLink`] follows.
     AudioFailed,
+    /// See [`HfpSnapshot::unopened`]. A phone that connects has opened it unless this
+    /// says otherwise.
+    AudioUnopened(bool),
     /// A call appeared.
     CallAdded {
         /// Service object id.
@@ -225,6 +231,10 @@ pub fn diff(old: &HfpSnapshot, new: &HfpSnapshot) -> Vec<HfpEvent> {
         out.push(HfpEvent::Levels(new.levels));
     }
 
+    if new.phone.is_some() && old.unopened != new.unopened {
+        out.push(HfpEvent::AudioUnopened(new.unopened));
+    }
+
     if new.phone.is_some()
         && old.audio != new.audio
         && let Some(up) = new.audio
@@ -300,6 +310,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         new.calls.insert(
             "/c/0".into(),
@@ -337,6 +348,32 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_that_has_not_opened_call_audio_says_so_with_each_connection() {
+        let link = |unopened| HfpSnapshot {
+            phone: Some(phone()),
+            unopened,
+            ..HfpSnapshot::default()
+        };
+        let away = HfpSnapshot::default();
+        let said = |old: &HfpSnapshot, new: &HfpSnapshot| {
+            let mut events = diff(old, new);
+            events.retain(|e| matches!(e, HfpEvent::AudioUnopened(_)));
+            events
+        };
+        let not_yet = [HfpEvent::AudioUnopened(true)];
+        assert_eq!(said(&away, &link(true)), not_yet);
+        assert_eq!(said(&link(true), &link(true)), []);
+        assert_eq!(
+            said(&link(true), &link(false)),
+            [HfpEvent::AudioUnopened(false)]
+        );
+        // The telephony service started again: it has to be opened anew.
+        assert_eq!(said(&link(false), &link(true)), not_yet);
+        assert_eq!(said(&link(true), &away), []);
+        assert_eq!(said(&away, &link(false)), []);
+    }
+
+    #[test]
     fn an_audio_link_that_breaks_says_so() {
         let link = |up, audio_failed| HfpSnapshot {
             phone: Some(phone()),
@@ -363,6 +400,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -393,6 +431,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Dialing, Some("1")));
@@ -419,6 +458,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Active, None));
@@ -440,6 +480,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         old.calls
             .insert("/c/0".into(), call(RemoteState::Incoming, Some("9")));
@@ -507,6 +548,7 @@ mod tests {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         };
         assert!(diff(&s, &s.clone()).is_empty());
     }

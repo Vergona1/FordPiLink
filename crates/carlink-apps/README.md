@@ -15,6 +15,7 @@ phone-facing destination API with its web page.
 | `links.rs` | Short-link expansion: https only, allow-listed hosts, public IPs only, hop/time/body caps |
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
+| `video_sound.rs`, `video_sound.js` | Pauses the music as soon as a video on the page is heard, however it was started; the page tells it through a DevTools binding |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
 | `youtube/autoplay.rs` | Whether the next Short comes by itself: the choice, and when nothing may move |
 | `youtube/window.rs` | The browser window over the whole screen, and back |
@@ -23,6 +24,8 @@ phone-facing destination API with its web page.
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
 | `signin.rs` | The browser window of a sign-in page: own Chromium process and profile, kept on the sign-in sites |
+| `starlink/dish.rs` | Reads the state of the Starlink dish over gRPC; read only, field numbers unproven |
+| `starlink/account.rs` | The Starlink account website in its own Chromium: fence, Back, fields, offline page, closed when unused |
 | `spotify_local.rs` | `LocalPlayer`: what the player in this process can do without the Web API, and its play state |
 | `discovery.rs` | The car in the device list of the Spotify app (mDNS through avahi). Only with `librespot` |
 | `connect.rs` | The in-process Spotify Connect device on librespot. **Only with the cargo feature `librespot`** |
@@ -44,14 +47,15 @@ phone-facing destination API with its web page.
 | `encode.rs` | Base64url, SHA-256, random tokens and codes |
 | `android_size.rs` | How large Android draws |
 | `android_health.rs`, `android_watch.rs`, `waydroid/heal.rs` | Whether Android works, and starting it again |
-| `bin/carlink-intent.rs` | Root helper for the Android container |
+| `bin/carlink-intent.rs` | Root helper for the Android container, and for saving and removing a Wi-Fi network |
 
 ## Configuration
 
 Read from the `carlink-core` TOML config. Sections used here:
 
 - `[nav]` `default_app`, `auto_start`, `stale_after_hours`, `recents_path`,
-  `recents_limit`, `home`, `work`, `fuel_search_radius_km`, `fuel_range_fraction`
+  `recents_limit`, `home`, `work`, `fuel_search_radius_km`, `fuel_range_fraction`,
+  `suggest_places`, `look_up_streets` (usual places, `routine`)
 - `[nav.geocoder]` `order`, `min_chars`, `timeout_ms`, `max_results`,
   `google_key_file`, `mapbox_key_file`, and the base URLs (`nominatim_base` is the last resort)
 - `[nav.link_expansion]` `enabled`, `allowed_hosts`, `max_hops`, `timeout_ms`, `max_body_bytes`
@@ -64,6 +68,8 @@ Read from the `carlink-core` TOML config. Sections used here:
 - `[apps.youtube]` `enabled`, `chromium_command`, `chromium_args`, `profile_dir`,
   `devtools_port`, `home_url`, `allowed_hosts`, `max_height`, `shorts_autoplay`,
   `command_timeout_ms`
+- `[apps.starlink]` `enabled`, `account_url`, `profile_dir`, `dish_addr`,
+  `page_scale_pct`, `dark`, `close_after_min`
 - `[apps.spotify]` `enabled`, `client_id`, `redirect_uri`, `refresh_token_file`,
   `api_base`, `accounts_base`, `device_name`, `market`, `connect_device`,
   `bitrate_kbps`
@@ -183,7 +189,8 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   location helper presses elements, not places. While an app is open the scale stays as it is,
   because another density can end a route; the two parts of the car's screen have a scale each,
   taken when Android starts, or after a switch when the map app in front surely has no route
-  (`android_watch.rs`). For an Android that ran before the daemon, `density` tells the scale it has.
+  (`android_watch.rs`). With the map quality "Automatic" it may change during a route as well
+  (`sharpness.rs`, `sharpness_watch.rs`, and "Map quality" in docs/ARCHITECTURE.md). For an Android that ran before the daemon, `density` tells the scale it has.
   Do not use Android's own scale for one app (`am compat enable
   DOWNSCALED`): on this Android it is sometimes applied twice. Android is not ended for another size once an app
   is open. `keep` lets Waze and Spotify run on behind other apps.
@@ -203,6 +210,9 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 - `has-companion` asks `pm path`: the location helper has no icon, so `waydroid
   app list` does not name it.
 - Only `sudo -n /usr/libexec/carlink-intent` is ever run with root rights.
+- `wifi-add` and `wifi-forget` save and remove a Wi-Fi network for `carlinkd`. The network comes on
+  stdin and is checked again; the helper writes the profile (for root only, mode 0600) and has `nmcli`
+  load it. It removes nothing but Wi-Fi networks and never prints a name or a password.
 - Pairing: open for 5 minutes and for one phone. The QR code holds a 256-bit secret in
   the fragment of the link, which a browser never sends. The page takes it out of
   the address bar first and proves that it has it. The six digits are the
@@ -263,7 +273,7 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
    Spotify app finds the car through the same avahi.
 5. Firewall, if there is one: allow the API port on the Wi-Fi interface only, and
    there also the random TCP port of the Spotify discovery.
-6. Create `/var/lib/carlink/` for recents, tokens and the two Chromium profiles
+6. Create `/var/lib/carlink/` for recents, tokens and the three Chromium profiles
    (`profile_dir` and `<profile_dir>-signin`).
 7. Build and install `android/location-helper` in Waydroid. Allow TCP 2947 and 2948 in from
    `waydroid0`, and leave gpsd, if used, on 127.0.0.1: the daemon serves the app.
@@ -332,9 +342,10 @@ cargo test -p carlink-apps
 cargo clippy -p carlink-apps --all-targets
 cargo check -p carlink-apps --target aarch64-unknown-linux-gnu
 node --test crates/carlink-apps/tests/web/seal.test.mjs
+node --test crates/carlink-apps/tests/web/video_sound.test.mjs
 ```
 
-The last one checks the page's own cryptography against the RFC vectors and
+`seal.test.mjs` checks the page's own cryptography against the RFC vectors and
 `tests/web/vector.json`, which the Rust tests use as well.
 
 `youtube/page_tests.rs` drives the pages in `tests/web/video` in a real browser without a
@@ -388,8 +399,12 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
 10. Open YouTube, then Waze, then YouTube, then Home. Each must come to the front
     and the video must go on. If not, compare the `app_id`s in the log line
     "no window to raise" with `windows.rs`.
-11. Sign in to Spotify from Settings, both accounts; also close the page half-way.
-12. With the location helper installed, check the log for `route=Companion`, and
+11. Play Spotify, then tap a video on the page, a Short, and let the next video
+    start by itself: the music must stop each time within a second, and stay
+    silent after the video. The muted previews of the start page must not stop it.
+    Do the same with music from the phone over Bluetooth.
+12. Sign in to Spotify from Settings, both accounts; also close the page half-way.
+13. With the location helper installed, check the log for `route=Companion`, and
     that Google Maps shows the position with a heading.
 
 ## First test of the voice control
@@ -615,6 +630,15 @@ the Spotify app, or from `sign_in(ConnectDevice)` (redirect
 device list after a sign-in: another account that picks it takes over. **Anybody
 on the same Wi-Fi can do that.** When the session ends the device reconnects after 1, 2, 5, 10,
 30, then 60 s. Credentials and tokens are never logged.
+
+Without internet the player goes on: while a song plays, the next 6 of its list are loaded
+(from 8 s into the song, one after the other, about 2.4 MB a minute at 320 kbit/s, in
+temporary files that go away with the song). A song counts only when it is there to its end. How many are there
+when the connection breaks depends on how long it was up; with 4 minutes a song all
+of them are about 24 minutes. When they are over the player is silent, its last song stays on the screen, and
+`carlinkd` starts the phone shortly before (`handover.rs`). A new connection takes
+the list back at the start of the next song. Nothing of this has met Spotify's servers or a real
+loss of the network yet.
 
 The `librespot` feature is **off by default**. Its TLS stack (`ring`) needs a
 C compiler for the target, which the development machine does not have for

@@ -22,6 +22,9 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true, features = ["proxy", "service"] }
 futures-util.workspace = true
+# The Bluetooth monitor of the kernel, for the log of a call.
+libc.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 # A stand-in for PipeWire to test against, without a bus.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -26,13 +26,14 @@ use crate::theme::Palette;
 use crate::tiles;
 use crate::ui::calls;
 use crate::ui::home::paint_app;
+use crate::ui::places::page_title;
 use crate::ui::roll::{Frame, Lying, TOP_BAR};
 use crate::ui::widgets::Look;
 
 /// Top of the first group, below the title.
-const FIRST: f32 = frame::TOP;
+pub(super) const FIRST: f32 = frame::TOP;
 /// Free space at both ends of a row.
-const INSET: f32 = 30.0;
+pub(super) const INSET: f32 = 30.0;
 /// How large Android apps can draw, per cent.
 const APP_SIZES: [u16; 3] = [100, 125, 150];
 /// How long a button to forget a device asks for a second tap, and how soon after the
@@ -49,7 +50,7 @@ const MAX_DEVICES: usize = 3;
 
 /// What a row of the settings shows at its right end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End<'a> {
+pub(super) enum End<'a> {
     /// A switch, on or off.
     Switch(bool),
     /// The value that holds now.
@@ -64,7 +65,7 @@ enum End<'a> {
 
 /// What a button in a row is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Button<'a> {
+pub(super) enum Button<'a> {
     /// The word on it.
     Does(&'a str),
     /// It asks for a second tap.
@@ -72,28 +73,21 @@ enum Button<'a> {
 }
 
 /// A group of rows below the title, and which of them come next.
-struct Group {
+pub(super) struct Group {
+    /// The list they lie in, if they move with one.
+    list: Option<Lying>,
     left: f32,
     width: f32,
     top: f32,
     next: usize,
+    count: usize,
     /// Height of a row.
     row: f32,
-    /// The list it moves with.
-    list: Option<Lying>,
 }
 
 impl Group {
-    /// The same in a list, from `top` on. `pen` draws only where one sees the list.
-    fn moving(pen: &Pen<'_>, list: Lying, top: f32, count: usize, row: f32) -> Self {
-        Self {
-            list: Some(list),
-            ..Self::of(pen, top, count, row)
-        }
-    }
-
     /// Draws the ground of `count` rows from `top` on.
-    fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
+    pub(super) fn new(pen: &Pen<'_>, top: f32, count: usize) -> Self {
         Self::of(pen, top, count, ROW)
     }
 
@@ -111,17 +105,32 @@ impl Group {
             pen.fill(line, 0.0, pen.p.edge);
         }
         Self {
+            list: None,
             left: r.left(),
             width: r.width(),
             top,
             next: 0,
+            count,
             row,
-            list: None,
+        }
+    }
+
+    /// The same as a part of a list that a finger moves. `pen` draws only where one
+    /// sees the list.
+    pub(super) fn lying(pen: &Pen<'_>, list: Lying, top: f32, count: usize) -> Self {
+        Self::lying_of(pen, list, top, count, ROW)
+    }
+
+    fn lying_of(pen: &Pen<'_>, list: Lying, top: f32, count: usize, row: f32) -> Self {
+        Self {
+            list: Some(list),
+            ..Self::of(pen, top, count, row)
         }
     }
 
     /// The place of the next row.
-    fn place(&mut self) -> Rect {
+    pub(super) fn place(&mut self) -> Rect {
+        debug_assert!(self.next < self.count, "a row below its ground");
         let top = self.top + self.row * self.next as f32;
         self.next += 1;
         area(self.left, top, self.width, self.row)
@@ -129,7 +138,7 @@ impl Group {
 
     /// The next row: its name, words below it, and what is at its end. All of it
     /// is the target. Returns `true` on the frame it is tapped.
-    fn row(
+    pub(super) fn row(
         &mut self,
         pen: &Pen<'_>,
         name: &str,
@@ -137,9 +146,23 @@ impl Group {
         end: End<'_>,
         enabled: bool,
     ) -> bool {
+        self.row_of(pen, ("setting", name), name, hint, end, enabled)
+    }
+
+    /// The same for a row whose name is not the only one: `salt` tells it apart.
+    pub(super) fn row_of(
+        &mut self,
+        pen: &Pen<'_>,
+        salt: impl std::hash::Hash + std::fmt::Debug,
+        name: &str,
+        hint: Option<&str>,
+        end: End<'_>,
+        enabled: bool,
+    ) -> bool {
         let (r, p) = (self.place(), &pen.p);
-        let part = self.list.map_or(Some(r), |list| list.reach(r));
-        let response = part.map(|part| pen.hit(part, ("setting", name)));
+        // Of a row at the edge of a list only the part that one sees takes a tap.
+        let reach = self.list.map_or(Some(r), |list| list.reach(r));
+        let response = reach.map(|reach| pen.hit(reach, salt));
         if let Some(response) = response.as_ref().filter(|_| enabled) {
             pen.press(r, GROUP_RADIUS, response);
         }
@@ -202,7 +225,7 @@ impl Group {
 
     /// The next row: the icon of an app, a name, words below it, and a button. Only
     /// the button takes a tap: a finger that moves the list must not start a thing.
-    fn button(
+    pub(super) fn button(
         &mut self,
         pen: &Pen<'_>,
         app: Option<&AppId>,
@@ -238,7 +261,7 @@ impl Group {
 
     /// The next row: its name, words below it, and pills to choose from. Returns the one
     /// that was tapped and does not hold already.
-    fn choices(
+    pub(super) fn choices(
         &mut self,
         pen: &Pen<'_>,
         name: &str,
@@ -247,7 +270,9 @@ impl Group {
         chosen: Option<usize>,
     ) -> Option<usize> {
         let r = self.place();
-        let step = (r.width() * 0.6 / choices.len().max(1) as f32).min(260.0);
+        // Four of them need more room for their words.
+        let share = if choices.len() > 3 { 0.66 } else { 0.6 };
+        let step = (r.width() * share / choices.len().max(1) as f32).min(260.0);
         let first = r.right() - 10.0 - step * choices.len() as f32;
         let cy = r.center().y;
         let mut tapped = None;
@@ -294,12 +319,12 @@ fn words(
 }
 
 /// The one column of the settings.
-fn column(pen: &Pen<'_>) -> Rect {
+pub(super) fn column(pen: &Pen<'_>) -> Rect {
     let width = pen.g.width - RIGHT - LEFT;
     area(LEFT, FIRST, width, pen.g.height - FIRST)
 }
 
-fn set(key: &str, value: serde_json::Value) -> UiAction {
+pub(super) fn set(key: &str, value: serde_json::Value) -> UiAction {
     UiAction::Send(ShellCommand::SetSetting {
         key: key.to_owned(),
         value,
@@ -316,8 +341,12 @@ impl ShellApp {
         a: &mut Vec<UiAction>,
     ) {
         let pen = &Pen::new(ui, l, p);
+        let of_places = page_title(self, self.stack.page());
         let title = match self.stack.page() {
             SettingsPage::Main => return self.draw_settings_main(pen, a),
+            SettingsPage::Places | SettingsPage::Place | SettingsPage::PlaceName => {
+                of_places.as_deref().unwrap_or_default()
+            }
             SettingsPage::Apps => "Apps",
             SettingsPage::Driving => "Driving",
             SettingsPage::Spotify => "Spotify",
@@ -332,6 +361,12 @@ impl ShellApp {
             SettingsPage::Main => {}
             SettingsPage::Apps => self.draw_apps(pen, a),
             SettingsPage::Driving => self.draw_driving(pen, a),
+            SettingsPage::Places => self.draw_places(pen, a),
+            SettingsPage::Place => self.draw_place(pen, a),
+            SettingsPage::PlaceName => {
+                let now_ms = self.now_ms();
+                self.draw_place_name(pen, l, a, now_ms);
+            }
             SettingsPage::Spotify => self.draw_spotify(pen, a),
             SettingsPage::Vehicle => self.draw_vehicle(pen),
             SettingsPage::About => self.draw_about(pen),
@@ -356,14 +391,29 @@ impl ShellApp {
         let ready = spotify.connect_device == SignInState::SignedIn;
         let warm = self.state.vehicle.outside_temp_c.map(|t| t.value);
         let warm = warm.map(|t| format::temperature(t, self.imperial()));
+        let wifi = self.state.wifi.clone();
+        let wifi = match (&wifi.joined, &wifi.joining) {
+            _ if !wifi.available => s.wifi_ssid.as_deref().unwrap_or_default(),
+            _ if !wifi.on => "Off",
+            (_, Some(_)) => "Joining…",
+            (Some(name), _) => name,
+            _ => "Not connected",
+        };
         let rows = [
             ("iPhone", phone, None, Some(Screen::Bluetooth)),
+            ("Wi-Fi", wifi, None, Some(Screen::Wifi)),
             ("Display", theme, None, Some(Screen::Display)),
             ("Apps", "Restart", Some(SettingsPage::Apps), None),
             (
                 "Driving",
                 s.default_nav_app.display_name(),
                 Some(SettingsPage::Driving),
+                None,
+            ),
+            (
+                "Places",
+                if s.suggest_places { "On" } else { "Off" },
+                Some(SettingsPage::Places),
                 None,
             ),
             (
@@ -394,9 +444,11 @@ impl ShellApp {
         let room = pen.g.height - EDGE - FIRST;
         let row = (room / count as f32).clamp(MIN_TOUCH, ROW);
         let frame = Frame::down(pen, LEFT, TOP_BAR, FIRST).of(row, count);
-        let list = self.roll_page(pen, frame, true);
+        // The bar is there once the page was moved.
+        let bar = self.list.y() > 0.5;
+        let list = self.roll_page(pen, frame, bar);
         let pen = &pen.clipped(list.seen);
-        let mut group = Group::moving(pen, list, list.top, count, row);
+        let mut group = Group::lying_of(pen, list, list.first(), count, row);
         // The way to everything that is tedious to type in a car comes first.
         let keys = End::Leads("Keys and sign-ins");
         if group.row(pen, "Set up with your phone", None, keys, true) {
@@ -410,6 +462,9 @@ impl ShellApp {
             }
         }
         if let Some(page) = to {
+            if page == SettingsPage::Places {
+                return self.open_place_page(page);
+            }
             self.list = crate::ui::roll::List::default();
             self.stack.open_page(page);
         }
@@ -439,7 +494,7 @@ impl ShellApp {
         let list = self.roll_page(pen, frame, true);
         let pen = &pen.clipped(list.seen);
 
-        let mut group = Group::moving(pen, list, list.top, rows, ROW);
+        let mut group = Group::lying(pen, list, list.top, rows);
         for tile in &apps {
             let nav = &self.state.nav;
             let guides = nav.app.map(AppId::from_nav_app).as_ref() == Some(&tile.id);
@@ -468,7 +523,7 @@ impl ShellApp {
             }
         }
         let top = list.top + ROW * rows as f32 + gap;
-        let mut group = Group::moving(pen, list, top, 1, ROW);
+        let mut group = Group::lying(pen, list, top, 1);
         let hint = Some(if self.state.nav.navigating {
             "Your route stops. About a minute"
         } else {
@@ -498,7 +553,7 @@ impl ShellApp {
     /// last drive goes on.
     fn draw_driving(&mut self, pen: &Pen<'_>, a: &mut Vec<UiAction>) {
         let s = self.state.settings.clone().unwrap_or_default();
-        let mut group = Group::new(pen, FIRST, 6);
+        let mut group = Group::new(pen, FIRST, 7);
         let apps = ["Waze", "Google Maps"];
         let chosen = usize::from(s.default_nav_app != NavApp::Waze);
         if let Some(i) = group.choices(pen, "Navigation app", None, &apps, Some(chosen)) {
@@ -544,7 +599,7 @@ impl ShellApp {
         let spotify = self.state.spotify.clone();
         let settings = self.state.settings.as_ref();
         let account = settings.and_then(|s| s.spotify_account.clone());
-        let mut group = Group::new(pen, FIRST, 3);
+        let mut group = Group::new(pen, FIRST, 4);
         for (account, state) in [
             (SpotifyAccount::WebApi, spotify.web_api),
             (SpotifyAccount::ConnectDevice, spotify.connect_device),
@@ -563,8 +618,13 @@ impl ShellApp {
         }
         let account = account.unwrap_or_else(|| "No account".to_owned());
         group.row(pen, "Account", None, End::Value(&account), false);
+        let on = settings.is_none_or(|s| s.phone_to_spotify);
+        let (name, hint) = ("Move phone music to Spotify in the car", MOVE_HINT);
+        if group.row(pen, name, Some(hint), End::Switch(on), true) {
+            a.push(set("phone.to_spotify", json!(!on)));
+        }
         let r = column(pen);
-        let mut top = FIRST + ROW * 3.0 + frame::TILE_GAP;
+        let mut top = FIRST + ROW * 4.0 + frame::TILE_GAP;
         let words = |top: f32| area(r.left() + INSET, top, r.width() - INSET * 2.0, 110.0);
         if let Some(detail) = &spotify.detail {
             pen.paragraph(words(top), detail, BODY, pen.p.warning);
@@ -915,9 +975,14 @@ impl ShellApp {
             a.push(UiAction::Zoom(APP_SIZES[i]));
         }
         let chosen = MapQuality::ALL.iter().position(|q| *q == look.map_quality);
-        let names = ["Sharp", "Balanced", "Smooth"];
-        let hint = Some("Smooth moves best");
-        if let Some(i) = group.choices(pen, "Map quality", hint, &names, chosen) {
+        let names = ["Auto", "Sharp", "Balanced", "Smooth"];
+        let scale = self.state.settings.as_ref().and_then(|s| s.map_scale_pct);
+        let hint = match (look.map_quality, scale) {
+            (MapQuality::Automatic, Some(scale)) => format!("Automatic, now {scale}%"),
+            (MapQuality::Automatic, None) => "As sharp as it moves well".to_owned(),
+            _ => "Smooth moves best".to_owned(),
+        };
+        if let Some(i) = group.choices(pen, "Map quality", Some(&hint), &names, chosen) {
             a.push(set("shell.map_quality", json!(MapQuality::ALL[i])));
         }
         let reduced = look.reduce_motion;
@@ -945,7 +1010,14 @@ impl ShellApp {
 
     /// Whether the button of this device was tapped for the second time. The first tap
     /// only asks, because the way back is to pair again.
-    fn forget(&mut self, pen: &Pen<'_>, r: Rect, verb: &str, name: &str, id: &str) -> bool {
+    pub(super) fn forget(
+        &mut self,
+        pen: &Pen<'_>,
+        r: Rect,
+        verb: &str,
+        name: &str,
+        id: &str,
+    ) -> bool {
         let asked = self.is_asked(id);
         let label = format!("{verb} {name}");
         let tapped = if asked {
@@ -964,12 +1036,12 @@ impl ShellApp {
         waits.then_some(*since)
     }
 
-    fn is_asked(&self, id: &str) -> bool {
+    pub(super) fn is_asked(&self, id: &str) -> bool {
         self.asked_since(id).is_some()
     }
 
     /// Takes a tap on something that needs two. `true` for the second one.
-    fn second_tap(&mut self, id: &str) -> bool {
+    pub(super) fn second_tap(&mut self, id: &str) -> bool {
         let (now_ms, since) = (self.now_ms(), self.asked_since(id));
         // Two taps in a row are one that was meant for something else.
         let sure = since.is_some_and(|s| now_ms.saturating_sub(s) >= FORGET_SOON_MS);
@@ -1196,9 +1268,11 @@ impl ConnectAsk {
 const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
                          car's own Bluetooth";
 
+/// What the switch for the music of the phone does.
+const MOVE_HINT: &str = "With internet. Without it, your phone plays again";
+
 /// The way to play without signing in on the car's screen.
-const SPOTIFY_HINT: &str =
-    "Or open Spotify on your phone, tap the devices icon and choose this car";
+const SPOTIFY_HINT: &str = "Or without signing in here: open Spotify on your phone, tap the devices icon and choose this car";
 
 /// Name, state and whether a tap does something, for one Spotify sign-in. A tap
 /// while the page is open starts again, and one when signed in signs in anew (for
@@ -1274,11 +1348,18 @@ mod tests {
                 Screen::Bluetooth => app.draw_iphone(ui, &l, &palette, a),
                 Screen::BluetoothSwitches => app.draw_bluetooth_switches(ui, &l, &palette, a),
                 Screen::Pairing => app.draw_pairing(ui, &l, &palette, a),
+                Screen::Wifi => app.draw_wifi(ui, &l, &palette, a, 0),
                 _ => app.draw_settings(ui, &l, &palette, a),
             })
         };
         draw(app, egui::pos2(-9.0, -9.0));
-        let all = take_targets();
+        let mut all = take_targets();
+        if !all.iter().any(|(_, name)| name.contains(what)) {
+            // It is further down.
+            app.list.put(9_999.0);
+            draw(app, egui::pos2(-9.0, -9.0));
+            all = take_targets();
+        }
         let found = all.iter().find(|(_, name)| name.contains(what));
         let at = found.unwrap_or_else(|| panic!("no {what} in {all:?}")).0;
         let actions = draw(app, at.center());
@@ -1311,6 +1392,20 @@ mod tests {
                 let actions = tap_row(&mut app, size, row);
                 assert_eq!(actions, [UiAction::Send(sign_in)]);
             }
+        }
+    }
+
+    #[test]
+    fn the_music_of_the_phone_is_kept_there_with_one_switch() {
+        for size in SIZES {
+            let mut app = demo();
+            app.open(Screen::Settings);
+            app.stack.open_page(SettingsPage::Spotify);
+            let off = set_to("phone.to_spotify", json!(false));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), off);
+            app.state.settings.as_mut().unwrap().phone_to_spotify = false;
+            let on = set_to("phone.to_spotify", json!(true));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), on);
         }
     }
 
@@ -1359,7 +1454,11 @@ mod tests {
                 assert_eq!(app.stack.page(), SettingsPage::Main);
                 assert_eq!(app.stack.current(), Screen::Settings);
             }
-            for (row, screen) in [("iPhone", Screen::Bluetooth), ("Display", Screen::Display)] {
+            for (row, screen) in [
+                ("iPhone", Screen::Bluetooth),
+                ("\"Wi-Fi\"", Screen::Wifi),
+                ("Display", Screen::Display),
+            ] {
                 let mut app = demo();
                 app.open(Screen::Settings);
                 tap_row(&mut app, size, row);
@@ -1425,7 +1524,11 @@ mod tests {
                 let chosen = set_to("shell.theme", json!(theme));
                 assert_eq!(tap_row(&mut app, size, name), chosen);
             }
-            for (name, quality) in [("Smooth", "smooth"), ("Sharp", "sharp")] {
+            for (name, quality) in [
+                ("Smooth", "smooth"),
+                ("\"Map quality\", \"Auto\"", "automatic"),
+                ("Sharp", "sharp"),
+            ] {
                 let chosen = set_to("shell.map_quality", json!(quality));
                 assert_eq!(tap_row(&mut app, size, name), chosen);
             }

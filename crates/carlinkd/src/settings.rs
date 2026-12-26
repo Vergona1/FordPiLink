@@ -38,6 +38,8 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         }
         "general.pick_up" => cfg.general.pick_up = typed(key, value)?,
         "general.play_at_start" => cfg.general.play_at_start = typed(key, value)?,
+        "nav.suggest_places" => cfg.nav.suggest_places = typed(key, value)?,
+        "nav.look_up_streets" => cfg.nav.look_up_streets = typed(key, value)?,
         "general.units" => cfg.general.units = typed::<Units>(key, value)?,
         SHORTS_AUTOPLAY => cfg.apps.youtube.shorts_autoplay = typed(key, value)?,
         "nav.default_app" => cfg.nav.default_app = typed(key, value)?,
@@ -45,6 +47,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "phone.bluetooth_with_car" => cfg.phone.bluetooth_with_car = typed(key, value)?,
         "phone.auto_connect" => cfg.phone.auto_connect = typed(key, value)?,
         "phone.play_audio" => cfg.phone.play_audio = typed(key, value)?,
+        "phone.to_spotify" => cfg.phone.to_spotify = typed(key, value)?,
         "shell.theme" => cfg.shell.theme = typed(key, value)?,
         "shell.app_size_pct" => cfg.shell.app_size_pct = typed::<u16>(key, value)?.clamp(50, 200),
         "shell.map_quality" => cfg.shell.map_quality = typed(key, value)?,

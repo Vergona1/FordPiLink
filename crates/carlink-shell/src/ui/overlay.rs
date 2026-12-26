@@ -21,7 +21,7 @@ use crate::format;
 use crate::icons::{self, IconKind};
 use crate::layout::Layout;
 use crate::motion::{self, CardKey, Edge};
-use crate::screen::Screen;
+use crate::screen::{Screen, SettingsPage};
 use crate::sizes::{self, card, phone};
 use crate::theme::Palette;
 use crate::ui::search::rows;
@@ -82,6 +82,12 @@ impl ShellApp {
             self.draw_arrival(ui, l, p, a, now_ms);
             let key = CardKey::Arrival;
             self.motion.card(ui, key, Edge::Top, mark, still);
+        }
+        if let Some(card) = self.place_card_rect(l) {
+            let mark = motion::mark(ui);
+            self.draw_place_card(ui, l, p, a, now_ms);
+            self.motion.card(ui, CardKey::Place, Edge::Top, mark, still);
+            self.card_rects.push(card);
         }
         if let Some(card) = self.call_card(l) {
             let mark = motion::mark(ui);
@@ -432,6 +438,8 @@ impl ShellApp {
                     Screen::Search | Screen::Video => true,
                     Screen::NowPlaying => self.music.typing(),
                     Screen::Phone => self.contact_filter_open,
+                    Screen::Wifi => self.wifi.typing(),
+                    Screen::Settings => self.stack.page() == SettingsPage::PlaceName,
                     _ => false,
                 })
     }
@@ -469,6 +477,7 @@ impl ShellApp {
     fn question_height(&self, l: &Layout) -> f32 {
         let call = self.call_card(l).map(|card| card.rect);
         let card = call.or_else(|| self.arrival_card(l));
+        let card = card.or_else(|| self.place_card_rect(l));
         card.map_or(0.0, |card| card.height())
     }
 }
@@ -611,15 +620,15 @@ impl CallCard {
 }
 
 /// The place of a card with buttons at the top: a call over a map or an arrival.
-struct Question {
-    rect: Rect,
+pub(super) struct Question {
+    pub(super) rect: Rect,
     /// Where the buttons begin.
     buttons_top: f32,
 }
 
 impl Question {
     /// `rows` is how many buttons stand below each other.
-    fn new(l: &Layout, rows: usize) -> Self {
+    pub(super) fn new(l: &Layout, rows: usize) -> Self {
         let top = l.origin.y + l.px(card::QUESTION_TOP);
         let buttons_top = top + l.px(138.0);
         let row = if rows > 1 {
@@ -636,7 +645,7 @@ impl Question {
     }
 
     /// The card with its two lines of text.
-    fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, title: &str, below: &str) {
+    pub(super) fn paint(&self, ui: &Ui, l: &Layout, p: &Palette, title: &str, below: &str) {
         let _ = widgets::hit(ui, self.rect, "question");
         let painter = ui.painter();
         paint_card(painter, self.rect, l, p);
@@ -652,7 +661,7 @@ impl Question {
     }
 
     /// Two buttons over the whole width, below each other.
-    fn stacked(&self, l: &Layout) -> [Rect; 2] {
+    pub(super) fn stacked(&self, l: &Layout) -> [Rect; 2] {
         let gap = l.px(16.0);
         let size = vec2(self.rect.width() - gap * 2.0, l.touch(card::BUTTON_HEIGHT));
         let first = Rect::from_min_size(pos2(self.rect.left() + gap, self.buttons_top), size);
@@ -1117,13 +1126,13 @@ mod tests {
         let over_an_app = [
             "Apps can't start. Tap one to try again",
             "Waze is getting ready. It opens by itself",
-            "No route in Google Maps. Choose the destination again",
-            "The route has ended. Choose the destination again",
+            "No route in Google Maps. Choose a destination",
+            "The route has ended. Choose a destination",
             "Google Maps did not take the destination",
             "Waze may ask about the new route",
             "The call is still in the car. Move it on the phone",
             "The car took the call audio",
-            "The car plays no call sound. Tap Sound to phone",
+            "No call sound here. Tap Sound to phone",
             "The sound of the call is not coming through here",
             "Your iPhone refuses calls here. See Settings, iPhone",
             crate::ui::guard::LOST_NOTE,
@@ -1133,12 +1142,20 @@ mod tests {
             "Spotify is not signed in: open Settings",
             "Too little power. Use a stronger 5 V supply",
             "Pair Demo iPhone again in Settings",
-            "The memory card is almost full. Remove downloads",
+            "Memory card almost full. Remove downloads",
             "The call came first. Ask again for the rest",
             "Could not open the app. It is still getting ready",
             "Could not start the navigation. Try again",
             "Could not type the text. Tap a text field first",
-            "Could not change the size. Try again in a moment",
+            "Could not change the size. Try again soon",
+            "No internet for music. Tap play on your phone",
+            "The map follows the car. Still north up? Tap Fix",
+            "Waze turns the map with the car",
+            "Waze opens its settings for a moment",
+            "In Waze's Map display, turn off Keep map north up",
+            "Waze's map was damaged. It loads again",
+            "Waze starts again to repair its map",
+            "Waze's map is damaged. Restart Waze in Settings",
         ];
         for w in [1334, 1920] {
             for text in over_an_app {

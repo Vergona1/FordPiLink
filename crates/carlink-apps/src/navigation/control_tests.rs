@@ -1476,7 +1476,7 @@ async fn a_route_that_the_driver_ended_in_waze_is_over_for_the_colours_only() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_map_is_turned_with_the_car_standing_or_moving() {
+async fn the_map_is_turned_whether_the_car_moves_or_not() {
     use carlink_core::vehicle::{DataSource, VehicleReading, VehicleSample};
     let bench = Bench::in_waze(None).await;
     let mut seen = bench.nav.events.subscribe();

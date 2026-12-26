@@ -52,6 +52,11 @@ pub const PILL_MS: f32 = 167.0;
 /// The picture of an app that opens.
 pub const OPENING_MS: f32 = 133.0;
 
+/// The spokes of the sign that something takes a while, and how long each of them is
+/// the brightest, ms: once around in a second.
+pub const SPOKES: u32 = 8;
+const SPOKE_MS: u64 = 125;
+
 /// How fast a page settles: 2 % of its way are left after about 280 ms.
 const SPRING: f32 = std::f32::consts::TAU / 0.30;
 /// How fast a list that was let go slows down, per second.
@@ -146,6 +151,13 @@ impl Trail {
     pub(crate) fn add(&mut self, now: u64, at: f32) {
         self.0.retain(|(ms, _)| ms + TRAIL_MS >= now && *ms < now);
         self.0.push((now, at));
+    }
+
+    /// What it moved ends there: the last place is this one.
+    pub(crate) fn ends_at(&mut self, end: f32) {
+        if let Some((_, at)) = self.0.last_mut() {
+            *at = end;
+        }
     }
 
     /// Px a second; none when the finger rested before it was lifted.
@@ -309,6 +321,8 @@ pub(crate) enum CardKey {
     Assistant,
     /// The question about a destination.
     Arrival,
+    /// The question about a usual place.
+    Place,
     /// A call that rings.
     Call,
     /// A message, by the time it came and its place among those of that time.
@@ -619,6 +633,16 @@ impl Motion {
             return 1.0;
         }
         self.watch(Glide::begin(since, TURN_MS))
+    }
+
+    /// The spoke of the waiting sign that is the brightest now, of [`SPOKES`]. It steps
+    /// on, so it needs few pictures.
+    pub(crate) fn spoke(&mut self) -> u32 {
+        if self.reduced {
+            return 0;
+        }
+        self.wake_in(SPOKE_MS - self.now % SPOKE_MS);
+        (self.now / SPOKE_MS % u64::from(SPOKES)) as u32
     }
 
     /// Keeps a place below the cards for those that go away.

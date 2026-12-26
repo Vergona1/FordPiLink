@@ -26,13 +26,16 @@ use crate::android_health::{Health, Phase};
 use crate::android_size::scale_for;
 use crate::app_link::LinkToken;
 use crate::process::{self, APP_LIST_CAPTURE, ChildEnv, CmdOutput};
+use crate::sharpness::{Memory, Sharpness};
 use crate::uri;
 use crate::windows::AndroidPlace;
 
 mod adopt;
+mod files;
 mod heal;
 mod opening;
 mod quiet;
+mod sharp;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
@@ -340,6 +343,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     /// How fine the maps are drawn. When apps are open it changes later, and the driver is
     /// told when (see `android_watch.rs`).
     async fn set_map_quality(&self, _quality: MapQuality) {}
+    /// How fine Android draws now, per cent; `None` before it has a size.
+    fn map_scale(&self) -> Option<u16> {
+        None
+    }
     /// Starts Android anew, with every app in it. Returns before it is back.
     fn restart(&self) -> Result<(), ServiceError> {
         Err(ServiceError::not_supported("there is no Android here"))
@@ -351,6 +358,13 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     /// daemon.
     fn may_have_run(&self, _app: NavApp) -> bool {
         true
+    }
+    /// Makes good copies of the small files that hold a sign-in, a key or settings, of the
+    /// apps, the browser and of our own, for the day a power cut damages them. No app
+    /// notices. `anew` is the first time in this stay in P.
+    /// Tells when it is worth the next look.
+    async fn keep_files(&self, _anew: bool) -> Duration {
+        Duration::from_secs(3600)
     }
     /// Presses a key in the focused field.
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError>;
@@ -454,6 +468,14 @@ struct State {
     /// The settings that come before the first app are made, see `heal.rs`.
     prepared: bool,
     prepare_tries: u32,
+    /// The files of Waze were checked, see `files.rs`.
+    mended: bool,
+    mend_tries: u32,
+    /// What the log says already of their good copies in this stay in P.
+    kept_words: String,
+    /// The same for the files of everything else, and when they are looked at next.
+    others_words: String,
+    others_due: Option<Instant>,
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,
@@ -463,6 +485,13 @@ struct State {
     zoom: Option<u16>,
     /// How fine Android draws; `None` until the owner chose.
     quality: Option<MapQuality>,
+    /// The map app that was opened last, or is expected first: "Automatic" has a scale
+    /// for each.
+    map: Option<NavApp>,
+    /// Android did not take its scale the last time.
+    scale_refused: bool,
+    /// Where those scales are kept.
+    scales_file: Option<PathBuf>,
     /// The colours the owner chose; `None` counts as the default.
     theme: Option<ThemeMode>,
     /// What the car said last. The car screen is dark until then; Android keeps what
@@ -507,6 +536,15 @@ pub struct Waydroid {
     night: watch::Sender<Option<bool>>,
     /// Counts the choices of the map quality.
     quality_news: watch::Sender<u64>,
+    /// Counts the damaged maps that were removed, see `files.rs`.
+    cures: watch::Sender<u32>,
+    /// Counts the times that "Automatic" may want another scale than before.
+    scale_news: watch::Sender<u64>,
+    /// Finds the scales of "Automatic". Never locked together with `state`.
+    sharpness: StdMutex<Sharpness>,
+    unsaved_scales: Arc<sharp::Unsaved>,
+    /// The app in front that gets a new scale, see `sharp.rs`.
+    refitting: watch::Sender<opening::Mark>,
 }
 
 impl Waydroid {
@@ -514,6 +552,7 @@ impl Waydroid {
     /// every `waydroid` command (see [`ChildEnv::session`]); the root helper
     /// is always run with the inherited environment only.
     pub fn new(cfg: WaydroidConfig, env: ChildEnv) -> Arc<Self> {
+        let (usual, wide) = (cfg.render_scale_pct, cfg.render_scale_wide_pct);
         Arc::new(Self {
             cfg,
             env,
@@ -531,6 +570,11 @@ impl Waydroid {
             shown: watch::Sender::new(AndroidStatus::default()),
             night: watch::Sender::new(None),
             quality_news: watch::Sender::new(0),
+            cures: watch::Sender::new(0),
+            scale_news: watch::Sender::new(0),
+            sharpness: StdMutex::new(Sharpness::new(Memory::default(), usual, wide)),
+            unsaved_scales: Arc::default(),
+            refitting: watch::Sender::new(None),
         })
     }
 
@@ -927,7 +971,11 @@ impl Waydroid {
 
     /// The scales of the usual and of the wide part of the screen, per cent.
     fn scales(&self) -> (u16, u16) {
-        self.scales_of(self.lock().quality.unwrap_or(MapQuality::Balanced))
+        let quality = self.lock().quality.unwrap_or(MapQuality::Balanced);
+        if quality == MapQuality::Automatic {
+            return self.found_scales();
+        }
+        self.scales_of(quality)
     }
 
     fn scales_of(&self, quality: MapQuality) -> (u16, u16) {
@@ -936,7 +984,10 @@ impl Waydroid {
 
     /// See [`AndroidHost::set_map_quality`].
     pub async fn set_map_quality(&self, quality: MapQuality) {
-        self.lock().quality = Some(quality);
+        let before = self.lock().quality.replace(quality);
+        if quality == MapQuality::Automatic && before.is_some_and(|q| q != quality) {
+            self.find_scales_anew();
+        }
         if !self.recently_ready() {
             // It gets the scale when it starts.
             self.lock().fitted = false;
@@ -954,7 +1005,7 @@ impl Waydroid {
     }
 
     /// The map app that was opened last, if the last app was one.
-    fn last_map(&self) -> Option<NavApp> {
+    pub(crate) fn last_map(&self) -> Option<NavApp> {
         let st = self.lock();
         let last = st.last.as_deref()?;
         [NavApp::Waze, NavApp::GoogleMaps]
@@ -1209,7 +1260,7 @@ impl Waydroid {
         }
         let left = {
             let mut st = self.lock();
-            st.was_ready = false;
+            (st.was_ready, st.mended, st.mend_tries) = (false, false, 0);
             [st.session.take(), st.ui.take()]
         };
         for mut child in left.into_iter().flatten() {
@@ -1453,6 +1504,7 @@ impl Waydroid {
         self.hurry();
         let asked = Instant::now();
         self.ensure_ready().await?;
+        self.mend_before(package).await;
         let ready_ms = asked.elapsed().as_millis();
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
@@ -1461,6 +1513,7 @@ impl Waydroid {
                 // It was lost meanwhile.
                 self.ensure_ready().await?;
             }
+            self.expect(package).await;
             self.note_opened(package);
             // It may not have taken its size while it started. Later the app would
             // have to build its screen anew.
@@ -1529,6 +1582,7 @@ impl Waydroid {
             let mut st = self.lock();
             if package == NavApp::Waze.package() {
                 st.waze_pid = None;
+                (st.mended, st.mend_tries) = (false, 0);
             }
             // The next time it starts from nothing.
             st.last.take_if(|last| last == package);
@@ -1544,12 +1598,14 @@ impl Waydroid {
         let _told = self.announce(app.package());
         self.hurry();
         self.ensure_ready().await?;
+        self.mend_before(app.package()).await;
         let listed = self.is_installed(app.package()).await.unwrap_or(false);
         if self.lock().frozen || !listed {
             // Opening the app thaws Android, waits until it has started, and tells
             // when the app is really not there.
             self.launch(app.package()).await?;
         }
+        self.expect(app.package()).await;
         self.fit_area().await;
         if self.cfg.use_am_start {
             let tag = match app {
@@ -1741,6 +1797,10 @@ impl AndroidHost for Waydroid {
         Waydroid::set_map_quality(self, quality).await;
     }
 
+    fn map_scale(&self) -> Option<u16> {
+        Waydroid::map_scale(self)
+    }
+
     fn restart(&self) -> Result<(), ServiceError> {
         Waydroid::restart(self)
     }
@@ -1751,6 +1811,10 @@ impl AndroidHost for Waydroid {
 
     fn may_have_run(&self, app: NavApp) -> bool {
         Waydroid::may_have_run(self, app)
+    }
+
+    async fn keep_files(&self, anew: bool) -> Duration {
+        Waydroid::keep_files(self, anew).await
     }
 
     async fn press(&self, key: AndroidKey) -> Result<(), ServiceError> {
@@ -2196,12 +2260,14 @@ pub(crate) mod tests {
         }
 
         fn in_env(screen: bool, change: impl FnOnce(&mut WaydroidConfig)) -> Self {
+            // Two of them may run at once, and Windows lets only one write to the file.
             #[cfg(windows)]
             let scripts = [
                 (
                     "waydroid.cmd",
                     "@echo off\r\n\
-                     >>\"%~dp0calls\" echo %*\r\n\
+                     :log\r\n\
+                     2>nul (>>\"%~dp0calls\" echo %*) || goto log\r\n\
                      if \"%1 %2\"==\"session start\" del \"%~dp0down\" 2>nul\r\n\
                      if \"%1 %2\"==\"session stop\" >\"%~dp0down\" echo x\r\n\
                      if \"%1\"==\"status\" if exist \"%~dp0broken\" exit /b 1\r\n\
@@ -2221,7 +2287,8 @@ pub(crate) mod tests {
                 (
                     "helper.cmd",
                     "@echo off\r\n\
-                     >>\"%~dp0calls\" echo %*\r\n\
+                     :log\r\n\
+                     2>nul (>>\"%~dp0calls\" echo %*) || goto log\r\n\
                      if exist \"%~dp0refuse\" exit /b 1\r\n\
                      if exist \"%~dp0old\" if \"%1\"==\"drawn\" goto old\r\n\
                      if exist \"%~dp0old\" if \"%2\"==\"wait\" goto old\r\n\
@@ -2232,6 +2299,12 @@ pub(crate) mod tests {
                      if \"%1\"==\"area\" if not exist \"%~dp0window\" echo session=1920x882\r\n\
                      if \"%1\"==\"density\" if exist \"%~dp0density\" type \"%~dp0density\"\r\n\
                      if \"%1\"==\"redraw\" if exist \"%~dp0redraws\" type \"%~dp0redraws\"\r\n\
+                     if \"%1\"==\"heal-files\" if exist \"%~dp0blind\" exit /b 1\r\n\
+                     if \"%1\"==\"look-files\" if exist \"%~dp0blind\" exit /b 1\r\n\
+                     if \"%1\"==\"heal-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
+                     if \"%1\"==\"look-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
+                     if \"%1\"==\"keep-files\" if exist \"%~dp0blind\" goto old\r\n\
+                     if \"%1\"==\"keep-files\" if exist \"%~dp0files\" type \"%~dp0files\"\r\n\
                      if \"%1\"==\"open\" echo opened\r\n\
                      if \"%1\"==\"open\" if exist \"%~dp0cold\" echo cold=1\r\n\
                      if \"%1\"==\"drawn\" if exist \"%~dp0picture\" type \"%~dp0picture\"\r\n\
@@ -2280,6 +2353,10 @@ pub(crate) mod tests {
                      else echo session=1920x882; fi;;\n\
                      density) if [ -e \"$d/density\" ]; then cat \"$d/density\"; fi;;\n\
                      redraw) if [ -e \"$d/redraws\" ]; then cat \"$d/redraws\"; fi;;\n\
+                     heal-files|look-files) [ ! -e \"$d/blind\" ] || exit 1\n\
+                     if [ -e \"$d/files\" ]; then cat \"$d/files\"; fi;;\n\
+                     keep-files) [ ! -e \"$d/blind\" ] || { echo usage: >&2; exit 1; }\n\
+                     if [ -e \"$d/files\" ]; then cat \"$d/files\"; fi;;\n\
                      open) echo opened; [ ! -e \"$d/cold\" ] || echo cold=1;;\n\
                      drawn) if [ -e \"$d/picture\" ]; then cat \"$d/picture\"; \
                      else echo drawn; fi;;\n\

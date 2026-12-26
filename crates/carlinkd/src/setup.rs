@@ -250,7 +250,7 @@ impl SetupHost for Host {
             AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => {
                 self.screen.router.type_text(text).await
             }
-            AppId::Browser => {
+            AppId::Browser | AppId::StarlinkAccount => {
                 self.screen.launcher.type_into_sign_in(text).await?;
                 self.hub.sign_in_field_left();
                 Ok(())

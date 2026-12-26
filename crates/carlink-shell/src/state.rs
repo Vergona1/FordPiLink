@@ -15,7 +15,7 @@ use carlink_core::{
     AndroidStatus, AppId, AppInfo, AssistantUiState, CallKind, CallState, CallStatus, Contact,
     Destination, DictationPhase, DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage,
     NavOutcome, NavStatus, NowPlaying, PhoneLists, Place, PlaceSuggestion, ServiceError,
-    ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem, VideoStatus,
+    ShellEvent, SpotifyStatus, StarlinkStatus, TextField, ToastLevel, VideoItem, VideoStatus,
 };
 
 use crate::wish::{self, Wishes};
@@ -263,6 +263,10 @@ pub struct ShellState {
     pub recents: Vec<Destination>,
     /// A destination sent from the phone, if any.
     pub arrival: Option<Arrival>,
+    /// The question about a usual place.
+    pub(crate) place_card: Option<crate::ui::places::ShownCard>,
+    /// The usual places, once the settings have asked for them.
+    pub usual_places: Option<Vec<carlink_core::routine::UsualPlace>>,
     /// An app to open as if it was tapped, until the shell has done so.
     pub open_again: Option<AppId>,
     /// Now playing.
@@ -282,6 +286,8 @@ pub struct ShellState {
     pub video: VideoStatus,
     /// The text field the user tapped on the sign-in page.
     pub sign_in_field: Option<TextField>,
+    /// How the Starlink dish is. Only told while its page is open.
+    pub starlink: StarlinkStatus,
     /// Latest YouTube search results.
     pub video_results: Vec<VideoItem>,
     /// The newest search was answered without a video.
@@ -314,6 +320,8 @@ pub struct ShellState {
     pub spotify: SpotifyStatus,
     /// Pairing state.
     pub pairing: PairingState,
+    /// Wi-Fi: the switch, the network in use and the ones around.
+    pub wifi: carlink_core::wifi::WifiState,
     /// Settings summary; `None` until the daemon has sent one.
     pub settings: Option<SettingsSnapshot>,
     /// Request ids the list answers must match.
@@ -351,6 +359,8 @@ impl Default for ShellState {
             turns: None,
             recents: Vec::new(),
             arrival: None,
+            place_card: None,
+            usual_places: None,
             open_again: None,
             now_playing: None,
             told_playing: None,
@@ -361,6 +371,7 @@ impl Default for ShellState {
             pictures: Vec::new(),
             video: VideoStatus::default(),
             sign_in_field: None,
+            starlink: StarlinkStatus::default(),
             video_results: Vec::new(),
             no_videos: false,
             call: CallState::default(),
@@ -377,6 +388,7 @@ impl Default for ShellState {
             dictations: 0,
             spotify: SpotifyStatus::default(),
             pairing: PairingState::default(),
+            wifi: carlink_core::wifi::WifiState::default(),
             settings: None,
             expected: Expected::default(),
             toasts: VecDeque::new(),
@@ -411,6 +423,7 @@ impl ShellState {
                 // Events and answers are not replayed: a new daemon does not know
                 // this arrival, nor the requests the old one was working on.
                 self.arrival = None;
+                self.place_card = None;
                 // Nobody counts it down any more.
                 self.turns = None;
                 self.suggestions = None;
@@ -491,6 +504,13 @@ impl ShellState {
                     again: false,
                 });
             }
+            ShellEvent::PlaceCard { card } => {
+                self.place_card = card.map(|card| crate::ui::places::ShownCard {
+                    card,
+                    at_ms: now_ms,
+                });
+            }
+            ShellEvent::UsualPlaces { items } => self.usual_places = Some(items),
             ShellEvent::ContinueRoute {
                 destination,
                 timeout_s,
@@ -518,6 +538,7 @@ impl ShellState {
             ShellEvent::Picture { url, data } => self.pictures.push((url, data)),
             ShellEvent::Video(status) => self.video = status,
             ShellEvent::SignInField { field } => self.sign_in_field = field,
+            ShellEvent::Starlink(status) => self.starlink = status,
             ShellEvent::VideoResults { request_id, items } => {
                 if self.expected.videos == Some(request_id) {
                     self.expected.videos = None;
@@ -550,12 +571,17 @@ impl ShellState {
             }
             ShellEvent::Spotify(status) => self.spotify = status,
             ShellEvent::Pairing(state) => self.pairing = state,
+            ShellEvent::Wifi(state) => self.wifi = state,
             ShellEvent::Settings(snapshot) => self.settings = Some(snapshot),
             ShellEvent::Toast { level, text } => self.push_toast(level, text, now_ms),
             ShellEvent::CommandFailed { command, error } => {
                 if command.starts_with("music") {
                     self.wishes = Wishes::default();
                     self.show_playing(false, now_ms);
+                }
+                if command == "wifi" {
+                    // It was not even tried.
+                    self.wifi.joining = None;
                 }
                 self.launch_failures += u64::from(command == "launch" || command == "restart_app");
                 self.dial_failures += u64::from(command == "call.dial" || command == "call");
@@ -1326,6 +1352,7 @@ mod tests {
             duration_ms: Some(200_000),
             position_ms: Some(10_000),
             playing: true,
+            device: None,
             volume_pct: None,
             liked: None,
             updated_unix_ms: 1_000_000,

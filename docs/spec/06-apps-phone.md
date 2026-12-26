@@ -244,6 +244,8 @@ States: `NoCredentials → Authorizing → Connected → (Reconnecting) → Conn
   - Prefer H.264 over VP9/AV1 (cheaper to decode in software): inject a small page script through DevTools (`Page.addScriptToEvaluateOnNewDocument`) that wraps `MediaSource.isTypeSupported` and `HTMLMediaElement.prototype.canPlayType` to return false/"" for types containing `vp9`, `vp09`, `av01`. Set quality by the player's own menu or leave it to adaptive streaming, which follows the window size.
 - Do not pass video through the compositor at more than the car's frame rate (30 fps unless the car negotiated 60).
 
+Starlink (its state and the account website) uses the same browser and is described in `docs/STARLINK.md`.
+
 ### 3.3 Embedding alternatives (and why a separate Chromium process)
 
 | Option | Finding |
@@ -578,7 +580,7 @@ Routing rules are applied by the shell with explicit PipeWire metadata/links (`t
 
 ### 7.3 Focus
 
-One "media owner" at a time (Spotify or a browser tab). Starting playback in one pauses the other: Spotify through `Spirc::pause()`, Chromium through DevTools (`Runtime.evaluate` calling `pause()` on media elements) or MPRIS (`org.mpris.MediaPlayer2.chromium.*` on the session bus, `Player.Pause`). Calls pause both.
+One "media owner" at a time (Spotify or a browser tab). Starting playback in one pauses the other: Spotify through `Spirc::pause()`, Chromium through DevTools (`Runtime.evaluate` calling `pause()` on media elements) or MPRIS (`org.mpris.MediaPlayer2.chromium.*` on the session bus, `Player.Pause`). Calls pause both. A video that is started on the page itself counts from the moment it is heard.
 
 ---
 

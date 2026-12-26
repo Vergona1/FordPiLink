@@ -95,7 +95,7 @@ VoiceTrigger::Activate
 | `budget` | `Usage` (what is billed), `SpendMeter` (totals per local day, `assistant.usage_path`), `spend` |
 | `openai/live` | the GPT-Live socket: `session.start`, events, usage, closing |
 | `openai` | `HostPolicy`, `OpenAi` client, `SseParser`, `TranscriptionSession`, `TtsSession`, `Liveness` (WebSocket keep-alive) |
-| `tools` | `definitions()` / `definitions_for(cfg)` (43 tools + hosted web search), `CarTools::{new, immediate}`, `is_read_only`, `asks_first`, `McpServer` (rmcp `ServerHandler`) |
+| `tools` | `definitions()` / `definitions_for(cfg)` (45 tools + hosted web search), `CarTools::{new, immediate}`, `is_read_only`, `asks_first`, `McpServer` (rmcp `ServerHandler`) |
 | `bridge` | `ToolBridge`: in-process rmcp client, OpenAI function list, timeouts, truncation |
 | `schema` | JSON Schema subset validator for tool arguments |
 | `vad` | `EnergyVad` (adaptive noise floor, min speech, end silence, steady-noise end) |

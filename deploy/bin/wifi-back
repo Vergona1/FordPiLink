@@ -1,0 +1,17 @@
+#!/bin/sh
+# Gives the Wi-Fi back without carlinkd. It is the only way into the Pi, so it must not
+# depend on a daemon that may not start.
+#   wifi-back switch   turns the Wi-Fi on. NetworkManager remembers "off" over a start
+#                      of the Pi (carlink-wifi-on.service)
+#   wifi-back choice   lets NetworkManager join networks by itself again. carlinkd
+#                      takes that over while it runs (ExecStopPost of its unit)
+set -eu
+nm() { timeout 8 nmcli --wait 5 "$@"; }
+case ${1:-} in
+    switch) nm radio wifi on ;;
+    choice)
+        nm -t -f DEVICE,TYPE device | while IFS=: read -r device type; do
+            [ "$type" != wifi ] || nm device set "$device" autoconnect yes
+        done ;;
+    *) echo "usage: wifi-back switch|choice" >&2; exit 2 ;;
+esac

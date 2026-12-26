@@ -95,11 +95,11 @@
       return best;
     },
     // Which of the videos is the one that shows. The present one stays unless it has
-    // stopped and another one plays.
+    // stopped and another one plays. A Short that was scrolled away comes last.
     choose: list => {
       const area = v => v.width * v.height;
       const largest = of => of.filter(v => v.source && area(v) > 0)
-        .sort((a, b) => area(b) - area(a))[0] ?? null;
+        .sort((a, b) => !!a.away - !!b.away || area(b) - area(a))[0] ?? null;
       const now = list.find(v => v.current && v.source);
       const plays = largest(list.filter(v => v.playing));
       if (now && (now.playing || !plays)) { return now; }
@@ -183,8 +183,10 @@
   const pick = () => {
     const all = [...(document.fullscreenElement ?? document).querySelectorAll('video')];
     return pure.choose(all.map(v => {
-      const { width, height } = v.getBoundingClientRect();
-      return { v, width, height, current: v === video, source: !!(v.currentSrc || v.srcObject),
+      const { top, width, height } = v.getBoundingClientRect();
+      const middle = top + height / 2;
+      const away = kind() === 'short' && (middle < 0 || middle > innerHeight);
+      return { v, width, height, away, current: v === video, source: !!(v.currentSrc || v.srcObject),
                playing: !v.paused && !v.ended };
     }))?.v ?? null;
   };
@@ -981,6 +983,8 @@
       [over, stopped] = [null, on];
       return true;
     },
+    // The Short that shows.
+    short: () => (kind() === 'short' ? pick() : null),
     // For the tests and for the check on the Pi.
     look: () => ({ full: full(), filled: full() && filled(), lifted: !!lifted, kind: kind(),
       offered: place, awake: awake(), skip: !!skip, autoplay: goesOn(), held, moved: part,

@@ -16,13 +16,16 @@ pub mod overlay;
 mod pages;
 pub(crate) mod people;
 pub mod phone;
+pub(crate) mod places;
 pub(crate) mod roll;
 pub mod search;
 pub mod settings;
 mod settings_bar;
 pub(crate) mod setup;
+mod starlink;
 pub(crate) mod turn;
 pub mod widgets;
+pub(crate) mod wifi;
 
 #[cfg(test)]
 mod motion_tests;
@@ -84,6 +87,8 @@ impl ShellApp {
                 self.draw_bluetooth_switches(ui, layout, palette, actions);
             }
             Screen::Pairing => self.draw_pairing(ui, layout, palette, actions),
+            Screen::Wifi => self.draw_wifi(ui, layout, palette, actions, now_ms),
+            Screen::Starlink => self.draw_starlink(ui, layout, palette, actions),
         }
         // What lies below the setup sheet stays, and the sheet comes in.
         if self.setup.is_none() {

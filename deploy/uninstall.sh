@@ -18,7 +18,7 @@ for a in "$@"; do
         --dry-run) DRY_RUN=1 ;;
         *)
             echo "usage: sudo deploy/uninstall.sh [--purge] [--yes] [--dry-run]"
-            echo "  --purge  also delete /etc/carlink (keys!), /var/lib/carlink and the carlink user"
+            echo "  --purge  also delete /etc/carlink (keys!), /var/lib/carlink, /var/lib/carlink-keep and the carlink user"
             [ "$a" = --help ] || [ "$a" = -h ] || die "unknown option: $a"
             exit 0 ;;
     esac
@@ -33,7 +33,7 @@ if [ "$PURGE" = 1 ] && [ "$YES" = 0 ] && ! pretend; then
 fi
 
 step "services"
-for u in carlink-shell carlinkd carlink-probe carlink-compositor; do
+for u in carlink-shell carlinkd carlink-probe carlink-compositor carlink-wifi-on carlink-mend carlink-mend-later; do
     run systemctl disable --now "$u.service" || true
 done
 
@@ -103,11 +103,13 @@ if [ "$PURGE" = 1 ]; then
     run userdel "$CARLINK_USER" || true
     # Waydroid may still have Android data mounted below here: never cross mounts.
     run rm -rf --one-file-system -- /etc/carlink /var/lib/carlink /var/cache/carlink-shell
-    run rm -rf --one-file-system -- /var/lib/fordpilink-install
+    # The good copies hold sign-ins and keys.
+    run rm -rf --one-file-system -- /var/lib/carlink-keep /var/lib/fordpilink-install
 else
     if ! pretend; then
         mv -f "$STATE" "$STATE.removed-$(date +%Y%m%d-%H%M%S)"
     fi
     say "kept: /etc/carlink (settings and keys), /var/lib/carlink and the carlink user"
+    say "kept: /var/lib/carlink-keep (copies of small files with sign-ins, keys, pairings and Wi-Fi networks)"
 fi
 say "Done. Reboot to finish: sudo reboot"

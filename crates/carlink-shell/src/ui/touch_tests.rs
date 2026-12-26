@@ -458,6 +458,11 @@ fn situations() -> Vec<Situation> {
         ("side bar", |b| b.app.open(Screen::SideBar)),
         ("iphone", |b| b.app.open(Screen::Bluetooth)),
         ("bluetooth", |b| b.app.open(Screen::BluetoothSwitches)),
+        ("wi-fi", |b| b.app.open(Screen::Wifi)),
+        ("starlink", |b| b.app.open(Screen::Starlink)),
+        ("starlink off", |b| assert!(b.app.show_page("starlink-off"))),
+        ("password", |b| assert!(b.app.show_page("wifi-typed"))),
+        ("other network", |b| assert!(b.app.show_page("wifi-other"))),
         ("pairing", |b| b.app.open(Screen::Pairing)),
         ("pairing with codes", |b| {
             b.app.open(Screen::Pairing);
@@ -493,6 +498,16 @@ fn situations() -> Vec<Situation> {
                     .state
                     .push_toast(ToastLevel::Info, format!("{LONG}{now}"), now);
             }
+        }),
+        ("a usual place", |b| {
+            b.app.send(ShellCommand::Launch { app: AppId::Waze });
+            b.app.pump(0);
+            let mut card = crate::demo::place_card();
+            card.first.name = LONG.into();
+            card.others[0].name = LONG.into();
+            let card = Some(card);
+            b.app
+                .show_event(carlink_core::ShellEvent::PlaceCard { card });
         }),
         ("assistant", |b| b.app.assistant_open = true),
         ("assistant over a map", |b| {
@@ -553,6 +568,7 @@ fn long_names_with_emoji_stay_on_the_screen() {
             let mut b = Bench::new(w, h);
             set(&mut b);
             b.draw();
+            one_page(&mut b);
             let long = LONG.repeat(20) + "\nand a second line";
             let state = &mut b.app.state;
             state.contacts = vec![Contact {
@@ -584,8 +600,16 @@ fn long_names_with_emoji_stay_on_the_screen() {
             }
             let window = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)).expand(1.0);
             for (text, mut rect) in b.draw() {
-                if name == "phone" {
-                    // The calls run out below, but never to the side.
+                if [
+                    "phone",
+                    "phone setup",
+                    "phone setup, expired",
+                    "settings",
+                    "wi-fi",
+                ]
+                .contains(&name)
+                {
+                    // The rows run out below, but never to the side.
                     rect.max.y = rect.max.y.min(window.max.y);
                     rect.min.y = rect.min.y.min(rect.max.y);
                 }
@@ -730,7 +754,8 @@ fn a_page_that_fails_says_why_and_can_be_asked_for_again() {
 
 /// The situations in which everything on the screen is of the bar, the launcher or
 /// the cards.
-const FRAME: [&str; 7] = [
+const FRAME: [&str; 8] = [
+    "a usual place",
     "home",
     "a waiting call",
     "a call beside another screen",
@@ -914,11 +939,18 @@ fn the_arrows_are_there_only_when_the_car_has_another_size() {
     }
 }
 
+/// Hides an app, so that the others fill one page of the small picture.
+fn one_page(b: &mut Bench) {
+    let settings = b.app.state.settings.as_mut().expect("settings");
+    settings.look.home.hidden = vec![AppId::Starlink];
+}
+
 #[test]
 fn the_order_of_the_icons_is_the_same_in_both_sizes() {
     let mut first = Vec::new();
     for (w, h) in [CAR[0], CAR[1], CAR[0]] {
         let mut b = Bench::new(w, h);
+        one_page(&mut b);
         let settings = b.app.state.settings.as_mut().expect("settings");
         settings.look.home.order = vec![AppId::Settings, AppId::Waze, AppId::Phone];
         let mut texts = b.draw();
@@ -981,6 +1013,7 @@ fn a_call_or_a_question_covers_no_half_icon_or_name() {
         for (n, card) in cards.into_iter().enumerate() {
             let what = format!("{w}x{h} {n}");
             let mut b = Bench::new(w, h);
+            one_page(&mut b);
             let all = names_on_home(&mut b);
             assert_eq!(all.len(), 8);
             let g = b.layout().home();
@@ -1053,6 +1086,7 @@ fn the_buttons_of_a_call_are_large_apart_and_each_does_its_own() {
 fn no_name_is_drawn_below_the_card_of_the_assistant() {
     for (w, h) in CAR {
         let mut b = Bench::new(w, h);
+        one_page(&mut b);
         let all = names_on_home(&mut b);
         b.app.assistant_open = true;
         b.app.state.assistant.assistant_text = "Words that fill both lines. ".repeat(8);

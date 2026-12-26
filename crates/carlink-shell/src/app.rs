@@ -18,9 +18,9 @@ use carlink_core::ipc::{
 };
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
-    AndroidPhase, AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DisplayInfo,
-    NavAction, NavApp, NavDelivery, NavOutcome, Place, ServiceError, ShellCommand, TextField,
-    ToastLevel, WaitingCall,
+    AndroidPhase, AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DishAlert,
+    DishContact, DishState, DisplayInfo, NavAction, NavApp, NavDelivery, NavOutcome, Place,
+    ServiceError, ShellCommand, StarlinkStatus, TextField, ToastLevel, WaitingCall,
 };
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
@@ -127,7 +127,8 @@ impl Transport {
         match self {
             Self::Daemon { inbox, .. } => out.extend(inbox::lock(inbox).take()),
             Self::Demo { daemon, last_tick } => {
-                if last_tick.elapsed() >= DEMO_TICK {
+                // In a test on a busy computer a call would come in at any moment.
+                if !cfg!(test) && last_tick.elapsed() >= DEMO_TICK {
                     daemon.tick(unix_ms);
                     *last_tick = Instant::now();
                 }
@@ -261,6 +262,8 @@ pub struct ShellApp {
     covered_ms: Option<u64>,
     /// An external app showed through as of the last pump.
     seen_uncovered: bool,
+    /// Android was changing how fine this app is drawn.
+    seen_fitting: Option<AppId>,
     /// Our notice was there in place of a video as of the last pump.
     seen_gate: bool,
     /// The window is marked as see-through. It is made that way.
@@ -272,6 +275,10 @@ pub struct ShellApp {
     pub(crate) bar_place: usize,
     /// The arrangement before it was put back in the settings, while its page is open.
     pub(crate) layout_before: Option<carlink_core::HomeLayout>,
+    /// The Wi-Fi settings, and what is typed there.
+    pub(crate) wifi: crate::ui::wifi::WifiView,
+    /// The pages of the usual places.
+    pub(crate) places: crate::ui::places::PlacesView,
     /// The device whose button was tapped once to forget it, and when, ms.
     pub(crate) forgets: Option<(String, u64)>,
     /// The finger on Home.
@@ -373,12 +380,15 @@ impl ShellApp {
             wanted: None,
             covered_ms: None,
             seen_uncovered: false,
+            seen_fitting: None,
             seen_gate: false,
             see_through: true,
             card_rects: Vec::new(),
             touch_area: crate::touch_area::TouchArea::default(),
             bar_place: 0,
             layout_before: None,
+            wifi: crate::ui::wifi::WifiView::default(),
+            places: crate::ui::places::PlacesView::default(),
             forgets: None,
             home_press: HomePress::Up,
             turn: crate::ui::turn::TurnWatch::default(),
@@ -609,6 +619,10 @@ impl ShellApp {
         let screen = self.stack.current();
         let (steps, part, tabs) = match screen {
             Screen::NowPlaying => self.music.place(),
+            Screen::Wifi => {
+                let (steps, part) = self.wifi.place();
+                (steps, part, false)
+            }
             Screen::Phone => {
                 let quiet = self.state.call.status == CallStatus::Idle || self.adding_call;
                 let contact = self.contact_shown.as_ref().filter(|_| quiet);
@@ -626,7 +640,13 @@ impl ShellApp {
         } else {
             SettingsPage::Main
         };
-        let steps = steps + usize::from(page != SettingsPage::Main);
+        let steps = steps
+            + match page {
+                SettingsPage::Main => 0,
+                SettingsPage::Place => 2,
+                SettingsPage::PlaceName => 3,
+                _ => 1,
+            };
         let setup = self.setup.is_some();
         Some(motion::Place {
             depth: (self.stack.depth() + usize::from(setup), steps),
@@ -676,6 +696,11 @@ impl ShellApp {
             // Its connection is made anew; the daemon tells when it is there.
             _ if app == AppId::Spotify => self.send(command),
             TileAction::Launch(app) => self.bring_up(app, command),
+            // Its page stays, and the account behind it starts anew.
+            TileAction::Open(screen @ Screen::Starlink) => {
+                self.send(command);
+                self.open(screen);
+            }
             // A screen of ours has nothing to start anew.
             TileAction::Open(_) | TileAction::Assistant => {}
         }
@@ -719,6 +744,18 @@ impl ShellApp {
             };
             let mut opening = Opening::new(app, since, self.stack.current(), &self.state);
             (opening.from, opening.there) = (from, Some(now_ms));
+            self.opening = Some(opening);
+        }
+        // The app in front builds its picture anew: ours is over it until that is done.
+        let fitting = self.state.android.fitting.clone();
+        let begins = fitting.is_some() && self.seen_fitting != fitting;
+        self.seen_fitting.clone_from(&fitting);
+        if let Some(app) = fitting.filter(|_| begins && external && self.opening.is_none())
+            && self.state.foreground.as_ref() == Some(&app)
+        {
+            let mut opening = Opening::new(app, now_ms, self.stack.current(), &self.state);
+            (opening.from, opening.there) = (now_ms, Some(now_ms));
+            opening.blank = true;
             self.opening = Some(opening);
         }
         let (state, screen) = (&self.state, self.stack.current());
@@ -949,6 +986,8 @@ impl ShellApp {
                 self.send(ShellCommand::GetSettings);
                 self.send(ShellCommand::Spotify(SpotifyCommand::GetStatus));
             }
+            // The daemon hears that its list is open.
+            Screen::Wifi => self.wifi.look_again(),
             Screen::Home
             // They ask for their pages themselves.
             | Screen::Fuel
@@ -957,7 +996,8 @@ impl ShellApp {
             | Screen::Display
             | Screen::SideBar
             | Screen::BluetoothSwitches
-            | Screen::Pairing => {}
+            | Screen::Pairing
+            | Screen::Starlink => {}
         }
     }
 
@@ -999,6 +1039,9 @@ impl ShellApp {
                     // Back belongs to the site: from a video to the list. The
                     // daemon goes home when there is no page to go back to.
                     self.send(ShellCommand::Video(VideoCommand::Back));
+                } else if self.state.foreground == Some(AppId::StarlinkAccount) {
+                    // The same, but behind its first page is the page of the dish.
+                    self.send(ShellCommand::AccountBack);
                 } else if self.state.external_foreground() {
                     // Back from an app shows the shell screen it was opened from,
                     // such as Settings after a sign-in page.
@@ -1007,6 +1050,7 @@ impl ShellApp {
                     let inside = match self.stack.current() {
                         Screen::NowPlaying => self.music.back(),
                         Screen::Phone => self.phone_back(),
+                        Screen::Wifi => self.wifi_back(),
                         _ => false,
                     };
                     self.list = List::default();
@@ -1093,11 +1137,16 @@ impl ShellApp {
         }
     }
 
-    /// The text field that has the focus on the YouTube site or on a sign-in page.
+    /// The text field that has the focus on the YouTube site or on another web page.
     fn page_field(&self) -> Option<TextField> {
         if self.youtube_page_visible() {
             self.state.video.text_field.clone()
-        } else if self.state.foreground == Some(AppId::Browser) {
+        } else if self
+            .state
+            .foreground
+            .as_ref()
+            .is_some_and(AppId::is_web_page)
+        {
             self.state.sign_in_field.clone()
         } else {
             None
@@ -1251,6 +1300,8 @@ impl ShellApp {
         if self.state.arrival.is_some() && self.state.arrival_remaining_s(now_ms).is_none() {
             self.state.arrival = None;
         }
+        self.watch_place_card(now_ms);
+        self.watch_places();
         self.watch_turn(now_ms);
         self.watch_state(now_ms);
         self.watch_setup(now_ms);
@@ -1270,13 +1321,14 @@ impl ShellApp {
         let over = |since: u64| now_ms >= since + crate::ui::settings::FORGET_ASKS_MS;
         let asks = matches!(
             self.stack.current(),
-            Screen::Bluetooth | Screen::Pairing | Screen::Settings
+            Screen::Bluetooth | Screen::Pairing | Screen::Settings | Screen::Wifi
         );
         if !asks || self.forgets.as_ref().is_some_and(|(_, s)| over(*s)) {
             self.forgets = None;
         }
         self.watch_arranging(now_ms);
         self.watch_page_field();
+        self.watch_wifi(now_ms);
         self.watch_dictation(now_ms);
         self.report_screen(now_ms);
     }
@@ -1454,6 +1506,7 @@ impl ShellApp {
             || ringing_call(&self.state.call).is_some()
             || self.type_sheet.is_some()
             || self.state.arrival.is_some()
+            || self.asks_about_a_place()
             // A warning beside a map must be seen; other news can wait.
             || self
                 .state
@@ -1659,6 +1712,9 @@ impl ShellApp {
             self.show_opening(phase);
             return true;
         }
+        if self.show_places_page(name) {
+            return true;
+        }
         let settings = match name {
             "apps" | "apps-asks" | "apps-route" => Some(SettingsPage::Apps),
             "driving" => Some(SettingsPage::Driving),
@@ -1760,6 +1816,29 @@ impl ShellApp {
                     lists.calls_read = ContactsRead::NotYet;
                 }
             }
+            (None, "starlink-off" | "starlink-new" | "starlink-asking" | "starlink-trouble") => {
+                self.open(Screen::Starlink);
+                self.state.starlink = match name {
+                    "starlink-off" => StarlinkStatus::without_answer(DishContact::Unreachable),
+                    "starlink-new" => StarlinkStatus::without_answer(DishContact::Unreadable),
+                    "starlink-asking" => StarlinkStatus::default(),
+                    _ => StarlinkStatus {
+                        contact: DishContact::Reached,
+                        state: DishState::Obstructed,
+                        obstructed: Some(true),
+                        obstructed_pct: Some(12.0),
+                        down_bps: Some(380_000.0),
+                        latency_ms: Some(1_240.0),
+                        uptime_s: Some(100 * 3600),
+                        alerts: vec![
+                            DishAlert::UpdateWaiting,
+                            DishAlert::TooHot,
+                            DishAlert::NotUpright,
+                        ],
+                        ..StarlinkStatus::default()
+                    },
+                };
+            }
             (None, "bluetooth-switches") => {
                 self.open(Screen::Bluetooth);
                 self.open(Screen::BluetoothSwitches);
@@ -1831,7 +1910,7 @@ impl ShellApp {
                 self.send(ShellCommand::Music(search));
                 self.show_music_results();
             }
-            _ => return false,
+            _ => return self.show_wifi_page(name),
         }
         true
     }
@@ -1887,6 +1966,10 @@ impl ShellApp {
         {
             let left = (since + ASSISTANT_LINGER_MS).saturating_sub(now_ms);
             wait = wait.min(left.max(1));
+        }
+        // It stands still, and goes by itself.
+        if let Some(card) = &self.state.place_card {
+            wait = wait.min(card.left(now_ms).max(1));
         }
         for toast in &self.state.toasts {
             let left = (toast.at_ms + TOAST_TTL_MS).saturating_sub(now_ms);
@@ -2601,6 +2684,8 @@ mod tests {
                 Screen::Bluetooth,
                 Screen::BluetoothSwitches,
                 Screen::Pairing,
+                Screen::Wifi,
+                Screen::Starlink,
             ] {
                 for busy in [false, true] {
                     let mut app = demo();
@@ -2931,6 +3016,7 @@ mod tests {
             phase: AndroidPhase::Up,
             opening,
             drawing,
+            fitting: None,
         };
         inject(app, ShellEvent::Android(status));
     }
@@ -2962,6 +3048,48 @@ mod tests {
     }
 
     #[test]
+    fn a_map_that_gets_another_sharpness_is_covered_meanwhile() {
+        let fits = |app: &mut ShellApp, fitting| {
+            let status = carlink_core::AndroidStatus {
+                phase: AndroidPhase::Up,
+                fitting,
+                ..carlink_core::AndroidStatus::default()
+            };
+            inject(app, ShellEvent::Android(status));
+        };
+        let mut app = demo();
+        app.pump(0);
+        // Not when another screen is in front, or another app.
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(500);
+        assert!(app.opening.is_none());
+        fits(&mut app, None);
+        inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+        for now in [1_000, 2_000, 5_000] {
+            app.pump(now);
+        }
+        fits(&mut app, Some(AppId::GoogleMaps));
+        app.pump(5_500);
+        assert!(app.opening.is_none());
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(6_000);
+        assert!(app.opening.is_some() && app.window_needs_full());
+        app.pump(7_500);
+        assert_eq!(app.opening_share_at(7_500), 1.0);
+        fits(&mut app, None);
+        app.pump(8_000);
+        app.pump(8_010);
+        assert!(app.opening.is_none() && !app.window_needs_full());
+        // Word that it is over got lost: it does not stay, and does not come back.
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(9_000);
+        assert!(app.opening.is_some());
+        app.pump(40_000);
+        app.pump(41_000);
+        assert!(app.opening.is_none());
+    }
+
+    #[test]
     fn home_and_a_call_come_before_an_app_that_somebody_else_opens() {
         let mut app = demo();
         app.pump(0);
@@ -2979,6 +3107,7 @@ mod tests {
             phase: AndroidPhase::Starting,
             opening: Some(AppId::Waze),
             drawing: None,
+            fitting: None,
         };
         let notes = |app: &ShellApp| {
             let toasts = app.state.toasts.iter();
@@ -3157,6 +3286,8 @@ mod tests {
             (Screen::NowPlaying, AppId::Spotify),
             (Screen::Fuel, AppId::Search),
             (Screen::Pairing, AppId::Settings),
+            (Screen::Wifi, AppId::Settings),
+            (Screen::Starlink, AppId::Starlink),
         ] {
             app.open(screen);
             app.pump(0);
@@ -3859,6 +3990,30 @@ mod tests {
         };
         assert_eq!(app.sent.last(), Some(&typed));
         assert_eq!(app.type_sheet, None);
+    }
+
+    #[test]
+    fn the_starlink_account_has_the_keyboard_and_its_own_way_back() {
+        let mut app = demo();
+        app.pump(0);
+        app.open(Screen::Starlink);
+        app.state.foreground = Some(AppId::StarlinkAccount);
+        assert_eq!(app.front_app(), Some(AppId::Starlink));
+        assert!(!app.sheet_takes_speech(), "it can be a password");
+        app.state.sign_in_field = Some(TextField::default());
+        app.watch_page_field();
+        assert_eq!(app.sheet_field, Some(false));
+        assert!(app.sheet_takes_speech());
+        app.apply(UiAction::TypeSheet(false));
+        app.apply(UiAction::Back);
+        assert_eq!(app.sent.last(), Some(&ShellCommand::AccountBack));
+        // A new start leads to the page of the dish.
+        app.apply(UiAction::RestartApp(AppId::Starlink));
+        assert_eq!(app.stack.current(), Screen::Starlink);
+        let restart = ShellCommand::RestartApp {
+            app: AppId::Starlink,
+        };
+        assert!(app.sent.contains(&restart));
     }
 
     #[test]

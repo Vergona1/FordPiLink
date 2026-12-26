@@ -40,6 +40,8 @@ it the Pi cannot do CarPlay; see [Problems](#problems).
 
 You can run `install.sh` again at any time, for example after copying a new version. It replaces
 only what changed. The old version keeps running until you reboot; `--start` restarts it at once.
+In the truck use neither `--start` nor `systemctl restart carlinkd`: each time so far the truck cut the
+power of the Pi then. Install, and let the next start of the truck do the rest.
 `/etc/carlink/carlink.toml` and your keys are never overwritten.
 
 ## 2. Add the OpenAI key
@@ -101,8 +103,18 @@ The complete order of tests is section 10 of `docs/ARCHITECTURE.md`.
   the link down, disconnect it from the truck's own Bluetooth.
 * **Phone audio:** what the iPhone plays comes out of the car, and it connects by itself when the car
   starts. Settings, Bluetooth has a switch for each, and one for Bluetooth itself.
-* **Wi-Fi:** `sudo nmcli device wifi connect "NAME" --ask`. Use a 5 GHz network: 2.4 GHz disturbs
-  Bluetooth calls. To keep a network on 5 GHz: `sudo nmcli connection modify "NAME" wifi.band a`.
+* **Wi-Fi:** Settings, Wi-Fi on the car screen, or `sudo nmcli device wifi connect "NAME" --ask`.
+  NetworkManager alone keeps the password. A network that cannot be joined is not kept, and the car
+  goes back to the one before. When the router goes away and comes back, the car joins it again, for
+  ever: it looks every 10 s in the first five minutes, and once a minute later. During a call it does
+  not look and joins nothing by itself, because calls use the same antenna. The network last chosen on
+  the screen goes first, then the strongest known one. While `carlinkd` runs, `nmcli device show wlan0`
+  therefore says `GENERAL.AUTOCONNECT: no`; when it ends, NetworkManager chooses again. The switch in
+  the settings is on again after the next start, because the Wi-Fi is the way into the Pi
+  (`carlink-wifi-on.service`, which does not need `carlinkd`). Networks that
+  ask for a user name, or show a page to sign in, do not work.
+  Use a 5 GHz network: 2.4 GHz disturbs Bluetooth calls. To keep a network on 5 GHz:
+  `sudo nmcli connection modify "NAME" wifi.band a`.
 * **Send to car:** the address is `http://<name of the Pi>.local:8787`, normally
   `http://fordpilink.local:8787`. It is answered on Wi-Fi and, when the Pi is in your
   Tailscale network, at the same port of its Tailscale address. There your own devices pair with a
@@ -161,13 +173,16 @@ black, run `configure --software-gl`: it works but is slow. `status` shows which
 Back to the normal kernel: `kernel-undo`.
 
 Android draws a smaller picture and enlarges it: that makes the maps smoother, and everything keeps
-its size. The driver chooses in Settings > Display > Map quality. "Balanced" draws exactly
-`render_scale_pct` and `render_scale_wide_pct`; "Sharp", the usual one, 10 and 5 more, "Smooth" 10 less. "Sharp"
-costs movement: if the maps stutter, take "Balanced" or "Smooth". To
-move all three, set `render_scale_pct` (80) and, for the wide part of the car's screen,
+its size. The driver chooses in Settings > Display > Map quality. "Automatic", the usual one, begins like
+"Sharp" and draws a map less fine only when that map stays below 20 pictures a second; the page says where it is. "Balanced" draws exactly
+`render_scale_pct` and `render_scale_wide_pct`; "Sharp" 10 and 5 more, "Smooth" 10 less. A choice that was made
+by hand stays after an update. What "Automatic" does is in
+`journalctl -u carlinkd | grep "map sharpness"`; what it has found is in `map_sharpness.json` in the data
+directory, and choosing another quality and then "Automatic" again makes it begin anew. To
+move all of them, set `render_scale_pct` (80) and, for the wide part of the car's screen,
 `render_scale_wide_pct` (70) under `[apps.waydroid]`, 60 to 100, and restart the Pi. While an app is
 open, a change between the two parts of the screen keeps the scale, because another one could end a
-route. When Waze or Google Maps is in front and shows its map without a route, the scale of the new
+route ("Automatic" may change it during a route, and starts the route again if the app lost it). When Waze or Google Maps is in front and shows its map without a route, the scale of the new
 part is taken after some seconds, and the app builds its screen once more.
 
 When the screen session or Android itself breaks down, `carlinkd` starts Android again and opens the
@@ -236,8 +251,10 @@ u-blox receivers with their own USB port are fine.
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |
 | Computing time | System services and the services of the users go before Android when both want the processor (`CPUWeight=400` and `IOWeight=400` for `system.slice` and `user.slice`; the second only counts with the card scheduler `bfq`). Android starts 12 s after `carlinkd`, or at once when the car shows our picture. While it starts and the car does not show our picture yet, its own share is 25 in place of 100, for 60 s at most; `carlinkd` may give the sound and its picture encoder a higher priority (`LimitNICE=-11`). When memory runs out, the compositor and the shell are ended last (`OOMScoreAdjust=-500`) |
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
-| Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
+| Network | NetworkManager keeps off the car link; `carlink-wifi-on.service` turns the Wi-Fi on at every start; Wi-Fi power saving off; once a minute it asks `network-test.debian.org` whether the internet is there; mDNS on `wlan0` and `eth0` only |
+| polkit | One rule: `carlink` may look for Wi-Fi networks, start and stop known connections of any kind, and use the Wi-Fi switch (`/etc/polkit-1/rules.d/50-carlink-wifi.rules`). It may not change or read connections: `carlink-intent` saves a Wi-Fi network, removes one, and never gives out a password. `carlinkd` itself holds file rights near those of root (see `setcap` in `install.sh`), so this protects the passwords from the other programs of `carlink`, not from a broken `carlinkd` |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
+| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds good copies of the small files with sign-ins, keys and settings: Waze, every app that you install in Android, Android's accounts, the browser profiles, Bluetooth, Wi-Fi networks and FordPiLink's own. They are made in gear P and now and then on the road, never leave the Pi, and a file that a power cut has ruined comes back at the next start (`carlink-mend`, `carlink-mend-later`). See section 3.10 of `docs/ARCHITECTURE.md`, also for what this cannot do |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 
 **No automatic updates:** install them yourself at home now and then
@@ -301,6 +318,7 @@ sudo fordpilink logs        # live log
 | `carlinkd` hangs | it stops its signs of life, systemd kills it (`WatchdogSec=30`) and starts it again |
 | a panic in a task that can stand alone (assistant, vehicle data, sound capture, phone page) | only that task starts again |
 | `carlink.toml` or a file below `/var/lib/carlink` is damaged | the broken parts get default values; the log names them and the screen says so for the settings. `carlinkd --check-config` stays strict |
+| a power cut damages the map of Waze | the next start of Android finds it and removes it, and Waze loads its map again; its sign-in and settings files come back from a good copy when there is one (where Waze keeps those two is not confirmed). `journalctl -u carlinkd \| grep "files of Waze"`. Not every damage can be found: is the map gray and the log says `tiles=ok`, stop Waze, remove `tiles_nt.db*` in its folder `waze/maps` and open it. Has Waze lost its sign-in without a damaged file, the copies `user.db` and `user.old.db` are in `/var/lib/carlink-keep/com.waze`; with Waze stopped one of them can be put back with `sudo cp -p`, after `user.db-wal`, `-shm` and `-journal` of the live file are removed |
 | the disk is full or read-only | everything runs, new settings last until the next start |
 | Bluetooth, Avahi, PipeWire or WirePlumber crash | restarted without a limit (`50-carlink.conf` drop-ins) |
 | no GPU for the screen session | drawn in software, slowly |

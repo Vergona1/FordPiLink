@@ -29,6 +29,9 @@ subtle.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
 axum.workspace = true
+# The Starlink dish speaks gRPC, which is HTTP/2.
+h2.workspace = true
+base64.workspace = true
 if-addrs = "0.13"
 # The time of arrival in words.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -54,7 +57,7 @@ librespot-protocol = { version = "0.8.0", default-features = false, optional = t
 protobuf = { version = "3.7.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 wayland-client.workspace = true
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
 

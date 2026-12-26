@@ -157,6 +157,14 @@ taken for a prompt and goes out as AltAudio, for 12 s at most: what lasts longer
 turn of the assistant nothing is sent. A prompt in the first moments of the radio is lost: until the
 music has stopped the two cannot be told apart. That needs a sink of Android's own. Whether the car lowers its radio for AltAudio is UNCONFIRMED.
 
+**A video and the music.** Whatever starts last plays. `carlink-apps/src/video_sound.rs` has a small
+script in the YouTube page that reports when a video starts to be heard: a tap, a Short, the next video,
+or sound that is turned on. That pauses Spotify and makes the phone give way; the phone is muted at once
+and paused as below. Muted previews count as silence. After the video nothing goes on by itself. A page
+that does not report is followed by the status that `carlinkd` asks for. The Spotify app in Android is
+not stopped by a video. One start does not count: music of the phone that was asked to move here before
+the video began, and arrives after it, is paused and stays so (`Wishes::moves_since`).
+
 **After a hole.** Music and calls play with a small lead. Where the sound runs out it fades, and it
 goes on when the lead is there again. What stays more than 80 ms above the lead for 3 s is cut out
 with a cross-fade, so that one stall does not leave all that follows late. Replies of the assistant
@@ -438,6 +446,281 @@ The music has a switch of its own, `general.play_at_start` ("Play music at start
 - When only the daemon starts again (same boot id), there is no card and nothing is started behind
   the screen.
 
+### 3.9.1 Usual places
+
+`carlink_apps::routine` (the thinking, without file, clock or network) and `carlinkd::places` (the car, the file and
+the card). Switch `nav.suggest_places` ("Suggest places" in Settings, Places), on. Off ends learning and
+suggesting within a second; what was learned stays until it is deleted.
+
+*Drives.* Once a second: position, gear, the right time. A drive begins 150 m from where the car stood and ends after
+ten minutes in P (20 without a known gear). A shorter stop belongs to the drive, also with the power off. The drive is
+saved at its start, in P and every 3 min, so after a power cut the next start knows the end: where the car is then, or
+the last saved point when it was moved. Points that no car can have reached are left out. Ends within 200 m are one
+place; drives of less than 300 m are none.
+
+*Time.* The Pi has no battery for its clock. Only `resume::Clock` counts (GPS time of the car, or a clock that the
+network has set). A drive that began before that gets its time later; one without any counts for the place only, and
+without the time there is no suggestion.
+
+*The guess.* Each earlier drive speaks for its end by how much it was like this one: hour (75 min), weekday (0.4 for
+another day of the working week, 0.1 for the weekend against it) and start. Newer drives of the same kind take the
+weight of older ones; time alone halves it in 45 days. The first place is named only with 60 % of the weight, at least
+three such drives on three days, and two of the last three going there; or when the drives of the last three such
+weekdays all went to a place that belongs to that day. It is left out when the car is there, drives away from it or is
+much further away than ever before. In the tests a new job is suggested within its first nine working days, and the
+old one is silent after two.
+
+*The usual way.* For each pair of places the squares of about a kilometre that the drives crossed. It serves the guess
+and the words "On your usual way", which are said only while the car is on it. No route is chosen by it: Waze takes a
+destination and finds its own way, and its link has no way to name one.
+
+*The card* (`ShellEvent::PlaceCard`) comes when Waze or Google Maps came to the front, once the app has its picture
+and nothing else goes on (1.5 s), after `may_have_route` has said no. The time and the position are waited for up to 3
+min; 20 s after they are there it does not come any more, nor after a route that ran over the same map. Opening the
+app never waits for it. It stays 20 s, comes twice in a drive at most, and not again after an answer. Go is
+`Navigator::navigate` in the app that is open. Whether the car moves makes no difference.
+
+*Names.* Home (where the car stands most) and Work (long stays on five working days in four weeks) are guesses until
+the owner confirms them, by Go on the card or in the settings. With two homes there is none. Others: the owner's name,
+or an earlier destination there; else the card says "your usual place". What is learned stays on the Pi. With
+`nav.look_up_streets` ("Look up street names" in Settings, Places; **off** at first) a place can get the name of its
+street: its rounded position is sent once to `nav.geocoder.nominatim_base`, only for places with three visits and no stay of four hours or more, more than 500 m from Home and Work, and only once Home is
+known, so that neither of them is asked about.
+
+*What is kept.* `<data_dir>/usual_places.json` (0600, replaced as a whole): the places with coordinates, names and
+counts (80 at most), the drives between them with their local times (600 at most, a year at most), the squares of 40
+ways, and the open drive with its last point. The file is not encrypted: who has the card can read it. "Delete learned
+places" removes it. Its good copy (section 3.10) is the newest state only, without an older one beside it, and goes
+with the file: within some 15 s in P, 5 min on the road. A place that was deleted alone goes with the next copy.
+A route that runs is in `last_drive.json` until the next one.
+
+*Who gets what.* Logs: that a card came, and how many others were on it. The car screen: names and distances in
+steps of 100 m, no coordinates (`places::without_place`). The connection of the screen has no password, so a program
+that runs on the Pi could ask for the same. Phones and the web page: nothing; such a destination
+(`DestinationSource::Learned`) is not in the recents. The service of the assistant: names only, and only when the
+driver asks (`usual_destinations`, or "take me to work"); a client of the MCP server gets none. Waze or Google Maps:
+the destination, when Go is tapped.
+
+### 3.10 Power cuts
+
+The truck feeds the Pi through the USB-C cable and cuts it without a word, at the end of every drive. Nothing
+can be saved after that, so files have to survive it, and what does not is mended at the next start.
+**This lowers the risk and cannot take it away**, see "What remains" at the end of this section.
+
+**What is written on the Pi, and what a cut in the middle does to it.** From our code and from how these
+programs are known to write; nothing of it was tried by cutting the power of the Pi on purpose. "Copy" means the good copies
+described below.
+
+| What | How it is written | A cut in the middle | What we do |
+|---|---|---|---|
+| Our settings, phones, pairing with the car, known cars, destinations, Spotify's sign-in | new file, `fsync`, rename, `fsync` of the folder | the old or the new one is there | copy, for a fault of the card |
+| Keys in `/etc/carlink/secrets`, `carlink.toml` | the same; `carlink.toml` as your editor does it | the same | copy |
+| Last drive, heading, phone book, turn shapes, cost of the assistant, sharpness of the maps | the same | the same | no copy: they come again by themselves |
+| Wi-Fi chosen on the screen (`wifi.json`) | the same | the same | no copy on purpose: it also lists networks that are only being tried, and an old list would remove one that works by now |
+| Spotify's songs | nothing: the built-in player keeps no songs on the card, so there is no index either | - | - |
+| Cookies of each Chromium profile (YouTube, sign-in window, Starlink, later ones) | SQLite, changed in place | SQLite takes the change back; pages that were lost can ruin it, and Chromium then begins an empty one: signed out | copy |
+| Chromium's local storage, history, caches | LevelDB and others | the last entries are lost, rarely the whole store | no copy: a site that keeps its sign-in only there can ask again |
+| Waze: sign-in, places, settings | SQLite, how carefully is not known | seen ruined once (its tiles) | copy, check before it opens, look while it runs (tiles) |
+| Google Maps and every other app that you install, also later: `databases`, `shared_prefs`, `files/datastore`, cookies of its web pages | SQLite; settings with a `.bak` that Android takes back by itself | as above. Android's own class for databases deletes a ruined one and begins anew | copy of the small ones (4 MB, 256 kB for settings) |
+| Their large files: offline maps, songs of Android's Spotify | the app's own way | the app loads them again, or you do | no copy |
+| Android's accounts and keys (`accounts_ce.db`, `accounts_de.db`, `locksettings.db`, `persistent.sqlite`) | SQLite | every app would be signed out | copy |
+| Android's other system files (`packages.xml` and so on) | new file and a spare one of its own | Android takes its spare one | no copy |
+| Bluetooth pairings | new file and rename, by BlueZ | the old or the new one; a pairing from this very moment can be empty | copy |
+| Wi-Fi networks (`system-connections`, `/etc/netplan`) | new file and rename, by NetworkManager | the same | copy |
+| Journal of systemd | appended | the last seconds are lost; a damaged file is set aside and a new one begun | - |
+| `/boot/firmware` (FAT) | only by the installer and by kernel updates | the worst place: the Pi may not start | nothing of ours writes there on a drive; the installer syncs before and after the rename and leaves a copy beside it |
+| Our programs | by the installer | old or new, each file for itself: a mix of two versions is possible, run it again | its content is synced before it takes its name. Do not install in the truck |
+| `apt` | by itself never (its timers are off) | can leave half-installed packages | do it at home |
+
+**What was seen (proven).** On 25 December Waze drew its buttons and the car, and no roads and no route. Its
+tile file `tiles_nt.db`, an SQLite database, was "malformed", and was written last in the second of a power
+cut. With the file deleted Waze made a new one within seconds and kept its sign-in and its route. Android's
+apps choose themselves how carefully they write; that Waze writes its tiles without waiting for the card is
+a guess that fits.
+
+**Mending at the start.** `carlink-intent heal-files waze` runs once for each start of Android, beside that
+start (which takes about 30 s) and before the first app is opened, and again when Waze was stopped, so also
+with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/files.rs`):
+
+| File | Kind | When it is damaged |
+|---|---|---|
+| `waze/maps/tiles_nt.db` | cache | removed; Waze loads it again |
+| `user.db`, `waze_config.db` | sign-in, places, settings | the last good copy is put back; without one it stays |
+
+* The files of an app are never opened with SQLite. They are copied with `-wal` and `-journal` into memory
+  (`/run/carlink-db`), and `PRAGMA quick_check` looks at the copy: there SQLite finishes what the cut left
+  open, as the app would. So a file that only needs that is not taken for a damaged one, and it is not changed.
+* SQLite comes from the Python that Waydroid needs anyway. The check runs as the user of the app, not as root.
+* Only SQLITE_CORRUPT, SQLITE_NOTADB, a page that `quick_check` complains about, or a file without a single
+  table count as damage, and only when a second reading says the same. No Python, no time (12 s for all files)
+  or any other error: `unknown`, and nothing changes. A file over 256 MB (32 MB for one with a sign-in) is `large`: it is
+  not copied, never checked, and not asked about again.
+* Nothing happens while a program of the app's user runs (`busy`).
+* An answer that says nothing about the tiles (`busy`, `unknown`, an error) does not count as a check. It is made
+  again, three times in all: while Android still starts, and right before Waze opens. Other apps do not wait for that.
+* The `-wal`, `-shm` and `-journal` of a file that goes are removed first and written to the card, because a new
+  file would take them for its own.
+* The good copies are in `/var/lib/carlink-keep` (root, 0700) with the owner and the rights of the original. SQLite's
+  backup makes them from the checked copy, at a start and in P (see below), and only when something changed. There are two of each: the last
+  one (`user.db`), and an older one (`user.old.db`). The last one becomes the older one at the next change, but not when it is damaged or poorer: a
+  table is gone or has lost all its rows, or less than half of the rows or pages is left. So a new file without a
+  sign-in, which an app may make when it has lost the old one, never drives out the older copy. When the live file is damaged
+  the last one is put back, and the older one when the card has damaged that too.
+* A file that is missing is not put back, because Waze may have removed it itself, and its copies stay. They hold the owner's
+  sign-in, never leave the Pi, and go when the folder of Waze is empty (its data was cleared) or belongs to another user (it was installed anew). When Waze itself is removed they stay, until `uninstall.sh --purge` or by hand. The damaged file is kept beside, once.
+* **`ok` does not say that all of the map is right.** `quick_check` looks at how the pages hang together, not at what the values say. It does
+  not find a flipped bit inside a picture or a text, a page that still has its old content where only values changed, or a whole
+  lost page that holds the end of a large value. In a trial on a PC, with 500 values of 6000 bytes and one lost page of 4 KB, it said
+  `ok` in 142 of 200 cases; a test shows which pages are found. How Waze lays out its tiles is not known. Such a map is not
+  mended by itself, and such a sign-in file is kept as a good copy (the older copy goes at the change after that).
+* When the map is gray and the log says `tiles=ok`, the tile file has to go by hand: stop Waze, remove `tiles_nt.db` and what is beside it, open Waze.
+  *Proposal, not built:* a button "Load Waze's map again" in Settings under Apps, which does that. To remove the file by itself because it was
+  written shortly before a cut would be wrong: Waze writes it on most drives, and without internet there would be no map at all.
+* The good copy is from the last stay in P: what Waze changed after that is lost when the copy is needed.
+* Google Maps has no file in this list, but its small files get the copies that every app gets (below). Which of its large files is only a cache is not known, so none is ever removed.
+* UNCONFIRMED: where `user.db` and `waze_config.db` are (two places are tried, one that is not there says
+  `missing`), that the user of an app has the same number outside the container, and the time all this takes on the Pi. The log
+  line "the files of Waze" tells all three.
+
+**Mending while it runs.** `map_care` lets the helper look at the tile file (`look-files`) 90 s after the start and every
+10 min, with low priority. A file that has not changed since it was found whole is not copied again, so a card that
+spoils a file nobody writes is found at the next start of Android only. Only the file counts: neither a line in a log nor the look of the map. A copy
+made while Waze wrote says `changing` and counts for nothing. After two damaged looks 30 s apart Waze starts anew
+when surely no route runs, and the file is mended on the way. With another screen in front Waze is only stopped, and the file is mended
+at once, without opening it. With a route, or when nobody can tell, the car
+screen says once "Waze's map is damaged. Restart Waze in Settings", and the rest waits for the end of the route.
+After two such cures it stops: then the card is the likely fault. Only an answer `tiles=cured` is one; a stop that mended nothing
+is tried again after 10 min, four stops in all. Whether the internet is there is not
+asked: a damaged file stays damaged without it.
+
+**Fewer damages.** `carlinkd::flush` writes the whole file system out (`syncfs`, on a thread of its own) when
+the truck comes to a stand (every 30 s at most), when its gear goes to P, when the CarPlay session ends (both
+again 4 s later, for what the apps write then), and before `carlinkd` gives the USB port back. There is no ignition
+signal in the project; these are the nearest ones. An engine that is switched off right after P may be faster.
+In P, and after a session has ended, nothing announces the cut. There it writes again every 6 s, but only while `Dirty` in `/proc/meminfo` is
+256 kB or more, so that a truck that stands with nothing to do does not wear the card. Not while Android starts: the truck stands in P then
+too, so this, and the good copies below, begin with the first drive, or 60 s after the first session. Less than that waits for the kernel, some 13 s at most.
+
+**Bracing.** The owner chose gear P as the moment to be ready for the cut. P is only a hint: he may drive on at once. So we *brace*
+in P, after the end of the CarPlay session, and when a truck that has told its motion tells nothing any more. Bracing
+is the writing above and good copies, and it closes, pauses and slows no app and shows nothing.
+
+* **In and out of P** costs nothing and piles nothing up. There is one piece of work at a time. The copies of another stay come 10 s after the last ones at
+  the earliest, and whoever shifts into P again within 30 s gets the calm pace of the writing (6 s). With another gear the next piece does not begin; one that is at work ends by itself,
+  mostly within 2 s and after 8 s at most (Waze: 12 s), with low priority (`nice` 10). A test shifts every one, two and three seconds for ten minutes.
+* **On the road** the copies are made as well, every 5 min, because the power can also go there.
+* Waze is asked for first and by itself (`keep-files waze`, every 5 s while we brace), then everything else (`keep-files others`, every 15 s).
+
+**Good copies of everything else.** `carlink-intent/others.rs` finds the files, there is no list of apps: every package below Android's `data/app` (so also one that is
+installed tomorrow), Google's services, every folder `chromium*` in `/var/lib/carlink`, every phone, every network, every key.
+
+* Files that are not worth it are left out: names with `cache`, databases over 4 MB, settings over 256 kB, more than 150 files or 16 MB of one app (small ones first).
+* One call begins nothing new after 2 s and the next one goes on, so the first copies of all apps take some stays in P. The same file is copied once in 60 s at most, and
+  on average 32 kB are written in a second at most: a call that has written 5 MB begins no other file. A file without an answer (no time, an unknown error) is asked again after 5 min,
+  so that some of them do not take the time of the others. Our own files come first.
+* Waze has a lock of its own, so that opening it never waits for the copies or checks of the others.
+* A database that an app encrypts, or that a newer SQLite made, cannot be checked: `foreign`. It gets no copy and is never replaced, also not by a copy from before the update that
+  changed it.
+* A file up to 512 kB also gets the older copy.
+* What the owner removes goes with its copies: a forgotten phone or network, a sign-out from Spotify, an app that was uninstalled. In an app
+  a sign-out makes a file poorer, and then the copy with the sign-in stays until the next start or two. It only comes back when the file is ruined.
+* Databases are checked as above. JSON has to parse, a pairing or a network needs a section, settings of Android a beginning and an end, and no text may have zeros in it. This finds what a cut leaves (nothing, zeros, half
+  a file) and not a changed letter.
+* The log and the answers only have numbers, because a file can be named after an account, a phone or a network.
+
+**The checks at a start.** `carlink-mend.service` runs `heal-files start` before Bluetooth, NetworkManager and `carlinkd`: our files, keys, pairings, networks. It needs no Python and
+has 2 s; systemd ends it after 4 s. `carlink-mend-later.service` runs `heal-files later` beside the start of the car's picture: the browser and Android, 20 s at most. Android starts some 12 s after `carlinkd`. Both are only
+an order and no condition: when they fail, everything starts as it did before. A file that somebody has open by then stays as it is until the next start. Each file is judged alone, so the
+damage of one app holds up neither the others nor the start.
+
+Beside each copy are the sums (SHA-256) of the file and of the copy. A file that still has them is whole, and needs no SQLite: most files at most starts.
+
+A network that comes back from `/etc/netplan` is used from the start after that one, because systemd has read that folder by then.
+
+**How the copies are made.** The first two points are about Waze:
+
+* It only reads the files of Waze, which goes on running, and it runs with low priority. A copy counts only when the file, its `-wal` and its
+  `-journal` were left alone for 20 ms before it (the kernel tells times in steps) and until it was made, and when `quick_check` finds it whole; what Waze has not finished is not in it.
+* Tests let the power go before each single change on the card, while a copy is made, while a file is mended, and again while that is mended: a whole copy is always left,
+  and a good file never meets the `-wal` of the damaged one. They run on a PC and say nothing of a card that loses what it has confirmed.
+* A file that has not changed since the last look costs one look at its size and time (kept in `/run/carlink-db`), without Python.
+* A larger file waits longer after each copy: 128 kB are written in a second on average, so that the card is not worn.
+* A file that has lost much (the rule of the older copy above) does not replace the good one while the truck is parked: `poorer`. The next start
+  takes it and keeps the richer one as the older copy. The older copy changes once at most for each start of the Pi here, so it is not from some seconds ago.
+* A truck that is switched off tells no gear any more. That counts as still parked, for the copies and for the writing above, until another
+  gear or a drive is told.
+* The tiles are not copied: they are large, only a cache, and Waze loads them again.
+* Not covered: a cut in the middle of Waze's own write. For that there are the check at the start and these copies.
+* UNCONFIRMED on the Pi: the time it takes, and that nobody sees it in the picture. The log line "good copies of the files of Waze" has `took_ms`.
+
+`deploy/sysctl/90-carlink.conf` has the kernel write changed data after 10 s in place of 30 s.
+
+*Not changed: ext4 `commit` (5 s).* It says how often the file system's own journal is closed. In the mode of the
+Pi (`data=ordered`) only data of new blocks waits for that. A database is changed in place, and that data
+follows `vm.dirty_expire_centisecs`. A shorter `commit` would cost writes and help nothing here; a longer one
+would lose more new files.
+
+**Our own files.** All of them go through `fsutil::write_atomic*`: a new file, `fsync`, rename, `fsync` of the
+folder. Each reader takes an empty, cut or zeroed file for none (settings, last drive, heading, sign-in of Spotify, phones,
+pairing with the car, phone book, tiles, cost of the assistant, turn shapes, USB serial). The size of the last screen was the one that
+was written in place; it is not any more. Logs are appended with `fsync`, and a line that was cut off is ended first.
+
+**A long life for the card.** It is an SD card (`SM128`), ext4 with `noatime` and a journal. What is written in an hour was *not measured*;
+`power-check.sh` shows it per hour and per program. What can be said from the code:
+
+| Who | At most | Why it is like this |
+|---|---|---|
+| Copies of the other files | 115 MB in an hour in P, if files change all the time; nothing when nothing changes | 32 kB a second; 60 s for one file; no caches |
+| Copies of Waze's files | 128 kB a second in P, if they change all the time | they are the ones that were ruined |
+| Last drive | 120 small files in an hour with music, estimated 5 MB with the file system's own part | position every 30 s |
+| Writing everything out | hardly more than the kernel would write some seconds later | in P only from 256 kB on; a page that changes all the time is written more often |
+| Journal of systemd | 200 MB on the card | now synced every 20 s and not every 5 s: each sync makes the file system write its own journal as well |
+| Chromium, Android | not known | measure first |
+
+For scale: 1 GB in an hour and two hours a day are 0.7 TB in a year. How much this card stands is not known.
+
+*Proposals, not built:*
+
+* **Chromium's cache in memory** (`--disk-cache-dir=/run/...` with a limit of 64 MB, possible today with `chromium_args`). Saves writes; but YouTube then loads its page and its scripts anew after
+  each start, which the driver would see. Measure with `power-check.sh 300` and a running video first.
+* **`data=journal` for ext4.** Then data in place goes through the journal too, and a cut leaves fewer torn files. It writes everything twice, and a wrong option at the root
+  file system can keep the Pi from starting.
+* **A card made for constant writing** ("high endurance" or industrial, some with protection against power loss), or an SSD.
+* A read-only root or a partition of its own for the data: the strongest protection for the system itself, but a new layout of the card and a risk for the start.
+
+**What remains.** Software alone cannot rule a damage out:
+
+* A card can lose what it has confirmed, or damage neighbouring data when the power goes while it writes. No `fsync` helps there, and our copies are on the same card. For that only an image of the card at home helps.
+* A cut may come at once after the stop button, before anything was written, and the last seconds before any cut are lost.
+* A copy is from some seconds to some minutes before the cut. An app may not take an old sign-in any more and ask again.
+* A damage that looks whole is not found (above).
+* Everything here is tested on a PC only. The times on the Pi, the paths of Android's files, and that nobody sees it in the picture are UNCONFIRMED. `power-check.sh` tells the times and the files.
+
+**What a small battery would add.** A battery board for the Pi 5 that tells when the power has gone, and holds for some 20 to 30 s: then the apps are ended in order, everything is written and the Pi shuts down
+like any computer. That takes away the cut itself, in P and on the road, and with it nearly all of the above; only faults of the card remain. It would also carry the Pi over a short gap in the power, for example at the role
+switch below. It needs a few lines that listen to its signal, and room and safe temperatures in the truck. It is the one real cure, and the software stays useful beside it.
+
+**Why a restart of `carlinkd` ends in a power cut.** Seen each time in the truck; the step that does it is not
+proven. From the code, a stop does this: `HostEnd::Shutdown`, then `role::revert_to_device`, which writes `device` to
+the role knob and forces the controller out of host mode. For the truck the phone that was host is gone from the
+bus. Then the gadget is taken down, the role is written once more, and the new process presents a new gadget
+after some seconds. A `SIGKILL` only moves this: the start-up of the next process begins with the same revert. The
+likely reading is that the truck ends the port when its host disappears, and takes the 5 V with it. (Spec 01,
+section 9, has another car that cuts the power for a moment at the role flip.) A failed session that starts the next attempt goes
+the same way.
+
+What follows:
+
+* Never restart `carlinkd` in the truck as a cure, and do not install with `--start` there. New programs wait for the
+  next start of the truck. The compositor, the shell and Android can be restarted: they do not touch the port.
+* Before a stop everything is written to the card, 2 s at most.
+* *Proposal, not built.* A restart that keeps the port: a stop with a hand-over leaves the controller in host mode, without
+  a write to the role knob, and the next `carlinkd` that finds itself host with the known car on the bus claims
+  the interfaces again (`host::wait_for_car`, `host::open`), as `reclaim.rs` does after a short loss, and begins
+  iAP2 with a new SYN. Open questions: whether SYNC 4 takes a new iAP2 link and CarPlay session without a new role
+  switch, and whether closing the interfaces alone already makes it cut the power. First test, parked: stop the process with the role left as it is, and
+  watch `EXT5V_V`. It touches the path every drive depends on, so it is not changed without that test.
+
 ---
 
 ## 4. `carlink-core`: the shared contract
@@ -464,7 +747,7 @@ module; the summary below is what other crates may rely on.
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
 | `shutdown` | `ShutdownHandle::new() -> (ShutdownHandle, Shutdown)`, `Shutdown::wait()`, `is_triggered()`, `never()` |
-| `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced` |
+| `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced`, `write_out` (the whole file system, `syncfs`) |
 
 Conventions that hold everywhere:
 
@@ -884,8 +1167,9 @@ Android anew (the rest is the way of a broken Android), ends YouTube, and restar
 A restart that stops a route, and that of all apps, needs a second tap; by voice the assistant asks first
 when a route would be lost for good, and always for all apps.
 
-**How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` (the default) draws 10 points
-above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below.
+**How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` draws 10 points
+above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below, and
+`automatic` (the default) draws like `sharp` until a map stays below 20 pictures a second, see below.
 A finer map moves less smoothly: on the Pi 26.6 pictures a second were measured at 80 per cent and 22.7 at 90,
 in the usual part of the screen; the wide part at 75 was not measured. The stream has its own share in how a
 moving map looks: `media.encoder_max_qp` (42) limits how coarse a picture may get, and the bitrate that
@@ -894,19 +1178,60 @@ scale may end a route, so it waits, like the scale of the other part of the scre
 at the map app say that no route runs (`android_watch::fit_scale`). With no map app in front, and no route
 known, it comes at once. After a choice in the settings a message says what it waits for.
 
-**A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.
-The cause is not proven. With `redraw_after_resize = true` (off by default), after each change of size while
-Waze or Google Maps was opened last, `carlink-intent redraw` shows Android's home screen for a moment and the app again: Android gives it a new
-surface, its process and its route stay. Nothing covers Android's home screen meanwhile. It does nothing when
-another app is in front, and opens an app that did not come back again. That it helps is not proven either, so it
-stays off until `maps-check.sh --redraw` has shown it in the car. No picture is looked at: a map at night, or without internet,
-is dark and flat too.
+**Map quality "Automatic".** `sharpness.rs` decides, `sharpness_watch.rs` tells it what is on the screen and does
+it. It begins like `sharp`, its finest, never goes below 60 per cent, and has a scale for each map app
+and each part of the screen, kept in `map_sharpness.json` in the data directory (no places, no times).
+
+- *What is measured.* The capture counts pictures that change at least half of the screen (`PictureMeter`), and
+  the time between them. Gaps above 220 ms can be a map that stands still (it was seen to change every 250 ms).
+  They count as slow, up to 1 s each, only in a second with at least 300 ms of quicker movement: that map hangs. One
+  with nothing but steady gaps above 220 ms cannot be told from a still one and is not judged. Those that the encoder was too late for count as missing. Only seconds with
+  a map in front, a car faster than 3 m/s, no call, no assistant and nothing that opens or changes its size count.
+- *A judgement* needs 4 windows of 30 such seconds; their middle counts, because single minutes at the same scale
+  differed by 3 pictures. 20 and more are good: the
+  owner drove with about 25 and prefers the sharp map. Below 20 it takes one step of 5 points, below 17 two at once.
+  If a step brings less than one picture a second, also when that is enough for 20 and also after 8 windows, it goes back to the scale before it and
+  does not go lower again: Waze is often limited by its one thread, not by the size of the picture.
+- *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step.
+  A scale that was too slow may have met a bad moment: it is tried again after 5 starts that each had such a
+  smooth 10 minutes before them, and after a failure of that after 10, 20 and 40. Both kinds of memory are dropped when the limit of the
+  processor clock changes (`performance`), and everything when the driver chooses another quality and then
+  "Automatic" again.
+- *Heat.* 60 s at 79 degrees or more take 10 points once, until the next start, and nothing is learned then.
+- *During a route.* A switch between the two parts of the screen keeps the density, so it proves nothing for this:
+  another scale is another density, and the app builds its screen anew. Whether the route survives was
+  never seen on the Pi. Waze is known to go on with its route even after it was ended; of Google Maps nothing is
+  known. So the scale changes only for the map in front, with the link to its screen up, not within 500 m of a
+  turn, and in Google Maps only with a known destination. The screen of the app has to show the route just before:
+  one that the driver ended in the app must not be taken for a lost one, and what he does there is not cut off.
+  Afterwards its screen is read for up to 24 s. A route
+  that is gone is started again, and that app never gets another scale during a route from then on.
+- *What one sees.* The picture that covers an opening app is over it for about two seconds
+  (`AndroidStatus.fitting`). How long an app really needs is a guess.
+- *What it says.* One line `map sharpness` for each judgement, with the scale before and after, the reason, the
+  pictures a second now and before, the seconds, the replaced pictures, temperature and clock limit; one line
+  `the scale of a map changed while a route ran` tells what became of the route.
+
+20 pictures a second cannot be promised: at 70 per cent of the wide part Waze was measured between 19 and
+27.6, with its main thread busy, and a lower scale does not help there.
+
+**A map that stays empty.** The cause was a file and not the picture: a power cut had damaged the tiles of
+Waze (section 3.10). `redraw_after_resize` was built on a wrong guess for this fault, that the map loses its
+surface when the size changes, and does nothing for it. It is off by default and stays only as a switch for
+tests: with it Android's home screen is shown for a moment after each change of size. A black or gray map at
+night, or without internet, is no sign of a damage, so no picture is looked at.
 
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
 `shell.theme` (dark by default), which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
 car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s without change and once after
 each start of Android, never before the car has said it, and never while a route may run
 (`NavigationService::may_have_route`): an app that has run counts as one until it is in front with its plain map.
+
+**Starlink** is a screen of the shell (`AppId::Starlink`) and a browser window (`AppId::StarlinkAccount`) with
+its own profile. The daemon asks the dish only while that screen is in front and tells `ShellEvent::Starlink`.
+Back over the window is `ShellCommand::AccountBack`; without a page to go back to the daemon brings
+`AppId::Starlink` to the front. Text fields and typing go the way of the sign-in page
+(`AppId::is_web_page`). See `docs/STARLINK.md`.
 
 **YouTube open / bring back** is `ShellCommand::Launch { app: AppId::YouTube }`: the launcher starts
 Chromium when it is missing and otherwise only raises its window. There is no second command.
@@ -967,10 +1292,28 @@ answer of the telephony service is looked up again before it counts as over. Whe
 `CallState::link_lost` for up to 60 s, and goes on under its old time when the phone is back. Only the phone that had
 it (by its Bluetooth address) can bring it back or say that it is over, and no other phone is asked meanwhile. Within
 8 s after it is back it must list the call; how long it takes is in the log ("the phone is back and lists its call").
+A telephony service that started again may not know of a call from before. Such a call is lost, not over, and while the
+phone's audio link is up it is not given up (10 min at most). Its sound cannot be brought to the car, so after 3 s
+the phone is told once to take it back (`refuse_audio`), until the call is listed again or over. The link that ends then
+says nothing of the call, which stays on the screen for up to 60 s more. The phone counts as here all that time and is
+not connected again. Whether a link that is up falls when it is refused has not been tried in the truck.
 
 An audio link that ends in a call was ended by somebody, on the phone or by another car kit, and is not asked for
 again: two car kits must not pull at one call. It is asked for after a sign of a fault only: Bluetooth was lost, the
 link has the state "error", or the car closed its stream first. While the car plays no call audio the phone gets it.
+
+The phone must have opened call audio once on this hands-free link before it is asked for it (`HfpEvent::AudioUnopened`,
+from the codec of PipeWire). Until then PipeWire 1.4.2 may have no transport, and `Activate` reads it unchecked: that can
+end WirePlumber, which carries all sound and every hands-free link. The button for the sound then answers "Choose the
+car on your iPhone". A request that nobody answers is the last one of the call.
+
+When the car takes the main sound during a call while no call stream of ours is open, its own Bluetooth probably has
+the call (`SpeechAudio::car_has_sound`, `CallState::car_has_call`). So it has when it took the sound up to 3 s before the
+call was known here: both get a ring at about the same time. The call is then not asked for, unless the owner presses the
+button. When the car gives the sound back after 3 s or more of a connected call, somebody moved the call, perhaps to talk
+in private: it stays on the phone. When the car only rang, the call is asked for as any other. A radio that was on long
+before the call says nothing. All of this is a guess from one call; the times are not measured.
+
 `CallState::muted` speaks of the car's microphone and is false while another one is heard. A wish to mute outlives a
 short loss, and ends when the sound stays on the phone.
 
@@ -981,7 +1324,10 @@ contacts (`phones-told`, 0600) until the link has worked, so that the note is no
 Each call ends with one line "call over" in the log: why (the words of `carlink-phone/src/call_log.rs`), how
 long it was, and how often the links were lost. Lines with "call state", "call audio link", "audio link of the phone" (with
 the codec), "car link during a call" and "a phone disconnected" (with the reason of BlueZ) tell the rest. None has a
-name or a number.
+name or a number. "asked of the phone from here" and `asked_ms_ago` tell our doing from the phone's. "call audio levels"
+has the peak and the longest silence of both directions. During a call `linux/hci.rs` listens to the kernel's Bluetooth
+monitor: the lines "radio: ..." say who opened and ended an audio link and why, and how many sound packets came. A filter
+in the kernel lets only the head of each sound packet through. It needs `cap_net_raw`, which `carlinkd` has.
 
 Linux only behind `cfg`; elsewhere `start` returns a `Phone` whose telephony answers
 `ServiceError::Unavailable`, so the shell and assistant run on the bench.
@@ -1051,7 +1397,7 @@ Tool names (the MCP tool list; `assistant.tools.disabled` and `timeouts_ms` refe
 |---|---|
 | YouTube | `youtube_search`, `youtube_play`, `youtube_pause`, `youtube_resume`, `youtube_mute`, `youtube_unmute`, `youtube_set_volume`, `youtube_seek`, `youtube_next`, `youtube_previous`, `youtube_fullscreen`, `youtube_close`, `youtube_status` |
 | Spotify | `spotify_search`, `spotify_play`, `spotify_pause`, `spotify_resume`, `spotify_next`, `spotify_previous`, `spotify_queue`, `spotify_set_volume`, `spotify_now_playing`, `spotify_like` |
-| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `turn_map_with_car`, `trip_progress`, `report_road` |
+| Navigation | `navigate`, `search_places`, `find_fuel`, `cancel_navigation`, `navigation_status`, `usual_destinations`, `add_stop`, `remove_stops`, `route_options`, `choose_route`, `route_preferences`, `turn_map_with_car`, `trip_progress`, `report_road` |
 | Phone | `phone_call`, `phone_answer`, `phone_hang_up`, `phone_find_contact`, `phone_status` |
 | Vehicle | `get_vehicle_state` |
 | Apps | `open_app`, `restart_app`, `go_home` |
@@ -1266,11 +1612,12 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[iap2]`, `[iap2.link]` | iap2 | `start_strategy = "reject_start_session" \| "modern"`, strategy persistence, `device_name = "FordPiLink"`, device UUID and its file, optional transport identifiers, the UNCONFIRMED protocol switches (`send_gate`, `auth_first`, `advertised_*`, `ack_session_mode`, `echo_detect_when_open`, `eak_without_unacked_is_fatal`, `challenge_ladder_rsa`), time update and offsets, location sentences, vehicle status request, fake battery, deadlines, link parameters, trace switches |
 | `[carplay]`, `.identity`, `.video`, `.audio`, `.voice` | airplay | identity constants of spec 03 §13, `security_order`, `pairing_pin = "3939"`, pairing store, `start_trigger`, `setup_path`, `record_before_streams`, `initial_screen_sync`, `audio_sync_packets`, `view_areas`, `always_content_length`, `identity.name = "FordPiLink"`, forced size / fps / bitrate / keyframe interval / `extended_video_config = false`, RTP packet size, rate preferences, jitter, gesture and speech timers, `single_speech_mode` |
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
-| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "sharp"` (or `balanced`, `smooth`), scale, minimum touch target, banner time |
+| `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "automatic"` (or `sharp`, `balanced`, `smooth`), scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), `redraw_after_resize = true`, Chromium profile / DevTools port / allowed hosts / quality cap, `shorts_autoplay = false` (the next Short comes by itself; the switch in the page and in Settings changes it), Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[apps.starlink]` | apps, daemon | `account_url`, `profile_dir`, `dish_addr = "192.168.100.1:9200"`, `page_scale_pct`, `dark`, `close_after_min = 10` |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
-| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect` and `play_audio` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
+| `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect`, `play_audio` and `to_spotify` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |
 | `[vehicle]`, `.obd`, `.gpsd` | vehicle | staleness, tank size, default consumption, range estimate, low-range threshold, iAP2 unit knobs (`iap2_range_unit`, `iap2_temperature_divisor`, `iap2_temperature_unit`), NMEA FIFO, ELM327 device / baud / protocol / intervals (`engine_off_interval_ms`) / extra PIDs, gpsd address |
 | `[assistant]`, `.pricing`, `.transcription`, `.vad`, `.responses`, `.tts`, `.live`, `.realtime`, `.tools` | assistant | `backend = "live"` (or `pipeline`), `daily_budget_usd`, `usage_path` and the prices behind the estimate, `.live`: URL, model, voice, `speech_eagerness`, `start_timeout_ms`, `fallback_to_pipeline`, `hold_reply_until_quiet`; `api_key_file`, `allowed_hosts`, sample rate, half duplex, timers; transcription model `gpt-live-transcribe` and its WebSocket URL, delay, languages, keywords; local VAD (`end_silence_ms = 2000`); Responses model `gpt-6-luna`, URL, reasoning effort, web search, tool rounds, instructions; TTS mode, voice, models and URLs; Realtime back end (not implemented); tool timeouts, call confirmation, disabled tools |
 | `[mcp]` | assistant | optional loopback HTTP transport for the tool server |
@@ -1386,11 +1733,29 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   a task fail, not press something else.
 * **The names of Waze's settings for the map** ("Map display", "Keep map north up") come from help pages too.
   A wrong one makes `turn_map_with_car` fail and changes nothing; `nav.control.waze_labels` corrects it.
-* **The empty map of Waze** has not been reproduced, and no remedy is proven. A restart of the app is expected
-  to help, but without internet the map stays empty after it too. In the car, while it is empty: run
-  `maps-check.sh` as it is, then with `--redraw`, and only then restart Waze.
-* **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
-  there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
+* **The empty map of Waze** is explained: a damaged tile file after a power cut (section 3.10). Deleting the
+  file brought the roads back in the car. That the new check finds and mends it by itself was tested with made
+  up databases on a computer, not on the Pi.
+* **Wi-Fi** belongs to NetworkManager, which also keeps the passwords. `carlinkd/src/wifi` watches it
+  over D-Bus and is the only one that chooses: it sets `Autoconnect` of the device to false, because
+  NetworkManager takes the first profile in an order of its own and, with unlimited retries, stays with
+  one that fails. A known network in range is joined 4 s after it shows up, the one last chosen on the
+  screen first, then the strongest; one that failed lets the others go first. What NetworkManager joined
+  before the daemon was there stays when it works. NetworkManager gets the choice back when it refuses to
+  join for us (for 5 min) and, by `ExecStopPost`, whenever `carlinkd` ends. Without a network the daemon asks
+  for a scan every 10 s for 5 min, every 30 s up to 30 min, and every 60 s for ever. A link that works
+  is left alone. During a call the daemon asks for no scan, joins nothing by itself and builds no link anew.
+  NetworkManager's own scans go on then while there is no link; there is no setting against them, and how
+  many there are has to be counted on the Pi (`wifi-check.sh call`). A link without the internet is kept, unless
+  its router does not answer for 90 s (`/proc/net/arp`); then it is built anew, every 5 min at most.
+  `CoreEvent::InternetBack` wakes whoever waits before the next try (the Spotify device).
+  The car screen joins networks with `WifiCommand`; a password goes from the shell to the daemon and on the
+  stdin of `carlink-intent wifi-add` to NetworkManager. The user `carlink` has no right to change
+  connections (`settings.modify.system`), because that is also the right to read all their passwords.
+  A new network is a new profile, which is deleted when it does not work; then the one before is
+  started again. Its UUID is in `<data_dir>/wifi.json` until it works or is really gone, also over a power cut.
+  Pages to sign in (captive portals) and networks with a user name are not supported. **The D-Bus
+  part is only type-checked, it has not met the real NetworkManager yet.**
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the
   Windows machine the video path is exercised with the test pattern and a stub encoder only.
 * "Looks like CarPlay" means the design language (icon grid, dock, large targets, light/dark),

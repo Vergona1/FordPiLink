@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use carlink_apps::starlink::dish;
 use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::AssistantPhase;
 use carlink_core::ipc::{PairingState, SettingsSnapshot};
 use carlink_core::nav::Guidance;
+use carlink_core::wifi::WifiState;
 use carlink_core::{
-    AppId, AppLauncher, Config, CoreEvent, DisplayInfo, EventBus, MotionState, Navigator,
-    PhoneLists, ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp, Telephony,
-    ToastLevel, VehicleBus, VideoPlayer,
+    AppId, AppLauncher, Config, CoreEvent, DishContact, DisplayInfo, EventBus, MotionState,
+    Navigator, PhoneLists, ServiceResult, ShellEvent, Shutdown, SignInState, SpotifyStatus, Stamp,
+    StarlinkStatus, Telephony, ToastLevel, VehicleBus, VideoPlayer,
 };
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -19,10 +21,10 @@ use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::hub::{Hub, Snapshot};
-use crate::network;
 use crate::resume::Clock;
 use crate::settings::{SHORTS_AUTOPLAY, Settings};
 use crate::setup;
+use crate::wifi::Wifi;
 
 /// The page in front is asked this often, so that the keyboard opens soon
 /// after a tap on its text field.
@@ -31,8 +33,15 @@ const PAGE_IN_FRONT: Duration = Duration::from_millis(500);
 /// A player behind another app only feeds the car's now-playing line.
 const PAGE_BEHIND: Duration = Duration::from_secs(3);
 
-/// How often the network status on the Settings screen is looked up.
-const NETWORK_EVERY: Duration = Duration::from_secs(15);
+/// While its page is shown, the dish is asked again after this pause.
+const DISH_EVERY: Duration = Duration::from_secs(2);
+
+/// How often it is looked whether that page is shown.
+const DISH_PAGE: Duration = Duration::from_millis(250);
+
+/// So many questions in a row may stay without an answer before the page says so: a
+/// Wi-Fi in a car loses one now and then.
+const DISH_MISSES: u32 = 2;
 
 /// How often the supply voltage is looked at. The kernel shows an alarm for about
 /// two seconds.
@@ -59,6 +68,7 @@ pub struct Sources {
     pub vehicle: VehicleBus,
     pub carplay: carlink_airplay::CarPlayHandle,
     pub clock: Arc<dyn Clock>,
+    pub wifi: Wifi,
 }
 
 /// Feeds the hub from the bus. `rx` must have been subscribed before anything
@@ -226,6 +236,42 @@ pub async fn video(src: Arc<Sources>, mut shutdown: Shutdown) {
     }
 }
 
+/// Asks the Starlink dish at `addr` while its page is shown, and never else. The numbers
+/// are forgotten with the page, so that it never opens with old ones.
+pub async fn starlink(hub: Arc<Hub>, addr: String, mut shutdown: Shutdown) {
+    let shown = |hub: &Hub| hub.has_screen() && hub.read(|s| s.front() == AppId::Starlink);
+    let mut misses = 0;
+    loop {
+        let pause = if shown(&hub) {
+            let status = tokio::select! {
+                () = shutdown.wait() => return,
+                status = dish::read(&addr) => status,
+            };
+            let lost = status.contact != DishContact::Reached;
+            misses = if lost { misses + 1 } else { 0 };
+            let known = hub.read(|s| s.starlink.contact) == DishContact::Reached;
+            if shown(&hub) && !(lost && known && misses <= DISH_MISSES) {
+                hub.show(ShellEvent::Starlink(status));
+            }
+            DISH_EVERY
+        } else {
+            hub.show(ShellEvent::Starlink(StarlinkStatus::default()));
+            DISH_PAGE
+        };
+        // Leaving the page is noticed at once, for the one who comes back soon.
+        let next = tokio::time::Instant::now() + pause;
+        loop {
+            tokio::select! {
+                () = shutdown.wait() => return,
+                () = tokio::time::sleep(DISH_PAGE.min(pause)) => {}
+            }
+            if !shown(&hub) || tokio::time::Instant::now() >= next {
+                break;
+            }
+        }
+    }
+}
+
 /// Keeps what the driver chose on the page of YouTube.
 pub async fn shorts_autoplay(
     settings: Arc<Settings>,
@@ -247,7 +293,7 @@ pub async fn shorts_autoplay(
     }
 }
 
-/// Follows the text field of the sign-in page while that page is in front.
+/// Follows the text field of the web page in front, while there is one.
 pub async fn sign_in(src: Arc<Sources>, mut shutdown: Shutdown) {
     loop {
         tokio::select! {
@@ -255,7 +301,7 @@ pub async fn sign_in(src: Arc<Sources>, mut shutdown: Shutdown) {
             () = tokio::time::sleep(PAGE_IN_FRONT) => {}
         }
         let look = src.hub.sign_in_look();
-        let field = if src.hub.read(|s| s.front() == AppId::Browser) {
+        let field = if src.hub.read(|s| s.front().is_web_page()) {
             let asked =
                 tokio::time::timeout(Duration::from_secs(5), src.launcher.sign_in_field()).await;
             // A page that does not answer (it is loading) has no field.
@@ -319,9 +365,7 @@ fn join_pairing(http: &PairingState, bluetooth: &PairingState) -> PairingState {
 
 /// Keeps the settings summary current.
 pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
-    let mut net = network::Follow::default();
-    let mut tick = tokio::time::interval(NETWORK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut wifi = src.wifi.watch();
     // Only the Pi may have no battery for its clock.
     let unsure = || cfg!(target_os = "linux") && src.clock.now().is_none();
     let set = async {
@@ -334,14 +378,16 @@ pub async fn settings(src: Arc<Sources>, mut shutdown: Shutdown) {
     loop {
         // Everything but the network is there at once: the first screen must
         // not wait for it.
+        let net = wifi.borrow_and_update().clone();
         src.hub.show(ShellEvent::Settings(SettingsSnapshot {
             clock_unsure,
-            ..summary(&src, net.now()).await
+            ..summary(&src, &net).await
         }));
         tokio::select! {
             () = shutdown.wait() => return,
             () = src.refresh.notified() => {}
-            _ = tick.tick() => net.take(network::status().await),
+            // Its sender is in `src`, so it does not end.
+            _ = wifi.changed() => {}
             () = &mut set, if clock_unsure => clock_unsure = false,
         }
     }
@@ -393,7 +439,7 @@ fn clock_mhz(sys: &Path) -> Option<u32> {
     Some(khz / 1_000)
 }
 
-async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
+async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
     let cfg = src.settings.current();
     let files = cfg.clone();
     let (openai_key, assistant_spend) = tokio::task::spawn_blocking(move || {
@@ -411,19 +457,23 @@ async fn summary(src: &Sources, net: &network::Status) -> SettingsSnapshot {
         bluetooth: cfg.phone.enabled && cfg.phone.bluetooth,
         phone_auto_connect: cfg.phone.auto_connect,
         phone_audio: cfg.phone.play_audio,
+        phone_to_spotify: cfg.phone.to_spotify,
         imperial_units: cfg.general.units == carlink_core::config::Units::Imperial,
         assistant_enabled: cfg.assistant.enabled,
         openai_key,
         assistant_spend,
         spotify_account: Some(src.hub.read(|s| spotify_text(&s.spotify)).to_owned()),
-        wifi_ssid: net.ssid.clone(),
+        wifi_ssid: net.joined.clone(),
         online: net.online,
         clock_unsure: false,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pick_up: cfg.general.pick_up,
         play_at_start: cfg.general.play_at_start,
         shorts_autoplay: cfg.apps.youtube.shorts_autoplay,
+        suggest_places: cfg.nav.suggest_places,
+        look_up_streets: cfg.nav.look_up_streets,
         look: cfg.shell.look(),
+        map_scale_pct: src.android.map_scale(),
     }
 }
 
@@ -465,6 +515,41 @@ mod tests {
         let told =
             |e: &ShellEvent| matches!(e, ShellEvent::Display { display: d } if *d == display);
         assert!(hub.attach().0.iter().any(told));
+    }
+
+    #[tokio::test]
+    async fn the_dish_is_only_asked_while_its_page_is_shown() {
+        // It counts who asks, and hangs up.
+        let dish = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = dish.local_addr().unwrap().to_string();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while dish.accept().await.is_ok() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        let hub = Hub::new(20);
+        let (stop, shutdown) = carlink_core::ShutdownHandle::new();
+        let task = tokio::spawn(starlink(hub.clone(), addr, shutdown));
+        let front = |app| hub.show(ShellEvent::Foreground { app });
+        let contact = |hub: &Hub| hub.read(|s| s.starlink.contact);
+        let some = async || tokio::time::sleep(Duration::from_millis(700)).await;
+        front(AppId::Starlink);
+        some().await;
+        assert_eq!(asked(), 0, "nobody looks");
+        let (_, _screen) = hub.attach();
+        some().await;
+        assert_eq!(asked(), 1);
+        assert_eq!(contact(&hub), DishContact::Unreadable);
+        front(AppId::Waze);
+        some().await;
+        assert_eq!(contact(&hub), DishContact::Asking, "nothing old is shown");
+        tokio::time::sleep(DISH_EVERY).await;
+        assert_eq!(asked(), 1);
+        stop.trigger();
+        task.await.unwrap();
     }
 
     #[tokio::test]

@@ -288,7 +288,7 @@ async fn run(
             _ = shutdown.wait() => return,
         };
         match ready {
-            Ok((on, conn, owner, agent_rx, goodbyes)) => {
+            Ok((on, conn, owner, agent_rx, [goodbyes, changes])) => {
                 outage.clear();
                 patience.over();
                 let now = settings.get();
@@ -300,6 +300,7 @@ async fn run(
                     car_events: &mut car_events,
                     car: &mut car,
                     goodbyes,
+                    changes,
                     last_link: None,
                     conn,
                     owner,
@@ -391,7 +392,7 @@ async fn setup(
     Connection,
     String,
     mpsc::Receiver<AgentRequest>,
-    MessageStream,
+    [MessageStream; 2],
 )> {
     let conn = Connection::system().await.map_err(bus_error)?;
     let (tx, agent_rx) = mpsc::channel(4);
@@ -437,6 +438,18 @@ async fn setup(
     let goodbyes = MessageStream::for_match_rule(rule, &conn, None)
         .await
         .map_err(bus_error)?;
+    // BlueZ 5.82 does not send that one yet, but says for each device that it is gone.
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path_namespace(adapter.as_str())
+        .interface(PROPERTIES)
+        .member("PropertiesChanged")
+        .arg(0, DEVICE_IFACE)
+        .build()
+        .map_err(bus_error)?;
+    let changes = MessageStream::for_match_rule(rule, &conn, None)
+        .await
+        .map_err(bus_error)?;
     set_power(&conn, &adapter, powered).await?;
     set_prop(
         &conn,
@@ -462,7 +475,7 @@ async fn setup(
         OwnedVariant::from(false),
     )
     .await?;
-    Ok((powered, conn, owner, agent_rx, goodbyes))
+    Ok((powered, conn, owner, agent_rx, [goodbyes, changes]))
 }
 
 async fn set_power(conn: &Connection, adapter: &str, on: bool) -> ServiceResult<()> {
@@ -486,6 +499,8 @@ struct Actor<'a> {
     car: &'a mut CarWatch,
     /// Phones that disconnect, with the reason.
     goodbyes: MessageStream,
+    /// Changes of the devices, for the log.
+    changes: MessageStream,
     last_link: Option<LastLink>,
     conn: Connection,
     /// Unique bus name of the bluetoothd our agent is registered with.
@@ -557,6 +572,11 @@ impl Actor<'_> {
                     Some(Err(_)) => {}
                     None => return Exit::Lost,
                 },
+                change = self.changes.next() => match change {
+                    Some(Ok(message)) => self.note_change(&message),
+                    Some(Err(_)) => {}
+                    None => return Exit::Lost,
+                },
                 _ = tick.tick() => {
                     if self.on_tick().await.is_err() {
                         return Exit::Lost;
@@ -574,6 +594,31 @@ impl Actor<'_> {
     fn publish(&self) {
         let now = mono_ms();
         self.state.send_replace(self.machine.snapshot(now));
+    }
+
+    /// Logs when a device comes or goes, to be laid beside the times of a call.
+    fn note_change(&self, message: &zbus::Message) {
+        let body = message.body();
+        let Ok((_, changed, _)) =
+            body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+        else {
+            return;
+        };
+        let Some(connected) = changed
+            .get("Connected")
+            .and_then(|v| bool::try_from(v).ok())
+        else {
+            return;
+        };
+        let header = message.header();
+        let address = header.path().and_then(|p| address_of_path(p.as_str()));
+        let link = self.link.borrow();
+        tracing::info!(
+            connected,
+            has_the_calls = address.is_some() && address == link.address,
+            in_call = link.in_call,
+            "Bluetooth device"
+        );
     }
 
     /// A phone its owner disconnected is not called back.

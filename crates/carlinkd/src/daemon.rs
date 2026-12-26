@@ -12,6 +12,7 @@ use carlink_apps::AppsDeps;
 use carlink_assistant::tools::{CarTools, ToolDeps, serve_http};
 use carlink_assistant::{Assistant, AssistantDeps};
 use carlink_core::config::CurrentConfig;
+use carlink_core::pictures::PictureMeter;
 use carlink_core::task::keep_running;
 use carlink_core::{
     Config, CoreEvent, EventBus, LocalAudio, MusicPlayer, Shutdown, ShutdownHandle, ToastLevel,
@@ -28,12 +29,14 @@ use tokio::task::JoinHandle;
 use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
-use crate::phone_sound::{EitherMusic, PhoneSound};
+use crate::phone_sound::{self, EitherMusic, PhoneSound};
+use crate::places::{self, Places};
 use crate::resume::{self, Resume};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
 use crate::watch::Sources;
-use crate::{audio, calls, input, ipc, link, setup, shell, simulate, watch, watchdog};
+use crate::wifi::{self, Wifi};
+use crate::{audio, calls, flush, input, ipc, link, setup, shell, simulate, watch, watchdog};
 
 /// Longest wait for the USB side to give the port back. systemd allows 15 s
 /// for the whole stop.
@@ -245,6 +248,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let (alert_tx, alert_audio) = mpsc::channel(16);
     let (input_tx, input_rx) = mpsc::channel(64);
     let (passthrough_tx, passthrough) = mpsc::channel(16);
+    let pictures = Arc::new(PictureMeter::default());
     let standby = watch::standby(&hub, &cfg);
     let (display_tx, display) = watch_channel::channel(Some(standby));
     tasks.needed(
@@ -253,7 +257,13 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     );
     tasks.service(
         "video",
-        carlink_media::run_video(cfg.clone(), video_requests_rx, video_tx, shutdown.clone()),
+        carlink_media::run_video(
+            cfg.clone(),
+            video_requests_rx,
+            video_tx,
+            pictures.clone(),
+            shutdown.clone(),
+        ),
     );
     tasks.service(
         "touch",
@@ -297,6 +307,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
             AppsDeps {
                 vehicle: vehicle_bus.clone(),
                 events: events.clone(),
+                pictures,
             },
             shutdown.clone(),
         ),
@@ -366,16 +377,22 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         Err(e) => return Err(give_up(&stop, usb, vec![carplay_task], e).await),
     };
 
-    let sound = PhoneSound::new(
-        hub.clone(),
-        phone.music.clone(),
-        apps.music.clone(),
-        apps.video.clone(),
-        apps.android.clone(),
-        apps.wishes.clone(),
-        events.clone(),
-    );
+    let sound = PhoneSound::new(phone_sound::Deps {
+        hub: hub.clone(),
+        phone: phone.music.clone(),
+        music: apps.music.clone(),
+        video: apps.video.clone(),
+        android: apps.android.clone(),
+        wishes: apps.wishes.clone(),
+        events: events.clone(),
+        player: apps.player.clone(),
+        settings: settings.watch(),
+    });
     let music: Arc<dyn MusicPlayer> = Arc::new(EitherMusic(sound.clone()));
+    let (moves, stop_rx) = (sound.clone(), shutdown.clone());
+    restarting("phone music to Spotify", &shutdown, move || {
+        moves.clone().move_music(stop_rx.clone())
+    });
     let (sink, bus, stop_rx) = (
         cfg.media.media_sink.clone(),
         events.clone(),
@@ -469,8 +486,23 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         vehicle_bus.clone(),
         cfg.vehicle.max_age_ms,
     ));
+    let wifi = Wifi::default();
+    if !options.simulate {
+        let deps = wifi::Deps {
+            hub: hub.clone(),
+            events: events.clone(),
+            file: cfg.general.data_dir.join("wifi.json"),
+        };
+        let (wifi, interface) = (wifi.clone(), cfg.http.interface.clone());
+        let stop = shutdown.clone();
+        restarting("Wi-Fi", &shutdown, move || {
+            wifi.clone()
+                .run(deps.clone(), interface.clone(), stop.clone())
+        });
+    }
     let sources = Arc::new(Sources {
         clock: clock.clone(),
+        wifi: wifi.clone(),
         hub: hub.clone(),
         events: events.clone(),
         settings: settings.clone(),
@@ -509,6 +541,13 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     restarting("sign-in state", &shutdown, move || {
         watch::sign_in(src.clone(), stop_rx.clone())
     });
+    if cfg.apps.starlink.enabled {
+        let (screen, stop_rx) = (hub.clone(), shutdown.clone());
+        let addr = cfg.apps.starlink.dish_addr.clone();
+        restarting("Starlink dish", &shutdown, move || {
+            watch::starlink(screen.clone(), addr.clone(), stop_rx.clone())
+        });
+    }
     let stop_rx = shutdown.clone();
     restarting("settings state", &shutdown, move || {
         watch::settings(sources.clone(), stop_rx.clone())
@@ -555,6 +594,42 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     restarting("hints", &shutdown, move || {
         hints.clone().follow(bus.clone(), stop_rx.clone())
     });
+    let (seen, bus, stop_rx) = (settings.watch(), events.clone(), shutdown.clone());
+    let (truck, folder) = (vehicle_bus.clone(), cfg.general.data_dir.clone());
+    let (tell, braces) = tokio::sync::watch::channel(false);
+    let tell = Arc::new(tell);
+    restarting("write out", &shutdown, move || {
+        flush::run(
+            seen.clone(),
+            truck.clone(),
+            bus.clone(),
+            folder.clone(),
+            tell.clone(),
+            stop_rx.clone(),
+        )
+    });
+    let (android, stop_rx) = (apps.android.clone(), shutdown.clone());
+    restarting("good copies", &shutdown, move || {
+        let android = android.clone();
+        let copy = move |anew| {
+            let android = android.clone();
+            async move { android.keep_files(anew).await }
+        };
+        flush::keep(braces.clone(), copy, stop_rx.clone())
+    });
+    let places = Places::new(places::Deps {
+        hub: hub.clone(),
+        settings: settings.clone(),
+        vehicle: vehicle_bus.clone(),
+        clock: clock.clone(),
+        maps: apps.maps.clone(),
+        file: cfg.general.data_dir.join("usual_places.json"),
+    });
+    apps.maps.learns_from(places.clone());
+    let (learns, stop_rx) = (places.clone(), shutdown.clone());
+    restarting("usual places", &shutdown, move || {
+        learns.clone().run(stop_rx.clone())
+    });
     let last_drive = Resume::new(resume::Deps {
         hub: hub.clone(),
         events: events.clone(),
@@ -573,6 +648,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let last_drive = tokio::spawn(keep_running("last drive", shutdown.clone(), move || {
         last_drive.clone().run(stop_rx.clone())
     }));
+    let account_window = apps.account_window;
     let services = Arc::new(ipc::Services {
         hub: hub.clone(),
         events: events.clone(),
@@ -590,6 +666,8 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         bluetooth: phone.bluetooth,
         spotify: apps.spotify,
         android: apps.android,
+        wifi,
+        places,
     });
     tasks.needed(
         "screen connection",
@@ -653,8 +731,17 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     };
 
     tracing::info!("stopping");
+    // The truck cuts the power soon after the USB port is given back.
+    flush::at_stop(&cfg.general.data_dir).await;
     stop.trigger();
-    finish(usb, vec![host, carplay_task, assistant_task, last_drive]).await;
+    let others = vec![
+        host,
+        carplay_task,
+        assistant_task,
+        last_drive,
+        account_window,
+    ];
+    finish(usb, others).await;
     if let Some(what) = failure {
         // systemd starts the daemon again.
         anyhow::bail!("{what}");

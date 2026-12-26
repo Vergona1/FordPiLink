@@ -92,6 +92,9 @@ pub struct ConnectConfig {
     pub disable_volume: bool,
     /// Number of incremental steps (default: 64)
     pub volume_steps: u16,
+    /// Plays nothing by itself after connecting, also when no other device is active
+    /// (default: false)
+    pub wait_for_command: bool,
 }
 
 impl Default for ConnectConfig {
@@ -103,6 +106,7 @@ impl Default for ConnectConfig {
             initial_volume: u16::MAX / 2,
             disable_volume: false,
             volume_steps: 64,
+            wait_for_command: false,
         }
     }
 }

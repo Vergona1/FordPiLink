@@ -364,6 +364,8 @@ fn the_script_decides_by_these_rules() {
           video('b', {{ width: 900 }})), 'a');
         same('the next one', first(video('a', {{ current: true }}),
           video('b', {{ playing: true }})), 'b');
+        same('not one that was left', first(video('a', {{ width: 900, away: true }}),
+          video('b')), 'b');
         same('not a hidden one', first(video('a', {{ current: true }}),
           video('b', {{ playing: true, width: 0 }})), 'a');
         "#
@@ -1038,23 +1040,27 @@ async fn a_site_that_goes_on_by_itself_is_not_helped() {
 
 #[tokio::test]
 async fn a_call_that_comes_between_two_shorts_is_not_disturbed() {
-    let Some(mut b) = Bench::shorts("&fast&slow").await else {
-        return;
-    };
-    b.player.set_shorts_autoplay(true);
-    b.status().await;
-    b.is_there("b").await;
-    // The next one is on its way. Nothing plays yet, but that is no silence to rely on.
-    assert_eq!(b.js("v.paused").await, true);
-    assert!(b.status().await.playing);
-    b.player.pause().await.unwrap();
-    b.until("v.readyState === 4").await;
-    b.stays_for(3).await;
-    assert_eq!(b.js("v.paused").await, true);
-    assert!(!b.status().await.playing);
-    // Afterwards it goes on.
-    b.player.resume().await.unwrap();
-    b.until("!v.paused").await;
-    b.is_there("c").await;
-    b.end().await;
+    // With one player for all, and with one for each.
+    for more in ["&fast&slow", "&fast&slow&many"] {
+        let Some(mut b) = Bench::shorts(more).await else {
+            return;
+        };
+        b.player.set_shorts_autoplay(true);
+        b.status().await;
+        b.is_there("b").await;
+        // The next one is on its way. Nothing plays yet, but that is no silence to rely on.
+        assert_eq!(b.js("v.paused").await, true);
+        assert!(b.status().await.playing);
+        b.player.pause().await.unwrap();
+        b.until("v.readyState === 4").await;
+        b.stays_for(3).await;
+        assert_eq!(b.js("v.paused").await, true);
+        assert!(!b.status().await.playing);
+        // Afterwards it goes on.
+        b.player.resume().await.unwrap();
+        b.until("!v.paused").await;
+        assert_eq!(b.js("window.went.join()").await, "a,b", "{more}");
+        b.is_there("c").await;
+        b.end().await;
+    }
 }

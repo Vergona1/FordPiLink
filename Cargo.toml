@@ -90,6 +90,8 @@ rustls-rustcrypto = "0.0.2-alpha"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 mdns-sd = "0.23"
+# HTTP/2 without TLS, for the Starlink dish (gRPC). reqwest and rmcp bring it anyway.
+h2 = "0.4.21"
 
 # --- platform ---------------------------------------------------------------
 # `tokio`: without it, awaiting any nusb call that blocks panics at run time.
@@ -110,9 +112,10 @@ egui = "0.38"
 openh264 = "0.9"
 librespot = { version = "0.8", default-features = false }
 
-# See vendor/librespot-connect/PATCHES.md.
+# See the PATCHES.md in each.
 [patch.crates-io]
 librespot-connect = { path = "vendor/librespot-connect" }
+librespot-playback = { path = "vendor/librespot-playback" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

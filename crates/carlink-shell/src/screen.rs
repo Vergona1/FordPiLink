@@ -34,6 +34,10 @@ pub enum Screen {
     BluetoothSwitches,
     /// Pairing codes for "send from iPhone" and Bluetooth.
     Pairing,
+    /// The switch of the Wi-Fi, its networks and their passwords.
+    Wifi,
+    /// The state of the Starlink dish, and the way to the account.
+    Starlink,
 }
 
 impl Screen {
@@ -52,6 +56,8 @@ impl Screen {
             Self::Bluetooth => "iPhone",
             Self::BluetoothSwitches => "Bluetooth",
             Self::Pairing => "Pairing",
+            Self::Wifi => "Wi-Fi",
+            Self::Starlink => "Starlink",
         }
     }
 
@@ -66,12 +72,14 @@ impl Screen {
             Self::NowPlaying => AppId::NowPlaying,
             Self::Video => return None,
             Self::Phone => AppId::Phone,
+            Self::Starlink => AppId::Starlink,
             Self::Settings
             | Self::Display
             | Self::SideBar
             | Self::Bluetooth
             | Self::BluetoothSwitches
-            | Self::Pairing => AppId::Settings,
+            | Self::Pairing
+            | Self::Wifi => AppId::Settings,
         })
     }
 
@@ -84,6 +92,7 @@ impl Screen {
             AppId::YouTube => Self::Video,
             AppId::Phone => Self::Phone,
             AppId::Settings => Self::Settings,
+            AppId::Starlink => Self::Starlink,
             _ => return None,
         })
     }
@@ -99,6 +108,12 @@ pub enum SettingsPage {
     Apps,
     /// Units, and what is allowed while driving.
     Driving,
+    /// Usual places: the switch, and what was learned.
+    Places,
+    /// One of them, a step behind.
+    Place,
+    /// Its new name, one more.
+    PlaceName,
     /// The two sign-ins.
     Spotify,
     /// What the car reports.
@@ -186,7 +201,11 @@ impl ScreenStack {
     /// Goes back one page or screen. Returns `false` when already on the launcher.
     pub fn back(&mut self) -> bool {
         if self.current() == Screen::Settings && self.page != SettingsPage::Main {
-            self.page = SettingsPage::Main;
+            self.page = match self.page {
+                SettingsPage::PlaceName => SettingsPage::Place,
+                SettingsPage::Place => SettingsPage::Places,
+                _ => SettingsPage::Main,
+            };
             return true;
         }
         if self.stack.len() > 1 {

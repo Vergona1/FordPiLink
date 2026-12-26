@@ -18,6 +18,8 @@ use carlink_core::ipc::{
     PairingCommand, SpotifyCommand, VideoCommand, decode_line, encode_line,
 };
 use carlink_core::nav::MapTurn;
+use carlink_core::routine::RoutineCommand;
+use carlink_core::wifi::WifiCommand;
 use carlink_core::{
     AppId, AppLauncher, CoreError, Destination, DestinationSource, EventBus, FuelQuery,
     MusicPlayer, NavDelivery, NavOutcome, NavRequest, Navigator, ServiceError, ServiceResult,
@@ -31,8 +33,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 
 use crate::hub::{Hub, Snapshot};
+use crate::places::{Places, without_place};
 use crate::settings::Settings;
 use crate::watch::gate;
+use crate::wifi::Wifi;
 
 /// A shell that says nothing at first, or stops reading, is dropped.
 const HELLO_WAIT: Duration = Duration::from_secs(5);
@@ -64,6 +68,8 @@ pub struct Services {
     pub spotify: SpotifyAccounts,
     /// Hears of the colours the owner chose.
     pub android: Arc<dyn AndroidHost>,
+    pub wifi: Wifi,
+    pub places: Arc<Places>,
 }
 
 /// Opens the listener. Only a loopback address is accepted: the protocol has
@@ -214,6 +220,8 @@ async fn replay(
 }
 
 async fn write(writer: &mut OwnedWriteHalf, event: &ShellEvent) -> Result<(), CoreError> {
+    let blank = without_place(event);
+    let event = blank.as_ref().unwrap_or(event);
     let line = match encode_line(event) {
         Ok(line) => line,
         Err(e) => {
@@ -260,6 +268,8 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::GetRecents
         // The CarPlay session takes one request at a time by itself.
         | C::SwitchScreenSize
+        // Only passed on: the Wi-Fi has a queue of its own.
+        | C::Wifi(_)
         | C::Music(
             MusicCommand::Search { .. }
             | MusicCommand::Browse { .. }
@@ -278,6 +288,8 @@ fn lane(command: &ShellCommand) -> Lane {
         // It must not wait behind a command that hangs, nor hold up the ones after it.
         C::RestartApp { app } if is_music(app) => Lane::Free,
         C::RestartAll => Lane::Free,
+        // A page that hangs must not hold up anything else.
+        C::AccountBack => Lane::Free,
         C::Music(_) => Lane::Music,
         C::Video(_) => Lane::Video,
         C::Call(_) => Lane::Phone,
@@ -286,8 +298,10 @@ fn lane(command: &ShellCommand) -> Lane {
         | C::CancelNavigation
         | C::ResolveArrival { .. }
         | C::TurnMapWithCar
+        | C::Routine(RoutineCommand::Go { .. })
         | C::TypeText { .. } => Lane::Screen,
-        C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
+        C::Routine(_)
+        | C::Pairing(_) | C::SetSetting { .. } | C::Zoom { .. } => Lane::Setup,
     }
 }
 
@@ -302,6 +316,7 @@ fn replaces_launch(command: &ShellCommand) -> bool {
     match command {
         ShellCommand::Navigate { action, .. } => *action != carlink_core::NavAction::Save,
         ShellCommand::ResolveArrival { accept, .. } => *accept,
+        ShellCommand::Routine(RoutineCommand::Go { .. }) => true,
         ShellCommand::Video(VideoCommand::Play { .. }) => true,
         _ => false,
     }
@@ -315,13 +330,15 @@ fn trouble(name: &str) -> &'static str {
         "turn_map_with_car" => "Could not turn the map",
         "zoom" => "Could not change the size of the apps",
         "switch_screen_size" => "Could not change the size",
+        "account_back" => "Could not go back",
         "go_home" => "Could not go to the home screen",
         "suggest" => "Could not look up places",
         "cancel_navigation" => "Could not stop the navigation",
         "find_fuel" => "Could not find fuel stations",
         // The answer of `navigate` carries its own failure; what is left is the list.
         "navigate" | "get_recents" => "Could not load the last destinations",
-        "resolve_arrival" => "Could not start the navigation",
+        "resolve_arrival" | "routine.go" => "Could not start the navigation",
+        "routine" => "Could not change the places",
         "type_text" => "Could not type the text",
         "music.search" => "Could not search for music",
         "music.play" | "music.resume" | "music.radio" => "Could not play the music",
@@ -339,6 +356,7 @@ fn trouble(name: &str) -> &'static str {
         "call.find_contacts" => "Could not search the contacts",
         "call.read_lists" => "Could not ask the phone",
         "pairing" => "Pairing did not work",
+        "wifi" => "Could not change the Wi-Fi",
         "set_setting" => "Setting not saved",
         music if music.starts_with("music.") => "Could not control the music",
         video if video.starts_with("video.") => "Could not control the video",
@@ -365,6 +383,7 @@ fn name(command: &ShellCommand) -> &'static str {
         C::GoHome => "go_home",
         C::Zoom { .. } => "zoom",
         C::SwitchScreenSize => "switch_screen_size",
+        C::AccountBack => "account_back",
         C::ScreenChanged { .. } => "screen_changed",
         C::Suggest { .. } => "suggest",
         C::Navigate { .. } => "navigate",
@@ -421,6 +440,9 @@ fn name(command: &ShellCommand) -> &'static str {
         C::Spotify(SpotifyCommand::SignIn { .. }) => "spotify.sign_in",
         C::Spotify(SpotifyCommand::GetStatus) => "spotify.get_status",
         C::Pairing(_) => "pairing",
+        C::Wifi(_) => "wifi",
+        C::Routine(RoutineCommand::Go { .. }) => "routine.go",
+        C::Routine(_) => "routine",
         C::Assistant { .. } => "assistant",
         C::Dictate { .. } => "dictate",
         C::SetSetting { .. } => "set_setting",
@@ -697,9 +719,7 @@ async fn perform(
         }
         ShellCommand::TurnMapWithCar => {
             let text = match to.navigator.turn_map_with_car().await? {
-                MapTurn::BackToCar => {
-                    "The map follows the car again. Still north up? Tap Fix again"
-                }
+                MapTurn::BackToCar => "The map follows the car. Still north up? Tap Fix",
                 MapTurn::NorthUpOff => "Waze turns the map with the car",
             };
             // The map is in front, and over an app only a warning is shown.
@@ -707,6 +727,15 @@ async fn perform(
             return Ok(());
         }
         ShellCommand::GoHome => return to.launcher.go_home().await,
+        ShellCommand::AccountBack => {
+            let account = |s: &Snapshot| s.front() == AppId::StarlinkAccount;
+            let went = to.launcher.account_back().await?;
+            // Home may have been tapped while the page took its time.
+            if went || !to.hub.read(account) {
+                return Ok(());
+            }
+            return to.launcher.launch(AppId::Starlink).await;
+        }
         ShellCommand::Zoom { percent } => return zoom(to, percent, front).await,
         ShellCommand::SwitchScreenSize => return to.carplay.request_view_area().await,
         ShellCommand::Suggest {
@@ -740,6 +769,35 @@ async fn perform(
         ShellCommand::Video(command) => return video(to, command, reply).await,
         ShellCommand::Call(command) => return call(to, command, reply).await,
         ShellCommand::Pairing(command) => return pairing(to, command).await,
+        ShellCommand::Wifi(command) => {
+            // Only with the keyboard there is something new to type.
+            let typed = matches!(&command, WifiCommand::Join { password, hidden, .. }
+                if *hidden || password.is_some());
+            let gate = if typed {
+                gate(&to.hub, |g| g.0, "The keyboard")
+            } else {
+                Ok(())
+            };
+            let done = gate.and_then(|()| to.wifi.send(command));
+            if done.is_err() {
+                // The screen already shows what it asked for.
+                let wifi = to.hub.read(|s| s.wifi.clone());
+                to.hub.tell(ShellEvent::Wifi(wifi));
+            }
+            return done;
+        }
+        ShellCommand::Routine(command) => {
+            // The card asks for no list, and the settings for one after each change.
+            let listed = !matches!(
+                command,
+                RoutineCommand::Go { .. } | RoutineCommand::Close { .. }
+            );
+            let done = to.places.perform(command).await;
+            if listed {
+                let _ = reply.send(to.places.list().await).await;
+            }
+            return done;
+        }
         ShellCommand::SetSetting { key, value } => {
             let result = to.settings.set(&key, value).await;
             // Also when it could not be saved: the screen has it already.
@@ -828,7 +886,7 @@ async fn navigate(
 /// How large the app in front draws. For the Android apps it is kept.
 async fn zoom(to: &Services, percent: u16, front: &AppId) -> ServiceResult<()> {
     let kept = match front {
-        AppId::YouTube | AppId::Browser => Ok(()),
+        AppId::YouTube | AppId::Browser | AppId::StarlinkAccount => Ok(()),
         _ => {
             let kept = to.settings.set("shell.app_size_pct", percent.into()).await;
             to.refresh.notify_one();
@@ -849,7 +907,7 @@ async fn type_text(to: &Services, text: &str, meant: &AppId) -> ServiceResult<()
     match front {
         AppId::YouTube => to.video.type_text(text).await,
         AppId::Waze | AppId::GoogleMaps | AppId::Android(_) => to.router.type_text(text).await,
-        AppId::Browser => {
+        AppId::Browser | AppId::StarlinkAccount => {
             to.launcher.type_into_sign_in(text).await?;
             to.hub.sign_in_field_left();
             Ok(())
@@ -948,7 +1006,7 @@ async fn video(
                 to.launcher.go_home().await
             }
         }
-        VideoCommand::LeaveField if to.hub.read(Snapshot::front) == AppId::Browser => {
+        VideoCommand::LeaveField if to.hub.read(Snapshot::front).is_web_page() => {
             to.launcher.leave_sign_in_field().await?;
             to.hub.sign_in_field_left();
             Ok(())
@@ -1103,6 +1161,30 @@ pub(crate) mod tests {
         assert_eq!(cfg.shell.app_size_pct, 125);
     }
 
+    /// The screen shows "Joining" at once, so it has to hear of a refusal, and of the
+    /// same one again.
+    #[tokio::test]
+    async fn a_refused_wifi_command_is_answered_with_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let (reply, _replies) = mpsc::channel(8);
+        let (_, mut screen) = to.hub.attach();
+        for _ in 0..2 {
+            while screen.try_recv().is_ok() {}
+            let join = WifiCommand::Join {
+                name: "Truck".into(),
+                password: None,
+                hidden: false,
+            };
+            // There is no Wi-Fi here.
+            let done = perform(&to, ShellCommand::Wifi(join), &AppId::Settings, &reply).await;
+            assert!(done.is_err());
+            let told = std::iter::from_fn(|| screen.try_recv().ok());
+            let wifi = told.filter(|e| matches!(**e, ShellEvent::Wifi(_)));
+            assert_eq!(wifi.count(), 1);
+        }
+    }
+
     /// A launcher with an open sign-in page.
     struct SignInPage;
 
@@ -1125,6 +1207,9 @@ pub(crate) mod tests {
         }
         async fn type_into_sign_in(&self, _: &str) -> ServiceResult<()> {
             Ok(())
+        }
+        async fn account_back(&self) -> ServiceResult<bool> {
+            Ok(false)
         }
         async fn leave_sign_in_field(&self) -> ServiceResult<()> {
             Ok(())
@@ -1154,6 +1239,7 @@ pub(crate) mod tests {
             carlink_apps::AppsDeps {
                 vehicle: vehicle.clone(),
                 events: events.clone(),
+                pictures: Arc::default(),
             },
             shutdown.clone(),
         )
@@ -1186,10 +1272,20 @@ pub(crate) mod tests {
         hub.show(ShellEvent::Foreground {
             app: AppId::Browser,
         });
+        let settings = Arc::new(Settings::new(cfg, std::collections::BTreeMap::new()));
+        let bus = carlink_core::VehicleBus::new(5_000);
+        let places = Places::new(crate::places::Deps {
+            hub: hub.clone(),
+            settings: settings.clone(),
+            clock: Arc::new(crate::resume::CarClock::new(bus.clone(), 5_000)),
+            vehicle: bus,
+            maps: apps.maps.clone(),
+            file: dir.join("usual_places.json"),
+        });
         let services = Services {
             hub,
             events,
-            settings: Arc::new(Settings::new(cfg, std::collections::BTreeMap::new())),
+            settings,
             refresh: Arc::new(Notify::new()),
             triggers: mpsc::channel(1).0,
             navigator: apps.navigator,
@@ -1203,6 +1299,8 @@ pub(crate) mod tests {
             bluetooth: phone.bluetooth,
             spotify: apps.spotify,
             android: apps.android,
+            wifi: Wifi::default(),
+            places,
         };
         (Arc::new(services), stop)
     }
@@ -1244,6 +1342,34 @@ pub(crate) mod tests {
             run(&to, command, &AppId::Browser, &reply).await;
             assert_eq!(to.hub.read(|s| s.sign_in_field.clone()), None, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_account_page_takes_text_and_only_while_the_keyboard_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let account = AppId::StarlinkAccount;
+        to.hub.show(ShellEvent::Foreground {
+            app: account.clone(),
+        });
+        assert!(type_text(&to, "words", &account).await.is_ok());
+        to.hub.show(ShellEvent::Gates {
+            keyboard_allowed: false,
+            video_allowed: false,
+        });
+        let refused = type_text(&to, "words", &account).await;
+        assert!(matches!(refused, Err(ServiceError::Denied(_))));
+        // The page itself is no video: it may be opened, and left.
+        let (reply, mut replies) = mpsc::channel(8);
+        for command in [
+            ShellCommand::Launch {
+                app: account.clone(),
+            },
+            ShellCommand::AccountBack,
+        ] {
+            run(&to, command, &account, &reply).await;
+        }
+        assert!(replies.try_recv().is_err(), "nothing failed");
     }
 
     #[tokio::test]

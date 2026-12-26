@@ -34,6 +34,11 @@ pub enum AppId {
     /// A sign-in page in the kiosk browser. Opened by the daemon only, never a
     /// launcher entry.
     Browser,
+    /// The Starlink page of the shell: the state of the dish, and the way to the account.
+    Starlink,
+    /// The Starlink account website in a browser window of its own. Opened from the
+    /// Starlink page, never a launcher entry.
+    StarlinkAccount,
     /// Any other Android app by package name.
     Android(String),
 }
@@ -74,7 +79,14 @@ impl AppId {
                 | Self::Assistant
                 | Self::NowPlaying
                 | Self::Settings
+                | Self::Starlink
         )
+    }
+
+    /// `true` for a website in a window of its own, where our keyboard types into the
+    /// fields of the page. YouTube has its own ways.
+    pub const fn is_web_page(&self) -> bool {
+        matches!(self, Self::Browser | Self::StarlinkAccount)
     }
 
     /// Parses the loose names used by voice and HTTP ("google maps", "you tube").
@@ -95,6 +107,7 @@ impl AppId {
             "assistant" => Self::Assistant,
             "nowplaying" => Self::NowPlaying,
             "settings" => Self::Settings,
+            "starlink" | "dish" => Self::Starlink,
             _ => return None,
         })
     }
@@ -185,7 +198,10 @@ impl HomeLayout {
 
     /// `true` for an app that can have an icon.
     pub const fn can_place(app: &AppId) -> bool {
-        !matches!(app, AppId::Home | AppId::NowPlaying | AppId::Browser)
+        !matches!(
+            app,
+            AppId::Home | AppId::NowPlaying | AppId::Browser | AppId::StarlinkAccount
+        )
     }
 
     /// `true` for an app that may be hidden: without Settings nothing could be
@@ -443,6 +459,9 @@ pub struct NowPlaying {
     pub position_ms: Option<u64>,
     /// Playing (true) or paused.
     pub playing: bool,
+    /// The name of the device it plays on when that is not this one.
+    #[serde(default)]
+    pub device: Option<String>,
     /// Player volume 0..=100.
     #[serde(default)]
     pub volume_pct: Option<u8>,
@@ -553,6 +572,13 @@ pub struct VideoStatus {
     pub text_field: Option<TextField>,
 }
 
+impl VideoStatus {
+    /// It plays, and with sound. A preview on the start page is muted.
+    pub fn is_heard(&self) -> bool {
+        self.playing && !self.muted && self.volume_pct != Some(0)
+    }
+}
+
 /// Phase of the phone call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -660,6 +686,9 @@ pub struct CallState {
     /// The sound of the connected call is in the car, not on the phone. `None` when
     /// the phone link cannot move it.
     pub audio_in_car: Option<bool>,
+    /// The car's own Bluetooth seems to have the call. A guess from what the car does with
+    /// its sound. Then `audio_in_car` is `Some(false)`: the sound does not come from us.
+    pub car_has_call: bool,
     /// The link to the phone was lost in this call. It may go on at the phone, which
     /// is being connected again; until then it cannot be ended from here.
     pub link_lost: bool,
@@ -900,7 +929,13 @@ mod tests {
         assert!(AppId::YouTube.is_video());
         assert!(!AppId::Waze.is_shell_screen());
         // The sign-in page is an external window, and no voice command opens it.
-        assert!(!AppId::Browser.is_shell_screen() && !AppId::Browser.is_video());
+        for page in [AppId::Browser, AppId::StarlinkAccount] {
+            assert!(page.is_web_page() && !page.is_shell_screen() && !page.is_video());
+            assert!(!HomeLayout::can_place(&page));
+        }
+        assert!(AppId::Starlink.is_shell_screen() && !AppId::Starlink.is_web_page());
+        assert!(HomeLayout::can_place(&AppId::Starlink) && HomeLayout::can_hide(&AppId::Starlink));
+        assert_eq!(AppId::parse_loose("Starlink"), Some(AppId::Starlink));
         assert_eq!(AppId::parse_loose("browser"), None);
         let json = serde_json::to_string(&AppId::Android("com.example".into())).unwrap();
         assert_eq!(json, r#"{"app":"android","arg":"com.example"}"#);

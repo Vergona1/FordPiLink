@@ -11,6 +11,7 @@
 //! * [`media`]: video and PCM audio types exchanged between capture, encoder and session.
 //! * [`input`]: touch, button, knob and voice-button events coming from the car.
 //! * [`nav`], [`apps`]: destinations, places, music, video, calls and app identifiers.
+//! * [`starlink`]: the state of the Starlink dish as the shell shows it.
 //! * [`services`]: the object-safe traits that decouple the crates.
 //! * [`ipc`]: daemon <-> shell messages (JSON lines on 127.0.0.1).
 //! * [`event`]: the daemon-internal event bus.
@@ -36,13 +37,17 @@ pub mod ipc;
 pub mod media;
 pub mod nav;
 pub mod patience;
+pub mod pictures;
+pub mod routine;
 pub mod secret;
 pub mod services;
 pub mod shutdown;
+pub mod starlink;
 pub mod task;
 pub mod time;
 pub mod transport;
 pub mod vehicle;
+pub mod wifi;
 
 pub use android::{AndroidPhase, AndroidStatus};
 pub use apps::{
@@ -75,6 +80,7 @@ pub use services::{
     VehicleDataSource, VideoPlayer,
 };
 pub use shutdown::{Shutdown, ShutdownHandle};
+pub use starlink::{DishAlert, DishContact, DishState, StarlinkStatus};
 pub use time::Stamp;
 pub use transport::{BytePipe, CarPlayStartHint, HostReattach, NetLink};
 pub use vehicle::{

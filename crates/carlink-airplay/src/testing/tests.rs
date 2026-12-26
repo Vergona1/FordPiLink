@@ -1137,6 +1137,7 @@ async fn car_taking_main_audio_preempts_speech_and_media_returns_later() {
         *closed.borrow() == Some(SpeechCloseReason::Preempted)
     })
     .await;
+    until("the car has the sound", || rig.handle.car_has_sound()).await;
     // The turn ends on the wire with the car's audio state, not ours.
     until("speech idle, audio still the car's", || {
         let modes = rig.car.observed().last_modes;
@@ -1172,6 +1173,7 @@ async fn car_taking_main_audio_preempts_speech_and_media_returns_later() {
         rig.car.change_modes(unborrow).await.expect("changeModes").0,
         200
     );
+    until("the sound is back", || !rig.handle.car_has_sound()).await;
     rig.report("media SETUP after the borrow", |r| {
         matches!(
             r,
@@ -1741,7 +1743,9 @@ fn wide_car(area_requests: AreaRequests) -> FakeCarOptions {
 
 /// The header of the newest VideoConfig, when a frame followed it.
 fn last_config(car: &FakeCarHandle) -> Option<Vec<u8>> {
-    match car.observed().screen.as_slice() {
+    let mut seen = car.observed().screen;
+    seen.retain(|message| message.header[4] != crate::screen::opcode::KEEP_ALIVE);
+    match seen.as_slice() {
         [.., config, frame] if config.header[4] == 1 && frame.header[4] == 0 => {
             Some(config.header.clone())
         }
@@ -1756,7 +1760,7 @@ fn floats(header: &[u8], from: usize) -> Vec<f32> {
         .collect()
 }
 
-/// No keepalive comes between the messages these tests look at.
+/// No keepalive but the first, which comes at any moment near the start.
 fn no_keepalive(cfg: &mut Config, _: &Path) {
     cfg.carplay.video.idle_frame_interval_ms = 600_000;
 }

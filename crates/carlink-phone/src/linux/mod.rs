@@ -5,6 +5,7 @@
 //! * [`ofono`]: `org.ofono` on the system bus, the fallback.
 //! * [`bluez`]: pairing agent, discoverable window, phone list and reconnects.
 //! * `player`: the music of the phone and its buttons.
+//! * `hci`: what the radio says of a call, for the log.
 //! * [`obex`]: phone-book download (PBAP) through obexd.
 //!
 //! The run loop here reads a whole [`HfpSnapshot`] after every bus signal (or
@@ -14,6 +15,7 @@
 //! burst are drained first, so they cost one snapshot.
 
 pub mod bluez;
+pub(crate) mod hci;
 pub mod obex;
 pub mod ofono;
 pub mod pipewire;
@@ -110,7 +112,7 @@ pub(crate) struct HfpLink {
     /// stays as it is, and only a lost link is connected again.
     pub in_call: bool,
     /// The phone whose call is out of reach, when its address is known. Another phone may
-    /// be up meanwhile.
+    /// be up meanwhile, but never this one.
     pub lost: Option<String>,
 }
 
@@ -286,6 +288,7 @@ impl DbusBackend {
                     }
                     continue;
                 };
+                let calls = calls || line.is_unlisted();
                 busy_tx.send_replace(calls);
                 let phone = phone.as_ref();
                 // Before the events: a lost link is connected again at once.

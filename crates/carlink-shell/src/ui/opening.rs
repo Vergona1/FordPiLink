@@ -101,9 +101,10 @@ impl Opening {
         }
     }
 
-    /// The app has not drawn yet, and there is still time for it.
+    /// The app has not drawn yet, or draws everything anew, and there is still time for it.
     fn is_blank(&self, state: &ShellState, now_ms: u64) -> bool {
-        state.android.drawing.as_ref() == Some(&self.app)
+        let android = &state.android;
+        [&android.drawing, &android.fitting].contains(&&Some(self.app.clone()))
             && self.there.is_some_and(|t| now_ms < t + DRAW_MS)
     }
 
@@ -258,9 +259,14 @@ impl ShellApp {
         let side = l.px(size::ICON);
         let icon = Rect::from_center_size(area.center(), vec2(side, side));
         let tiles = tiles::launcher_tiles(&self.state.apps);
-        let tile = tiles.iter().find(|tile| tile.id == opening.app);
+        // The account has no tile of its own.
+        let shown = match &opening.app {
+            AppId::StarlinkAccount => &AppId::Starlink,
+            app => app,
+        };
+        let tile = tiles.iter().find(|tile| tile.id == *shown);
         let kind = tile.map_or(IconKind::App, |tile| tile.icon);
-        paint_app(&painter, &opening.app, kind, icon, 1.0);
+        paint_app(&painter, shown, kind, icon, 1.0);
         let title = tile.map_or("The app", |tile| tile.title.as_str());
         let says = opening.says(&self.state, now_ms).0;
         let text = match says {

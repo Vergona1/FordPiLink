@@ -20,6 +20,8 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(any(target_os = "linux", test))]
+mod air;
 pub mod audio;
 pub mod call;
 mod call_log;
@@ -315,6 +317,7 @@ pub async fn start(
         let events = deps.events.clone();
         let settings = deps.settings.clone();
         let (music, music_state, keys) = PhoneMusic::channel();
+        linux::hci::spawn(link.clone(), shutdown.clone());
         linux::spawn_player(
             settings.clone(),
             link.clone(),

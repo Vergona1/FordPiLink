@@ -666,7 +666,7 @@ impl ShellApp {
             }
         }
 
-        self.draw_words(pen, &track, phone);
+        self.draw_words(pen, &track);
         draw_transport(pen, &track, a);
         self.draw_progress(pen, &track, phone, a);
         if !phone {
@@ -721,8 +721,8 @@ impl ShellApp {
         }
     }
 
-    /// Title, artist and album.
-    fn draw_words(&mut self, pen: &Pen<'_>, track: &NowPlaying, phone: bool) {
+    /// Title, artist, album, and where the sound comes from.
+    fn draw_words(&mut self, pen: &Pen<'_>, track: &NowPlaying) {
         let s = pen.g.sizes;
         let (cx, room) = (s.text_cx, s.text_width);
         let two = [s.long_text_cy[0], s.long_text_cy[1]];
@@ -740,12 +740,20 @@ impl ShellApp {
             let uri = track.artist_uri.clone();
             self.draw_link(pen, r, artist_cy, &name, uri, false);
         }
-        let from = phone.then(|| "From your phone".to_owned());
-        if let Some(name) = named(&track.album).or(from) {
+        if let Some(name) = named(&track.album) {
             let r = area(cx - room / 2.0, between, room, MIN_TOUCH);
             let uri = track.album_uri.clone();
             self.draw_link(pen, r, album_cy, &name, uri, true);
         }
+        let settings = self.state.settings.as_ref();
+        let offline = settings.is_some_and(|s| s.online == Some(false));
+        let Some(words) = comes_from(track, offline) else {
+            return;
+        };
+        let none = named(&track.album).is_none();
+        let cy = album_cy + if none { 0.0 } else { SOURCE_BELOW };
+        let middle = Align2::CENTER_CENTER;
+        pen.text(cx, cy, middle, &words, SMALL_TEXT, pen.p.text_dim, room);
     }
 
     /// A name in the middle of `r` that leads to its page. The album has a chevron
@@ -1891,4 +1899,19 @@ fn results_page(items: Vec<MusicItem>) -> MusicPage {
         sections,
         ..MusicPage::default()
     }
+}
+
+/// From the album to the line about the source.
+const SOURCE_BELOW: f32 = 42.0;
+
+/// Who makes the sound, in plain words.
+fn comes_from(track: &NowPlaying, offline: bool) -> Option<String> {
+    let words = match (track.source, &track.device) {
+        (MediaSource::Phone, _) => "From your phone",
+        (MediaSource::Spotify, Some(device)) => return Some(format!("Spotify on {device}")),
+        (MediaSource::Spotify, None) if offline => "Spotify in the car, loaded songs",
+        (MediaSource::Spotify, None) => "Spotify in the car",
+        _ => return None,
+    };
+    Some(words.to_owned())
 }

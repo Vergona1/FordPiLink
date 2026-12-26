@@ -666,7 +666,8 @@ impl Resume {
             let every = if started { ASK_GAP } else { ASK_EVERY };
             let (other, own, front) = self.d.hub.read(|s| {
                 (
-                    s.phone.as_ref().is_some_and(|p| p.playing) || s.video.open && s.video.playing,
+                    s.phone.as_ref().is_some_and(|p| p.playing)
+                        || s.video.open && s.video.is_heard(),
                     s.local.as_ref().is_some_and(|n| n.playing),
                     s.front(),
                 )
@@ -918,7 +919,7 @@ impl Resume {
             !Seen::of(s).talks
                 && s.phone.is_none()
                 && !s.now.as_ref().is_some_and(|n| n.playing)
-                && !s.video.playing
+                && !s.video.is_heard()
         });
         quiet
             && !self.d.sounds.load(Ordering::SeqCst)
@@ -976,7 +977,7 @@ impl Resume {
             || self.d.hub.read(|s| {
                 s.phone.is_some()
                     || s.local.as_ref().is_some_and(|n| n.playing)
-                    || (s.video.open && s.video.playing)
+                    || (s.video.open && s.video.is_heard())
             })
     }
 
@@ -1061,11 +1062,12 @@ impl Resume {
     }
 
     /// Watches the song that has just begun. `false` when the player loses its
-    /// connection soon after: it was dead already, and only what was loaded played.
+    /// connection soon after and falls silent: it was dead already, and only what was
+    /// loaded played. As long as that goes on, it is waited for.
     async fn song_holds(&self, wishes: u64) -> bool {
         let start = Instant::now();
         let mut healthy = false;
-        while start.elapsed() < PROVEN {
+        while start.elapsed() < PROVEN || !self.d.music.is_connected() {
             sleep(LOOK).await;
             // What is too much shows soon after the first sound.
             if !healthy && start.elapsed() >= HEALTHY {
@@ -1075,7 +1077,7 @@ impl Resume {
             if !self.d.car.streams() || self.d.wishes.count() != wishes {
                 return true;
             }
-            if !self.d.music.is_connected() {
+            if !self.d.music.is_connected() && !self.local_plays() {
                 return false;
             }
         }
@@ -1196,7 +1198,7 @@ impl Seen {
             front: s.front(),
             here: s.local.clone(),
             phone_plays: s.phone.as_ref().is_some_and(|p| p.playing),
-            video_plays: s.video.open && s.video.playing,
+            video_plays: s.video.open && s.video.is_heard(),
             talks: s.call.status != CallStatus::Idle || s.assistant.phase != AssistantPhase::Idle,
             route: route.map(|d| (nav.app.unwrap_or_default(), d)),
         }
@@ -1213,9 +1215,9 @@ impl Saved {
     fn see_front(&mut self, app: &AppId) {
         self.front = match app {
             // Cards and pages over what is really in front.
-            AppId::Assistant | AppId::Browser => return,
+            AppId::Assistant | AppId::Browser | AppId::StarlinkAccount => return,
             // Nobody wants to begin a drive there.
-            AppId::Search | AppId::Settings => AppId::Home,
+            AppId::Search | AppId::Settings | AppId::Starlink => AppId::Home,
             app => app.clone(),
         };
     }

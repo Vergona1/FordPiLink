@@ -87,12 +87,15 @@ impl ShellApp {
         }
     }
 
-    /// The sheet may be dictated to: never for a password, nor on a sign-in page
-    /// whose field is not known.
+    /// The sheet may be dictated to: never for a password, nor on a web page
+    /// to sign in on whose field is not known.
     pub(crate) fn sheet_takes_speech(&self) -> bool {
         match self.sheet_field {
             Some(secret) => !secret,
-            None => self.state.foreground != Some(AppId::Browser),
+            None => {
+                let front = self.state.foreground.as_ref();
+                !front.is_some_and(AppId::is_web_page)
+            }
         }
     }
 

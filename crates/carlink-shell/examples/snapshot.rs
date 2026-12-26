@@ -4,7 +4,8 @@
 //!
 //! The screen is `app` (Waze, which draws the rest itself), `app-maps` (one without a place in the side bar), `home`, `arrange`,
 //! `arrange-bar` (an app carried to the side bar), `arrange-order` (one moved inside it), `arrange-off` (one taken off it), `opening`, `assistant`, `arrival`, `continue` (the route of the last drive), `badge` (a
-//! missed call), `no-signal` (a phone that does not tell it), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
+//! missed call), `no-signal` (a phone that does not tell it), `place`, `place-named` or `place-alone` (a usual place over
+//! a map), `setup` (the phone setup sheet), `setup-expired`, one of [`PAGES`],
 //! `turn-home-`, `turn-spotify-` or `turn-call-` with a word of `demo::turn` (the next turn),
 //! `turn-app-`, `turn-appgap-` or `turn-appcall-` with one (the same beside the Android app of
 //! Spotify; `app-spotify` is that app without a turn),
@@ -82,6 +83,9 @@ fn main() -> anyhow::Result<()> {
             | "assistant"
             | "arrival"
             | "continue"
+            | "place"
+            | "place-named"
+            | "place-alone"
             | "badge"
             | "no-signal"
     ) && !PAGES.contains(&screen.as_str())
@@ -201,6 +205,19 @@ fn main() -> anyhow::Result<()> {
         if screen == "app" && i == 2 {
             app.show_event(ShellEvent::Foreground { app: AppId::Waze });
         }
+        if i == 2 && (screen == "place" || screen.starts_with("place-")) {
+            app.show_event(ShellEvent::Foreground { app: AppId::Waze });
+            let mut card = carlink_shell::demo::place_card();
+            if screen != "place" {
+                card.first.guess = None;
+                card.on_the_way = true;
+            }
+            if screen == "place-alone" {
+                card.first.name.clear();
+                card.others.clear();
+            }
+            app.show_event(ShellEvent::PlaceCard { card: Some(card) });
+        }
         if screen == "app-maps" && i == 2 {
             let app_id = AppId::GoogleMaps;
             app.show_event(ShellEvent::Foreground { app: app_id });
@@ -276,7 +293,7 @@ fn main() -> anyhow::Result<()> {
         }
         if i == 12 && screen.starts_with("toast") {
             let words = [
-                "No route in Google Maps. Choose the destination again",
+                "No route in Google Maps. Choose a destination",
                 "Phone connected",
             ];
             let truck = "Your iPhone refuses calls here. See Settings, iPhone";
@@ -502,7 +519,31 @@ fn inter(path: &std::path::Path) -> std::io::Result<egui::FontDefinitions> {
 /// The pages that `ShellApp::show_page` knows.
 /// `toast` (two messages), `toast-app` (one over an app) and `unsure` (no clock, no
 /// internet) are made here.
-const PAGES: [&str; 38] = [
+const PAGES: [&str; 62] = [
+    "starlink-off",
+    "starlink-new",
+    "starlink-asking",
+    "starlink-trouble",
+    "places",
+    "places-none",
+    "places-off",
+    "places-asks",
+    "places-one",
+    "places-guess",
+    "places-name",
+    "wifi-typed",
+    "wifi-off",
+    "wifi-alone",
+    "wifi-no-internet",
+    "wifi-joined",
+    "wifi-network",
+    "wifi-moving",
+    "wifi-password",
+    "wifi-wrong",
+    "wifi-joining",
+    "wifi-old-password",
+    "wifi-old-password-moving",
+    "wifi-other",
     "cover",
     "layout-reset",
     "forget-asks",

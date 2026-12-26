@@ -275,6 +275,8 @@ step_sysctl() {
 
 step_network() {
     put 0644 root:root "$DEPLOY/network/90-carlink.conf" /etc/NetworkManager/conf.d/90-carlink.conf
+    # carlinkd chooses the network. Saving and removing one is done by carlink-intent.
+    put 0644 root:root "$DEPLOY/polkit/50-carlink-wifi.rules" /etc/polkit-1/rules.d/50-carlink-wifi.rules
     put 0644 root:root "$DEPLOY/network/10-carlink-tap.link" /etc/systemd/network/10-carlink-tap.link
     put 0644 root:root "$DEPLOY/network/10-carlink-ncm.link" /etc/systemd/network/10-carlink-ncm.link
     # carlinkd answers mDNS on the car link itself; a second responder there
@@ -353,15 +355,16 @@ step_sudoers() {
 step_units() {
     local u
     put 0755 root:root "$DEPLOY/bin/probe-guard" /usr/libexec/carlink/probe-guard
+    put 0755 root:root "$DEPLOY/bin/wifi-back" /usr/libexec/carlink/wifi-back
     put 0755 root:root "$DEPLOY/bin/fordpilink" /usr/local/sbin/fordpilink
-    for u in carlinkd carlink-compositor carlink-shell carlink-probe; do
+    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on carlink-mend carlink-mend-later; do
         put 0644 root:root "$DEPLOY/systemd/$u.service" "/etc/systemd/system/$u.service"
     done
     for u in system user; do
         put 0644 root:root "$DEPLOY/systemd/slices/weight.conf" "/etc/systemd/system/$u.slice.d/50-carlink.conf"
     done
     run systemctl daemon-reload
-    for u in carlinkd carlink-compositor carlink-shell carlink-probe; do
+    for u in carlinkd carlink-compositor carlink-shell carlink-probe carlink-wifi-on carlink-mend carlink-mend-later; do
         run systemd-analyze verify "/etc/systemd/system/$u.service" || warn "systemd reports a problem in $u.service (see above)"
     done
 }
@@ -485,6 +488,10 @@ eeprom_conf() { # <root device>; spec 05 section 7
 }
 
 step_enable() {
+    # In probe mode too: it is what brings a Wi-Fi back that was switched off.
+    run systemctl enable carlink-wifi-on
+    # Not started now: they check what the last power cut has left, before others start.
+    run systemctl enable carlink-mend carlink-mend-later
     # In probe mode the daemon stays off until "fordpilink normal".
     if ! pretend && systemctl is-enabled --quiet carlink-probe 2>/dev/null; then
         warn "probe mode is on: carlinkd stays disabled (sudo fordpilink normal)"
@@ -503,6 +510,9 @@ for s in $DEFAULT_STEPS $OPTIONAL_STEPS; do
     "step_${s//-/_}"
 done
 
+# The power may go at any time after this.
+pretend || sync
+
 echo
 if [ "$REBOOT_NEEDED" = 1 ]; then
     say "Boot files changed (originals: /boot/firmware/*.fordpilink-orig). Reboot when it suits you: sudo reboot"
@@ -510,6 +520,7 @@ fi
 if wants build && old_version_runs; then
     say "The services still run the version they were started with. To use the installed one:"
     say "  sudo systemctl restart carlink-compositor carlink-shell carlinkd"
+    say "Not in the truck: it cuts the power of the Pi when carlinkd restarts. There the next start does it."
 elif wants enable; then
     say "Next: sudo fordpilink key openai, then the truck power test in deploy/README.md."
 fi

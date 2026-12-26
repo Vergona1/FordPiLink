@@ -483,7 +483,7 @@ fn small_moves_are_written_seldom_and_changes_soon() {
 #[test]
 fn pages_and_cards_are_not_where_a_drive_begins() {
     let mut saved = last(AppId::Waze);
-    for app in [AppId::Assistant, AppId::Browser] {
+    for app in [AppId::Assistant, AppId::Browser, AppId::StarlinkAccount] {
         saved.see_front(&app);
         assert_eq!(saved.front, AppId::Waze);
     }
@@ -757,6 +757,26 @@ async fn another_wish_for_music_ends_the_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_muted_preview_does_not_keep_the_last_song_away() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.events
+        .publish(CoreEvent::Video(carlink_core::VideoStatus {
+            open: true,
+            playing: true,
+            muted: true,
+            ..Default::default()
+        }));
+    b.streams(true);
+    pass(120).await;
+    assert_eq!(b.songs().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_start_of_the_car_plays_even_when_the_pi_stayed_on() {
     let b = Bench::new();
     let (_stop, _task) = b.start();
@@ -910,6 +930,35 @@ async fn a_song_that_ran_dry_starts_again_with_the_next_connection() {
     b.music.lost.store(false, Ordering::SeqCst);
     pass(60).await;
     assert_eq!(b.songs().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn songs_that_are_loaded_play_on_without_a_connection() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(10).await;
+    assert_eq!(b.songs().len(), 1);
+    let sounds = |on| {
+        let now = playing("spotify:track:one", 70_000, on);
+        b.events.publish(CoreEvent::NowPlaying(Some(now.into())));
+    };
+    sounds(true);
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(400).await;
+    // It plays on: nothing to start, and no suspect after the next power cut.
+    assert!(b.saved().trying.is_empty());
+    // Only when it falls silent does it wait for the next connection.
+    sounds(false);
+    pass(20).await;
+    let before = b.music.asked.load(Ordering::SeqCst);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.music.asked.load(Ordering::SeqCst), before + 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -28,7 +28,7 @@ carlink-shell --tap-slop-px 36 --tap-max-s 3
 | `--config PATH` | Config file. Defaults to `CARLINK_CONFIG`, then the standard path. A missing file means built-in defaults. |
 | `--size WxH` | Window size, 320 to 4096 per side, until a daemon is connected. Without a car the daemon reports its standby size (the one of the last car, else its `dev_width` and `dev_height`); the window follows that, and then the car's display. |
 | `--demo` | Use the built-in fake daemon. No network, no Pi. |
-| `--screen NAME` | First screen of the demo (`home`, `search`, `fuel`, `now-playing`, `video`, `phone`, `settings`, `pairing`), to look at one screen on the bench. Needs `--demo`. |
+| `--screen NAME` | First screen of the demo (`home`, `search`, `fuel`, `now-playing`, `video`, `phone`, `settings`, `wifi`, `pairing`), to look at one screen on the bench. Needs `--demo`. |
 | `--fullscreen` | Start fullscreen. Not for the Pi: there the shell sets its own size, because it shrinks to the dock in `strip` mode. |
 | `--external-mode strip\|transparent` | What the window does while an external app (Waze, Maps, YouTube in Chromium) is in front. `strip` (default) shrinks the window to the dock so the app gets the touches; `transparent` keeps the full window with a see-through centre. Both are logged on every switch. |
 | `--tap-slop-px PX` | How far a finger may move between touch-down and lift and still count as a tap, 2 to 400 px. Default: 0.35 of the touch target (about 28 px on the 12-inch screen, 19 px at 800x480). |
@@ -86,7 +86,7 @@ cargo run -p carlink-shell --example snapshot -- 1920x720 home night home.ppm
 ```
 
 Screens: `home`, `arrange`, `arrange-bar`, `arrange-order`, `arrange-off`, `side-bar`, `opening`, `assistant`, `arrival`, `badge`, `setup`, `setup-expired`, the settings
-pages `apps`, `apps-asks`, `driving`, `spotify`, `vehicle` and `about`, `phone-keypad`, `phone-filter`, `music-results`, the calls
+pages `apps`, `apps-asks`, `driving`, `spotify`, `vehicle` and `about`, `wifi` and its pages (`wifi-password`, `wifi-wrong` and more, see `PAGES` in the example), `phone-keypad`, `phone-filter`, `music-results`, the calls
 (`call-active`, `call-map` and more, see the example) and the names of `--screen`.
 
 ## Layout
@@ -273,6 +273,13 @@ than the one of the last route in `NavStatus`.
 
 Settings:
 
+- Wi-Fi (`ui::wifi`): while its list is open the shell sends `WifiCommand::Look` every 5 s, otherwise the daemon does
+  not look around while a network is joined. A password is typed only while `keyboard_allowed`; it stays in the shell
+  until the network is joined or the page is left, `Debug` does not show it, and its memory is wiped. In the demo
+  every password works except `00000000`.
+- Usual places (`ui::places`): the card over a map answers with `RoutineCommand::Go` or `Close`; a card that has just
+  come takes no tap for 0.4 s. The settings ask for the list when their page opens and after each change. Pictures:
+  `place`, `place-named`, `place-alone`, `places` and its pages.
 - One level per page, each with Back: Driving, Spotify, Display, Bluetooth, Vehicle (outside temperature,
   range and fuel, "Not known" when the car says nothing) and About.
 - The Assistant line shows the estimated cost of today and of the month and the daily

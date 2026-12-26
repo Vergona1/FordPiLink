@@ -71,6 +71,12 @@ pub enum IconKind {
     Fuel,
     /// Wi-Fi arcs.
     Wifi,
+    /// The lowest of them: a weak network.
+    WifiWeak,
+    /// Two of them.
+    WifiFair,
+    /// A closed padlock.
+    Lock,
     /// A phone with waves: linked without a wire. Not the mark of the standard.
     Bluetooth,
     /// Clock face.
@@ -137,6 +143,8 @@ pub enum IconKind {
     CallOut,
     /// Star, filled: the favourites.
     Star,
+    /// A dish that hears a satellite (Starlink launcher tile).
+    Dish,
 }
 
 impl IconKind {
@@ -167,6 +175,9 @@ impl IconKind {
         Self::Mute,
         Self::Fuel,
         Self::Wifi,
+        Self::WifiWeak,
+        Self::WifiFair,
+        Self::Lock,
         Self::Bluetooth,
         Self::Clock,
         Self::Check,
@@ -200,6 +211,7 @@ impl IconKind {
         Self::CallIn,
         Self::CallOut,
         Self::Star,
+        Self::Dish,
     ];
 
     /// A short name for logs and accessibility labels.
@@ -230,6 +242,9 @@ impl IconKind {
             Self::Mute => "mute",
             Self::Fuel => "fuel",
             Self::Wifi => "wifi",
+            Self::WifiWeak => "wifi weak",
+            Self::WifiFair => "wifi fair",
+            Self::Lock => "lock",
             Self::Bluetooth => "bluetooth",
             Self::Clock => "clock",
             Self::Check => "ok",
@@ -263,6 +278,7 @@ impl IconKind {
             Self::CallIn => "incoming call",
             Self::CallOut => "outgoing call",
             Self::Star => "favourites",
+            Self::Dish => "satellite dish",
         }
     }
 }
@@ -797,12 +813,23 @@ fn sign(kind: IconKind) -> Drawing {
                 .line(&[(7.8, 8.6), (10.2, 8.6)])
                 .bent(1.6, &hose)
         }
-        IconKind::Wifi => {
-            for r in [5.0, 9.2, 13.4] {
+        IconKind::Wifi | IconKind::WifiFair | IconKind::WifiWeak => {
+            let arcs = match kind {
+                IconKind::WifiWeak => 1,
+                IconKind::WifiFair => 2,
+                _ => 3,
+            };
+            for r in [5.0, 9.2, 13.4].into_iter().take(arcs) {
                 d = d.arc(12.0, 18.6, r, -135.0, -45.0);
             }
             d.disc(12.0, 18.6, 1.7)
         }
+        IconKind::Lock => d
+            .outline(2.4, &[(5.2, 10.8), (18.8, 10.8), (18.8, 21.0), (5.2, 21.0)])
+            .line(&[(8.0, 10.4), (8.0, 7.4)])
+            .arc(12.0, 7.4, 4.0, 180.0, 360.0)
+            .line(&[(16.0, 7.4), (16.0, 10.4)])
+            .disc(12.0, 15.9, 1.6),
         IconKind::Bluetooth => d
             .frame(3.2, 3.0, 12.4, 21.0, 2.0)
             .line(&[(7.2, 17.4), (8.4, 17.4)])
@@ -958,6 +985,14 @@ fn sign(kind: IconKind) -> Drawing {
         IconKind::CallOut => {
             d.heavy(&[(3.6, 20.4), (20.0, 4.0)])
                 .heavy(&[(8.4, 4.0), (20.0, 4.0), (20.0, 15.6)])
+        }
+        IconKind::Dish => {
+            let mut bowl = arc(8.8, 14.4, 6.6, 45.0, 225.0);
+            bowl.push(bowl[0]);
+            d.area(0.9, &bowl)
+                .line(&[(8.8, 14.4), (13.6, 9.6)])
+                .disc(13.6, 9.6, 1.7)
+                .arc(13.6, 9.6, 7.2, -84.0, -6.0)
         }
         IconKind::Star => {
             let point = |n: u8| {
@@ -1553,11 +1588,11 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 58);
+        assert_eq!(total, 62);
     }
 
     /// The apps with a tile of our own drawing.
-    fn apps() -> [AppId; 9] {
+    fn apps() -> [AppId; 10] {
         [
             AppId::Search,
             AppId::Waze,
@@ -1565,6 +1600,7 @@ mod tests {
             AppId::Spotify,
             AppId::YouTube,
             AppId::Phone,
+            AppId::Starlink,
             AppId::Assistant,
             AppId::Settings,
             AppId::Android("com.example.app".into()),
@@ -1598,7 +1634,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         for (name, p) in [("night", Palette::DARK), ("day", Palette::LIGHT)] {
             // Tiles of 170 and 87 px, on the page and on the brightest curve.
-            let mut sheet = image::RgbImage::new(9 * 200 + 20, 660);
+            let mut sheet = image::RgbImage::new(10 * 200 + 20, 660);
             for (_, y, pixel) in sheet.enumerate_pixels_mut() {
                 let ground = if y < 330 { p.background } else { p.curves[1] };
                 pixel.0 = [ground.r(), ground.g(), ground.b()];
@@ -1737,7 +1773,9 @@ mod tests {
     #[test]
     fn a_drawing_keeps_inside_its_grid_and_in_the_middle() {
         let n = 240;
-        for kind in IconKind::ALL {
+        // These two lie on the whole sign, in the same place.
+        let parts = [IconKind::WifiWeak, IconKind::WifiFair];
+        for kind in IconKind::ALL.iter().filter(|kind| !parts.contains(kind)) {
             let mask = drawn(&sign(*kind), n, n as f32 / 24.0);
             let (mut low, mut high) = ([n; 2], [0; 2]);
             for (i, _) in mask.iter().enumerate().filter(|(_, a)| **a > 0.5) {

@@ -5,8 +5,8 @@
 //! The two wrappers delegate every call to the player and then apply the rule
 //! after a successful start or resume.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use carlink_core::ServiceResult;
@@ -25,17 +25,32 @@ use crate::youtube::YouTubePlayer;
 /// Counts what the driver wants from the players: something else, or silence.
 /// Music that was paused for a moment does not go on over that.
 #[derive(Debug, Clone, Default)]
-pub struct Wishes(Arc<AtomicU64>);
+pub struct Wishes {
+    count: Arc<AtomicU64>,
+    /// The count when music was asked to move here from the phone, until it is here.
+    moves: Arc<Mutex<Option<u64>>>,
+}
 
 impl Wishes {
     /// Another count than before says that there was a wish.
     pub fn count(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
     }
 
     /// The driver chose who plays.
     pub fn note(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Music is on its way here from the phone since this count; `None`: none is.
+    pub fn moves_since(&self, count: Option<u64>) {
+        *self.moves.lock().unwrap_or_else(PoisonError::into_inner) = count;
+    }
+
+    /// Music that begins here now was asked for before the last wish.
+    fn is_late(&self) -> bool {
+        let moves = *self.moves.lock().unwrap_or_else(PoisonError::into_inner);
+        moves.is_some_and(|count| count != self.count())
     }
 
     /// Counts from the start of `work`, which can take seconds. What failed was
@@ -47,10 +62,16 @@ impl Wishes {
         self.note();
         let done = work.await;
         if done.is_err() {
-            self.0.fetch_sub(1, Ordering::SeqCst);
+            self.count.fetch_sub(1, Ordering::SeqCst);
         }
         done
     }
+}
+
+/// Whether the music plays, or does so in a moment unless it is paused.
+pub(crate) async fn music_plays(music: &dyn MusicPlayer) -> ServiceResult<bool> {
+    let now = music.now_playing().await?;
+    Ok(now.is_some_and(|now| now.playing) || music.is_starting())
 }
 
 /// Spotify as the app sees it. Starting or resuming music pauses the video.
@@ -112,6 +133,10 @@ impl MusicPlayer for FocusedMusic {
 
     fn is_connected(&self) -> bool {
         self.music.is_connected()
+    }
+
+    fn is_starting(&self) -> bool {
+        self.music.is_starting()
     }
 
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
@@ -176,10 +201,12 @@ impl MusicPlayer for FocusedMusic {
 }
 
 /// Pauses the video whenever the player in this process starts. The phone can
-/// start it without any command from the car.
+/// start it without any command from the car. Music of the phone that arrives after
+/// the video was started stops instead; who moved it sees to that.
 pub async fn yield_to_local(
     mut playing: watch::Receiver<bool>,
     video: Arc<dyn VideoPlayer>,
+    wishes: Wishes,
     mut stop: Shutdown,
 ) {
     loop {
@@ -191,7 +218,8 @@ pub async fn yield_to_local(
                 }
             }
         }
-        if let Ok(status) = video.status().await
+        if !wishes.is_late()
+            && let Ok(status) = video.status().await
             && status.playing
         {
             let _ = video.pause().await;
@@ -227,9 +255,7 @@ impl FocusedVideo {
 
     /// Pauses Spotify when it is playing.
     async fn yield_music(&self) {
-        if let Ok(Some(now)) = self.music.now_playing().await
-            && now.playing
-        {
+        if let Ok(true) = music_plays(self.music.as_ref()).await {
             let _ = MusicPlayer::pause(self.music.as_ref()).await;
         }
     }

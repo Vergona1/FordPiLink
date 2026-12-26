@@ -506,10 +506,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "carlink-core",
  "chacha20poly1305 0.11.0",
  "chrono",
  "futures-util",
+ "h2",
  "hkdf 0.13.0",
  "if-addrs",
  "librespot-connect",
@@ -573,6 +575,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",
@@ -622,6 +625,7 @@ dependencies = [
  "async-trait",
  "carlink-core",
  "futures-util",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -706,6 +710,7 @@ dependencies = [
  "carlink-usb",
  "carlink-vehicle",
  "clap",
+ "futures-util",
  "log",
  "rustls 0.23.49",
  "rustls-rustcrypto",
@@ -716,6 +721,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zbus 6.8.0",
 ]
 
 [[package]]
@@ -3072,8 +3079,6 @@ dependencies = [
 [[package]]
 name = "librespot-playback"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88258620bf3e6808ea1fadd11639648d77c06280b9f5a4c9d14ea79f6f998af6"
 dependencies = [
  "form_urlencoded",
  "futures-util",

@@ -21,6 +21,7 @@ use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::event::{CoreEvent, EventBus, LinkPhase};
 use carlink_core::nav::Guidance;
 use carlink_core::patience::{Patience, Say};
+use carlink_core::pictures::PictureMeter;
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::task::keep_running;
 use carlink_core::vehicle::VehicleBus;
@@ -49,13 +50,17 @@ pub mod launcher;
 pub mod links;
 pub mod location;
 pub mod location_feed;
+mod map_care;
 pub mod nav_control;
 pub mod navigation;
 pub mod pairing;
 pub mod process;
 pub mod router;
+pub mod routine;
 pub mod seal;
 pub mod setup;
+pub mod sharpness;
+mod sharpness_watch;
 pub mod signin;
 pub mod spotify;
 #[cfg(feature = "librespot")]
@@ -64,12 +69,14 @@ pub mod spotify_device;
 pub mod spotify_local;
 pub mod spotify_pages;
 pub mod spotify_pictures;
+pub mod starlink;
 pub mod store;
 pub mod tailnet;
 #[cfg(test)]
 mod testkit;
 pub mod turns;
 pub mod uri;
+pub mod video_sound;
 pub mod waydroid;
 pub mod waze;
 pub mod windows;
@@ -99,8 +106,12 @@ pub const HTTP_RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How often the container is asked whether it is ready.
 const CONTAINER_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Heartbeats between two looks at the installed apps.
+/// Heartbeats between two looks at the installed apps ...
 const APPS_EVERY: u32 = 3;
+
+/// ... and while a map is the app in front: each look starts a program and asks
+/// Android, and nobody installs anything then.
+const APPS_EVERY_MAP: u32 = 30;
 
 /// The boot start of the container is no trouble until it fails for this long.
 const BOOT_PATIENCE: Duration = Duration::from_secs(60);
@@ -133,12 +144,16 @@ pub struct AppsDeps {
     pub vehicle: VehicleBus,
     /// Event bus shared by all services.
     pub events: EventBus,
+    /// How smoothly the picture on the car moves.
+    pub pictures: Arc<PictureMeter>,
 }
 
 /// The running apps service.
 pub struct Apps {
     /// Navigation: destinations, places, fuel and cancel.
     pub navigator: Arc<dyn Navigator>,
+    /// The same, for whoever knows the usual places.
+    pub maps: Arc<navigation::NavigationService>,
     /// Spotify, with the one-media-owner rule applied.
     pub music: Arc<dyn MusicPlayer>,
     /// YouTube, with the one-media-owner rule applied.
@@ -153,6 +168,8 @@ pub struct Apps {
     pub spotify: SpotifyAccounts,
     /// The Android container.
     pub android: Arc<dyn AndroidHost>,
+    /// The Spotify player in this process, when there is one.
+    pub player: Option<Arc<dyn spotify_local::LocalPlayer>>,
     /// What the driver wants from the players. The daemon notes the phone there.
     pub wishes: Wishes,
     /// Whether the next Short comes by itself. The driver may change it on the page; the
@@ -163,6 +180,9 @@ pub struct Apps {
     /// The next turn, sent again each second while there is one; `None` unless
     /// `nav.control.turns` is on. See [`turns::Turns::watch`].
     pub turns: Option<watch::Receiver<Option<Guidance>>>,
+    /// Ends at shutdown when the browser with the Starlink account has written down its
+    /// cookies and is gone.
+    pub account_window: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for Apps {
@@ -331,7 +351,9 @@ pub async fn start(
     let _ = waydroid.set_zoom(cfg.shell.app_size_pct).await;
     waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height), None);
     waydroid.set_theme(cfg.shell.theme);
-    let _ = waydroid.set_map_quality(cfg.shell.map_quality).await;
+    let scales = cfg.general.data_dir.join("map_sharpness.json");
+    waydroid.remember_scales_in(scales, cfg.nav.default_app);
+    waydroid.set_map_quality(cfg.shell.map_quality).await;
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
@@ -390,11 +412,29 @@ pub async fn start(
         sign_in_hosts(&cfg),
         return_ports(&cfg),
     ));
+    let account = Arc::new(starlink::AccountWindow::new(
+        cfg.apps.starlink.clone(),
+        cfg.apps.youtube.clone(),
+        session_env.clone(),
+        deps.events.clone(),
+    ));
+    let account = {
+        let (window, stop, events) = (account.clone(), shutdown.clone(), deps.events.clone());
+        // Subscribed here, so that the first run misses nothing.
+        let mut first = Some(events.subscribe());
+        let watched = keep_running("Starlink account", shutdown.clone(), move || {
+            let news = first.take().unwrap_or_else(|| events.subscribe());
+            window.clone().run(news, stop.clone())
+        });
+        (account, tokio::spawn(watched))
+    };
+    let (account, account_window) = account;
     let launcher = Arc::new(launcher::Launcher::new(
         cfg.clone(),
         host.clone(),
         youtube.clone(),
         sign_in.clone(),
+        account,
         nav.clone(),
         deps.events.clone(),
     ));
@@ -441,6 +481,21 @@ pub async fn start(
         }));
     }
 
+    {
+        let sound = video_sound::VideoSound {
+            cfg: cfg.apps.youtube.clone(),
+            video: youtube.clone(),
+            music: spotify.clone(),
+            android: host.clone(),
+            wishes: wishes.clone(),
+            events: deps.events.clone(),
+        };
+        let stop = shutdown.clone();
+        tokio::spawn(keep_running("video sound", shutdown.clone(), move || {
+            sound.clone().run(stop.clone())
+        }));
+    }
+
     if cfg.apps.waydroid.enabled {
         let (android, events, stop) = (host.clone(), deps.events.clone(), shutdown.clone());
         let wishes = wishes.clone();
@@ -456,7 +511,10 @@ pub async fn start(
                 )
             },
         ));
-        android_watch::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
+        let calm = sharpness_watch::spawn(&waydroid, &launcher, &deps, &shutdown);
+        let ride = sharpness_watch::Ride::new(&waydroid, &launcher, &nav, calm);
+        android_watch::spawn(&waydroid, &launcher, &nav, ride, &deps.events, &shutdown);
+        map_care::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         let right = TurnRight::new(host.clone(), turns.is_some());
         spawn_container_tasks(
@@ -472,6 +530,8 @@ pub async fn start(
     }
     #[cfg(feature = "librespot")]
     let mut device_stored = None;
+    #[cfg_attr(not(feature = "librespot"), allow(unused_mut))]
+    let mut player: Option<Arc<dyn spotify_local::LocalPlayer>> = None;
     #[cfg(feature = "librespot")]
     let device: accounts::Slot = if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
         let device = connect::ConnectDevice::spawn(
@@ -484,11 +544,13 @@ pub async fn start(
         device_stored = Some(device.stored());
         let playing = spotify_local::LocalPlayer::playing(device.as_ref());
         let video = youtube.clone() as Arc<dyn VideoPlayer>;
+        let noted = wishes.clone();
         let stop = shutdown.clone();
         tokio::spawn(keep_running("one player", shutdown.clone(), move || {
-            focus::yield_to_local(playing.clone(), video.clone(), stop.clone())
+            focus::yield_to_local(playing.clone(), video.clone(), noted.clone(), stop.clone())
         }));
         spotify.attach_local(device.clone());
+        player = Some(device.clone());
         Ok(Arc::new(device))
     } else {
         Err(DEVICE_OFF)
@@ -599,7 +661,8 @@ pub async fn start(
         wishes.clone(),
     ));
     Ok(Apps {
-        navigator: nav,
+        navigator: nav.clone(),
+        maps: nav,
         music,
         video,
         launcher,
@@ -607,10 +670,12 @@ pub async fn start(
         router,
         spotify: accounts,
         android: host,
+        player,
         wishes,
         shorts_autoplay: youtube.shorts_autoplay(),
         setup,
         turns,
+        account_window,
     })
 }
 
@@ -1003,7 +1068,9 @@ fn spawn_container_tasks(
                             beat.quiet_apps().await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
-                            if ready && beats.is_multiple_of(APPS_EVERY) {
+                            let map = beat.last_map().is_some();
+                            let every = if map { APPS_EVERY_MAP } else { APPS_EVERY };
+                            if ready && beats.is_multiple_of(every) {
                                 beat.look_for_apps().await;
                             }
                         }
@@ -1388,11 +1455,10 @@ async fn media_guard(
         // In a task of its own, so that a timeout here does not cut off a token
         // renewal: the new refresh token would be lost, and the sign-in with it.
         let music = music.clone();
-        let asked = tokio::spawn(async move { music.now_playing().await });
-        let now = asked
+        let asked = tokio::spawn(async move { focus::music_plays(music.as_ref()).await });
+        asked
             .await
-            .map_err(|e| ServiceError::backend(e.to_string()))??;
-        Ok(now.is_some_and(|n| n.playing))
+            .map_err(|e| ServiceError::backend(e.to_string()))?
     };
     let mut rx = events.subscribe();
     let mut paused_video = false;
@@ -1543,6 +1609,7 @@ mod tests {
         let deps = AppsDeps {
             vehicle: VehicleBus::new(5_000),
             events,
+            pictures: Arc::default(),
         };
         let (_handle, stop) = ShutdownHandle::new();
         let apps = start(Arc::new(cfg), deps, stop).await.unwrap();
@@ -1769,9 +1836,13 @@ mod tests {
 
     /// A player in memory that counts how often it was started.
     #[derive(Default)]
-    struct Tape {
-        plays: std::sync::atomic::AtomicBool,
-        starts: std::sync::atomic::AtomicU32,
+    pub(crate) struct Tape {
+        pub(crate) plays: std::sync::atomic::AtomicBool,
+        pub(crate) starts: std::sync::atomic::AtomicU32,
+        /// It begins in a moment, unless it is paused.
+        pub(crate) starting: std::sync::atomic::AtomicBool,
+        /// How many calls of `pause` fail.
+        pub(crate) fail_pauses: std::sync::atomic::AtomicU32,
     }
 
     #[async_trait::async_trait]
@@ -1791,8 +1862,17 @@ mod tests {
             unreachable!()
         }
         async fn pause(&self) -> ServiceResult<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.fail_pauses.load(SeqCst) > 0 {
+                self.fail_pauses.fetch_sub(1, SeqCst);
+                return Err(ServiceError::timeout("no answer"));
+            }
             self.plays.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.starting.store(false, SeqCst);
             Ok(())
+        }
+        fn is_starting(&self) -> bool {
+            self.starting.load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn resume(&self) -> ServiceResult<()> {
             self.plays.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1928,6 +2008,24 @@ mod tests {
         assert!(!g.step(link(LinkPhase::Backoff), 5).await);
         g.wishes.note();
         assert!(!g.step(link(LinkPhase::Streaming), 60).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_that_is_about_to_start_waits_for_the_end_of_the_call() {
+        use carlink_core::{CallState, CallStatus};
+        use std::sync::atomic::Ordering::SeqCst;
+        let g = Guarded::new().await;
+        g.tape.plays.store(false, SeqCst);
+        g.tape.starting.store(true, SeqCst);
+        let call = |status| {
+            CoreEvent::Call(CallState {
+                status,
+                ..CallState::default()
+            })
+        };
+        assert!(!g.step(call(CallStatus::Active), 5).await);
+        assert!(!g.tape.starting.load(SeqCst), "it was called off");
+        assert!(g.step(call(CallStatus::Idle), 5).await);
     }
 
     #[tokio::test(start_paused = true)]

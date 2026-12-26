@@ -101,6 +101,7 @@ Apple's icons, fonts and wallpapers are not used.
 | Phone | `#1F9D46` | white handset over a light disc |
 | Assistant | `#6A50E8`, edge of 1 px white 22 % | two white stars |
 | Settings | `#5B6B73` | white gear |
+| Starlink | blue `#1E4FA3` | white dish with a wave, our own, no mark of the company |
 
 - App colours are the same day and night.
 - Icon source, in order: a PNG the owner put in the icon folder; the icon of the app installed in
@@ -221,7 +222,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 
 - **Player**: the words, the buttons and the progress on the left, the cover on the right. Behind it
   one plain dark colour from the cover, dark enough for white text. Dark by day too, and the side bar with
-  it. Artist and album are links. The queue has a round button at the top right.
+  it. Artist and album are links. A dim line below them says where the sound comes from. The queue has a round button at the top right.
 - **Music lists**: tabs at the top left (Home, Recents, Search, Library), a small player with the title at
   the top right, tiles in two columns, songs in two columns in the wide picture and in one in the small one,
   shelves of covers, arrows at the right edge. A cover that is cut has no name, and the line below a name
@@ -270,7 +271,9 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   One that does nothing now stays in its place at 35 %.
 - **Below the time of a call** at most one quiet line (34, `text dim`): who is on hold, else "The sound is not coming
   through here" once that lasts 3 s. Where it is instead is not known, so it is not said. The filled pill "Sound to car"
-  brings it back. Mute is off (35 %) meanwhile: the microphone that is heard is not the car's.
+  brings it back. Mute is off (35 %) meanwhile: the microphone that is heard is not ours.
+  When the car's own Bluetooth seems to have the call, nothing is wrong: the line is "Your car has the call", and the
+  pill is not filled and says "Sound here" ("Here" while a second call waits).
 - **A call whose phone is out of reach** stays, up to a minute: "Connecting again…" in the place of the time, "The call
   may continue on your iPhone", and one plain button, Close. It is not red: it ends nothing on the phone. In the side bar
   a plain handset stands in the place of End and opens this page. When it happens beside something else, one note
@@ -299,6 +302,19 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   the app off: the others move up and the free place is chosen. The page of the iPhone tells how the last read of the
   contacts, the favorites and the recents ended, and names the switch of a missing one. "Ask again" reads them
   at once; until the answers are there it says "Asking" and takes no taps.
+- **Settings > Wi-Fi**: as on the phone. The switch, and below it the network in use with a check mark; then "My
+  networks" and "Other networks", the strongest first; "Other…" is for one that hides its name. A row has a lock,
+  the arcs of the Wi-Fi sign as bars and a chevron. The second line says only what is not as usual: "No internet yet",
+  "Joining…", "Not in range", "Wrong password". A row leads to the page of its network with Join and Forget, which asks
+  for a second tap; a new network with a password leads to the field at once. "Join" is grey for a network that is not
+  in range, unless it hides its name. A known one is always tried with its saved password; after "Wrong password" there
+  is also "New password". While the car moves there is Join, but
+  no keyboard: "Stop the car to type the password."
+- **Password**: the field in the bar beside the circle, "Show" next to it, and the words about it below: what is
+  missing, that it is joining, or what went wrong. After a wrong password the typed one stays, to be corrected. It is
+  gone when the page is left. The key that confirms says "Join"; it is grey until
+  the password can be one, and while the network is joined. Meanwhile the waiting sign stands beside "Joining…".
+- The first page of the settings and the list of the networks have no arrows; they move under the finger.
 - **Search**: a field of 100, three suggestions at most, keys at least 87 high. Chips are Fuel, Home and
   Work; recent destinations are rows with a clock.
 - **Set up with your phone**: title and code in the frame of every screen, the steps beside the code. What
@@ -317,6 +333,10 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
   at its top right asks at once and says "Asking" for 6 s; while the page is open it is also asked every 12 s, for
   3 minutes. The note does not come again before the link has worked.
 - Driving has "Play music at startup" below "Pick up where I left off". Neither needs the other.
+- **Places** has the switches "Suggest places" and "Look up street names" (off at first; it says what is sent, and rests
+  while places are not suggested), "Delete learned places" (a second tap) and one row for each place, those
+  with the most drives first. What only looks like Home or Work has a question mark and "Confirm". The page of a place
+  says what it is, its name, whether it is suggested, from how many drives it is known, and deletes it.
 - To forget a phone takes a second tap within 5 s: the button turns red and says "Tap again to forget".
 - No volume buttons: the car's own knob does that.
 
@@ -331,6 +351,11 @@ of the home screen that a card touches is left out with its name.
   Close. A long answer shows its end, after an ellipsis. Over the buttons of a call it has two lines.
 - **Incoming call, arrival**: at the top, with buttons of the full width. They may cover an app until
   they are answered.
+- **Usual place** ("Going to Work?"): over a map only, in the same place and form. Go, up to two other places beside
+  each other in the letters of the second line ("Home?" while that is a guess), and "Not now". The second line says
+  why: "As usual at this time" or "On your usual way" with the distance, or that it is a guess and what Go saves. It
+  goes by itself after 20 s, and never lies over a route, a call, the assistant or another card. For the first 0.4 s
+  it takes no tap: the finger was on its way to the map.
 - **Message**: two lines and two messages at most, 4 s, to the right margin; 620 px over an app, and there only
   when it is a warning or an error. It says what happened and what helps, never why in the words of a program. On the phone
   screen with a call only one, and never over its buttons.
@@ -359,10 +384,24 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 - Tapping a text box on the page opens the keyboard by itself.
 - Sign-in is optional and is done by the owner on the page.
 
+## 9a. Starlink
+
+- **The page of the dish**: a card with a round sign, one word and one sentence for the state; three cards with a
+  number (Download now, Upload now, Delay); the view of the sky and how long it runs; the warnings, two lines at most. The
+  button "Open account" is always there, at the same place while there are numbers.
+- A number that is not known is "–". While the dish is looked for, the page stands already.
+- Without the dish: what can be the reason in plain words, and that the account still works.
+- **The account** is the website, as large as YouTube's, dark where the site can be. A bar at the right edge has
+  the start page and "load again", both 90 or larger; it goes away while the page moves down.
+
 ## 10. Android apps
 
 Waze, Google Maps and Spotify draw themselves. We only give them the room beside the side bar and a
 density of 270 dpi at a height of 882, times the size chosen in Settings.
+
+Settings > Display > Map quality has Auto, Sharp, Balanced and Smooth. With Auto the line below its name says where
+it is, "Automatic, now 70%", and nothing else tells of it. When the map gets another sharpness while it is in
+front, its opening picture is over it for about two seconds. Texts and buttons keep their size.
 
 Android is told to be dark or light like our screen: once at its start, and when day or night has lasted 5 s.
 While a route may run it waits, because an app may build its screen anew: Waze then changes when it is in
@@ -408,6 +447,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 | New song | The words change at once; cover and ground cross over | 233 ms |
 | Clock's pill, when the assistant begins or ends | Colour only | 167 ms |
 | Picture of an app that opens | A fade | 133 ms |
+| Waiting sign, while a network is joined | Eight spokes, the brightest steps on. Only while the driver waits for an answer, a minute at most | once around in 1 s |
 | Day / night | Colours cross over; they wait while a finger is down | 400 ms |
 
 - The values are in `motion.rs`. A place is worked out from the time that has passed, never from counted
@@ -415,7 +455,7 @@ destination and for text typed into an app, Search for music and videos, Done fo
 - What is drawn takes its taps at its final place at once. A new touch or change goes on from where things are.
 - Over a map nothing moves: cards are there at once, and only the colour of the clock's pill changes. The
   phone screen of a call is always there at once.
-- `reduce_motion` leaves the fades only.
+- `reduce_motion` leaves the fades only; the waiting sign stands still.
 - Never: bounce, live blur, an endless pulse, running text.
 - To look at it: with `SNAPSHOT_FILM=8` the example `snapshot` writes the pictures of the way to a card, a
   page or an app that opens.

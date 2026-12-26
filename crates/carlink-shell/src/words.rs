@@ -8,17 +8,17 @@ const DID_NOT_WORK: &str = "That did not work";
 
 /// Reasons that the driver can do something about, by a word in them, and how that is
 /// said. The first one counts.
-const HELP: [(&str, &str); 26] = [
+const HELP: [(&str, &str); 28] = [
     ("no internet", "There is no internet"),
     ("no phone", "Connect your iPhone first"),
     ("premium", "It needs Spotify Premium"),
     ("not signed in", "Sign in to Spotify in Settings"),
     ("client id", "See the setup page for Spotify"),
-    ("still busy", "Try again in a moment"),
-    ("asks to wait", "Try again in a moment"),
+    ("still busy", "Try again soon"),
+    ("asks to wait", "Try again soon"),
     ("starting", "It is still getting ready"),
     ("booting", "It is still getting ready"),
-    ("did not start", "Try again in a moment"),
+    ("did not start", "Try again soon"),
     ("turned off", "It is turned off"),
     ("disabled", "It is turned off"),
     ("while moving", "Not while driving"),
@@ -30,6 +30,8 @@ const HELP: [(&str, &str); 26] = [
     ("hold or swap", "Use your iPhone for that"),
     ("phone refused", "Your iPhone refused"),
     ("not heard here", "Mute it on your iPhone"),
+    ("not opened call audio", "Choose the car on your iPhone"),
+    ("not list its call", "Use your iPhone for that"),
     ("already ended", "The call is over"),
     ("no connected call", "The call is over"),
     ("no incoming call", "The call is over"),
@@ -83,6 +85,12 @@ mod tests {
             (
                 ServiceError::denied("Could not play the music: Premium needed"),
                 "Could not play the music. It needs Spotify Premium",
+            ),
+            (
+                ServiceError::denied(
+                    "Could not move the sound of the call: the phone has not opened call audio yet",
+                ),
+                "Could not move the sound of the call. Choose the car on your iPhone",
             ),
             (
                 ServiceError::not_supported("Could not switch between the calls: n/a"),

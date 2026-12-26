@@ -103,6 +103,10 @@ pub trait Navigator: Send + Sync {
     }
     /// Current status.
     async fn status(&self) -> ServiceResult<NavStatus>;
+    /// Names of the places where a drive at this time usually goes, the likeliest first.
+    async fn usual_now(&self) -> ServiceResult<Vec<String>> {
+        Err(ServiceError::not_supported("no places are learned here"))
+    }
     /// Most recent destinations, newest first.
     async fn recents(&self, limit: usize) -> ServiceResult<Vec<Destination>>;
 }
@@ -127,6 +131,10 @@ pub trait MusicPlayer: Send + Sync {
     /// ago may still count.
     fn is_connected(&self) -> bool {
         true
+    }
+    /// It is silent and will play in a moment by itself, unless it is paused.
+    fn is_starting(&self) -> bool {
+        false
     }
     /// Goes on with music of an earlier drive. Unlike [`MusicPlayer::play`] it
     /// leaves the screen alone. `Ok` once it plays. `Denied` only when the service
@@ -300,7 +308,12 @@ pub trait AppLauncher: Send + Sync {
         let _ = url;
         Err(ServiceError::not_supported("there is no browser here"))
     }
-    /// The text field the user tapped on the sign-in page, if any.
+    /// One page back in the Starlink account window. `false`: this is its first page.
+    async fn account_back(&self) -> ServiceResult<bool> {
+        Ok(false)
+    }
+    /// The text field the user tapped on the web page in front (a sign-in page or the
+    /// Starlink account), if any.
     async fn sign_in_field(&self) -> ServiceResult<Option<TextField>> {
         Ok(None)
     }
@@ -446,6 +459,11 @@ pub trait SpeechAudio: Send + Sync {
     /// `true` when a CarPlay session is streaming and the car lists a usable
     /// PCM format for this kind.
     fn is_available(&self, kind: SpeechKind) -> bool;
+    /// `true` when the car plays its own sound right now: the radio, or a call on its
+    /// own Bluetooth. Also while a stream of ours has it only for a time.
+    fn car_has_sound(&self) -> bool {
+        false
+    }
     /// Pauses/tears down media audio, claims MainAudio, sets up the duplex
     /// stream and returns it. Fails with `Unavailable` without a session,
     /// `Denied` while a higher-priority stream is active, `NotSupported`

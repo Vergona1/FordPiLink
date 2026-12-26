@@ -233,7 +233,7 @@ theme = "dark"
 min_touch_target_mm = 12.0
 arrival_banner_s = 20
 app_size_pct = 100
-map_quality = "sharp"
+map_quality = "automatic"
 reduce_motion = false
 touch_beside_cards = false
 
@@ -277,6 +277,15 @@ max_height = 720
 shorts_autoplay = false
 command_timeout_ms = 4000
 
+[apps.starlink]
+enabled = true
+account_url = "https://starlink.com/account"
+profile_dir = "/var/lib/carlink/chromium-starlink"
+dish_addr = "192.168.100.1:9200"
+page_scale_pct = 150
+dark = true
+close_after_min = 10
+
 [apps.spotify]
 enabled = true
 client_id = ""
@@ -298,6 +307,8 @@ recents_path = "/var/lib/carlink/destinations.json"
 recents_limit = 50
 fuel_search_radius_km = 25.0
 fuel_range_fraction = 0.5
+suggest_places = true
+look_up_streets = false
 
 [nav.geocoder]
 order = [
@@ -368,6 +379,7 @@ bluetooth = true
 bluetooth_with_car = false
 auto_connect = true
 play_audio = true
+to_spotify = true
 reconnect_interval_s = 10
 pbap_enabled = true
 contacts_cache_path = "/var/lib/carlink/contacts.json"

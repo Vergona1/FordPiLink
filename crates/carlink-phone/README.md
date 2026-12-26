@@ -83,6 +83,7 @@ Section `[phone]` of the carlink configuration:
 | `bluetooth_with_car` | `false` | Bluetooth is on only while CarPlay runs, for a minute after, during a call, and while a phone is being paired. |
 | `auto_connect` | `true` | Connects the paired phones, the last one connected first. Can be changed in Settings. |
 | `play_audio` | `true` | The phone may play its music and videos here (A2DP). Off drops only that profile. Can be changed in Settings. |
+| `to_spotify` | `true` | Spotify that plays on the phone moves to the player of the car while there is internet, and back to the phone before the loaded songs run out without it (`carlinkd/src/handover.rs`). Can be changed in Settings. |
 | `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
 | `pbap_enabled` | `true` | Downloads the phone book, the favourites and the newest 50 calls when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |
@@ -143,6 +144,13 @@ cannot start because the phone's address is unknown or the car offers no
 telephony stream, the log says which, once per call. With `bridge_audio =
 false` no note about the missing sound is shown. The bridge is mono:
 stereo chunks from either side are mixed down, with one warning per direction.
+
+The phone is not asked for call audio before it has opened it once on this
+hands-free link (its codec is known then): PipeWire 1.4.2 can crash otherwise.
+It is not asked either while the car's own kit seems to have the call or after
+that kit let it go, nor again after a request without an answer. A call that the
+phone does not list after a restart of the telephony service gets its sound back
+on the phone, because nothing here can play it. `docs/ARCHITECTURE.md` 5.6 has the reasons.
 
 `CallState.battery` and `CallState.signal` use the 0 to 5 scale. With oFono both
 come from its `Handsfree` and `NetworkRegistration` interfaces. With PipeWire
@@ -255,6 +263,8 @@ Covered by `cargo test -p carlink-phone` on any platform:
   a time, the empty book, the end of a transfer, and which file names are download
   leftovers.
 - The log-once rules (`once`) and the level scale (`hfp`).
+- When the phone is asked for call audio (`route`), and what the radio says of a call
+  (`air`), from made-up packets.
 - The service actor: reject waiting, swap and hang up all, ending a held call,
   the order of the HFP node search, no car stream while the phone side fails or
   for a call that ended meanwhile, incoming call naming, answer and hang up,

@@ -342,6 +342,23 @@ pub fn pace(word: &str) -> Result<String> {
     }
 }
 
+/// Whether programs of Android run. When nobody can tell, they may.
+pub fn is_there() -> bool {
+    runs_in(Path::new(GROUPS))
+}
+
+fn runs_in(groups: &Path) -> bool {
+    let Ok(all) = std::fs::read_dir(groups) else {
+        return true;
+    };
+    all.flatten().any(|entry| {
+        let name = entry.file_name();
+        let events = || std::fs::read_to_string(entry.path().join("cgroup.events"));
+        name.to_str().is_some_and(|n| n.starts_with(PAYLOAD))
+            && !events().is_ok_and(|text| text.lines().any(|l| l == "populated 0"))
+    })
+}
+
 /// `true` when there is a container. After one that did not end well the next one
 /// has a number behind its name.
 fn set_shares(groups: &Path, low: bool) -> Result<bool> {
@@ -417,6 +434,20 @@ mod tests {
     use super::*;
 
     const WAZE: [&str; 4] = ["1186", "882", "100", "80"];
+
+    #[test]
+    fn a_container_counts_as_running_until_its_last_program_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!runs_in(dir.path()));
+        let group = dir.path().join("lxc.payload.waydroid-1");
+        std::fs::create_dir(&group).unwrap();
+        assert!(runs_in(dir.path()), "nobody can tell");
+        for (events, runs) in [("populated 1\nfrozen 0\n", true), ("populated 0\n", false)] {
+            std::fs::write(group.join("cgroup.events"), events).unwrap();
+            assert_eq!(runs_in(dir.path()), runs);
+        }
+        assert!(runs_in(&dir.path().join("none")));
+    }
 
     #[test]
     fn a_size_that_android_did_not_take_is_a_failure() {

@@ -32,7 +32,12 @@ pub struct Drawing {
 
 /// The one of the two configured scales that belongs to an area this wide.
 pub fn scale_for(width: u32, usual: u16, wide: u16) -> u16 {
-    if width >= WIDE { wide } else { usual }
+    if is_wide(width) { wide } else { usual }
+}
+
+/// An area this wide is the wide part of the screen.
+pub const fn is_wide(width: u32) -> bool {
+    width >= WIDE
 }
 
 impl Drawing {

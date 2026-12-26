@@ -159,6 +159,7 @@ impl CallTracker {
             | HfpEvent::Favourites(_)
             | HfpEvent::Calls(_)
             | HfpEvent::AudioFailed
+            | HfpEvent::AudioUnopened(_)
             | HfpEvent::AudioLink(_) => {}
         }
     }
@@ -351,6 +352,7 @@ impl CallTracker {
             can_hold: false,
             can_add: false,
             audio_in_car: None,
+            car_has_call: false,
             // The actor knows these, and the number of the phone.
             contacts: ContactsRead::NotYet,
             contacts_at_unix_ms: None,

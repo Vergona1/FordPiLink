@@ -144,6 +144,13 @@ telephony stream, the log says which, once per call. With `bridge_audio =
 false` no note about the missing sound is shown. The bridge is mono:
 stereo chunks from either side are mixed down, with one warning per direction.
 
+The phone is not asked for call audio before it has opened it once on this
+hands-free link (its codec is known then): PipeWire 1.4.2 can crash otherwise.
+It is not asked either while the car's own kit seems to have the call or after
+that kit let it go, nor again after a request without an answer. A call that the
+phone does not list after a restart of the telephony service gets its sound back
+on the phone, because nothing here can play it. `docs/ARCHITECTURE.md` 5.6 has the reasons.
+
 `CallState.battery` and `CallState.signal` use the 0 to 5 scale. With oFono both
 come from its `Handsfree` and `NetworkRegistration` interfaces. With PipeWire
 the battery comes from BlueZ's `Battery1` when BlueZ has it, and the signal is
@@ -255,6 +262,8 @@ Covered by `cargo test -p carlink-phone` on any platform:
   a time, the empty book, the end of a transfer, and which file names are download
   leftovers.
 - The log-once rules (`once`) and the level scale (`hfp`).
+- When the phone is asked for call audio (`route`), and what the radio says of a call
+  (`air`), from made-up packets.
 - The service actor: reject waiting, swap and hang up all, ending a held call,
   the order of the HFP node search, no car stream while the phone side fails or
   for a call that ended meanwhile, incoming call naming, answer and hang up,

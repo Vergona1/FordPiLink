@@ -22,7 +22,7 @@ use crate::hfp::{
     telephony_refusal,
 };
 use crate::once::SeenOnce;
-use crate::service::reject_then_end;
+use crate::service::{NOT_OPENED, reject_then_end};
 
 const SERVICE: &str = "org.pipewire.Telephony";
 const ROOT: &str = "/org/pipewire/Telephony";
@@ -38,6 +38,14 @@ const INVALID_STATE: &str = "org.pipewire.Telephony.Error.InvalidState";
 const GONE: [&str; 2] = [
     "org.freedesktop.DBus.Error.UnknownMethod",
     "org.freedesktop.DBus.Error.UnknownObject",
+];
+/// The bus's errors for a service that went away, perhaps while it was asked.
+const NO_ANSWER: [&str; 5] = [
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+    "org.freedesktop.DBus.Error.Disconnected",
+    "org.freedesktop.DBus.Error.Timeout",
 ];
 /// Longest BlueZ may take to name the phone. Well below the limit of a whole
 /// snapshot, so a wedged bluetoothd does not take call control down with it.
@@ -182,6 +190,13 @@ fn audio_codec(managed: &Managed, gateway: &str) -> Option<u8> {
     u8::try_from(ifaces.get(TRANSPORT)?.get("Codec")?).ok()
 }
 
+/// Whether the phone has opened call audio since it connected. Before, PipeWire has no
+/// audio link object for a phone that agrees on a codec, and the codec reads 0. PipeWire
+/// 1.4.2 follows a null pointer when it is asked to activate that link.
+fn audio_opened(managed: &Managed, gateway: &str) -> bool {
+    audio_codec(managed, gateway).is_some_and(|codec| codec != 0)
+}
+
 /// `true` when `gateway` has a call on hold.
 fn has_held_call(managed: &Managed, gateway: &str) -> bool {
     let prefix = format!("{gateway}/");
@@ -210,6 +225,9 @@ fn call_error(e: zbus::Error) -> ServiceError {
         Some(name) if GONE.contains(&name) => {
             Some(ServiceError::not_found("the call has already ended"))
         }
+        Some(name) if NO_ANSWER.contains(&name) => Some(ServiceError::unavailable(
+            "the telephony service gave no answer",
+        )),
         Some(name) => telephony_refusal(name),
         None => None,
     }
@@ -388,6 +406,7 @@ impl Session for PipewireSession {
             audio: audio_link(&managed, &gateway),
             codec: audio_codec(&managed, &gateway),
             audio_failed: audio_failed(&managed, &gateway),
+            unopened: !audio_opened(&managed, &gateway),
             // This service reports no signal strength.
             levels: PhoneLevels {
                 signal: None,
@@ -411,7 +430,16 @@ impl Session for PipewireSession {
 
     async fn bring_audio(&self) -> ServiceResult<()> {
         self.refuse_audio(false).await?;
-        let gateway = self.first_gateway().await?;
+        // One fresh answer decides: what the last snapshot said may be old.
+        let phones = self.listed(ROOT).await.map_err(call_error)?;
+        let gateway = gateway_path(&phones, self.in_use().as_deref())
+            .ok_or_else(|| ServiceError::unavailable("no phone connected"))?;
+        if audio_link(&phones, &gateway) == Some(true) {
+            return Ok(());
+        }
+        if !audio_opened(&phones, &gateway) {
+            return Err(ServiceError::denied(NOT_OPENED));
+        }
         self.invoke(gateway, TRANSPORT, "Activate", None).await
     }
 
@@ -508,6 +536,9 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use zbus::connection::{AuthMechanism, Builder};
 
+    /// The phone of the stand-in.
+    const AG1: &str = "/org/pipewire/Telephony/ag1";
+
     /// Path, interface and string properties of an object.
     type Listed = (
         &'static str,
@@ -540,19 +571,25 @@ mod tests {
     /// A session that talks to a stand-in for PipeWire 1.4.2, with these calls on
     /// the phone `ag1`. The second connection is the service's end.
     async fn session_with(calls: Vec<Listed>) -> (PipewireSession, Connection) {
+        session_on(Lister(vec![(AG1, GATEWAY, Vec::new())]), calls).await
+    }
+
+    async fn session_on(
+        root: impl zbus::object_server::Interface,
+        calls: Vec<Listed>,
+    ) -> (PipewireSession, Connection) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (theirs, _) = listener.accept().unwrap();
         for stream in [&ours, &theirs] {
             stream.set_nonblocking(true).unwrap();
         }
-        let gateway = ("/org/pipewire/Telephony/ag1", GATEWAY, Vec::new());
         let service = Builder::tcp_stream(theirs)
             .server(zbus::Guid::generate())
             .p2p()
             .auth_mechanism(AuthMechanism::Anonymous)
-            .serve_at(ROOT, Lister(vec![gateway]))
-            .serve_at("/org/pipewire/Telephony/ag1", Lister(calls))
+            .serve_at(ROOT, root)
+            .serve_at(AG1, Lister(calls))
             .build();
         let client = Builder::tcp_stream(ours)
             .p2p()
@@ -636,9 +673,79 @@ mod tests {
         }
     }
 
+    /// A root that lists one phone with an audio link in this state.
+    struct Phone {
+        state: &'static str,
+        codec: Option<u8>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+    impl Phone {
+        fn get_managed_objects(&self) -> Managed {
+            let state = OwnedVariant::from(zbus::Str::from(self.state));
+            let mut link = HashMap::from([("State".to_owned(), state)]);
+            if let Some(codec) = self.codec {
+                link.insert("Codec".to_owned(), OwnedVariant::from(codec));
+            }
+            let mut ifaces = object(&[GATEWAY]);
+            ifaces.insert(TRANSPORT.to_owned(), link);
+            let path = OwnedObjectPath::try_from(AG1.to_owned()).unwrap();
+            HashMap::from([(path, ifaces)])
+        }
+    }
+
+    /// What the audio link was asked when the audio was wanted, and the answer.
+    async fn bring(state: &'static str, codec: Option<u8>) -> (Vec<String>, ServiceResult<()>) {
+        let (session, service) = session_on(Phone { state, codec }, Vec::new()).await;
+        let link = Link::default();
+        let server = service.object_server();
+        server.at(AG1, link.clone()).await.unwrap();
+        let unopened = session.snapshot().await.unwrap().unopened;
+        assert_eq!(unopened, codec.unwrap_or(0) == 0);
+        let answer = session.bring_audio().await;
+        let asked = link.0.lock().unwrap().clone();
+        (asked, answer)
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_has_not_opened_call_audio_is_never_asked_for_it() {
+        for codec in [Some(0), None] {
+            let (asked, answer) = bring("idle", codec).await;
+            assert_eq!(asked, ["reject false"], "codec {codec:?}");
+            assert_eq!(answer.unwrap_err().message(), NOT_OPENED);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_audio_link_that_is_up_is_not_asked_for() {
+        for state in ["pending", "active"] {
+            let (asked, answer) = bring(state, Some(2)).await;
+            assert_eq!(asked, ["reject false"], "{state}");
+            answer.unwrap();
+        }
+        for state in ["idle", "error"] {
+            let (asked, answer) = bring(state, Some(1)).await;
+            assert_eq!(asked, ["reject false", "activate"], "{state}");
+            answer.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_service_that_went_away_is_told_from_one_that_refuses() {
+        use zbus::fdo::Error;
+        let kind = |e: Error| call_error(zbus::Error::FDO(Box::new(e))).kind();
+        assert_eq!(kind(Error::NoReply("x".into())), "unavailable");
+        assert_eq!(kind(Error::ServiceUnknown("x".into())), "unavailable");
+        assert_eq!(kind(Error::Failed("x".into())), "backend");
+    }
+
     #[tokio::test]
     async fn the_audio_link_is_asked_for_and_refused() {
-        let (session, service) = session_with(Vec::new()).await;
+        let opened = Phone {
+            state: "idle",
+            codec: Some(2),
+        };
+        let (session, service) = session_on(opened, Vec::new()).await;
         let link = Link::default();
         service
             .object_server()

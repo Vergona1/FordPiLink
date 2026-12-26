@@ -275,6 +275,7 @@ impl Session for OfonoSession {
             audio: None,
             codec: None,
             audio_failed: false,
+            unopened: false,
         })
     }
 

@@ -622,6 +622,7 @@ dependencies = [
  "async-trait",
  "carlink-core",
  "futures-util",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

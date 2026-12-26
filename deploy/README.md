@@ -239,7 +239,7 @@ u-blox receivers with their own USB port are fine.
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
 | Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
-| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds a good copy of Waze's sign-in and settings files, for the day a power cut damages them; it never leaves the Pi |
+| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds two good copies (the last one and an older one) of Waze's sign-in and settings files, for the day a power cut damages them; it never leaves the Pi |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 
 **No automatic updates:** install them yourself at home now and then
@@ -303,7 +303,7 @@ sudo fordpilink logs        # live log
 | `carlinkd` hangs | it stops its signs of life, systemd kills it (`WatchdogSec=30`) and starts it again |
 | a panic in a task that can stand alone (assistant, vehicle data, sound capture, phone page) | only that task starts again |
 | `carlink.toml` or a file below `/var/lib/carlink` is damaged | the broken parts get default values; the log names them and the screen says so for the settings. `carlinkd --check-config` stays strict |
-| a power cut damages the map of Waze | the next start of Android finds it and removes it, and Waze loads its map again; its sign-in and settings files come back from a good copy when there is one (where Waze keeps those two is not confirmed). `journalctl -u carlinkd \| grep "files of Waze"` |
+| a power cut damages the map of Waze | the next start of Android finds it and removes it, and Waze loads its map again; its sign-in and settings files come back from a good copy when there is one (where Waze keeps those two is not confirmed). `journalctl -u carlinkd \| grep "files of Waze"`. Not every damage can be found: is the map gray and the log says `tiles=ok`, stop Waze, remove `tiles_nt.db*` in its folder `waze/maps` and open it. Has Waze lost its sign-in without a damaged file, the copies `user.db` and `user.old.db` are in `/var/lib/carlink-keep/com.waze`; with Waze stopped one of them can be put back with `sudo cp -p`, after `user.db-wal`, `-shm` and `-journal` of the live file are removed |
 | the disk is full or read-only | everything runs, new settings last until the next start |
 | Bluetooth, Avahi, PipeWire or WirePlumber crash | restarted without a limit (`50-carlink.conf` drop-ins) |
 | no GPU for the screen session | drawn in software, slowly |

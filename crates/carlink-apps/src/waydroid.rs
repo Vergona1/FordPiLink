@@ -457,6 +457,7 @@ struct State {
     prepare_tries: u32,
     /// The files of Waze were checked, see `files.rs`.
     mended: bool,
+    mend_tries: u32,
     /// Android was told about banners and floating maps, see `quiet.rs`.
     quieted: bool,
     quiet_tries: u32,
@@ -1215,7 +1216,7 @@ impl Waydroid {
         }
         let left = {
             let mut st = self.lock();
-            (st.was_ready, st.mended) = (false, false);
+            (st.was_ready, st.mended, st.mend_tries) = (false, false, 0);
             [st.session.take(), st.ui.take()]
         };
         for mut child in left.into_iter().flatten() {
@@ -1459,6 +1460,7 @@ impl Waydroid {
         self.hurry();
         let asked = Instant::now();
         self.ensure_ready().await?;
+        self.mend_before(package).await;
         let ready_ms = asked.elapsed().as_millis();
         let name = self.app_name(package);
         let deadline = Instant::now() + Duration::from_secs(u64::from(self.cfg.ready_timeout_s));
@@ -1535,7 +1537,7 @@ impl Waydroid {
             let mut st = self.lock();
             if package == NavApp::Waze.package() {
                 st.waze_pid = None;
-                st.mended = false;
+                (st.mended, st.mend_tries) = (false, 0);
             }
             // The next time it starts from nothing.
             st.last.take_if(|last| last == package);
@@ -1551,6 +1553,7 @@ impl Waydroid {
         let _told = self.announce(app.package());
         self.hurry();
         self.ensure_ready().await?;
+        self.mend_before(app.package()).await;
         let listed = self.is_installed(app.package()).await.unwrap_or(false);
         if self.lock().frozen || !listed {
             // Opening the app thaws Android, waits until it has started, and tells

@@ -126,7 +126,8 @@ impl Waydroid {
         let mut st = self.lock();
         (st.fitted, st.applied, st.kept) = (false, None, false);
         (st.prepared, st.prepare_tries) = (false, 0);
-        (st.quieted, st.quiet_tries, st.mended) = (false, 0, false);
+        (st.quieted, st.quiet_tries) = (false, 0);
+        (st.mended, st.mend_tries) = (false, 0);
         (st.apps, st.waze_pid, st.last) = (None, None, None);
     }
 
@@ -163,7 +164,7 @@ impl Waydroid {
                 ));
             }
             // Before the first app runs, and while Android takes its time.
-            let (up, ()) = tokio::join!(self.bring_up(), self.mend_files());
+            let up = self.mend_beside(self.bring_up()).await;
             match up {
                 Ok(()) => break,
                 Err(e) if self.health(|h, now| h.due(now)).is_none() => return Err(e),

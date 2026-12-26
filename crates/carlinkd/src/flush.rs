@@ -7,6 +7,10 @@
 //! system is written to the card at once. That takes a thread of its own, so the picture
 //! and the sound do not wait for it.
 //!
+//! While the truck stays in P, or after the link has ended, the cut can come at any moment
+//! and nothing announces it. Then it is done again and again at a calm pace, as long as
+//! there is something worth it.
+//!
 //! It makes a damage rarer and cannot rule it out: an app may write right after it.
 
 use std::path::{Path, PathBuf};
@@ -26,6 +30,11 @@ const CALM: Duration = Duration::from_secs(30);
 const URGENT: Duration = Duration::from_secs(3);
 /// Android's apps write their last state a moment after the car stands or the link ends.
 const ONCE_MORE: Duration = Duration::from_secs(4);
+/// In P, and after the link has ended, the next one comes this long after the last ...
+const WAITING: Duration = Duration::from_secs(6);
+/// ... when so much waits in memory. Less goes to the card with the usual limits of the
+/// kernel, so that a truck that stands with nothing to do does not wear it.
+const WORTH_KB: u64 = 256;
 /// One that takes longer is worth a line in the log.
 const SLOW: Duration = Duration::from_millis(500);
 /// The stop of the daemon waits no longer than this: the USB side needs its time too.
@@ -36,6 +45,8 @@ const AT_STOP: Duration = Duration::from_secs(2);
 struct Moments {
     motion: Option<MotionState>,
     session: bool,
+    /// There was a session, and it is over.
+    lost: bool,
     due: Option<Instant>,
     last: Option<Instant>,
 }
@@ -64,7 +75,9 @@ impl Moments {
 
     fn see_link(&mut self, link: LinkPhase, now: Instant) {
         let up = link.is_session_up();
-        if std::mem::replace(&mut self.session, up) && !up {
+        let ended = std::mem::replace(&mut self.session, up) && !up;
+        self.lost = !up && (self.lost || ended);
+        if ended {
             self.want(now, URGENT);
         }
     }
@@ -76,6 +89,14 @@ impl Moments {
         }
         (self.due, self.last) = (None, Some(now));
         true
+    }
+
+    /// The cut may come at any moment, and there is enough that it would take. Not before
+    /// the first session: then Android starts, and the truck was only just switched on.
+    fn waits(&self, now: Instant, dirty_kb: impl FnOnce() -> Option<u64>) -> bool {
+        (self.motion == Some(MotionState::Parked) || self.lost)
+            && self.last.is_none_or(|last| now >= last + WAITING)
+            && dirty_kb().is_some_and(|kb| kb >= WORTH_KB)
     }
 
     /// The truck is parked or the car is gone.
@@ -115,10 +136,23 @@ pub async fn run(
         if asked && moments.ends() {
             again = Some(now + ONCE_MORE);
         }
-        if asked || second {
+        if asked || second || moments.waits(now, dirty_kb) {
             write_out(&folder).await;
+            // A slow card gets its pause as well.
+            moments.last = Some(Instant::now());
         }
     }
+}
+
+/// What waits in memory for the card.
+fn dirty_kb() -> Option<u64> {
+    dirty_in(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn dirty_in(meminfo: &str) -> Option<u64> {
+    let mut lines = meminfo.lines();
+    let kb = lines.find_map(|l| l.strip_prefix("Dirty:"))?;
+    kb.trim().strip_suffix("kB")?.trim().parse().ok()
 }
 
 /// Before the USB port is given back at a stop: the truck may cut the power then.
@@ -189,6 +223,60 @@ mod tests {
         // A link that never was there does not end.
         m.see_link(LinkPhase::GadgetPresented, after(start, 20));
         assert!(!m.take(after(start, 100)));
+    }
+
+    /// How often it writes in ten minutes, looked at once a second as [`run`] does.
+    fn writes(m: &mut Moments, start: Instant, dirty: Option<u64>) -> u32 {
+        let mut writes = 0;
+        for s in 0..600 {
+            let now = after(start, s);
+            if m.take(now) || m.waits(now, || dirty) {
+                m.last = Some(now);
+                writes += 1;
+            }
+        }
+        writes
+    }
+
+    #[test]
+    fn a_long_stay_in_p_goes_on_writing_while_there_is_something_to_write() {
+        let start = Instant::now();
+        let parked = |dirty| {
+            let mut m = Moments::default();
+            m.see_link(LinkPhase::Streaming, start);
+            m.see_motion(MotionState::Moving, start);
+            m.see_motion(MotionState::Parked, start);
+            writes(&mut m, start, dirty)
+        };
+        assert_eq!(parked(Some(4000)), 100);
+        assert_eq!(
+            parked(Some(WORTH_KB - 1)),
+            1,
+            "the card is not worn for nothing"
+        );
+        assert_eq!(parked(None), 1);
+    }
+
+    #[test]
+    fn after_the_session_it_goes_on_too_but_not_on_the_road_or_before_the_first_one() {
+        let start = Instant::now();
+        let mut m = Moments::default();
+        assert_eq!(writes(&mut m, start, Some(4000)), 0);
+        m.see_link(LinkPhase::Streaming, start);
+        m.see_motion(MotionState::Moving, start);
+        assert_eq!(writes(&mut m, start, Some(4000)), 0);
+        m.see_link(LinkPhase::Backoff, start);
+        m.see_link(LinkPhase::GadgetPresented, start);
+        assert_eq!(writes(&mut m, start, Some(4000)), 100);
+        m.see_link(LinkPhase::Streaming, start);
+        assert_eq!(writes(&mut m, start, Some(4000)), 0, "it is back");
+    }
+
+    #[test]
+    fn it_reads_how_much_waits() {
+        let text = "MemTotal:  8000000 kB\nDirty:              1234 kB\nWriteback: 9 kB\n";
+        assert_eq!(dirty_in(text), Some(1234));
+        assert_eq!(dirty_in("Dirty: much"), None);
     }
 
     #[test]

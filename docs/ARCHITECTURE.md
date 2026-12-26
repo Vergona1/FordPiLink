@@ -466,14 +466,27 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
   table count as damage, and only when a second reading says the same. No Python, no time (12 s for all files), a file
   over 256 MB (32 MB for one with a sign-in) or any other error: `unknown`, and nothing changes.
 * Nothing happens while a program of the app's user runs (`busy`).
+* An answer that says nothing about the tiles (`busy`, `unknown`, an error) does not count as a check. It is made
+  again, three times in all: while Android still starts, and right before Waze opens. Other apps do not wait for that.
 * The `-wal`, `-shm` and `-journal` of a file that goes are removed first and written to the card, because a new
   file would take them for its own.
 * The good copies are in `/var/lib/carlink-keep` (root, 0700) with the owner and the rights of the original. SQLite's
-  backup makes them from the checked copy, at a start and only when something changed. They hold the owner's
-  sign-in, never leave the Pi, and go when the
-  data of Waze was cleared. When Waze itself is removed they stay, until `uninstall.sh --purge` or by hand. The damaged file is kept beside, once.
-* Two limits. `quick_check` does not find a flipped bit inside a picture or a text. And the good copy is from
-  the last start: what was changed in Waze during the last drive is lost when it is needed.
+  backup makes them from the checked copy, at a start and only when something changed. There are two of each: the last
+  one (`user.db`), and an older one (`user.old.db`). The last one becomes the older one at the next change, but not when it is damaged or poorer: a
+  table is gone or has lost all its rows, or less than half of the rows or pages is left. So a new file without a
+  sign-in, which an app may make when it has lost the old one, never drives out the older copy. When the live file is damaged
+  the last one is put back, and the older one when the card has damaged that too.
+* A file that is missing is not put back, because Waze may have removed it itself, and its copies stay. They hold the owner's
+  sign-in, never leave the Pi, and go when the folder of Waze is empty (its data was cleared) or belongs to another user (it was installed anew). When Waze itself is removed they stay, until `uninstall.sh --purge` or by hand. The damaged file is kept beside, once.
+* **`ok` does not say that all of the map is right.** `quick_check` looks at how the pages hang together, not at what the values say. It does
+  not find a flipped bit inside a picture or a text, a page that still has its old content where only values changed, or a whole
+  lost page that holds the end of a large value. In a trial on a PC, with 500 values of 6000 bytes and one lost page of 4 KB, it said
+  `ok` in 142 of 200 cases; a test shows which pages are found. How Waze lays out its tiles is not known. Such a map is not
+  mended by itself, and such a sign-in file is kept as a good copy (the older copy goes at the change after that).
+* When the map is gray and the log says `tiles=ok`, the tile file has to go by hand: stop Waze, remove `tiles_nt.db` and what is beside it, open Waze.
+  *Proposal, not built:* a button "Load Waze's map again" in Settings under Apps, which does that. To remove the file by itself because it was
+  written shortly before a cut would be wrong: Waze writes it on most drives, and without internet there would be no map at all.
+* The good copy is from the last start: what was changed in Waze during the last drive is lost when it is needed.
 * Google Maps has no file in the list: none was seen damaged, and which of its files is only a cache is not known.
 * UNCONFIRMED: where `user.db` and `waze_config.db` are (two places are tried, one that is not there says
   `missing`), that the user of an app has the same number outside the container, and the time all this takes on the Pi. The log
@@ -482,15 +495,19 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
 **Mending while it runs.** `map_care` lets the helper look at the tile file (`look-files`) 90 s after the start and every
 10 min, with low priority. Only the file counts: neither a line in a log nor the look of the map. A copy
 made while Waze wrote says `changing` and counts for nothing. After two damaged looks 30 s apart Waze starts anew
-when surely no route runs, and the file is mended on the way. With a route, or when nobody can tell, the car
+when surely no route runs, and the file is mended on the way. With another screen in front Waze is only stopped, and the file is mended
+at once, without opening it. With a route, or when nobody can tell, the car
 screen says once "Waze's map is damaged. Restart Waze in Settings", and the rest waits for the end of the route.
-After two such cures it stops: then the card is the likely fault. Whether the internet is there is not
+After two such cures it stops: then the card is the likely fault. Only an answer `tiles=cured` is one; a stop that mended nothing
+is tried again after 10 min, four stops in all. Whether the internet is there is not
 asked: a damaged file stays damaged without it.
 
 **Fewer damages.** `carlinkd::flush` writes the whole file system out (`syncfs`, on a thread of its own) when
 the truck comes to a stand (every 30 s at most), when its gear goes to P, when the CarPlay session ends (both
 again 4 s later, for what the apps write then), and before `carlinkd` gives the USB port back. There is no ignition
 signal in the project; these are the nearest ones. An engine that is switched off right after P may be faster.
+In P, and after a session has ended, nothing announces the cut. There it writes again every 6 s, but only while `Dirty` in `/proc/meminfo` is
+256 kB or more, so that a truck that stands with nothing to do does not wear the card. Less than that waits for the kernel, some 13 s at most.
 `deploy/sysctl/90-carlink.conf` has the kernel write changed data after 10 s in place of 30 s.
 
 *Not changed: ext4 `commit` (5 s).* It says how often the file system's own journal is closed. In the mode of the

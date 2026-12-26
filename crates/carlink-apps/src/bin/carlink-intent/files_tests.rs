@@ -183,10 +183,111 @@ fn a_file_with_a_sign_in_comes_back_and_is_never_just_removed() {
     std::fs::write(phone.kept("user.db"), &copy[..9000]).unwrap();
     assert_eq!(phone.heal("user"), "damaged");
     assert_eq!(std::fs::read(phone.at(USER)).unwrap(), &good[..5000]);
-    // The owner clears the app: nothing of him stays with us, and nothing comes back.
+    // The older one is, when there is one.
+    std::fs::write(phone.kept("user.old.db"), &copy).unwrap();
+    assert_eq!(phone.heal("user"), "restored");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), copy);
+}
+
+#[test]
+fn a_file_that_is_gone_takes_no_good_copy_with_it() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    let copy = std::fs::read(phone.kept("user.db")).unwrap();
+    std::fs::write(phone.kept("user.old.db"), &copy).unwrap();
+    // A power cut took it. The rest of the app is there.
     std::fs::remove_file(phone.at(USER)).unwrap();
     assert_eq!(phone.heal("user"), "missing");
-    assert!(!phone.kept("user.db").exists() && !phone.kept("user.broken").exists());
+    assert_eq!(std::fs::read(phone.kept("user.db")).unwrap(), copy);
+    assert!(!phone.at(USER).exists(), "it is not proven to be damaged");
+    // The owner cleared the app: nothing of him stays with us.
+    std::fs::remove_dir_all(phone.at("waze")).unwrap();
+    std::fs::create_dir(phone.at("cache")).unwrap();
+    assert_eq!(phone.heal("user"), "missing");
+    assert!(!phone.kept("user.db").exists() && !phone.kept("user.old.db").exists());
+}
+
+#[test]
+fn a_new_empty_file_of_the_app_does_not_replace_the_older_copy() {
+    let Some(phone) = Phone::new() else { return };
+    let older = || std::fs::read(phone.kept("user.old.db"));
+    let last = || std::fs::read(phone.kept("user.db")).unwrap();
+    let count = |rows: u32| {
+        let name = phone.kept("user.old.db");
+        std::fs::copy(name, phone.at("look.db")).unwrap();
+        let ask = "select count(*) from t";
+        let sql = format!("assert c.execute('{ask}').fetchone()[0] == {rows}");
+        phone.sql("look.db", &sql);
+    };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    let rich = last();
+    assert!(older().is_err());
+    // Android has deleted the file, and the app made a new one with the same tables.
+    let empty = "c.execute('create table t(id integer primary key, b blob)')\nc.close()";
+    std::fs::remove_file(phone.at(USER)).unwrap();
+    phone.sql(USER, empty);
+    assert_eq!(phone.heal("user"), "saved");
+    assert_eq!(older().unwrap(), rich);
+    // And uses it, start after start.
+    for _ in 0..3 {
+        phone.sql(USER, "c.execute('insert into t(b) values(1)')\nc.close()");
+        assert_eq!(phone.heal("user"), "saved");
+        assert_eq!(older().unwrap(), rich);
+    }
+    // Another table alone does not make it whole again.
+    phone.sql(USER, "c.execute('create table u(a)')\nc.close()");
+    assert_eq!(phone.heal("user"), "saved");
+    assert_eq!(older().unwrap(), rich);
+    // A file that has as much in it as before does follow, one start later.
+    phone.make(USER);
+    phone.sql(USER, "c.execute('delete from t where id = 1')\nc.close()");
+    assert_eq!(phone.heal("user"), "saved");
+    assert_eq!(older().unwrap(), rich);
+    phone.sql(USER, "c.execute('delete from t where id = 2')\nc.close()");
+    assert_eq!(phone.heal("user"), "saved");
+    count(999);
+    // A copy that the card has damaged does not become the older one.
+    let before = older().unwrap();
+    let broken = &last()[..9000];
+    std::fs::write(phone.kept("user.db"), broken).unwrap();
+    assert_eq!(phone.heal("user"), "saved");
+    assert_eq!(older().unwrap(), before);
+}
+
+/// Records what the check can and cannot see: one page of 4 KB that never got to the card.
+#[test]
+fn a_lost_page_is_found_unless_it_only_holds_the_end_of_a_value() {
+    const PAGE: usize = 4096;
+    let Some(phone) = Phone::new() else { return };
+    // Each value has a page of the tree, and two more of its own.
+    phone.sql(
+        TILES,
+        "c.execute('create table t(id integer primary key, b blob)')\n\
+         c.executemany('insert into t(b) values(?)', [(b'x' * 10000,) for n in range(50)])\n\
+         c.close()",
+    );
+    let good = std::fs::read(phone.at(TILES)).unwrap();
+    let last = |p: &[u8]| p[..4] == [0; 4] && p[4..].iter().all(|b| *b == b'x');
+    let middle = |p: &[u8]| p[..4] != [0; 4] && p[4..].iter().all(|b| *b == b'x');
+    let leaf = |p: &[u8]| p[0] == 13;
+    let kinds: [(&str, &dyn Fn(&[u8]) -> bool, &str); 3] = [
+        ("a page of the tree", &leaf, "damaged"),
+        ("the middle of a value", &middle, "damaged"),
+        // A limit and no wish: when this changes, change the docs.
+        ("the end of a value", &last, "ok"),
+    ];
+    for (what, is, word) in kinds {
+        let pages = good.chunks(PAGE).enumerate().skip(1);
+        let mut pages = pages.filter(|(_, p)| is(p)).map(|(n, _)| n);
+        for n in [pages.next().expect(what), pages.next_back().expect(what)] {
+            let mut bad = good.clone();
+            bad[n * PAGE..][..PAGE].fill(0);
+            std::fs::write(phone.at(TILES), bad).unwrap();
+            assert_eq!(phone.look(), word, "{what}, page {n}");
+        }
+    }
 }
 
 #[test]

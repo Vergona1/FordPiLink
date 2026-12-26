@@ -921,9 +921,14 @@ impl ShellApp {
             a.push(UiAction::Zoom(APP_SIZES[i]));
         }
         let chosen = MapQuality::ALL.iter().position(|q| *q == look.map_quality);
-        let names = ["Sharp", "Balanced", "Smooth"];
-        let hint = Some("Smooth moves best");
-        if let Some(i) = group.choices(pen, "Map quality", hint, &names, chosen) {
+        let names = ["Auto", "Sharp", "Balanced", "Smooth"];
+        let scale = self.state.settings.as_ref().and_then(|s| s.map_scale_pct);
+        let hint = match (look.map_quality, scale) {
+            (MapQuality::Automatic, Some(scale)) => format!("Automatic, now {scale}%"),
+            (MapQuality::Automatic, None) => "As sharp as it moves well".to_owned(),
+            _ => "Smooth moves best".to_owned(),
+        };
+        if let Some(i) = group.choices(pen, "Map quality", Some(&hint), &names, chosen) {
             a.push(set("shell.map_quality", json!(MapQuality::ALL[i])));
         }
         let reduced = look.reduce_motion;
@@ -1442,7 +1447,11 @@ mod tests {
                 let chosen = set_to("shell.theme", json!(theme));
                 assert_eq!(tap_row(&mut app, size, name), chosen);
             }
-            for (name, quality) in [("Smooth", "smooth"), ("Sharp", "sharp")] {
+            for (name, quality) in [
+                ("Smooth", "smooth"),
+                ("\"Map quality\", \"Auto\"", "automatic"),
+                ("Sharp", "sharp"),
+            ] {
                 let chosen = set_to("shell.map_quality", json!(quality));
                 assert_eq!(tap_row(&mut app, size, name), chosen);
             }

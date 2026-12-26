@@ -401,6 +401,7 @@ async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
         pick_up: cfg.general.pick_up,
         play_at_start: cfg.general.play_at_start,
         look: cfg.shell.look(),
+        map_scale_pct: src.android.map_scale(),
     }
 }
 

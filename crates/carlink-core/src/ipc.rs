@@ -515,6 +515,8 @@ pub struct SettingsSnapshot {
     pub play_at_start: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
+    /// How fine Android draws at the moment, per cent; `None` before it has a size.
+    pub map_scale_pct: Option<u16>,
 }
 
 /// Daemon -> shell.
@@ -1010,6 +1012,7 @@ mod tests {
                 phase: crate::android::AndroidPhase::Restarting,
                 opening: Some(AppId::Waze),
                 drawing: Some(AppId::Android("com.spotify.music".into())),
+                fitting: Some(AppId::GoogleMaps),
             }),
             ShellEvent::NowPlaying { now: None },
             ShellEvent::Call(CallState::default()),

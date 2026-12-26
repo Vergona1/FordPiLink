@@ -262,6 +262,8 @@ pub struct ShellApp {
     covered_ms: Option<u64>,
     /// An external app showed through as of the last pump.
     seen_uncovered: bool,
+    /// Android was changing how fine this app is drawn.
+    seen_fitting: Option<AppId>,
     /// Our notice was there in place of a video as of the last pump.
     seen_gate: bool,
     /// The window is marked as see-through. It is made that way.
@@ -376,6 +378,7 @@ impl ShellApp {
             wanted: None,
             covered_ms: None,
             seen_uncovered: false,
+            seen_fitting: None,
             seen_gate: false,
             see_through: true,
             card_rects: Vec::new(),
@@ -727,6 +730,18 @@ impl ShellApp {
             };
             let mut opening = Opening::new(app, since, self.stack.current(), &self.state);
             (opening.from, opening.there) = (from, Some(now_ms));
+            self.opening = Some(opening);
+        }
+        // The app in front builds its picture anew: ours is over it until that is done.
+        let fitting = self.state.android.fitting.clone();
+        let begins = fitting.is_some() && self.seen_fitting != fitting;
+        self.seen_fitting.clone_from(&fitting);
+        if let Some(app) = fitting.filter(|_| begins && external && self.opening.is_none())
+            && self.state.foreground.as_ref() == Some(&app)
+        {
+            let mut opening = Opening::new(app, now_ms, self.stack.current(), &self.state);
+            (opening.from, opening.there) = (now_ms, Some(now_ms));
+            opening.blank = true;
             self.opening = Some(opening);
         }
         let (state, screen) = (&self.state, self.stack.current());
@@ -2940,6 +2955,7 @@ mod tests {
             phase: AndroidPhase::Up,
             opening,
             drawing,
+            fitting: None,
         };
         inject(app, ShellEvent::Android(status));
     }
@@ -2971,6 +2987,48 @@ mod tests {
     }
 
     #[test]
+    fn a_map_that_gets_another_sharpness_is_covered_meanwhile() {
+        let fits = |app: &mut ShellApp, fitting| {
+            let status = carlink_core::AndroidStatus {
+                phase: AndroidPhase::Up,
+                fitting,
+                ..carlink_core::AndroidStatus::default()
+            };
+            inject(app, ShellEvent::Android(status));
+        };
+        let mut app = demo();
+        app.pump(0);
+        // Not when another screen is in front, or another app.
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(500);
+        assert!(app.opening.is_none());
+        fits(&mut app, None);
+        inject(&mut app, ShellEvent::Foreground { app: AppId::Waze });
+        for now in [1_000, 2_000, 5_000] {
+            app.pump(now);
+        }
+        fits(&mut app, Some(AppId::GoogleMaps));
+        app.pump(5_500);
+        assert!(app.opening.is_none());
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(6_000);
+        assert!(app.opening.is_some() && app.window_needs_full());
+        app.pump(7_500);
+        assert_eq!(app.opening_share_at(7_500), 1.0);
+        fits(&mut app, None);
+        app.pump(8_000);
+        app.pump(8_010);
+        assert!(app.opening.is_none() && !app.window_needs_full());
+        // Word that it is over got lost: it does not stay, and does not come back.
+        fits(&mut app, Some(AppId::Waze));
+        app.pump(9_000);
+        assert!(app.opening.is_some());
+        app.pump(40_000);
+        app.pump(41_000);
+        assert!(app.opening.is_none());
+    }
+
+    #[test]
     fn home_and_a_call_come_before_an_app_that_somebody_else_opens() {
         let mut app = demo();
         app.pump(0);
@@ -2988,6 +3046,7 @@ mod tests {
             phase: AndroidPhase::Starting,
             opening: Some(AppId::Waze),
             drawing: None,
+            fitting: None,
         };
         let notes = |app: &ShellApp| {
             let toasts = app.state.toasts.iter();

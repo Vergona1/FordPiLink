@@ -21,6 +21,7 @@ use carlink_core::config::{Config, MockLocationMethod};
 use carlink_core::event::{CoreEvent, EventBus, LinkPhase};
 use carlink_core::nav::Guidance;
 use carlink_core::patience::{Patience, Say};
+use carlink_core::pictures::PictureMeter;
 use carlink_core::services::{AppLauncher, MusicPlayer, Navigator, VideoPlayer};
 use carlink_core::task::keep_running;
 use carlink_core::vehicle::VehicleBus;
@@ -57,6 +58,8 @@ pub mod process;
 pub mod router;
 pub mod seal;
 pub mod setup;
+pub mod sharpness;
+mod sharpness_watch;
 pub mod signin;
 pub mod spotify;
 #[cfg(feature = "librespot")]
@@ -101,8 +104,12 @@ pub const HTTP_RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How often the container is asked whether it is ready.
 const CONTAINER_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Heartbeats between two looks at the installed apps.
+/// Heartbeats between two looks at the installed apps ...
 const APPS_EVERY: u32 = 3;
+
+/// ... and while a map is the app in front: each look starts a program and asks
+/// Android, and nobody installs anything then.
+const APPS_EVERY_MAP: u32 = 30;
 
 /// The boot start of the container is no trouble until it fails for this long.
 const BOOT_PATIENCE: Duration = Duration::from_secs(60);
@@ -135,6 +142,8 @@ pub struct AppsDeps {
     pub vehicle: VehicleBus,
     /// Event bus shared by all services.
     pub events: EventBus,
+    /// How smoothly the picture on the car moves.
+    pub pictures: Arc<PictureMeter>,
 }
 
 /// The running apps service.
@@ -330,7 +339,9 @@ pub async fn start(
     let _ = waydroid.set_zoom(cfg.shell.app_size_pct).await;
     waydroid.set_screen((cfg.shell.dev_width, cfg.shell.dev_height), None);
     waydroid.set_theme(cfg.shell.theme);
-    let _ = waydroid.set_map_quality(cfg.shell.map_quality).await;
+    let scales = cfg.general.data_dir.join("map_sharpness.json");
+    waydroid.remember_scales_in(scales, cfg.nav.default_app);
+    waydroid.set_map_quality(cfg.shell.map_quality).await;
     let host: Arc<dyn AndroidHost> = waydroid.clone();
     let keys = cfg.clone();
     let load_key: geocode::LoadKey = Arc::new(move |p: &Path| keys.load_secret(p));
@@ -463,7 +474,9 @@ pub async fn start(
                 )
             },
         ));
-        android_watch::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
+        let calm = sharpness_watch::spawn(&waydroid, &launcher, &deps, &shutdown);
+        let ride = sharpness_watch::Ride::new(&waydroid, &launcher, &nav, calm);
+        android_watch::spawn(&waydroid, &launcher, &nav, ride, &deps.events, &shutdown);
         map_care::spawn(&waydroid, &launcher, &nav, &deps.events, &shutdown);
         spawn_window_mover(&waydroid, windows, shutdown.clone());
         let right = TurnRight::new(host.clone(), turns.is_some());
@@ -1010,7 +1023,9 @@ fn spawn_container_tasks(
                             beat.quiet_apps().await;
                             was_ready = ready;
                             beats = beats.wrapping_add(1);
-                            if ready && beats.is_multiple_of(APPS_EVERY) {
+                            let map = beat.last_map().is_some();
+                            let every = if map { APPS_EVERY_MAP } else { APPS_EVERY };
+                            if ready && beats.is_multiple_of(every) {
                                 beat.look_for_apps().await;
                             }
                         }
@@ -1528,6 +1543,7 @@ mod tests {
         let deps = AppsDeps {
             vehicle: VehicleBus::new(5_000),
             events,
+            pictures: Arc::default(),
         };
         let (_handle, stop) = ShutdownHandle::new();
         let apps = start(Arc::new(cfg), deps, stop).await.unwrap();

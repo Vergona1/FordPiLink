@@ -367,6 +367,10 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 Waze, Google Maps and Spotify draw themselves. We only give them the room beside the side bar and a
 density of 270 dpi at a height of 882, times the size chosen in Settings.
 
+Settings > Display > Map quality has Auto, Sharp, Balanced and Smooth. With Auto the line below its name says where
+it is, "Automatic, now 70%", and nothing else tells of it. When the map gets another sharpness while it is in
+front, its opening picture is over it for about two seconds. Texts and buttons keep their size.
+
 Android is told to be dark or light like our screen: once at its start, and when day or night has lasted 5 s.
 While a route may run it waits, because an app may build its screen anew: Waze then changes when it is in
 front with its plain map.

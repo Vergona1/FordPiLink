@@ -26,6 +26,7 @@ use crate::android_health::{Health, Phase};
 use crate::android_size::scale_for;
 use crate::app_link::LinkToken;
 use crate::process::{self, APP_LIST_CAPTURE, ChildEnv, CmdOutput};
+use crate::sharpness::{Memory, Sharpness};
 use crate::uri;
 use crate::windows::AndroidPlace;
 
@@ -34,6 +35,7 @@ mod files;
 mod heal;
 mod opening;
 mod quiet;
+mod sharp;
 
 /// Where the root helper is installed (see `src/bin/carlink-intent.rs`).
 pub const HELPER_PATH: &str = "/usr/libexec/carlink-intent";
@@ -341,6 +343,10 @@ pub trait AndroidHost: Send + Sync + std::fmt::Debug {
     /// How fine the maps are drawn. When apps are open it changes later, and the driver is
     /// told when (see `android_watch.rs`).
     async fn set_map_quality(&self, _quality: MapQuality) {}
+    /// How fine Android draws now, per cent; `None` before it has a size.
+    fn map_scale(&self) -> Option<u16> {
+        None
+    }
     /// Starts Android anew, with every app in it. Returns before it is back.
     fn restart(&self) -> Result<(), ServiceError> {
         Err(ServiceError::not_supported("there is no Android here"))
@@ -475,6 +481,13 @@ struct State {
     zoom: Option<u16>,
     /// How fine Android draws; `None` until the owner chose.
     quality: Option<MapQuality>,
+    /// The map app that was opened last, or is expected first: "Automatic" has a scale
+    /// for each.
+    map: Option<NavApp>,
+    /// Android did not take its scale the last time.
+    scale_refused: bool,
+    /// Where those scales are kept.
+    scales_file: Option<PathBuf>,
     /// The colours the owner chose; `None` counts as the default.
     theme: Option<ThemeMode>,
     /// What the car said last. The car screen is dark until then; Android keeps what
@@ -521,6 +534,12 @@ pub struct Waydroid {
     quality_news: watch::Sender<u64>,
     /// Counts the damaged maps that were removed, see `files.rs`.
     cures: watch::Sender<u32>,
+    /// Counts the times that "Automatic" may want another scale than before.
+    scale_news: watch::Sender<u64>,
+    /// Finds the scales of "Automatic". Never locked together with `state`.
+    sharpness: StdMutex<Sharpness>,
+    /// The app in front that gets a new scale, see `sharp.rs`.
+    refitting: watch::Sender<opening::Mark>,
 }
 
 impl Waydroid {
@@ -528,6 +547,7 @@ impl Waydroid {
     /// every `waydroid` command (see [`ChildEnv::session`]); the root helper
     /// is always run with the inherited environment only.
     pub fn new(cfg: WaydroidConfig, env: ChildEnv) -> Arc<Self> {
+        let (usual, wide) = (cfg.render_scale_pct, cfg.render_scale_wide_pct);
         Arc::new(Self {
             cfg,
             env,
@@ -546,6 +566,9 @@ impl Waydroid {
             night: watch::Sender::new(None),
             quality_news: watch::Sender::new(0),
             cures: watch::Sender::new(0),
+            scale_news: watch::Sender::new(0),
+            sharpness: StdMutex::new(Sharpness::new(Memory::default(), usual, wide)),
+            refitting: watch::Sender::new(None),
         })
     }
 
@@ -942,7 +965,11 @@ impl Waydroid {
 
     /// The scales of the usual and of the wide part of the screen, per cent.
     fn scales(&self) -> (u16, u16) {
-        self.scales_of(self.lock().quality.unwrap_or(MapQuality::Balanced))
+        let quality = self.lock().quality.unwrap_or(MapQuality::Balanced);
+        if quality == MapQuality::Automatic {
+            return self.found_scales();
+        }
+        self.scales_of(quality)
     }
 
     fn scales_of(&self, quality: MapQuality) -> (u16, u16) {
@@ -951,7 +978,10 @@ impl Waydroid {
 
     /// See [`AndroidHost::set_map_quality`].
     pub async fn set_map_quality(&self, quality: MapQuality) {
-        self.lock().quality = Some(quality);
+        let before = self.lock().quality.replace(quality);
+        if quality == MapQuality::Automatic && before.is_some_and(|q| q != quality) {
+            self.find_scales_anew();
+        }
         if !self.recently_ready() {
             // It gets the scale when it starts.
             self.lock().fitted = false;
@@ -969,7 +999,7 @@ impl Waydroid {
     }
 
     /// The map app that was opened last, if the last app was one.
-    fn last_map(&self) -> Option<NavApp> {
+    pub(crate) fn last_map(&self) -> Option<NavApp> {
         let st = self.lock();
         let last = st.last.as_deref()?;
         [NavApp::Waze, NavApp::GoogleMaps]
@@ -1477,6 +1507,7 @@ impl Waydroid {
                 // It was lost meanwhile.
                 self.ensure_ready().await?;
             }
+            self.expect(package).await;
             self.note_opened(package);
             // It may not have taken its size while it started. Later the app would
             // have to build its screen anew.
@@ -1568,6 +1599,7 @@ impl Waydroid {
             // when the app is really not there.
             self.launch(app.package()).await?;
         }
+        self.expect(app.package()).await;
         self.fit_area().await;
         if self.cfg.use_am_start {
             let tag = match app {
@@ -1757,6 +1789,10 @@ impl AndroidHost for Waydroid {
 
     async fn set_map_quality(&self, quality: MapQuality) {
         Waydroid::set_map_quality(self, quality).await;
+    }
+
+    fn map_scale(&self) -> Option<u16> {
+        Waydroid::map_scale(self)
     }
 
     fn restart(&self) -> Result<(), ServiceError> {

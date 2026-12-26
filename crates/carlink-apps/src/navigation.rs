@@ -1064,7 +1064,7 @@ impl NavigationService {
 
     /// Waze was seen guiding. The route may have been started by hand, and
     /// then its destination is not known.
-    fn saw_waze_guide(&self) {
+    pub(crate) fn saw_waze_guide(&self) {
         {
             let mut trip = lock(&self.trip);
             // The screen has it now, and tells its end as well.

@@ -180,7 +180,8 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
   location helper presses elements, not places. While an app is open the scale stays as it is,
   because another density can end a route; the two parts of the car's screen have a scale each,
   taken when Android starts, or after a switch when the map app in front surely has no route
-  (`android_watch.rs`). For an Android that ran before the daemon, `density` tells the scale it has.
+  (`android_watch.rs`). With the map quality "Automatic" it may change during a route as well
+  (`sharpness.rs`, `sharpness_watch.rs`, and "Map quality" in docs/ARCHITECTURE.md). For an Android that ran before the daemon, `density` tells the scale it has.
   Do not use Android's own scale for one app (`am compat enable
   DOWNSCALED`): on this Android it is sometimes applied twice. Android is not ended for another size once an app
   is open. `keep` lets Waze and Spotify run on behind other apps.

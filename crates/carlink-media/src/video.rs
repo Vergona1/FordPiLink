@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use carlink_core::config::{CarPlayVideoConfig, Config};
 use carlink_core::media::{DisplayInfo, EncodedVideo, VideoFrame, VideoRequest};
+use carlink_core::pictures::PictureMeter;
 use carlink_core::shutdown::Shutdown;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
@@ -69,7 +70,7 @@ const RETIRE_POLL: Duration = Duration::from_millis(5);
 const IDLE_CAPTURE_WAIT: Duration = Duration::from_millis(20);
 /// How long a paused worker sleeps between two looks at its commands.
 const PAUSE_POLL: Duration = Duration::from_millis(20);
-/// Nice value of the encode thread: before the apps, which only make the next picture late,
+/// Nice value of the encode and the capture thread: before the apps, which only make the next picture late,
 /// and behind the sound, where a late packet is a hole.
 const ENCODE_NICE: i32 = -5;
 /// While the compositor has no socket yet, it is looked for this often, for this long. An
@@ -83,16 +84,18 @@ const FIT_WAIT: Duration = Duration::from_secs(3);
 /// Interval of the "captured frame does not fit" warning, in microseconds.
 const MISMATCH_LOG_EVERY_US: u64 = 10_000_000;
 
-/// Runs the video pipeline until shutdown or until the request channel closes.
+/// Runs the video pipeline until shutdown or until the request channel closes. `meter`
+/// counts how smoothly the picture moves.
 pub async fn run_video(
     cfg: Arc<Config>,
     requests: tokio::sync::mpsc::Receiver<VideoRequest>,
     out: Sender<EncodedVideo>,
+    meter: Arc<PictureMeter>,
     shutdown: Shutdown,
 ) -> Result<(), MediaError> {
     let media = cfg.media.clone();
     let fit = move |mode, wanted: &dyn Fn() -> bool| capture::fit_output(&media, mode, wanted);
-    run_video_with(cfg, requests, out, shutdown, fit).await
+    run_video_with(cfg, requests, out, meter, shutdown, fit).await
 }
 
 /// [`run_video`], with what sets the size of the output.
@@ -100,6 +103,7 @@ async fn run_video_with(
     cfg: Arc<Config>,
     mut requests: tokio::sync::mpsc::Receiver<VideoRequest>,
     out: Sender<EncodedVideo>,
+    meter: Arc<PictureMeter>,
     mut shutdown: Shutdown,
     fit: impl FnOnce(OutputMode, &dyn Fn() -> bool) -> Result<(), MediaError> + Send + 'static,
 ) -> Result<(), MediaError> {
@@ -111,6 +115,7 @@ async fn run_video_with(
         () = fit_first(move |wanted| fit(standby, wanted), FIT_WAIT) => {}
     }
     let mut sup = Supervisor::new(cfg, out, ends_tx);
+    sup.meter = meter;
     let mut control = VideoControl::new();
     let retry = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(retry);
@@ -224,6 +229,7 @@ struct Supervisor {
     cfg: Arc<Config>,
     out: Sender<EncodedVideo>,
     ends: UnboundedSender<WorkerEnd>,
+    meter: Arc<PictureMeter>,
     worker: Option<Worker>,
     display: Option<DisplayInfo>,
     retry_at: Option<tokio::time::Instant>,
@@ -241,6 +247,7 @@ impl Supervisor {
             cfg,
             out,
             ends,
+            meter: Arc::default(),
             worker: None,
             display: None,
             retry_at: None,
@@ -385,6 +392,7 @@ impl Supervisor {
             display,
             self.out.clone(),
             self.ends.clone(),
+            self.meter.clone(),
         ) {
             Ok(worker) => self.worker = Some(worker),
             Err(e) => {
@@ -419,6 +427,7 @@ impl Worker {
         display: DisplayInfo,
         out: Sender<EncodedVideo>,
         ends: UnboundedSender<WorkerEnd>,
+        meter: Arc<PictureMeter>,
     ) -> Result<Self, MediaError> {
         let (commands, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -430,7 +439,7 @@ impl Worker {
                 // A panic must still be reported, or the supervisor would never restart
                 // the worker and the session would silently stop getting video.
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    video_thread(&cfg, display, &rx, &out, &thread_stop)
+                    video_thread(&cfg, display, &rx, &out, &thread_stop, meter)
                 }))
                 .unwrap_or_else(|_| {
                     tracing::error!("video thread panicked; it will be restarted");
@@ -524,6 +533,7 @@ impl Delivery {
 struct Feed {
     state: Mutex<FeedState>,
     changed: Condvar,
+    meter: Arc<PictureMeter>,
 }
 
 #[derive(Default)]
@@ -634,9 +644,16 @@ impl Feed {
         }
         let wait = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
         state.waits_us.push(wait);
+        let most = covers_most(&frame);
+        if most {
+            self.meter.drawn(frame.drawn_at);
+        }
         if let Some(old) = state.newest.take() {
             frame.damage.merge(old.damage);
             state.replaced += 1;
+            if most {
+                self.meter.replaced();
+            }
         }
         state.newest = Some(frame);
         self.changed.notify_all();
@@ -646,6 +663,13 @@ impl Feed {
         self.lock().ended = Some(error);
         self.changed.notify_all();
     }
+}
+
+/// At least half of the picture changed: an app that moves, not the clock beside it.
+fn covers_most(frame: &CapturedFrame) -> bool {
+    let whole = u64::from(frame.width) * u64::from(frame.height);
+    let changed = frame.damage.within(frame.width, frame.height);
+    changed.is_some_and(|r| u64::from(r.width) * u64::from(r.height) * 2 >= whole)
 }
 
 /// Stops the capture thread when the encode thread leaves, also by a panic.
@@ -675,6 +699,7 @@ fn capture_loop(
         let round = match feed.next_job() {
             CaptureJob::Stop => return Ok(()),
             CaptureJob::Held => {
+                feed.meter.broke_off();
                 asked = None;
                 continue;
             }
@@ -684,6 +709,7 @@ fn capture_loop(
                     height = mode.height,
                     "our screen has a new place in the stream; opening the capture again"
                 );
+                feed.meter.broke_off();
                 source = open(mode)?;
                 asked = None;
                 continue;
@@ -712,14 +738,23 @@ fn with_capture<R>(
     source: Box<dyn FrameSource>,
     open: &OpenSource<'_>,
     fps: u32,
+    meter: Arc<PictureMeter>,
     encode: impl FnOnce(&Feed) -> Result<R, MediaError>,
 ) -> Result<R, MediaError> {
-    let feed = Feed::default();
+    let feed = Feed {
+        meter,
+        ..Feed::default()
+    };
+    // A capture before this one has ended.
+    feed.meter.broke_off();
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&feed);
         std::thread::Builder::new()
             .name("carlink-capture".into())
             .spawn_scoped(scope, || {
+                // It works for a moment for each picture. When a busy app makes it wait,
+                // the picture misses its turn for the car.
+                set_nice(ENCODE_NICE, "video capture");
                 let result =
                     catch_unwind(AssertUnwindSafe(|| capture_loop(source, open, fps, &feed)));
                 match result {
@@ -762,13 +797,14 @@ fn video_thread(
     commands: &Receiver<WorkerCommand>,
     out: &Sender<EncodedVideo>,
     stop: &AtomicBool,
+    meter: Arc<PictureMeter>,
 ) -> Result<(), MediaError> {
     let settings = EncoderSettings::for_display(cfg, display);
     let open = |mode| capture::make_source(&cfg.media, mode);
     let source = open(output_mode(&settings, display))?;
     log_stream_size(&cfg.carplay.video, display, &settings);
     let capture = source.name();
-    with_capture(source, &open, settings.fps, |feed| {
+    with_capture(source, &open, settings.fps, meter, |feed| {
         // Only now: the capture thread would inherit both, and an encoder process should.
         pin_to_core(cfg.media.encoder_core);
         set_nice(ENCODE_NICE, "video encoder");
@@ -1713,17 +1749,23 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let settings = loop_settings();
             let shown = DisplayInfo::new(settings.width, settings.height, 30);
-            with_capture(Box::new(source), &no_other_source, settings.fps, |feed| {
-                run_loop(
-                    &settings,
-                    shown,
-                    feed,
-                    &mut encoder,
-                    &cmd_rx,
-                    &out_tx,
-                    &stop,
-                )
-            })
+            with_capture(
+                Box::new(source),
+                &no_other_source,
+                settings.fps,
+                Arc::default(),
+                |feed| {
+                    run_loop(
+                        &settings,
+                        shown,
+                        feed,
+                        &mut encoder,
+                        &cmd_rx,
+                        &out_tx,
+                        &stop,
+                    )
+                },
+            )
         });
         Harness {
             commands,
@@ -2173,19 +2215,25 @@ mod tests {
         let (commands, cmd_rx) = std_mpsc::channel();
         let (out_tx, mut out) = tokio::sync::mpsc::channel(256);
         let thread = std::thread::spawn(move || {
-            with_capture(Box::new(source), &no_other_source, 30, |feed| {
-                let stop = AtomicBool::new(false);
-                let shown = DisplayInfo::new(W, H, 30);
-                run_loop(
-                    &settings,
-                    shown,
-                    feed,
-                    &mut encoder,
-                    &cmd_rx,
-                    &out_tx,
-                    &stop,
-                )
-            })
+            with_capture(
+                Box::new(source),
+                &no_other_source,
+                30,
+                Arc::default(),
+                |feed| {
+                    let stop = AtomicBool::new(false);
+                    let shown = DisplayInfo::new(W, H, 30);
+                    run_loop(
+                        &settings,
+                        shown,
+                        feed,
+                        &mut encoder,
+                        &cmd_rx,
+                        &out_tx,
+                        &stop,
+                    )
+                },
+            )
         });
         let mut arrived = Vec::new();
         while arrived.len() < 91 {
@@ -2220,6 +2268,32 @@ mod tests {
             seen.push((fps, p95));
         }
         panic!("too slow in every run: {seen:?}");
+    }
+
+    #[test]
+    fn only_a_picture_that_is_mostly_new_counts_as_movement() {
+        let feed = Feed::default();
+        let start = Instant::now();
+        let show = |ms, damage| {
+            let frame = CapturedFrame {
+                damage,
+                drawn_at: start + Duration::from_millis(ms),
+                ..picture((8, 8), vec![0; 256])
+            };
+            feed.publish(frame, 0, Duration::ZERO);
+        };
+        // A clock beside a map that stands still.
+        for n in 0..10 {
+            show(n * 33, Damage::part(0, 0, 2, 2));
+        }
+        assert_eq!(feed.meter.take().drawn, 0);
+        // The map beside the side bar, and nobody takes the pictures.
+        show(400, Damage::part(1, 0, 7, 8));
+        show(440, Damage::Whole);
+        show(480, Damage::part(1, 0, 7, 8));
+        let seen = feed.meter.take();
+        assert_eq!((seen.drawn, seen.replaced), (2, 3));
+        assert_eq!(seen.moving, Duration::from_millis(80));
     }
 
     #[test]
@@ -2272,7 +2346,7 @@ mod tests {
                 first: true,
             };
             let source = Box::new(Failing(panics));
-            let result = with_capture(source, &no_other_source, 30, |feed| {
+            let result = with_capture(source, &no_other_source, 30, Arc::default(), |feed| {
                 let stop = AtomicBool::new(false);
                 let shown = DisplayInfo::new(W, H, 30);
                 run_loop(
@@ -2337,7 +2411,7 @@ mod tests {
                 still(mode)
             };
             let source = still(output_mode(&settings, first)).unwrap();
-            with_capture(source, &open, settings.fps, |feed| {
+            with_capture(source, &open, settings.fps, Arc::default(), |feed| {
                 let stop = AtomicBool::new(false);
                 run_loop(
                     &settings,
@@ -2396,17 +2470,23 @@ mod tests {
             data: vec![255u8; (W * H * 4) as usize],
         };
         let thread = std::thread::spawn(move || {
-            with_capture(Box::new(source), &no_other_source, 30, |feed| {
-                run_loop(
-                    &loop_settings(),
-                    part_of_stream((2, 2), (2, 2)),
-                    feed,
-                    &mut encoder,
-                    &cmd_rx,
-                    &out,
-                    &AtomicBool::new(false),
-                )
-            })
+            with_capture(
+                Box::new(source),
+                &no_other_source,
+                30,
+                Arc::default(),
+                |feed| {
+                    run_loop(
+                        &loop_settings(),
+                        part_of_stream((2, 2), (2, 2)),
+                        feed,
+                        &mut encoder,
+                        &cmd_rx,
+                        &out,
+                        &AtomicBool::new(false),
+                    )
+                },
+            )
         });
         assert!(next_unit(&mut units, Duration::from_secs(3)).is_some_and(|u| is_key(&u)));
         commands.send(WorkerCommand::Stop).unwrap();
@@ -2548,7 +2628,14 @@ mod tests {
             tell.send((mode, wanted(), queue.capacity())).unwrap();
             Ok(())
         };
-        let task = tokio::spawn(run_video_with(Arc::new(cfg), req_rx, out_tx, shutdown, fit));
+        let task = tokio::spawn(run_video_with(
+            Arc::new(cfg),
+            req_rx,
+            out_tx,
+            Arc::default(),
+            shutdown,
+            fit,
+        ));
         drop(req_tx);
         let end = tokio::time::timeout(Duration::from_secs(10), task).await;
         end.expect("it ends with its requests").unwrap().unwrap();
@@ -2565,7 +2652,13 @@ mod tests {
         let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(4);
         let (_handle, shutdown) = carlink_core::shutdown::ShutdownHandle::new();
-        let task = tokio::spawn(run_video(Arc::new(cfg), req_rx, out_tx, shutdown));
+        let task = tokio::spawn(run_video(
+            Arc::new(cfg),
+            req_rx,
+            out_tx,
+            Arc::default(),
+            shutdown,
+        ));
         req_tx
             .send(VideoRequest::Start {
                 display: DisplayInfo::new(64, 32, 30),

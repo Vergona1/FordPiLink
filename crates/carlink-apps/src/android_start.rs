@@ -175,6 +175,7 @@ const fn shown_phase(phase: Phase, before: AndroidPhase) -> AndroidPhase {
 async fn tell(android: Arc<Waydroid>, events: EventBus) {
     let (mut phase, mut opening, mut drawing) =
         (android.phase(), android.opening(), android.drawing());
+    let mut fitting = android.refitting();
     let mut told = AndroidStatus::default();
     loop {
         let now = AndroidStatus {
@@ -184,6 +185,10 @@ async fn tell(android: Arc<Waydroid>, events: EventBus) {
                 .as_ref()
                 .map(|(_, p)| AppId::from_package(p)),
             drawing: drawing
+                .borrow_and_update()
+                .as_ref()
+                .map(|(_, p)| AppId::from_package(p)),
+            fitting: fitting
                 .borrow_and_update()
                 .as_ref()
                 .map(|(_, p)| AppId::from_package(p)),
@@ -197,6 +202,7 @@ async fn tell(android: Arc<Waydroid>, events: EventBus) {
             changed = phase.changed() => changed,
             changed = opening.changed() => changed,
             changed = drawing.changed() => changed,
+            changed = fitting.changed() => changed,
         };
         if changed.is_err() {
             return;

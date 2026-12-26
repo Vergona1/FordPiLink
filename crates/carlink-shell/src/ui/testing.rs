@@ -213,6 +213,11 @@ mod screens {
             ("display", |app| app.open(Screen::Display)),
             ("side bar", |app| app.open(Screen::SideBar)),
             ("wi-fi", |app| app.open(Screen::Wifi)),
+            ("starlink", |app| app.open(Screen::Starlink)),
+            ("starlink trouble", |app| {
+                assert!(app.show_page("starlink-trouble"))
+            }),
+            ("starlink off", |app| assert!(app.show_page("starlink-off"))),
             ("wi-fi off", |app| assert!(app.show_page("wifi-off"))),
             ("network", |app| assert!(app.show_page("wifi-network"))),
             ("network in use", |app| {
@@ -459,7 +464,9 @@ mod screens {
                     let least = g.px(sizes::MIN_TOUCH).max(sizes::SCALED_MIN_TOUCH) - 0.6;
                     let all = stage.targets();
                     assert!(
-                        all.len() >= 2 || name == "vehicle" || name == "about",
+                        all.len() >= 2
+                            || ["vehicle", "about"].contains(&name)
+                            || name.starts_with("starlink"),
                         "{name}"
                     );
                     for (i, (r, what)) in all.iter().enumerate() {

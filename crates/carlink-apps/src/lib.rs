@@ -68,6 +68,7 @@ pub mod spotify_device;
 pub mod spotify_local;
 pub mod spotify_pages;
 pub mod spotify_pictures;
+pub mod starlink;
 pub mod store;
 pub mod tailnet;
 #[cfg(test)]
@@ -173,6 +174,9 @@ pub struct Apps {
     /// The next turn, sent again each second while there is one; `None` unless
     /// `nav.control.turns` is on. See [`turns::Turns::watch`].
     pub turns: Option<watch::Receiver<Option<Guidance>>>,
+    /// Ends at shutdown when the browser with the Starlink account has written down its
+    /// cookies and is gone.
+    pub account_window: tokio::task::JoinHandle<()>,
 }
 
 impl std::fmt::Debug for Apps {
@@ -402,11 +406,29 @@ pub async fn start(
         sign_in_hosts(&cfg),
         return_ports(&cfg),
     ));
+    let account = Arc::new(starlink::AccountWindow::new(
+        cfg.apps.starlink.clone(),
+        cfg.apps.youtube.clone(),
+        session_env.clone(),
+        deps.events.clone(),
+    ));
+    let account = {
+        let (window, stop, events) = (account.clone(), shutdown.clone(), deps.events.clone());
+        // Subscribed here, so that the first run misses nothing.
+        let mut first = Some(events.subscribe());
+        let watched = keep_running("Starlink account", shutdown.clone(), move || {
+            let news = first.take().unwrap_or_else(|| events.subscribe());
+            window.clone().run(news, stop.clone())
+        });
+        (account, tokio::spawn(watched))
+    };
+    let (account, account_window) = account;
     let launcher = Arc::new(launcher::Launcher::new(
         cfg.clone(),
         host.clone(),
         youtube.clone(),
         sign_in.clone(),
+        account,
         nav.clone(),
         deps.events.clone(),
     ));
@@ -638,6 +660,7 @@ pub async fn start(
         wishes,
         setup,
         turns,
+        account_window,
     })
 }
 

@@ -18,9 +18,9 @@ use carlink_core::ipc::{
 };
 use carlink_core::vehicle::MotionState;
 use carlink_core::{
-    AndroidPhase, AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DisplayInfo,
-    NavAction, NavApp, NavDelivery, NavOutcome, Place, ServiceError, ShellCommand, TextField,
-    ToastLevel, WaitingCall,
+    AndroidPhase, AppId, AssistantPhase, CallState, CallStatus, ContactsRead, DishAlert,
+    DishContact, DishState, DisplayInfo, NavAction, NavApp, NavDelivery, NavOutcome, Place,
+    ServiceError, ShellCommand, StarlinkStatus, TextField, ToastLevel, WaitingCall,
 };
 
 use crate::args::{ExternalMode, Options, SIZE_RANGE};
@@ -687,6 +687,11 @@ impl ShellApp {
             // Its connection is made anew; the daemon tells when it is there.
             _ if app == AppId::Spotify => self.send(command),
             TileAction::Launch(app) => self.bring_up(app, command),
+            // Its page stays, and the account behind it starts anew.
+            TileAction::Open(screen @ Screen::Starlink) => {
+                self.send(command);
+                self.open(screen);
+            }
             // A screen of ours has nothing to start anew.
             TileAction::Open(_) | TileAction::Assistant => {}
         }
@@ -982,7 +987,8 @@ impl ShellApp {
             | Screen::Display
             | Screen::SideBar
             | Screen::BluetoothSwitches
-            | Screen::Pairing => {}
+            | Screen::Pairing
+            | Screen::Starlink => {}
         }
     }
 
@@ -1024,6 +1030,9 @@ impl ShellApp {
                     // Back belongs to the site: from a video to the list. The
                     // daemon goes home when there is no page to go back to.
                     self.send(ShellCommand::Video(VideoCommand::Back));
+                } else if self.state.foreground == Some(AppId::StarlinkAccount) {
+                    // The same, but behind its first page is the page of the dish.
+                    self.send(ShellCommand::AccountBack);
                 } else if self.state.external_foreground() {
                     // Back from an app shows the shell screen it was opened from,
                     // such as Settings after a sign-in page.
@@ -1119,11 +1128,16 @@ impl ShellApp {
         }
     }
 
-    /// The text field that has the focus on the YouTube site or on a sign-in page.
+    /// The text field that has the focus on the YouTube site or on another web page.
     fn page_field(&self) -> Option<TextField> {
         if self.youtube_page_visible() {
             self.state.video.text_field.clone()
-        } else if self.state.foreground == Some(AppId::Browser) {
+        } else if self
+            .state
+            .foreground
+            .as_ref()
+            .is_some_and(AppId::is_web_page)
+        {
             self.state.sign_in_field.clone()
         } else {
             None
@@ -1786,6 +1800,29 @@ impl ShellApp {
                     lists.favourites_read = ContactsRead::NotYet;
                     lists.calls_read = ContactsRead::NotYet;
                 }
+            }
+            (None, "starlink-off" | "starlink-new" | "starlink-asking" | "starlink-trouble") => {
+                self.open(Screen::Starlink);
+                self.state.starlink = match name {
+                    "starlink-off" => StarlinkStatus::without_answer(DishContact::Unreachable),
+                    "starlink-new" => StarlinkStatus::without_answer(DishContact::Unreadable),
+                    "starlink-asking" => StarlinkStatus::default(),
+                    _ => StarlinkStatus {
+                        contact: DishContact::Reached,
+                        state: DishState::Obstructed,
+                        obstructed: Some(true),
+                        obstructed_pct: Some(12.0),
+                        down_bps: Some(380_000.0),
+                        latency_ms: Some(1_240.0),
+                        uptime_s: Some(100 * 3600),
+                        alerts: vec![
+                            DishAlert::UpdateWaiting,
+                            DishAlert::TooHot,
+                            DishAlert::NotUpright,
+                        ],
+                        ..StarlinkStatus::default()
+                    },
+                };
             }
             (None, "bluetooth-switches") => {
                 self.open(Screen::Bluetooth);
@@ -2629,6 +2666,7 @@ mod tests {
                 Screen::BluetoothSwitches,
                 Screen::Pairing,
                 Screen::Wifi,
+                Screen::Starlink,
             ] {
                 for busy in [false, true] {
                     let mut app = demo();
@@ -3230,6 +3268,7 @@ mod tests {
             (Screen::Fuel, AppId::Search),
             (Screen::Pairing, AppId::Settings),
             (Screen::Wifi, AppId::Settings),
+            (Screen::Starlink, AppId::Starlink),
         ] {
             app.open(screen);
             app.pump(0);
@@ -3932,6 +3971,30 @@ mod tests {
         };
         assert_eq!(app.sent.last(), Some(&typed));
         assert_eq!(app.type_sheet, None);
+    }
+
+    #[test]
+    fn the_starlink_account_has_the_keyboard_and_its_own_way_back() {
+        let mut app = demo();
+        app.pump(0);
+        app.open(Screen::Starlink);
+        app.state.foreground = Some(AppId::StarlinkAccount);
+        assert_eq!(app.front_app(), Some(AppId::Starlink));
+        assert!(!app.sheet_takes_speech(), "it can be a password");
+        app.state.sign_in_field = Some(TextField::default());
+        app.watch_page_field();
+        assert_eq!(app.sheet_field, Some(false));
+        assert!(app.sheet_takes_speech());
+        app.apply(UiAction::TypeSheet(false));
+        app.apply(UiAction::Back);
+        assert_eq!(app.sent.last(), Some(&ShellCommand::AccountBack));
+        // A new start leads to the page of the dish.
+        app.apply(UiAction::RestartApp(AppId::Starlink));
+        assert_eq!(app.stack.current(), Screen::Starlink);
+        let restart = ShellCommand::RestartApp {
+            app: AppId::Starlink,
+        };
+        assert!(app.sent.contains(&restart));
     }
 
     #[test]

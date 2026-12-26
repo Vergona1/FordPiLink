@@ -1166,6 +1166,12 @@ car's `CoreEvent::NightMode`. `carlink-intent night yes|no` tells it after 5 s w
 each start of Android, never before the car has said it, and never while a route may run
 (`NavigationService::may_have_route`): an app that has run counts as one until it is in front with its plain map.
 
+**Starlink** is a screen of the shell (`AppId::Starlink`) and a browser window (`AppId::StarlinkAccount`) with
+its own profile. The daemon asks the dish only while that screen is in front and tells `ShellEvent::Starlink`.
+Back over the window is `ShellCommand::AccountBack`; without a page to go back to the daemon brings
+`AppId::Starlink` to the front. Text fields and typing go the way of the sign-in page
+(`AppId::is_web_page`). See `docs/STARLINK.md`.
+
 **YouTube open / bring back** is `ShellCommand::Launch { app: AppId::YouTube }`: the launcher starts
 Chromium when it is missing and otherwise only raises its window. There is no second command.
 
@@ -1547,6 +1553,7 @@ is optional. The generated reference with all defaults is `deploy/carlink.exampl
 | `[media]` | media | Wayland socket, capture and encoder back ends, encoder core/threads, `ffmpeg_path`, `x264_preset`, captured `output_name` and its rate `output_hz` (0: as the car), uinput device, `pw-*` paths, sink and source names, block size, silence gate |
 | `[shell]` | shell, daemon | `title = "FordPiLink"`, `ipc_addr` (loopback only), spawn command, bench size, theme, `map_quality = "automatic"` (or `sharp`, `balanced`, `smooth`), scale, minimum touch target, banner time |
 | `[apps.waydroid]`, `[apps.youtube]`, `[apps.spotify]` | apps | commands, timeouts, `dock_px = 148`, intent method, mock location method (`auto`, `companion`, `shell`) and companion package, `smooth_location = true`, `location_hz = 2` (1 to 5), `car_position_delay_ms = 800` (0 to 3000), `quiet_apps = true` (no banners, no floating maps), `redraw_after_resize = true`, Chromium profile / DevTools port / allowed hosts / quality cap, Spotify client id, `refresh_token_file`, device name, Connect device switch |
+| `[apps.starlink]` | apps, daemon | `account_url`, `profile_dir`, `dish_addr = "192.168.100.1:9200"`, `page_scale_pct`, `dark`, `close_after_min = 10` |
 | `[nav]`, `.geocoder`, `.link_expansion`, `.control` | apps | default app, arrival policy, recents, home / work, provider order, base URLs and key files, short-link allow-list and limits, fuel radius rules; `.control`: operating the apps by voice (`enabled`), corrected Waze labels (`waze_labels`), `diagnostic` |
 | `[http]` | apps | interface / bind address, port 8787, hostname, pairing code TTL and lockout, token store, rate limits, body limits |
 | `[phone]` | phone | backend (`auto`, `pipewire_telephony`, `ofono`), adapter, `alias = "FordPiLink"`, pairing timeout, `bluetooth`, `auto_connect`, `play_audio` and `to_spotify` (switches in Settings), PBAP and its refresh, ringtone, `bridge_audio`, `hfp_input_node_pattern` / `hfp_output_node_pattern` |

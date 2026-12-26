@@ -290,6 +290,8 @@ pub struct AppsConfig {
     pub waydroid: WaydroidConfig,
     /// YouTube in Chromium.
     pub youtube: YouTubeConfig,
+    /// Starlink: the dish and the account.
+    pub starlink: StarlinkConfig,
     /// Spotify.
     pub spotify: SpotifyConfig,
 }
@@ -475,6 +477,42 @@ impl Default for YouTubeConfig {
             page_scale_pct: 150,
             max_height: 720,
             command_timeout_ms: 4_000,
+        }
+    }
+}
+
+/// `[apps.starlink]`: the state of the dish, and the account website in a browser window
+/// of its own. The browser itself is the one of `[apps.youtube]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StarlinkConfig {
+    /// Offer Starlink.
+    pub enabled: bool,
+    /// Where the account opens; https.
+    pub account_url: String,
+    /// Chromium profile of the account. The sign-in is kept in it.
+    pub profile_dir: PathBuf,
+    /// Address and port of the dish in its own network.
+    pub dish_addr: String,
+    /// Size of the account pages in percent, so that their controls suit a finger.
+    pub page_scale_pct: u16,
+    /// Ask the site for its dark look.
+    pub dark: bool,
+    /// The account window is closed after this many minutes behind another app, which
+    /// gives its memory back. The sign-in stays.
+    pub close_after_min: u32,
+}
+
+impl Default for StarlinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            account_url: "https://starlink.com/account".into(),
+            profile_dir: PathBuf::from("/var/lib/carlink/chromium-starlink"),
+            dish_addr: "192.168.100.1:9200".into(),
+            page_scale_pct: 150,
+            dark: true,
+            close_after_min: 10,
         }
     }
 }

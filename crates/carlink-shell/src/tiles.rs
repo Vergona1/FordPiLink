@@ -42,7 +42,7 @@ pub const MAX_ANDROID_TILES: usize = 40;
 /// Usual order of the grid. The daemon may disable these through [`AppInfo`] and
 /// add Android apps by package (see [`launcher_tiles`]); the shell never invents
 /// an app the daemon did not list.
-const CATALOGUE: [(AppId, &str, IconKind); 8] = [
+const CATALOGUE: [(AppId, &str, IconKind); 9] = [
     (AppId::Search, "Destination", IconKind::Flag),
     (AppId::Waze, "Waze", IconKind::Waze),
     (AppId::GoogleMaps, "Google Maps", IconKind::Maps),
@@ -51,6 +51,8 @@ const CATALOGUE: [(AppId, &str, IconKind); 8] = [
     (AppId::Phone, "Phone", IconKind::Phone),
     (AppId::Assistant, "Assistant", IconKind::Assistant),
     (AppId::Settings, "Settings", IconKind::Settings),
+    // The last one, so that no other icon moved when it came.
+    (AppId::Starlink, "Starlink", IconKind::Dish),
 ];
 
 /// What a tap on an app's icon does.
@@ -169,7 +171,7 @@ mod tests {
     #[test]
     fn bench_shows_everything_available() {
         let tiles = launcher_tiles(&[]);
-        assert_eq!(tiles.len(), 8);
+        assert_eq!(tiles.len(), 9);
         assert!(tiles.iter().all(|t| t.available && !t.running));
         assert_eq!(tiles[1].action, TileAction::Launch(AppId::Waze));
     }
@@ -194,15 +196,15 @@ mod tests {
             android("com.example.podcasts", "Podcasts again"),
         ];
         let tiles = launcher_tiles(&apps);
-        assert_eq!(tiles.len(), 10);
-        assert_eq!(tiles[8].title, "Podcasts");
-        assert_eq!(tiles[8].icon, IconKind::App);
+        assert_eq!(tiles.len(), 11);
+        assert_eq!(tiles[9].title, "Podcasts");
+        assert_eq!(tiles[9].icon, IconKind::App);
         assert_eq!(
-            tiles[8].action,
+            tiles[9].action,
             TileAction::Launch(AppId::Android("com.example.podcasts".into()))
         );
         assert_eq!(
-            tiles[9].title, "weather",
+            tiles[10].title, "weather",
             "no title: the package's last part"
         );
 
@@ -210,7 +212,7 @@ mod tests {
         for i in 0..60 {
             apps.push(android(&format!("com.example.app{i}"), "App"));
         }
-        assert_eq!(launcher_tiles(&apps).len(), 8 + MAX_ANDROID_TILES);
+        assert_eq!(launcher_tiles(&apps).len(), 9 + MAX_ANDROID_TILES);
     }
 
     #[test]

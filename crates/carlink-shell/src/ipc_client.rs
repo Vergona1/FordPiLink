@@ -69,6 +69,7 @@ pub fn command_name(command: &ShellCommand) -> &'static str {
         ShellCommand::RestartAll => "restart_all",
         ShellCommand::TurnMapWithCar => "turn_map_with_car",
         ShellCommand::GoHome => "go_home",
+        ShellCommand::AccountBack => "account_back",
         ShellCommand::Zoom { .. } => "zoom",
         ShellCommand::SwitchScreenSize => "switch_screen_size",
         ShellCommand::ScreenChanged { .. } => "screen_changed",

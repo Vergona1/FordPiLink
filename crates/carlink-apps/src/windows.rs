@@ -33,6 +33,8 @@ pub enum Window {
     YouTube,
     /// The browser window of a sign-in page.
     SignIn,
+    /// The browser window with the Starlink account.
+    Starlink,
     /// The Waydroid window of the app with this package: each has its own, and
     /// raising another one brings that app to the front inside Android too.
     Android(String),
@@ -47,6 +49,7 @@ impl Window {
         match app {
             AppId::YouTube => Self::YouTube,
             AppId::Browser => Self::SignIn,
+            AppId::StarlinkAccount => Self::Starlink,
             AppId::Waze => Self::Android(NavApp::Waze.package().to_owned()),
             AppId::GoogleMaps => Self::Android(NavApp::GoogleMaps.package().to_owned()),
             AppId::Android(package) => Self::Android(package.clone()),
@@ -73,15 +76,19 @@ impl Window {
     ///
     /// Chromium names an `--app=` window after the host of its page
     /// (`chrome-www.youtube.com__-Default`); the sign-in window starts on a
-    /// `data:` page, so it is the Chromium window without YouTube in it.
+    /// `data:` page, so it is the Chromium window with neither YouTube nor Starlink
+    /// in it.
     pub fn matches(&self, app_id: &str, title: &str) -> bool {
         let id = app_id.to_ascii_lowercase();
         let title = title.to_ascii_lowercase();
         let browser = id.contains("chrom");
         let youtube = id.contains("youtube") || (browser && title.contains("youtube"));
+        // Only the name: a video may be about Starlink.
+        let starlink = browser && id.contains("starlink");
         match self {
-            Self::YouTube => youtube,
-            Self::SignIn => browser && !youtube,
+            Self::YouTube => youtube && !starlink,
+            Self::SignIn => browser && !youtube && !starlink,
+            Self::Starlink => starlink,
             // Without a package it is the one window of the whole of Android.
             Self::Android(package) => match id.strip_prefix("waydroid") {
                 Some("") => true,
@@ -473,6 +480,8 @@ mod tests {
     fn external_apps_have_their_window_and_the_shell_has_the_rest() {
         assert_eq!(Window::of(&AppId::YouTube), Window::YouTube);
         assert_eq!(Window::of(&AppId::Browser), Window::SignIn);
+        assert_eq!(Window::of(&AppId::StarlinkAccount), Window::Starlink);
+        assert_eq!(Window::of(&AppId::Starlink), Window::Shell);
         assert_eq!(Window::of(&AppId::Waze), Window::Android("com.waze".into()));
         assert_eq!(
             Window::of(&AppId::Android("com.example".into())),

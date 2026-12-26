@@ -531,6 +531,13 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     restarting("sign-in state", &shutdown, move || {
         watch::sign_in(src.clone(), stop_rx.clone())
     });
+    if cfg.apps.starlink.enabled {
+        let (screen, stop_rx) = (hub.clone(), shutdown.clone());
+        let addr = cfg.apps.starlink.dish_addr.clone();
+        restarting("Starlink dish", &shutdown, move || {
+            watch::starlink(screen.clone(), addr.clone(), stop_rx.clone())
+        });
+    }
     let stop_rx = shutdown.clone();
     restarting("settings state", &shutdown, move || {
         watch::settings(sources.clone(), stop_rx.clone())
@@ -618,6 +625,7 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     let last_drive = tokio::spawn(keep_running("last drive", shutdown.clone(), move || {
         last_drive.clone().run(stop_rx.clone())
     }));
+    let account_window = apps.account_window;
     let services = Arc::new(ipc::Services {
         hub: hub.clone(),
         events: events.clone(),
@@ -702,7 +710,14 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
     // The truck cuts the power soon after the USB port is given back.
     flush::at_stop(&cfg.general.data_dir).await;
     stop.trigger();
-    finish(usb, vec![host, carplay_task, assistant_task, last_drive]).await;
+    let others = vec![
+        host,
+        carplay_task,
+        assistant_task,
+        last_drive,
+        account_window,
+    ];
+    finish(usb, others).await;
     if let Some(what) = failure {
         // systemd starts the daemon again.
         anyhow::bail!("{what}");

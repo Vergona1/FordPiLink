@@ -36,6 +36,8 @@ pub enum Screen {
     Pairing,
     /// The switch of the Wi-Fi, its networks and their passwords.
     Wifi,
+    /// The state of the Starlink dish, and the way to the account.
+    Starlink,
 }
 
 impl Screen {
@@ -55,6 +57,7 @@ impl Screen {
             Self::BluetoothSwitches => "Bluetooth",
             Self::Pairing => "Pairing",
             Self::Wifi => "Wi-Fi",
+            Self::Starlink => "Starlink",
         }
     }
 
@@ -69,6 +72,7 @@ impl Screen {
             Self::NowPlaying => AppId::NowPlaying,
             Self::Video => return None,
             Self::Phone => AppId::Phone,
+            Self::Starlink => AppId::Starlink,
             Self::Settings
             | Self::Display
             | Self::SideBar
@@ -88,6 +92,7 @@ impl Screen {
             AppId::YouTube => Self::Video,
             AppId::Phone => Self::Phone,
             AppId::Settings => Self::Settings,
+            AppId::Starlink => Self::Starlink,
             _ => return None,
         })
     }

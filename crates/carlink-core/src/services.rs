@@ -298,7 +298,12 @@ pub trait AppLauncher: Send + Sync {
         let _ = url;
         Err(ServiceError::not_supported("there is no browser here"))
     }
-    /// The text field the user tapped on the sign-in page, if any.
+    /// One page back in the Starlink account window. `false`: this is its first page.
+    async fn account_back(&self) -> ServiceResult<bool> {
+        Ok(false)
+    }
+    /// The text field the user tapped on the web page in front (a sign-in page or the
+    /// Starlink account), if any.
     async fn sign_in_field(&self) -> ServiceResult<Option<TextField>> {
         Ok(None)
     }

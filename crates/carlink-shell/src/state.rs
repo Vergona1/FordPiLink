@@ -15,7 +15,7 @@ use carlink_core::{
     AndroidStatus, AppId, AppInfo, AssistantUiState, CallKind, CallState, CallStatus, Contact,
     Destination, DictationPhase, DictationState, DisplayInfo, LinkStatus, MusicItem, MusicPage,
     NavOutcome, NavStatus, NowPlaying, PhoneLists, Place, PlaceSuggestion, ServiceError,
-    ShellEvent, SpotifyStatus, TextField, ToastLevel, VideoItem, VideoStatus,
+    ShellEvent, SpotifyStatus, StarlinkStatus, TextField, ToastLevel, VideoItem, VideoStatus,
 };
 
 use crate::wish::{self, Wishes};
@@ -282,6 +282,8 @@ pub struct ShellState {
     pub video: VideoStatus,
     /// The text field the user tapped on the sign-in page.
     pub sign_in_field: Option<TextField>,
+    /// How the Starlink dish is. Only told while its page is open.
+    pub starlink: StarlinkStatus,
     /// Latest YouTube search results.
     pub video_results: Vec<VideoItem>,
     /// The newest search was answered without a video.
@@ -363,6 +365,7 @@ impl Default for ShellState {
             pictures: Vec::new(),
             video: VideoStatus::default(),
             sign_in_field: None,
+            starlink: StarlinkStatus::default(),
             video_results: Vec::new(),
             no_videos: false,
             call: CallState::default(),
@@ -521,6 +524,7 @@ impl ShellState {
             ShellEvent::Picture { url, data } => self.pictures.push((url, data)),
             ShellEvent::Video(status) => self.video = status,
             ShellEvent::SignInField { field } => self.sign_in_field = field,
+            ShellEvent::Starlink(status) => self.starlink = status,
             ShellEvent::VideoResults { request_id, items } => {
                 if self.expected.videos == Some(request_id) {
                     self.expected.videos = None;

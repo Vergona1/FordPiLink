@@ -194,6 +194,7 @@ pub const BUILTIN_APPS: &[&str] = &[
     "phone",
     "now_playing",
     "settings",
+    "starlink",
 ];
 
 /// The names `open_app` accepts for this configuration: the built-in screens, then the title
@@ -2378,6 +2379,7 @@ mod tests {
                 "google_maps",
                 "spotify",
                 "youtube",
+                "starlink",
                 "Gaia GPS",
                 "all"
             ])

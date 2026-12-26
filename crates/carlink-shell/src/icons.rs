@@ -143,6 +143,8 @@ pub enum IconKind {
     CallOut,
     /// Star, filled: the favourites.
     Star,
+    /// A dish that hears a satellite (Starlink launcher tile).
+    Dish,
 }
 
 impl IconKind {
@@ -209,6 +211,7 @@ impl IconKind {
         Self::CallIn,
         Self::CallOut,
         Self::Star,
+        Self::Dish,
     ];
 
     /// A short name for logs and accessibility labels.
@@ -275,6 +278,7 @@ impl IconKind {
             Self::CallIn => "incoming call",
             Self::CallOut => "outgoing call",
             Self::Star => "favourites",
+            Self::Dish => "satellite dish",
         }
     }
 }
@@ -982,6 +986,14 @@ fn sign(kind: IconKind) -> Drawing {
             d.heavy(&[(3.6, 20.4), (20.0, 4.0)])
                 .heavy(&[(8.4, 4.0), (20.0, 4.0), (20.0, 15.6)])
         }
+        IconKind::Dish => {
+            let mut bowl = arc(8.8, 14.4, 6.6, 45.0, 225.0);
+            bowl.push(bowl[0]);
+            d.area(0.9, &bowl)
+                .line(&[(8.8, 14.4), (13.6, 9.6)])
+                .disc(13.6, 9.6, 1.7)
+                .arc(13.6, 9.6, 7.2, -84.0, -6.0)
+        }
         IconKind::Star => {
             let point = |n: u8| {
                 let turn = (f32::from(n) * 36.0 - 90.0).to_radians();
@@ -1576,11 +1588,11 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), total);
-        assert_eq!(total, 61);
+        assert_eq!(total, 62);
     }
 
     /// The apps with a tile of our own drawing.
-    fn apps() -> [AppId; 9] {
+    fn apps() -> [AppId; 10] {
         [
             AppId::Search,
             AppId::Waze,
@@ -1588,6 +1600,7 @@ mod tests {
             AppId::Spotify,
             AppId::YouTube,
             AppId::Phone,
+            AppId::Starlink,
             AppId::Assistant,
             AppId::Settings,
             AppId::Android("com.example.app".into()),
@@ -1621,7 +1634,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         for (name, p) in [("night", Palette::DARK), ("day", Palette::LIGHT)] {
             // Tiles of 170 and 87 px, on the page and on the brightest curve.
-            let mut sheet = image::RgbImage::new(9 * 200 + 20, 660);
+            let mut sheet = image::RgbImage::new(10 * 200 + 20, 660);
             for (_, y, pixel) in sheet.enumerate_pixels_mut() {
                 let ground = if y < 330 { p.background } else { p.curves[1] };
                 pixel.0 = [ground.r(), ground.g(), ground.b()];

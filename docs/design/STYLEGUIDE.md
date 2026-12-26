@@ -367,7 +367,8 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 - Always dark, day and night. The full site, touch enabled, scaled so controls are finger-sized.
 - The window fills everything beside the side bar.
 - **Full screen** is the picture alone, whole, black around it, for Shorts too. One round button of 104 px
-  leads there: in the upper right corner of the picture, beside a Short. The side bar goes at once; a tap on
+  leads there: in the upper right corner of the picture, beside a Short, moved to where it covers no words and no
+  button of the site. The side bar goes at once; a tap on
   the left edge brings it back for five seconds. A tap on the picture shows one row at the bottom for four
   seconds: play or pause, the position, and for a Short the switch "Autoplay". It lies between the two places
   of the side bar.

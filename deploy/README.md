@@ -245,6 +245,7 @@ u-blox receivers with their own USB port are fine.
 | Where | What |
 |---|---|
 | `/boot/firmware/config.txt`, `cmdline.txt` | A marked block with the USB overlay and faster start; `quiet`, no splash screen, no serial console. The originals stay beside them as `*.fordpilink-orig` |
+| Fonts | `fonts-inter`, `fonts-dejavu-core`, and `fonts-noto-color-emoji`, without which emoji on web pages are empty boxes |
 | Services | `carlinkd`, `carlink-compositor` (labwc without a display), `carlink-shell`, and `carlink-probe` (off) |
 | User | `carlink`, without login; owns `/var/lib/carlink` and `/etc/carlink/secrets` |
 | sudo | One rule: `carlink` may run `/usr/libexec/carlink-intent` as root (checked with `visudo`) |

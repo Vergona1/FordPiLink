@@ -95,7 +95,8 @@ preflight() {
 step_packages() {
     local pkgs=(
         # screen
-        labwc wlr-randr chromium ffmpeg fonts-dejavu-core fonts-inter grim wlrctl
+        labwc wlr-randr chromium ffmpeg fonts-dejavu-core fonts-inter
+        fonts-noto-color-emoji grim wlrctl
         libegl1 libgles2 libgl1-mesa-dri libwayland-client0 libwayland-egl1
         libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0
         # sound and phone; dbus-user-session gives the carlink user a session bus

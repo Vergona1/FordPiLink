@@ -6,6 +6,12 @@
     <gap>0</gap>
   </core>
 
+  <!-- Chromium asks for a title bar when it leaves the whole screen, whatever the
+       window rule below says. Apps are always maximised, so none is ever wanted. -->
+  <theme>
+    <maximizedDecoration>none</maximizedDecoration>
+  </theme>
+
   <!-- Room for the dock of carlink-shell; apps are maximised beside it.
        Set by the dock-width option of install.sh. -->
   <margin left="@DOCK@" right="0" top="0" bottom="0" />

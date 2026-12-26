@@ -296,6 +296,7 @@ first=$(snapshot)
 bash install.sh >"$work/log2" 2>&1 || { cat "$work/log2"; fails=$((fails + 1)); }
 check "second install changes nothing (stored options stay)" "$first" "$(snapshot)"
 check "second install is quiet" "" "$(grep -E '^(installed|changed|backup):' "$work/log2" || true)"
+check "emoji have a font" 1 "$(grep -c 'would run: .*apt-get install .* fonts-noto-color-emoji ' "$work/log1")"
 check "arm_freq reached config.txt" 1 "$(grep -c '^arm_freq=1500$' "$root/boot/firmware/config.txt")"
 check "one display overlay is active" 1 "$(grep -c '^dtoverlay=vc4-kms-v3d' "$root/boot/firmware/config.txt")"
 check "boot file copy for a PC" "$config" "$(cat "$root/boot/firmware/config.txt.fordpilink-orig")"

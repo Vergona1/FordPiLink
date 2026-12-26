@@ -18,6 +18,7 @@ phone-facing destination API with its web page.
 | `video_sound.rs`, `video_sound.js` | Pauses the music as soon as a video on the page is heard, however it was started; the page tells it through a DevTools binding |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
 | `youtube/autoplay.rs` | Whether the next Short comes by itself: the choice, and when nothing may move |
+| `youtube/window.rs` | The browser window over the whole screen, and back |
 | `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
@@ -281,13 +282,21 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 
 ## Full screen on YouTube
 
-`youtube/full_screen.js` runs in every page of the site. It asks for full screen for the
-document, not for a player, and makes everything invisible but the `<video>` that shows, which
+`youtube/full_screen.js` runs in every page of the site. It lets the browser window fill the
+screen, not a player, and makes everything invisible but the `<video>` that shows, which
 fills the window with `object-fit: contain`. So it needs no names of the site, and the next
 video, the next Short and a page change inside the site keep it. Nothing is copied: it is the
 same element with the same H.264 stream.
 
-- **In**: the round button over the picture (beside a Short), the site's own button, the
+The Fullscreen API is not used, because Chromium then shows "to exit full screen, press Esc".
+The page asks `youtube/window.rs`, which calls `Browser.setWindowBounds`, and it sees the result
+in `display-mode: fullscreen`. In Chrome 159 without a window that command shows the same words,
+but not with `--kiosk`, which is why the browser has that flag. A kiosk starts over the whole
+screen; the first page puts it back beside the side bar. Only if the window does not answer
+within 1.5 s the page uses the API, words and all.
+
+- **In**: the round button over the picture (beside a Short), which looks once a second where it
+  covers no words and nothing to tap, the site's own button, the
   assistant, `SetFullscreen`. Then it is checked that the picture is as large as the window. If
   not, the video is shown in the browser's layer above the page (`popover`), and if that does
   not help either, the page is back and the caller hears of it.
@@ -378,7 +387,8 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
    fullscreen, next, previous, close. Confirm the page stays on H.264.
    Fill the screen with a video and with a Short, in both sizes of the car's picture;
    swipe, tap, let somebody call. YouTube itself was never seen with this script: look
-   for `lifted`. Turn Autoplay on and watch five Shorts in a row, in full screen and on the
+   for `lifted`. No "press Esc" may appear, and after each way out the page must be
+   beside the side bar again, also right after a cold start. Turn Autoplay on and watch five Shorts in a row, in full screen and on the
    page, with an advertisement between them if one comes. Restart, and look whether it is on.
 7. Start a phone call or the assistant while music plays. Confirm playback
    pauses and resumes afterward. Do the same with the Spotify app in Android, and

@@ -1,7 +1,8 @@
 // The picture alone on the whole screen, for videos and for Shorts.
 //
-// The document goes full screen, not a player: it is never taken out of the page,
-// so the next video, the next Short and a page change inside the site keep it. Then
+// The window goes over the whole screen, not a player: nothing is taken out of the page,
+// so the next video, the next Short and a page change inside the site keep it. The
+// Fullscreen API would show "press Esc" over the picture; it is only the second way. Then
 // everything is made invisible except the one <video> that shows, and that fills
 // the window. This needs no name of the site. Nothing is copied or moved, so the
 // picture plays on as it was. The site's own full screen button leads here too.
@@ -56,16 +57,42 @@
       const [h, m] = [Math.floor(s / 3600), Math.floor(s / 60) % 60];
       return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
     },
-    // Where the button to full screen goes: beside an upright picture when there is
-    // room, else in the upper right corner of the picture. `null`: it is off the screen.
-    spot: (r, w, h, size, gap) => {
+    // Where the button to full screen goes: beside an upright picture, from its lower
+    // end up, else in the picture, from the upper right corner. It covers nothing of
+    // `taken`, or as little as can be, and stays where it is (`now`) while that is free.
+    // `null`: the picture is off the screen.
+    spot: (r, w, h, size, gap, taken = [], now = null) => {
       const top = Math.max(r.top, 0);
       const bottom = Math.min(r.bottom, h);
       if (r.width < size * 2 || bottom - top < size + 2 * gap) { return null; }
-      if (r.height > r.width && r.left >= size + 2 * gap) {
-        return { x: r.left - gap - size, y: bottom - gap - size };
+      const covered = ({ x, y }) => taken.reduce((sum, t) => {
+        const wide = Math.min(x + size + gap / 2, t.right) - Math.max(x - gap / 2, t.left);
+        const high = Math.min(y + size + gap / 2, t.bottom) - Math.max(y - gap / 2, t.top);
+        return sum + Math.max(wide, 0) * Math.max(high, 0);
+      }, 0);
+      if (now && covered(now) === 0) { return now; }
+      const spots = [];
+      const [low, step] = [bottom - gap - size, size / 4];
+      const column = x => {
+        for (let y = low; y >= top + gap; y -= step) { spots.push({ x, y }); }
+      };
+      if (r.height > r.width) {
+        if (r.left >= size + 2 * gap) { column(r.left - gap - size); }
+        for (let x = r.right + gap; x + size + gap <= w; x += step) { column(x); }
       }
-      return { x: Math.min(r.right, w) - gap - size, y: top + gap };
+      const left = Math.max(r.left, 0) + gap;
+      for (let y = top + gap; y <= low; y += step) {
+        for (let x = Math.min(r.right, w) - gap - size; x >= left; x -= step) {
+          spots.push({ x, y });
+        }
+      }
+      let [best, least] = [null, Infinity];
+      for (const s of spots) {
+        const c = covered(s);
+        if (c < least) { [best, least] = [s, c]; }
+        if (c === 0) { break; }
+      }
+      return best;
     },
     // Which of the videos is the one that shows. The present one stays unless it has
     // stopped and another one plays. A Short that was scrolled away comes last.
@@ -82,7 +109,35 @@
 
   const later = ms => new Promise(done => setTimeout(done, ms));
   const kind = () => pure.site(location.pathname);
-  const full = () => !!document.fullscreenElement;
+
+  // Our way to the window (`window.rs`) comes a moment after the page.
+  let way = null;
+  const askWindow = to => {
+    if (window.__carlinkWindow) {
+      way = window.__carlinkWindow;
+      delete window.__carlinkWindow;
+    }
+    way?.(to);
+  };
+  const wide = matchMedia('(display-mode: fullscreen)');
+  let [wanted, entering] = [false, null];
+  const full = () => wanted && (wide.matches || !!document.fullscreenElement);
+  // Asked until it is so. The answer counts, not only what is seen: the window may still
+  // be on its way to where it was asked to be before.
+  // A newer wish ends an older one.
+  let [answer, moves] = [null, 0];
+  const move = async (to, ms) => {
+    moves += 1;
+    const mine = moves;
+    const since = performance.now();
+    const there = () => answer === to && wide.matches === to;
+    answer = null;
+    while (mine === moves && !there() && performance.now() - since < ms) {
+      askWindow(to ? 'full' : 'page');
+      for (let i = 0; i < 6 && !there(); i += 1) { await later(50); }
+    }
+    return mine === moves && there();
+  };
 
   let [video, skip, lifted] = [null, null, null];
   let marked = [];
@@ -207,10 +262,12 @@
   };
 
   const leave = async () => {
-    for (let i = 0; i < 3 && full(); i += 1) {
-      try { await document.exitFullscreen(); } catch { break; }
+    wanted = false;
+    changed();
+    if (document.fullscreenElement) {
+      await Promise.race([document.exitFullscreen().catch(() => {}), later(1000)]);
     }
-    return !full();
+    return move(false, 2000);
   };
 
   const settle = async () => {
@@ -226,16 +283,33 @@
     return 'refused';
   };
 
-  const enter = async () => {
+  const request = Element.prototype.requestFullscreen;
+  const fill = async () => {
     if (!kind() || !pick()) { return 'none'; }
-    if (full()) { return settle(); }
-    try {
-      // A window that does not answer must not hold up the one who asked.
-      const slow = later(3000).then(() => { throw new Error('slow'); });
-      await Promise.race([document.documentElement.requestFullscreen(), slow]);
-    } catch { return 'refused'; }
+    const mine = moves + 1;
+    if (!full() && !await move(true, 1500)) {
+      // Left again in the meantime.
+      if (moves !== mine) { return 'refused'; }
+      try {
+        // A window that does not answer must not hold up the one who asked.
+        const slow = later(2000).then(() => { throw new Error('slow'); });
+        await Promise.race([request.call(document.documentElement), slow]);
+      } catch { return 'refused'; }
+    }
+    wanted = true;
+    changed();
     return settle();
   };
+  const enter = () => {
+    entering ??= fill().finally(() => { entering = null; });
+    return entering;
+  };
+  // The site's own button.
+  const asked = () => (navigator.userActivation?.isActive ? enter() : Promise.resolve('none'))
+    .then(done => { if (done !== 'full') { throw new TypeError('Not allowed'); } });
+  for (const name of ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) {
+    Element.prototype[name] = asked;
+  }
 
   // The Short that moves with the finger, and the picture of its neighbour.
 
@@ -682,13 +756,68 @@
     if (all.style.zoom !== zoom) { all.style.zoom = zoom; }
   };
 
-  // The button over the page.
-  const offer = () => {
+  // Where the page has words, or something to tap, that can be seen now.
+  const PRESS = 'a, button, input, textarea, select, [role=button], [role=link], [role=slider]';
+  const occupied = r => {
+    const list = [];
+    const add = t => {
+      if (t.width > 0 && t.height > 0 && t.bottom > 0 && t.top < innerHeight
+          && t.right > 0 && t.left < innerWidth) { list.push(t); }
+    };
+    const shown = e => e.checkVisibility({ visibilityProperty: true });
+    for (const e of document.querySelectorAll(PRESS)) {
+      const t = e.getBoundingClientRect();
+      // The whole picture may be a link: that is no button.
+      const surface = t.width >= r.width * 0.9 && t.height >= r.height * 0.5;
+      if (!surface && shown(e)) { add(t); }
+    }
+    const words = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    while (words.nextNode()) {
+      const [text, e] = [words.currentNode, words.currentNode.parentElement];
+      if (!text.data.trim()) { continue; }
+      const box = e.getBoundingClientRect();
+      if (box.top > innerHeight || box.bottom < 0 || !shown(e)) { continue; }
+      // A long title is cut off by one of the elements around it.
+      let [x0, y0, x1, y1] = [0, 0, innerWidth, innerHeight];
+      for (let [p, i] = [e, 0]; p && i < 4; p = p.parentElement, i += 1) {
+        const { overflowX, display } = getComputedStyle(p);
+        if (overflowX === 'visible' || display === 'inline') { continue; }
+        const c = p.getBoundingClientRect();
+        [x0, y0] = [Math.max(x0, c.left), Math.max(y0, c.top)];
+        [x1, y1] = [Math.min(x1, c.right), Math.min(y1, c.bottom)];
+      }
+      range.selectNodeContents(text);
+      for (const t of range.getClientRects()) {
+        const [left, top] = [Math.max(t.left, x0), Math.max(t.top, y0)];
+        const [right, bottom] = [Math.min(t.right, x1), Math.min(t.bottom, y1)];
+        add({ left, top, right, bottom, width: right - left, height: bottom - top });
+      }
+    }
+    return list;
+  };
+
+  // The button over the page. While the page scrolls it goes with the picture, and it is
+  // looked where there is room when that has come to rest, and once a second.
+  let [slot, seenAt, lookedAt] = [null, '', -1e9];
+  const offer = (rests = true) => {
     let spot = null;
     const v = !full() && kind() ? pick() : null;
     if (v) {
-      const [w, one] = [host.getBoundingClientRect(), 1 / ratio()];
-      spot = pure.spot(v.getBoundingClientRect(), w.width, w.height, 104 * one, 16 * one);
+      const [w, one, r] = [host.getBoundingClientRect(), 1 / ratio(), v.getBoundingClientRect()];
+      const [size, gap] = [104 * one, 16 * one];
+      const at = [location.href, r.left, r.top, r.width, r.height, w.width, w.height].join();
+      const moved = at !== seenAt;
+      spot = slot && { x: r.left + slot.x, y: r.top + slot.y };
+      if (rests && (moved || performance.now() - lookedAt > 1000)) {
+        [seenAt, lookedAt] = [at, performance.now()];
+        const now = moved ? null : spot;
+        spot = pure.spot(r, w.width, w.height, size, gap, occupied(r), now);
+        slot = spot && { x: spot.x - r.left, y: spot.y - r.top };
+      }
+      if (spot && (spot.y < 0 || spot.y + size > w.height)) { spot = null; }
+    } else {
+      [slot, seenAt] = [null, ''];
     }
     const next = spot && `${Math.round(spot.x * ratio())}px ${Math.round(spot.y * ratio())}px`;
     if (next === place) { return; }
@@ -779,17 +908,27 @@
     if (!document.documentElement) { return; }
     attach();
     goOn();
-    if (!full()) { offer(); return; }
+    changed();
+    if (!full()) {
+      // A new page in a window that is still over everything.
+      if (wide.matches && !entering) { askWindow('page'); }
+      offer();
+      return;
+    }
     misses = kind() && dress() && (part !== 0 || filled()) ? 0 : misses + 1;
     // A page change or the next Short takes a moment.
     if (misses === 4) { lift(); }
     if (misses >= 20 || (misses > 0 && !kind())) { leave(); }
     paint();
   };
-  document.addEventListener('fullscreenchange', () => {
+  let filling = false;
+  const changed = () => {
+    if (filling === full()) { return; }
+    filling = !filling;
     attach();
     hideAt = 0;
-    if (!full()) {
+    if (!filling) {
+      wanted = false;
       [sought, down] = [null, null];
       undress();
       if (host.matches(':popover-open')) { host.hidePopover(); }
@@ -802,7 +941,10 @@
       offer();
       wake();
     }
-  }, true);
+  };
+  // Another app came to the front, or the browser itself ended it.
+  document.addEventListener('fullscreenchange', changed, true);
+  wide.addEventListener('change', changed);
   document.addEventListener('play', e => {
     if (kind() === 'short') {
       if (hushed) { e.target.pause(); } else { stopped = false; }
@@ -817,13 +959,15 @@
   }, true);
   addEventListener('scroll', () => {
     scrolledAt = performance.now();
-    if (!full()) { offer(); }
+    if (!full()) { offer(false); }
   }, { capture: true, passive: true });
   addEventListener('resize', look);
   setInterval(look, TICK_MS);
 
   Object.defineProperty(window, '__carlinkFull', { value: Object.freeze({
-    pure, enter, leave, turn,
+    pure, enter, leave, turn, full,
+    // From `window.rs`: the window is where it was asked to be.
+    placed: to => { answer = to; },
     // Whether the next Short comes by itself, and whether something else has the sound.
     // Answers what a finger chose here and is not kept yet, and whether a Short is on
     // its way.

@@ -1120,6 +1120,28 @@ mod tests {
         assert_eq!(c.resolve_secret_path(&abs), abs);
     }
 
+    /// The owner's rule: nothing is limited by motion unless somebody asked for it.
+    #[test]
+    fn without_a_word_in_the_file_no_motion_limits_anything() {
+        for text in ["", "[safety]", "[safety]\nmoving_threshold_mps = 0.1"] {
+            let safety = Config::from_toml_str(text).unwrap().safety;
+            for m in [
+                MotionState::Moving,
+                MotionState::Unknown,
+                MotionState::Parked,
+                MotionState::Stopped,
+            ] {
+                assert!(safety.video_allowed(m), "{text:?} {m:?}");
+                assert!(safety.keyboard_allowed(m), "{text:?} {m:?}");
+            }
+        }
+        // One that is asked for leaves the other alone.
+        let text = "[safety]\nallow_video_in_motion = false";
+        let safety = Config::from_toml_str(text).unwrap().safety;
+        assert!(!safety.video_allowed(MotionState::Moving));
+        assert!(safety.keyboard_allowed(MotionState::Moving));
+    }
+
     #[test]
     fn motion_gates() {
         let open = SafetyConfig::default();

@@ -94,6 +94,11 @@ impl ShellApp {
     pub(crate) fn front_app(&self) -> Option<AppId> {
         let wanted = self.wanted.as_ref();
         let external = self.state.external_foreground();
+        let own = |app: AppId| match app {
+            // The account is a part of the Starlink app.
+            AppId::StarlinkAccount => AppId::Starlink,
+            app => app,
+        };
         let app = if let Some((app, ..)) = wanted.filter(|_| external) {
             // One that was tapped is marked at once.
             Some(app.clone())
@@ -108,7 +113,7 @@ impl ShellApp {
                 screen => screen.app_id(),
             }
         };
-        app.filter(HomeLayout::can_place)
+        app.map(own).filter(HomeLayout::can_place)
     }
 
     /// The app in front when it has no place in the bar.

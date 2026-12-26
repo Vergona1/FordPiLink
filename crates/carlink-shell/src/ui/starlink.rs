@@ -217,8 +217,8 @@ fn page(pen: &Pen<'_>, status: &StarlinkStatus, end: f32) -> bool {
         value.map_or((NOTHING.to_owned(), ""), words)
     };
     let numbers = [
-        ("Download", known(status.down_bps, speed)),
-        ("Upload", known(status.up_bps, speed)),
+        ("Download now", known(status.down_bps, speed)),
+        ("Upload now", known(status.up_bps, speed)),
         (
             "Delay",
             known(status.latency_ms, |ms| (format!("{ms:.0}"), "ms")),

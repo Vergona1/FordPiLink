@@ -366,7 +366,7 @@ Tapping YouTube opens the real website in its own window, not a control screen o
 ## 9a. Starlink
 
 - **The page of the dish**: a card with a round sign, one word and one sentence for the state; three cards with a
-  number (Download, Upload, Delay); the view of the sky and how long it runs; the warnings, two lines at most. The
+  number (Download now, Upload now, Delay); the view of the sky and how long it runs; the warnings, two lines at most. The
   button "Open account" is always there, at the same place while there are numbers.
 - A number that is not known is "–". While the dish is looked for, the page stands already.
 - Without the dish: what can be the reason in plain words, and that the account still works.

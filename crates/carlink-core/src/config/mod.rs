@@ -34,7 +34,8 @@ pub use services::{
     AppsConfig, CaptureBackend, DistanceUnit, EncoderBackend, GeocoderConfig, GeocoderProvider,
     GpsdConfig, HttpConfig, LinkExpansionConfig, MapQuality, MediaConfig, MockLocationMethod,
     NavConfig, NavControlConfig, ObdConfig, PhoneConfig, ShellConfig, ShellLook, SpotifyConfig,
-    TelephonyBackend, TemperatureUnit, ThemeMode, VehicleConfig, WaydroidConfig, YouTubeConfig,
+    StarlinkConfig, TelephonyBackend, TemperatureUnit, ThemeMode, VehicleConfig, WaydroidConfig,
+    YouTubeConfig,
 };
 
 use crate::error::CoreError;

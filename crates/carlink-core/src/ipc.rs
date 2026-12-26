@@ -33,6 +33,7 @@ use crate::media::DisplayInfo;
 use crate::nav::{
     Destination, Guidance, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion,
 };
+use crate::starlink::StarlinkStatus;
 use crate::vehicle::{MotionState, VehicleState};
 use crate::wifi::{WifiCommand, WifiState};
 
@@ -341,6 +342,9 @@ pub enum ShellCommand {
     /// Ask the car for the other size of our picture (`DisplayInfo::other_area`). The
     /// layout changes only with the [`ShellEvent::Display`] that follows.
     SwitchScreenSize,
+    /// One page back on the Starlink account site; from its first page to our Starlink
+    /// page.
+    AccountBack,
     /// The shell switched between its own screens (the daemon keeps track of
     /// the foreground app for audio routing and the motion gates).
     ScreenChanged {
@@ -650,7 +654,10 @@ pub enum ShellEvent {
     },
     /// Video player status.
     Video(VideoStatus),
-    /// The text field the user tapped on the sign-in page.
+    /// The state of the Starlink dish. Only read while its page is shown.
+    Starlink(StarlinkStatus),
+    /// The text field the user tapped on the page of an app for which
+    /// [`AppId::is_web_page`] holds.
     SignInField {
         /// The field; `None` when none has the focus.
         field: Option<TextField>,
@@ -905,6 +912,7 @@ mod tests {
             ShellCommand::Launch {
                 app: AppId::YouTube,
             },
+            ShellCommand::AccountBack,
             ShellCommand::Pairing(PairingCommand::ConfirmBluetoothPasskey { accept: true }),
             ShellCommand::Wifi(WifiCommand::Look),
             ShellCommand::Wifi(WifiCommand::SetOn { on: false }),
@@ -1008,6 +1016,13 @@ mod tests {
                 }),
             },
             ShellEvent::OpenAgain { app: AppId::Waze },
+            ShellEvent::Starlink(StarlinkStatus {
+                contact: crate::starlink::DishContact::Reached,
+                state: crate::starlink::DishState::Online,
+                latency_ms: Some(31.5),
+                alerts: vec![crate::starlink::DishAlert::Roaming],
+                ..StarlinkStatus::default()
+            }),
             ShellEvent::Android(crate::android::AndroidStatus {
                 phase: crate::android::AndroidPhase::Restarting,
                 opening: Some(AppId::Waze),

@@ -215,6 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_without_an_answer_is_made_again_before_waze_opens() {
+        assert!(is_sure("tiles=large\nuser=ok\n"), "it stays so");
         for said in ["busy\n", "tiles=unknown\nuser=ok\n"] {
             let f = Fakes::new();
             let files = f.dir.path().join("files");

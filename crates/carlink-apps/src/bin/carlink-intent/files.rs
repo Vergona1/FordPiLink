@@ -195,6 +195,8 @@ enum Found {
     Unknown,
     /// The app wrote while the copy was made, so it says nothing.
     Changing,
+    /// No copy is made of it. Asking again changes nothing.
+    Large,
 }
 
 fn found(stdout: &str) -> Found {
@@ -601,11 +603,21 @@ impl Places<'_> {
             let Some(before) = folder.settled(file.file) else {
                 return Ok("changing");
             };
+            // In memory: it is forgotten with each start of the Pi.
+            let note = self.work.join(format!("{package}.{}.looked", file.name));
+            let stamp = format!("{before:?}");
+            if std::fs::read_to_string(&note).is_ok_and(|good| good == stamp) {
+                return Ok("ok");
+            }
             let looked = self.examine(&folder, file, uid, Some(&before))?;
             Ok(match looked {
                 None => "missing",
-                Some((Found::Good, _)) => "ok",
+                Some((Found::Good, _)) => {
+                    std::fs::write(&note, stamp)?;
+                    "ok"
+                }
                 Some((Found::Damaged, _)) => "damaged",
+                Some((Found::Large, _)) => "large",
                 Some((Found::Unknown, _)) => "unknown",
                 Some((Found::Changing, _)) => "changing",
             })
@@ -685,6 +697,7 @@ impl Places<'_> {
         let word = match found {
             Found::Changing => return Ok(("changing", 0)),
             Found::Unknown => return Ok(("unknown", 0)),
+            Found::Large => return Ok(("large", 0)),
             Found::Damaged => "damaged",
             // The older copy is from an earlier stay in P, not from some seconds ago.
             Found::Good => {
@@ -720,6 +733,7 @@ impl Places<'_> {
         };
         match (found, file.kind) {
             (Found::Unknown | Found::Changing, _) => return Ok("unknown"),
+            (Found::Large, _) => return Ok("large"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
                 return self.save(package, &folder, file, uid, &bench, None);
@@ -764,6 +778,11 @@ impl Places<'_> {
             Kind::Kept => MAX_KEPT,
         };
         let bench = self.bench(uid)?;
+        // Before anything of it is read: a check that breaks off costs as much as a whole one.
+        let sizes = folder.stamp(file.file).into_iter().flatten();
+        if sizes.map(|(size, _)| size).any(|size| size > max) {
+            return Ok(Some((Found::Large, bench)));
+        }
         self.copy(live, &bench.0.join("x.db"), owner, max)?;
         for beside in ["-wal", "-journal"] {
             if let Some((more, _)) = folder.file_of(&format!("{}{beside}", file.file), uid)? {
@@ -973,7 +992,7 @@ impl Places<'_> {
                 }
                 Found::Damaged => {}
                 // The older one is not taken because there was no time.
-                Found::Unknown | Found::Changing => return Ok("unknown"),
+                Found::Unknown | Found::Changing | Found::Large => return Ok("unknown"),
             }
         }
         let Some((good, owner)) = whole_one else {

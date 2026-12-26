@@ -40,6 +40,9 @@ const WAITING: Duration = Duration::from_secs(6);
 /// ... when so much waits in memory. Less goes to the card with the usual limits of the
 /// kernel, so that a truck that stands with nothing to do does not wear it.
 const WORTH_KB: u64 = 256;
+/// Android still starts, and opens its first app, for so long after the first session of
+/// a truck that has not moved yet. It writes a lot then.
+const STARTS: Duration = Duration::from_secs(60);
 /// One that takes longer is worth a line in the log.
 const SLOW: Duration = Duration::from_millis(500);
 /// The stop of the daemon waits no longer than this: the USB side needs its time too.
@@ -86,6 +89,8 @@ struct Moments {
     session: bool,
     /// There was a session, and it is over.
     lost: bool,
+    /// From here on a stay in P is the end of a drive, and not its beginning.
+    awake: Option<Instant>,
     due: Option<Instant>,
     last: Option<Instant>,
 }
@@ -98,6 +103,9 @@ impl Moments {
     }
 
     fn see_motion(&mut self, motion: MotionState, now: Instant) {
+        if motion == MotionState::Moving {
+            self.awake = Some(self.awake.map_or(now, |at| at.min(now)));
+        }
         let was = self.motion.replace(motion);
         if was == Some(motion) {
             return;
@@ -116,6 +124,9 @@ impl Moments {
         let up = link.is_session_up();
         let ended = std::mem::replace(&mut self.session, up) && !up;
         self.lost = !up && (self.lost || ended);
+        if up {
+            self.awake.get_or_insert(now + STARTS);
+        }
         if ended {
             self.want(now, URGENT);
         }
@@ -130,10 +141,12 @@ impl Moments {
         true
     }
 
-    /// The cut may come at any moment, and there is enough that it would take. Not before
-    /// the first session: then Android starts, and the truck was only just switched on.
+    /// The cut may come at any moment, and there is enough that it would take. Not while
+    /// Android starts, before a drive or a session: the truck was only just switched on,
+    /// and it stands in P then. The one write for the gear P is made all the same.
     fn waits(&self, now: Instant, dirty_kb: impl FnOnce() -> Option<u64>) -> bool {
-        (self.parked || self.lost)
+        let parked = self.parked && self.awake.is_some_and(|at| now >= at);
+        (parked || self.lost)
             && self.last.is_none_or(|last| now >= last + WAITING)
             && dirty_kb().is_some_and(|kb| kb >= WORTH_KB)
     }
@@ -362,6 +375,24 @@ mod tests {
         assert_eq!(writes(&mut m, start, Some(4000)), 100);
         m.see_link(LinkPhase::Streaming, start);
         assert_eq!(writes(&mut m, start, Some(4000)), 0, "it is back");
+    }
+
+    #[test]
+    fn in_p_it_waits_until_android_has_started() {
+        let start = Instant::now();
+        let mut m = Moments::default();
+        m.see_motion(MotionState::Parked, start);
+        m.parked = true;
+        assert_eq!(writes(&mut m, start, Some(4000)), 1, "the gear only");
+        // The car shows us now. A minute later it goes on as in every other stay.
+        m.see_link(LinkPhase::Streaming, start);
+        let first = (0..600).find(|s| m.waits(after(start, *s), || Some(4000)));
+        assert_eq!(first, Some(STARTS.as_secs()));
+        // After a drive it does not wait.
+        let mut m = Moments::default();
+        m.see_motion(MotionState::Moving, start);
+        m.parked = true;
+        assert!(m.waits(start, || Some(4000)));
     }
 
     #[test]

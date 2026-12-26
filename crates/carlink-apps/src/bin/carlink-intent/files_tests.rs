@@ -511,6 +511,40 @@ fn an_app_that_runs_is_left_alone() {
 }
 
 #[test]
+fn a_file_that_is_too_large_is_not_copied_at_all() {
+    let Some(phone) = Phone::new() else { return };
+    // Mostly a hole, so it takes no room here.
+    let file = File::create(phone.at(TILES)).unwrap();
+    file.set_len(MAX_CACHE + 1).unwrap();
+    drop(file);
+    let began = Instant::now();
+    assert_eq!(phone.heal("tiles"), "large");
+    assert_eq!(phone.look(), "large");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(phone.at(TILES).exists());
+}
+
+#[test]
+fn a_map_that_has_not_changed_is_not_checked_again() {
+    let Some(phone) = Phone::new() else { return };
+    let good = phone.make(TILES);
+    let blind = |p: &Places<'_>| {
+        let places = Places {
+            python: "no-such-python",
+            users: p.users.clone(),
+            ..*p
+        };
+        word(&places.look(APP).unwrap(), "tiles")
+    };
+    assert_eq!(phone.with(blind), "unknown");
+    assert_eq!(phone.look(), "ok");
+    assert_eq!(phone.with(blind), "ok", "nothing was checked");
+    std::fs::write(phone.at(TILES), &good[..9000]).unwrap();
+    assert_eq!(phone.look(), "damaged");
+    assert_eq!(phone.look(), "damaged");
+}
+
+#[test]
 fn what_is_not_clear_changes_nothing() {
     let Some(phone) = Phone::new() else { return };
     std::fs::write(phone.at(TILES), b"damaged").unwrap();

@@ -5,6 +5,7 @@
 //! * [`ofono`]: `org.ofono` on the system bus, the fallback.
 //! * [`bluez`]: pairing agent, discoverable window, phone list and reconnects.
 //! * `player`: the music of the phone and its buttons.
+//! * `hci`: what the radio says of a call, for the log.
 //! * [`obex`]: phone-book download (PBAP) through obexd.
 //!
 //! The run loop here reads a whole [`HfpSnapshot`] after every bus signal (or
@@ -14,6 +15,7 @@
 //! burst are drained first, so they cost one snapshot.
 
 pub mod bluez;
+pub(crate) mod hci;
 pub mod obex;
 pub mod ofono;
 pub mod pipewire;

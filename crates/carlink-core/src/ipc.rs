@@ -489,6 +489,8 @@ pub struct SettingsSnapshot {
     pub phone_auto_connect: bool,
     /// `phone.play_audio`.
     pub phone_audio: bool,
+    /// `phone.to_spotify`.
+    pub phone_to_spotify: bool,
     /// Imperial units in the UI.
     pub imperial_units: bool,
     /// Assistant enabled.

@@ -221,7 +221,7 @@ keeps the picture until it has drawn, for about 25 s at most; one that is ready 
 
 - **Player**: the words, the buttons and the progress on the left, the cover on the right. Behind it
   one plain dark colour from the cover, dark enough for white text. Dark by day too, and the side bar with
-  it. Artist and album are links. The queue has a round button at the top right.
+  it. Artist and album are links. A dim line below them says where the sound comes from. The queue has a round button at the top right.
 - **Music lists**: tabs at the top left (Home, Recents, Search, Library), a small player with the title at
   the top right, tiles in two columns, songs in two columns in the wide picture and in one in the small one,
   shelves of covers, arrows at the right edge. A cover that is cut has no name, and the line below a name

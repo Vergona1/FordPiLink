@@ -1206,3 +1206,23 @@ fn a_second_tap_on_the_heart_takes_the_first_back() {
         assert_eq!(stage.sent(|c| *c == like), 1);
     }
 }
+
+#[test]
+fn the_player_tells_where_the_sound_comes_from() {
+    for width in WIDTHS {
+        let mut stage = Stage::new(width, |app| app.open(Screen::NowPlaying));
+        assert!(stage.says("Spotify in the car"));
+        let settings = stage.app.state.settings.as_mut().expect("the settings");
+        settings.online = Some(false);
+        stage.draw(vec![]);
+        assert!(stage.says("Spotify in the car, from the loaded songs"));
+        let now = stage.app.state.now_playing.as_mut().expect("a song");
+        now.device = Some("Kitchen".into());
+        stage.draw(vec![]);
+        assert!(stage.says("Spotify on Kitchen"));
+        let now = stage.app.state.now_playing.as_mut().expect("a song");
+        now.source = carlink_core::MediaSource::Phone;
+        stage.draw(vec![]);
+        assert!(stage.says("From your phone"));
+    }
+}

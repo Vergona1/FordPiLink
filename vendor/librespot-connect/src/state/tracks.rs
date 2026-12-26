@@ -401,6 +401,16 @@ impl<'ct> ConnectState {
         }
     }
 
+    /// The next tracks that can be played, at most `max`
+    pub fn next_uris(&self, max: usize) -> Vec<String> {
+        self.next_tracks()
+            .iter()
+            .filter(|t| t.uri.starts_with("spotify:track:") || t.uri.starts_with("spotify:episode:"))
+            .take(max)
+            .map(|t| t.uri.clone())
+            .collect()
+    }
+
     pub fn recent_track_uris(&self) -> Vec<String> {
         let mut prev = self
             .prev_tracks()

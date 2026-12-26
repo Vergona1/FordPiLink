@@ -590,6 +590,15 @@ device list after a sign-in: another account that picks it takes over. **Anybody
 on the same Wi-Fi can do that.** When the session ends the device reconnects after 1, 2, 5, 10,
 30, then 60 s. Credentials and tokens are never logged.
 
+Without internet the player goes on: while a song plays, the next 6 of its list are loaded
+(from 8 s into the song, one after the other, about 2.4 MB a minute at 320 kbit/s, in
+temporary files that go away with the song). A song counts only when it is there to its end. How many are there
+when the connection breaks depends on how long it was up; with 4 minutes a song all
+of them are about 24 minutes. When they are over the player is silent, its last song stays on the screen, and
+`carlinkd` starts the phone shortly before (`handover.rs`). A new connection takes
+the list back at the start of the next song. Nothing of this has met Spotify's servers or a real
+loss of the network yet.
+
 The `librespot` feature is **off by default**. Its TLS stack (`ring`) needs a
 C compiler for the target, which the development machine does not have for
 aarch64. State of verification:

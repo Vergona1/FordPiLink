@@ -1334,6 +1334,7 @@ mod tests {
             duration_ms: Some(200_000),
             position_ms: Some(10_000),
             playing: true,
+            device: None,
             volume_pct: None,
             liked: None,
             updated_unix_ms: 1_000_000,

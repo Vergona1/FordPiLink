@@ -41,6 +41,7 @@ fn apply(cfg: &mut Config, key: &str, value: &Value) -> ServiceResult<()> {
         "phone.bluetooth_with_car" => cfg.phone.bluetooth_with_car = typed(key, value)?,
         "phone.auto_connect" => cfg.phone.auto_connect = typed(key, value)?,
         "phone.play_audio" => cfg.phone.play_audio = typed(key, value)?,
+        "phone.to_spotify" => cfg.phone.to_spotify = typed(key, value)?,
         "shell.theme" => cfg.shell.theme = typed(key, value)?,
         "shell.app_size_pct" => cfg.shell.app_size_pct = typed::<u16>(key, value)?.clamp(50, 200),
         "shell.map_quality" => cfg.shell.map_quality = typed(key, value)?,

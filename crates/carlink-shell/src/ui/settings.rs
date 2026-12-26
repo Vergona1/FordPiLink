@@ -550,7 +550,7 @@ impl ShellApp {
         let spotify = self.state.spotify.clone();
         let settings = self.state.settings.as_ref();
         let account = settings.and_then(|s| s.spotify_account.clone());
-        let mut group = Group::new(pen, FIRST, 3);
+        let mut group = Group::new(pen, FIRST, 4);
         for (account, state) in [
             (SpotifyAccount::WebApi, spotify.web_api),
             (SpotifyAccount::ConnectDevice, spotify.connect_device),
@@ -569,8 +569,13 @@ impl ShellApp {
         }
         let account = account.unwrap_or_else(|| "No account".to_owned());
         group.row(pen, "Account", None, End::Value(&account), false);
+        let on = settings.is_none_or(|s| s.phone_to_spotify);
+        let (name, hint) = ("Move phone music to Spotify in the car", MOVE_HINT);
+        if group.row(pen, name, Some(hint), End::Switch(on), true) {
+            a.push(set("phone.to_spotify", json!(!on)));
+        }
         let r = column(pen);
-        let mut top = FIRST + ROW * 3.0 + frame::TILE_GAP;
+        let mut top = FIRST + ROW * 4.0 + frame::TILE_GAP;
         let words = |top: f32| area(r.left() + INSET, top, r.width() - INSET * 2.0, 110.0);
         if let Some(detail) = &spotify.detail {
             pen.paragraph(words(top), detail, BODY, pen.p.warning);
@@ -1214,9 +1219,11 @@ impl ConnectAsk {
 const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnect the iPhone from the \
                          car's own Bluetooth";
 
+/// What the switch for the music of the phone does.
+const MOVE_HINT: &str = "With internet. Without it, your phone plays again";
+
 /// The way to play without signing in on the car's screen.
-const SPOTIFY_HINT: &str =
-    "Or open Spotify on your phone, tap the devices icon and choose this car";
+const SPOTIFY_HINT: &str = "Or without signing in here: open Spotify on your phone, tap the devices icon and choose this car";
 
 /// Name, state and whether a tap does something, for one Spotify sign-in. A tap
 /// while the page is open starts again, and one when signed in signs in anew (for
@@ -1336,6 +1343,20 @@ mod tests {
                 let actions = tap_row(&mut app, size, row);
                 assert_eq!(actions, [UiAction::Send(sign_in)]);
             }
+        }
+    }
+
+    #[test]
+    fn the_music_of_the_phone_is_kept_there_with_one_switch() {
+        for size in SIZES {
+            let mut app = demo();
+            app.open(Screen::Settings);
+            app.stack.open_page(SettingsPage::Spotify);
+            let off = set_to("phone.to_spotify", json!(false));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), off);
+            app.state.settings.as_mut().unwrap().phone_to_spotify = false;
+            let on = set_to("phone.to_spotify", json!(true));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), on);
         }
     }
 

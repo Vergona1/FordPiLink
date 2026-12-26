@@ -89,7 +89,7 @@ struct Found {
     stuck: bool,
     /// A higher one is tried since the start; this one was good.
     trial_from: Option<u16>,
-    /// This one was tried and was not smooth.
+    /// This one was not smooth: no start goes up to it again.
     too_high: Option<u16>,
     /// Smooth driving with this scale.
     smooth_s: u32,
@@ -284,6 +284,7 @@ impl Sharpness {
     pub fn forget(&mut self) {
         self.memory.found.clear();
         self.windows.clear();
+        self.now = Default::default();
         (self.cooler, self.hot_since, self.changed) = (0, None, true);
     }
 
@@ -419,6 +420,7 @@ impl Sharpness {
                 Why::Lowest
             } else {
                 let step = if fps < FAR { 2 * STEP } else { STEP };
+                found.too_high = Some(found.scale);
                 found.test = Some(Test {
                     from: found.scale,
                     fps,
@@ -651,6 +653,21 @@ mod tests {
             drive = drive.next();
             drive.look.key = Some(usual);
             assert_eq!(drive.sharp.wanted(usual), 75, "never again");
+        }
+    }
+
+    #[test]
+    fn a_scale_that_was_too_slow_is_not_tried_again_at_a_start() {
+        let map = |scale| if scale < 75 { 30 } else { 25 };
+        let mut drive = Drive::at(75);
+        drive.run(2_000, map);
+        assert_eq!(drive.wanted(), 65);
+        // The one that was skipped is tried, the one that failed is not.
+        for _ in 0..4 {
+            drive = drive.next();
+            assert_eq!(drive.wanted(), 70);
+            let said = drive.run(2_000, map);
+            assert!(said.iter().all(|s| *s == (70, Why::Smooth)));
         }
     }
 

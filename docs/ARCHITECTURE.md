@@ -908,7 +908,7 @@ and each part of the screen, kept in `map_sharpness.json` in the data directory 
   If a step brings less than one picture a second, also after 8 windows, it goes back to the scale before it and
   does not go lower again: Waze is often limited by its one thread, not by the size of the picture.
 - *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step, and
-  a step that failed is never tried again. Both kinds of memory are dropped when the limit of the
+  a scale that was too slow once is never tried again. Both kinds of memory are dropped when the limit of the
   processor clock changes (`performance`), and everything when the driver chooses another quality and then
   "Automatic" again.
 - *Heat.* 60 s at 79 degrees or more take 10 points once, until the next start, and nothing is learned then.

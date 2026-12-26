@@ -801,6 +801,10 @@ pub struct PhoneConfig {
     /// Play what the phone plays (music, videos) in the car. Off leaves it on
     /// the phone; calls are not affected. Settings can change it.
     pub play_audio: bool,
+    /// Spotify on the phone moves to the player in this process while there is
+    /// internet, and back before the loaded songs run out without it. Settings can
+    /// change it.
+    pub to_spotify: bool,
     /// Reconnect interval while the phone is away, s (the first two minutes are
     /// denser).
     pub reconnect_interval_s: u32,
@@ -838,6 +842,7 @@ impl Default for PhoneConfig {
             bluetooth_with_car: false,
             auto_connect: true,
             play_audio: true,
+            to_spotify: true,
             reconnect_interval_s: 10,
             pbap_enabled: true,
             contacts_cache_path: PathBuf::from("/var/lib/carlink/contacts.json"),

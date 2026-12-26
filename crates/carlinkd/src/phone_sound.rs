@@ -6,18 +6,21 @@
 //! One plays at a time: the phone stops the apps, and an app that starts takes
 //! the car back at once.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use carlink_apps::focus::Wishes;
+use carlink_apps::spotify_local::{LocalCommand, LocalPlayer};
 use carlink_apps::waydroid::AndroidHost;
 use carlink_core::apps::{MediaSource, PickUp, RepeatMode};
+use carlink_core::config::CurrentConfig;
+use carlink_core::time::unix_ms;
 use carlink_core::{
-    AudioFormat, CoreEvent, EventBus, LocalAudio, MusicItem, MusicKind, MusicPage, MusicPlayer,
-    MusicTarget, NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown, ToastLevel,
-    VideoPlayer,
+    AudioFormat, CoreEvent, EventBus, LinkPhase, LocalAudio, MusicItem, MusicKind, MusicPage,
+    MusicPlayer, MusicTarget, NowPlaying, PcmChunk, SeekTo, ServiceError, ServiceResult, Shutdown,
+    ToastLevel, VideoPlayer,
 };
 use carlink_phone::{PhoneKey, PhoneMusic, PhoneMusicState};
 use tokio::sync::broadcast::Receiver;
@@ -26,6 +29,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::handover::{Act, Answer, Handover, Look, Song};
 use crate::hub::Hub;
 
 /// Samples up to this are silence: noise of the codec.
@@ -44,6 +48,8 @@ const REST: Duration = Duration::from_secs(3);
 /// when it still sounds: it may be steering the app that plays here.
 const SETTLE: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(200);
+/// For Spotify to name the song of the phone.
+const ASK_LIMIT: Duration = Duration::from_secs(8);
 /// First and longest pause before the sound is asked for again.
 const RETRY: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
 /// After an interruption the phone goes on this much later.
@@ -202,6 +208,20 @@ fn shown(phone: &PhoneMusicState, sounds: bool) -> NowPlaying {
     }
 }
 
+/// What [`PhoneSound`] works with.
+pub struct Deps {
+    pub hub: Arc<Hub>,
+    pub phone: PhoneMusic,
+    pub music: Arc<dyn MusicPlayer>,
+    pub video: Arc<dyn VideoPlayer>,
+    pub android: Arc<dyn AndroidHost>,
+    pub wishes: Wishes,
+    pub events: EventBus,
+    /// The Spotify player in this process, when there is one.
+    pub player: Option<Arc<dyn LocalPlayer>>,
+    pub settings: CurrentConfig,
+}
+
 /// The phone as a player beside the apps.
 pub struct PhoneSound {
     hub: Arc<Hub>,
@@ -211,7 +231,19 @@ pub struct PhoneSound {
     android: Arc<dyn AndroidHost>,
     wishes: Wishes,
     events: EventBus,
+    player: Option<Arc<dyn LocalPlayer>>,
+    settings: CurrentConfig,
     arbiter: Mutex<Arbiter>,
+    /// When the phone sounded last, heard in the car or not.
+    sounded: Mutex<Option<Instant>>,
+    /// The phone plays, but its turn has not come.
+    hidden: AtomicBool,
+    /// Its music is being moved to the player here.
+    moving: AtomicBool,
+    /// A call, the assistant or the car's own sound.
+    held: AtomicBool,
+    /// Commands that start music here and are not done yet.
+    starts: AtomicUsize,
     /// Counts the restarts of Spotify.
     restarts: AtomicU64,
     /// What played when Spotify was started anew, until it goes on or the driver wants
@@ -219,28 +251,148 @@ pub struct PhoneSound {
     goes_on: Mutex<Option<PickUp>>,
 }
 
+/// Music is being started here, as long as this lives.
+struct Starting<'a>(&'a AtomicUsize);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl PhoneSound {
-    pub fn new(
-        hub: Arc<Hub>,
-        phone: PhoneMusic,
-        music: Arc<dyn MusicPlayer>,
-        video: Arc<dyn VideoPlayer>,
-        android: Arc<dyn AndroidHost>,
-        wishes: Wishes,
-        events: EventBus,
-    ) -> Arc<Self> {
+    pub fn new(deps: Deps) -> Arc<Self> {
         Arc::new(Self {
-            hub,
-            phone,
-            music,
-            video,
-            android,
-            wishes,
-            events,
+            hub: deps.hub,
+            phone: deps.phone,
+            music: deps.music,
+            video: deps.video,
+            android: deps.android,
+            wishes: deps.wishes,
+            events: deps.events,
+            player: deps.player,
+            settings: deps.settings,
             arbiter: Mutex::default(),
+            sounded: Mutex::default(),
+            hidden: AtomicBool::new(false),
+            moving: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
             restarts: AtomicU64::new(0),
             goes_on: Mutex::default(),
         })
+    }
+
+    fn starting(&self) -> Starting<'_> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Starting(&self.starts)
+    }
+
+    fn sounded(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.sounded.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The phone is not to be heard now, though it sounds.
+    fn is_muted(&self) -> bool {
+        let plays_here = || self.player.as_ref().is_some_and(|p| *p.playing().borrow());
+        self.hidden.load(Ordering::SeqCst) || (self.moving.load(Ordering::SeqCst) && plays_here())
+    }
+
+    /// What there is to see for [`Handover`].
+    fn look(&self, player: &dyn LocalPlayer) -> Look {
+        let (internet, video, car) = self.hub.read(|s| {
+            let car = s.link.phase == LinkPhase::Streaming;
+            (s.wifi.online, s.video.playing, car)
+        });
+        let busy = video
+            || self.held.load(Ordering::SeqCst)
+            || self.starts.load(Ordering::SeqCst) > 0
+            || self.goes_on().is_some();
+        let sounded = *self.sounded();
+        Look {
+            on: self.settings.get().phone.to_spotify,
+            busy,
+            internet,
+            online: player.online(),
+            phone: self.phone.watch().borrow().clone(),
+            phone_plays: self.plays(),
+            heard: sounded.is_some_and(|at| at.elapsed() < GAP),
+            unix_ms: unix_ms(),
+            here: player.now(),
+            elsewhere: player.elsewhere(),
+            stock: player.stock(),
+            wishes: self.wishes.count(),
+            car,
+        }
+    }
+
+    /// Moves the music between the phone and the Spotify player here until shutdown.
+    pub async fn move_music(self: Arc<Self>, mut shutdown: Shutdown) {
+        let Some(player) = self.player.clone() else {
+            shutdown.wait().await;
+            return;
+        };
+        let mut handover = Handover::default();
+        let (answers, mut answered) = mpsc::channel(4);
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let mut answer = None;
+            tokio::select! {
+                () = shutdown.wait() => return,
+                Some(got) = answered.recv() => answer = Some(got),
+                _ = tick.tick() => {}
+            }
+            let look = self.look(player.as_ref());
+            let acts = handover.step(Instant::now(), &look, answer);
+            self.hidden.store(handover.hides_phone(), Ordering::SeqCst);
+            self.moving.store(handover.moves(), Ordering::SeqCst);
+            for act in acts {
+                self.act(player.as_ref(), act, &answers);
+            }
+        }
+    }
+
+    fn act(self: &Arc<Self>, player: &dyn LocalPlayer, act: Act, answers: &mpsc::Sender<Answer>) {
+        let command = match act {
+            Act::Ask(uri) => {
+                let (catalog, answers) = (player.catalog(), answers.clone());
+                tokio::spawn(async move {
+                    let asked = [uri];
+                    let song = async {
+                        let found = catalog?.tracks(&asked).await.ok()?;
+                        let found = found.into_iter().next()?;
+                        Some(Song {
+                            title: found.title,
+                            artists: found.artists.into_iter().map(|a| a.name).collect(),
+                            duration_ms: found.duration_ms,
+                        })
+                    };
+                    let song = tokio::time::timeout(ASK_LIMIT, song).await;
+                    let song = song.ok().flatten();
+                    let [uri] = asked;
+                    let _ = answers.send(Answer { uri, song }).await;
+                });
+                return;
+            }
+            Act::Prepare(uri) => return player.prepare(&uri),
+            Act::Press(key) => return self.press(key),
+            Act::Say(text) => return self.events.toast(ToastLevel::Info, text),
+            Act::TakeOver => LocalCommand::TakeOver,
+            Act::GoOn => LocalCommand::Resume,
+            Act::Play {
+                context,
+                uri,
+                position_ms,
+            } => LocalCommand::PlayFrom {
+                context,
+                uri,
+                position_ms: u32::try_from(position_ms).unwrap_or(0),
+            },
+        };
+        if let Err(e) = player.send(command) {
+            tracing::info!(kind = e.kind(), "the music did not move");
+        }
     }
 
     fn arbiter(&self) -> MutexGuard<'_, Arbiter> {
@@ -303,11 +455,16 @@ impl PhoneSound {
     }
 
     fn apps(&self) -> Apps {
-        self.hub.read(|s| Apps {
-            music: s.local.as_ref().is_some_and(|n| n.playing),
-            video: s.video.playing,
-            title: s.local.as_ref().map(|n| n.title.clone()),
-        })
+        // The screen may know a song from Spotify's web address that the phone itself plays.
+        let local = match &self.player {
+            Some(player) => player.now(),
+            None => self.hub.read(|s| s.local.clone()),
+        };
+        Apps {
+            music: local.as_ref().is_some_and(|n| n.playing),
+            video: self.hub.read(|s| s.video.playing),
+            title: local.map(|n| n.title),
+        }
     }
 
     fn press(self: &Arc<Self>, key: PhoneKey) {
@@ -336,7 +493,8 @@ impl PhoneSound {
         tokio::spawn(async move {
             for _ in 0..SILENCE_TRIES {
                 let apps = this.apps();
-                if !this.plays() || !(apps.music || apps.video) {
+                let moves = this.moving.load(Ordering::SeqCst);
+                if moves || !this.plays() || !(apps.music || apps.video) {
                     return;
                 }
                 let music = async {
@@ -420,6 +578,7 @@ impl PhoneSound {
             }
             let phone = state.borrow().clone();
             let held = interrupted || in_call || car_sounds;
+            self.held.store(held, Ordering::SeqCst);
             let now = Instant::now();
 
             if let Some(chunk) = block {
@@ -428,6 +587,13 @@ impl PhoneSound {
                     .samples
                     .iter()
                     .any(|s| s.unsigned_abs() > QUIET as u16);
+                if audible {
+                    *self.sounded() = Some(now);
+                }
+                if self.is_muted() {
+                    car = None;
+                    continue;
+                }
                 if audible {
                     let length = Duration::from_micros(chunk.duration_us());
                     self.arbiter().hear(now, length);
@@ -542,6 +708,7 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn play(&self, target: MusicTarget) -> ServiceResult<MusicItem> {
+        let _starting = self.0.starting();
         self.0.goes_on().take();
         self.0.give_way();
         self.0.music.play(target).await
@@ -576,6 +743,7 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
+        let _starting = self.0.starting();
         self.0.goes_on().take();
         self.not_on_the_phone("go on with other music")?;
         self.0.music.pick_up(music).await
@@ -652,6 +820,7 @@ impl MusicPlayer for EitherMusic {
     }
 
     async fn radio(&self, uri: &str) -> ServiceResult<()> {
+        let _starting = self.0.starting();
         self.0.goes_on().take();
         self.0.give_way();
         self.0.music.radio(uri).await
@@ -1009,15 +1178,17 @@ mod tests {
         });
         let (wishes, events) = (Wishes::default(), EventBus::default());
         let seen = events.subscribe();
-        let music = EitherMusic(PhoneSound::new(
-            Hub::new(20),
-            PhoneMusic::channel().0,
-            spotify.clone(),
-            to.video.clone(),
-            Arc::new(FakeAndroid::default()),
-            wishes.clone(),
+        let music = EitherMusic(PhoneSound::new(Deps {
+            hub: Hub::new(20),
+            phone: PhoneMusic::channel().0,
+            music: spotify.clone(),
+            video: to.video.clone(),
+            android: Arc::new(FakeAndroid::default()),
+            wishes: wishes.clone(),
             events,
-        ));
+            player: None,
+            settings: Arc::<carlink_core::Config>::default().into(),
+        }));
         // From here on no real time passes.
         tokio::time::pause();
         let asked = tokio::time::Instant::now();
@@ -1090,15 +1261,17 @@ mod tests {
         let hub = Hub::new(20);
         let android = Arc::new(FakeAndroid::default());
         let wishes = Wishes::default();
-        let sound = PhoneSound::new(
-            hub.clone(),
-            phone_music,
-            to.music.clone(),
-            to.video.clone(),
-            android.clone(),
-            wishes.clone(),
-            EventBus::default(),
-        );
+        let sound = PhoneSound::new(Deps {
+            hub: hub.clone(),
+            phone: phone_music,
+            music: to.music.clone(),
+            video: to.video.clone(),
+            android: android.clone(),
+            wishes: wishes.clone(),
+            events: EventBus::default(),
+            player: None,
+            settings: Arc::<carlink_core::Config>::default().into(),
+        });
         let (phone_tx, phone_rx) = mpsc::channel(4);
         let (car, mut heard) = mpsc::channel(64);
         let graph = Arc::new(Graph {

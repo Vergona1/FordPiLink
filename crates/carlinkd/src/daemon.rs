@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use crate::hub::Hub;
 use crate::link::{Link, Milestones, Notes};
 use crate::media::Media;
-use crate::phone_sound::{EitherMusic, PhoneSound};
+use crate::phone_sound::{self, EitherMusic, PhoneSound};
 use crate::resume::{self, Resume};
 use crate::settings::Settings;
 use crate::tasks::Tasks;
@@ -367,16 +367,22 @@ pub async fn run(cfg: Config, options: Options) -> anyhow::Result<()> {
         Err(e) => return Err(give_up(&stop, usb, vec![carplay_task], e).await),
     };
 
-    let sound = PhoneSound::new(
-        hub.clone(),
-        phone.music.clone(),
-        apps.music.clone(),
-        apps.video.clone(),
-        apps.android.clone(),
-        apps.wishes.clone(),
-        events.clone(),
-    );
+    let sound = PhoneSound::new(phone_sound::Deps {
+        hub: hub.clone(),
+        phone: phone.music.clone(),
+        music: apps.music.clone(),
+        video: apps.video.clone(),
+        android: apps.android.clone(),
+        wishes: apps.wishes.clone(),
+        events: events.clone(),
+        player: apps.player.clone(),
+        settings: settings.watch(),
+    });
     let music: Arc<dyn MusicPlayer> = Arc::new(EitherMusic(sound.clone()));
+    let (moves, stop_rx) = (sound.clone(), shutdown.clone());
+    restarting("phone music to Spotify", &shutdown, move || {
+        moves.clone().move_music(stop_rx.clone())
+    });
     let (sink, bus, stop_rx) = (
         cfg.media.media_sink.clone(),
         events.clone(),

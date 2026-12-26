@@ -6,6 +6,7 @@
 mod audio;
 mod calls;
 mod daemon;
+mod handover;
 mod hub;
 mod input;
 mod ipc;

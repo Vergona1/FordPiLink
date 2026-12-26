@@ -389,6 +389,7 @@ async fn summary(src: &Sources, net: &WifiState) -> SettingsSnapshot {
         bluetooth: cfg.phone.enabled && cfg.phone.bluetooth,
         phone_auto_connect: cfg.phone.auto_connect,
         phone_audio: cfg.phone.play_audio,
+        phone_to_spotify: cfg.phone.to_spotify,
         imperial_units: cfg.general.units == carlink_core::config::Units::Imperial,
         assistant_enabled: cfg.assistant.enabled,
         openai_key,

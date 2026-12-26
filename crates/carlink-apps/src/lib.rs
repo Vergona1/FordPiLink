@@ -153,6 +153,8 @@ pub struct Apps {
     pub spotify: SpotifyAccounts,
     /// The Android container.
     pub android: Arc<dyn AndroidHost>,
+    /// The Spotify player in this process, when there is one.
+    pub player: Option<Arc<dyn spotify_local::LocalPlayer>>,
     /// What the driver wants from the players. The daemon notes the phone there.
     pub wishes: Wishes,
     /// The setup page; the daemon attaches what it knows of the car.
@@ -463,6 +465,8 @@ pub async fn start(
     }
     #[cfg(feature = "librespot")]
     let mut device_stored = None;
+    #[cfg_attr(not(feature = "librespot"), allow(unused_mut))]
+    let mut player: Option<Arc<dyn spotify_local::LocalPlayer>> = None;
     #[cfg(feature = "librespot")]
     let device: accounts::Slot = if cfg.apps.spotify.enabled && cfg.apps.spotify.connect_device {
         let device = connect::ConnectDevice::spawn(
@@ -480,6 +484,7 @@ pub async fn start(
             focus::yield_to_local(playing.clone(), video.clone(), stop.clone())
         }));
         spotify.attach_local(device.clone());
+        player = Some(device.clone());
         Ok(Arc::new(device))
     } else {
         Err(DEVICE_OFF)
@@ -598,6 +603,7 @@ pub async fn start(
         router,
         spotify: accounts,
         android: host,
+        player,
         wishes,
         setup,
         turns,

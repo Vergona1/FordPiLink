@@ -193,7 +193,7 @@ const VIDEO_JS: &str = r#"(() => {
   return last && last.isConnected ? last : document.querySelector('video');
 })()"#;
 
-/// Runs `v.play()` or `v.pause()` on that video.
+/// Runs `call` on that video, `v`.
 fn on_video_js(call: &str) -> String {
     format!("(() => {{ const v = {VIDEO_JS}; if (v) {{ {call}; }} return true; }})()")
 }
@@ -651,8 +651,17 @@ impl YouTubePlayer {
     /// this process did not open it.
     pub(crate) async fn announce(&self, heard: bool) {
         let mut inner = self.inner.lock().await;
+        let was_open = inner.open;
         inner.open |= heard;
-        self.publish(&mut inner).await;
+        let Ok(mut status) = self.read_status(&mut inner).await else {
+            return;
+        };
+        // The driver may have closed it since: then it stays closed.
+        inner.open = was_open || status.is_heard();
+        if !inner.open {
+            status = VideoStatus::default();
+        }
+        self.events.publish(CoreEvent::Video(status));
     }
 
     async fn read_status(&self, inner: &mut Inner) -> ServiceResult<VideoStatus> {
@@ -817,9 +826,7 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn set_muted(&self, muted: bool) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        let js = format!(
-            "(() => {{ const v = document.querySelector('video'); if (v) {{ v.muted = {muted}; }} return true; }})()"
-        );
+        let js = on_video_js(&format!("v.muted = {muted}"));
         self.script(&mut inner, &js).await?;
         self.publish(&mut inner).await;
         Ok(())
@@ -830,10 +837,8 @@ impl VideoPlayer for YouTubePlayer {
             return Err(ServiceError::invalid("volume is 0 to 100"));
         }
         let mut inner = self.inner.lock().await;
-        let js = format!(
-            "(() => {{ const v = document.querySelector('video'); if (v) {{ v.muted = false; v.volume = {}; }} return true; }})()",
-            f64::from(percent) / 100.0
-        );
+        let volume = f64::from(percent) / 100.0;
+        let js = on_video_js(&format!("v.muted = false; v.volume = {volume}"));
         self.script(&mut inner, &js).await?;
         self.publish(&mut inner).await;
         Ok(())
@@ -845,19 +850,17 @@ impl VideoPlayer for YouTubePlayer {
                 if !seconds.is_finite() || seconds < 0.0 {
                     return Err(ServiceError::invalid("seek position must be zero or more"));
                 }
-                format!("v.currentTime = {seconds};")
+                format!("v.currentTime = {seconds}")
             }
             SeekTo::Relative { seconds } => {
                 if !seconds.is_finite() {
                     return Err(ServiceError::invalid("seek offset must be a number"));
                 }
-                format!("v.currentTime = Math.max(0, v.currentTime + ({seconds}));")
+                format!("v.currentTime = Math.max(0, v.currentTime + ({seconds}))")
             }
         };
         let mut inner = self.inner.lock().await;
-        let js = format!(
-            "(() => {{ const v = document.querySelector('video'); if (v) {{ {body} }} return true; }})()"
-        );
+        let js = on_video_js(&body);
         self.script(&mut inner, &js).await?;
         self.publish(&mut inner).await;
         Ok(())
@@ -1236,6 +1239,62 @@ mod tests {
                     || p.to_string().contains(".pause()"))
         );
         assert!(matches!(rx.try_recv(), Ok(CoreEvent::Video(s)) if s.open && s.playing));
+    }
+
+    #[tokio::test]
+    async fn a_late_word_of_a_video_does_not_open_a_closed_player() {
+        for (playing, open) in [(false, false), (true, true)] {
+            let page = move |method: &str, params: &Value| {
+                let script = params["expression"].as_str().unwrap_or_default();
+                let value = if method != "Runtime.evaluate" {
+                    return serde_json::json!({});
+                } else if script.contains("position_s") {
+                    serde_json::json!({"open": true, "playing": playing})
+                } else {
+                    Value::Bool(false)
+                };
+                serde_json::json!({"result": {"value": value}})
+            };
+            let browser = crate::testkit::FakeBrowser::start(Box::new(page)).await;
+            let events = EventBus::new(8);
+            let mut rx = events.subscribe();
+            let player = player_on(&browser, events).await;
+            VideoPlayer::close(&player).await.unwrap();
+            let _ = rx.try_recv();
+            player.announce(true).await;
+            assert!(matches!(rx.try_recv(), Ok(CoreEvent::Video(s)) if s.open == open));
+            assert_eq!(player.status().await.unwrap().open, open);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_command_is_for_the_video_that_the_status_tells_of() {
+        let browser = crate::testkit::FakeBrowser::start(playing_page("https://x/")).await;
+        let player = player_on(&browser, EventBus::new(8)).await;
+        player.open().await.unwrap();
+        player.set_muted(true).await.unwrap();
+        player.set_volume(40).await.unwrap();
+        player
+            .seek(SeekTo::Relative { seconds: 10.0 })
+            .await
+            .unwrap();
+        player.pause().await.unwrap();
+        player.resume().await.unwrap();
+        for call in [
+            "v.muted = true",
+            "v.volume = 0.4",
+            "v.currentTime + (10)",
+            "v.pause()",
+            "v.play()",
+        ] {
+            assert!(
+                browser.calls().iter().any(|(_, p)| {
+                    let script = p["expression"].as_str().unwrap_or_default();
+                    script.contains(call) && script.contains(VIDEO_JS)
+                }),
+                "{call}"
+            );
+        }
     }
 
     #[tokio::test]

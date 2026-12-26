@@ -147,6 +147,35 @@ async fn a_preview_that_is_muted_at_once_pauses_nothing() {
     assert_eq!(car.wishes.count(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_sound_that_is_over_when_the_wait_ends_pauses_nothing() {
+    let events = EventBus::new(8);
+    let cfg = YouTubeConfig::default();
+    let video = YouTubePlayer::new(cfg.clone(), ChildEnv::inherit(), events.clone());
+    let sound = VideoSound {
+        cfg,
+        video: Arc::new(video),
+        music: Arc::new(Tape::default()),
+        wishes: Wishes::default(),
+        events: events.clone(),
+    };
+    let wishes = sound.wishes.clone();
+    let (told, reports) = mpsc::channel(16);
+    let heard = events.subscribe();
+    let page = async move {
+        // Often, as the order would be a matter of luck.
+        for _ in 0..50 {
+            told.try_send(Some(true)).unwrap();
+            tokio::time::sleep(SETTLE).await;
+            told.try_send(Some(false)).unwrap();
+            tokio::time::sleep(SETTLE).await;
+        }
+    };
+    // In one task, the page first: at the end of the wait both are there.
+    futures_util::future::join(page, sound.decide(reports, heard)).await;
+    assert_eq!(wishes.count(), 0);
+}
+
 #[tokio::test]
 async fn each_start_counts_and_the_end_of_a_video_starts_no_music() {
     let car = Car::new().await;

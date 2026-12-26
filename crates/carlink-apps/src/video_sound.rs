@@ -119,6 +119,9 @@ impl VideoSound {
                 }
             };
             tokio::select! {
+                // On a busy machine the end of a sound can be there together with
+                // the end of the wait. What the page said comes first.
+                biased;
                 report = reports.recv() => {
                     let Some(report) = report else { return };
                     page = report;

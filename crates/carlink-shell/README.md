@@ -155,8 +155,9 @@ Who owns the centre of the screen:
   shrink a new window to its usable area), the shell asks again once a second.
 - Warnings and errors grow the window too, so they are seen beside a map. Other
   messages are not shown over an app.
-- A fullscreen video hides the dock after 5 s. The strip stays, see-through: a tap
-  on the left edge brings the dock back for another 5 s.
+- A fullscreen video hides the dock at once. The strip stays, see-through: a tap
+  on the left edge brings the dock back for 5 s. It is also there during a call, under a
+  card or a warning, and while the assistant works. A next turn does not bring it.
 - Video gate, second line of defence: with the YouTube window in front and video
   not allowed, the shell takes the centre (opaque, full-size window) and shows
   "Video is hidden while the car is moving", whether or not the daemon hides the

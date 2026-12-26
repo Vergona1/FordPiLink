@@ -71,7 +71,7 @@ const WANTED_MS: u64 = 12_000;
 const COVER_SLOW_MS: u64 = 10_000;
 /// How long the arrows wait for the car to give the picture another size, ms.
 const SIZE_SWITCH_MS: u64 = 2_000;
-/// How long the dock stays over a fullscreen video, ms.
+/// How long the dock stays over a fullscreen video after a touch, ms.
 const DOCK_LINGER_MS: u64 = 5_000;
 /// Redraw interval while a toast, a countdown, the assistant or playback is on screen, ms.
 const ANIMATION_REPAINT_MS: u64 = 250;
@@ -1559,12 +1559,15 @@ impl ShellApp {
         }
     }
 
-    /// Whether the dock makes way for a fullscreen video. It goes [`DOCK_LINGER_MS`]
-    /// after the video fills the screen, and a touch where it was brings it back for
-    /// as long: the window stays, see-through, to take that touch.
+    /// Whether the dock makes way for a fullscreen video. It goes at once, and a touch
+    /// where it was brings it back for [`DOCK_LINGER_MS`]: the window stays,
+    /// see-through, to take that touch. It is there for a call, for what lies over the
+    /// video, and while the assistant works, whose sign is in it.
     fn dock_hidden(&mut self, ctx: &egui::Context, now_ms: u64) -> bool {
         let covered = self.window_needs_full()
             || self.state.in_call()
+            || self.assistant_open
+            || self.state.assistant.phase != AssistantPhase::Idle
             || !self.youtube_page_visible()
             || !self.state.video.fullscreen;
         if covered {
@@ -1573,8 +1576,9 @@ impl ShellApp {
         }
         let touched = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         let until = match self.dock_until {
-            Some(until) if !touched => until,
-            _ => now_ms + DOCK_LINGER_MS,
+            _ if touched => now_ms + DOCK_LINGER_MS,
+            Some(until) => until,
+            None => now_ms,
         };
         self.dock_until = Some(until);
         now_ms >= until
@@ -3197,8 +3201,10 @@ mod tests {
         assert!(!app.dock_hidden(&ctx, 60_000), "a page beside the dock");
 
         app.state.video.fullscreen = true;
-        assert!(!app.dock_hidden(&ctx, 60_000), "it stays for a moment");
-        assert!(!app.dock_hidden(&ctx, 60_000 + DOCK_LINGER_MS - 1));
+        assert!(
+            app.dock_hidden(&ctx, 60_000),
+            "the picture is whole at once"
+        );
         assert!(app.dock_hidden(&ctx, 60_000 + DOCK_LINGER_MS));
 
         // A finger on the place where it was.
@@ -3215,10 +3221,25 @@ mod tests {
             assert!(!app.dock_hidden(&ui.ctx().clone(), 80_000));
         });
         full.textures_delta.clear();
+        // The finger is gone.
+        let ctx = egui::Context::default();
+        assert!(!app.dock_hidden(&ctx, 80_000 + DOCK_LINGER_MS - 1));
+        assert!(app.dock_hidden(&ctx, 80_000 + DOCK_LINGER_MS));
 
         // A call needs the window, and then nothing of ours is hidden.
         app.type_sheet = Some(String::new());
         assert!(!app.dock_hidden(&egui::Context::default(), 500_000));
+        // Then the picture is whole again at once.
+        app.type_sheet = None;
+        assert!(app.dock_hidden(&ctx, 500_100));
+        // The assistant has its sign in the dock.
+        app.state.assistant.phase = AssistantPhase::Listening;
+        assert!(!app.dock_hidden(&ctx, 500_200));
+        app.state.assistant.phase = AssistantPhase::Idle;
+        assert!(app.dock_hidden(&ctx, 500_300));
+        // A warning, such as the one when the car drives off.
+        app.state.push_toast(ToastLevel::Warning, "x".into(), 0);
+        assert!(app.window_needs_full() && !app.dock_hidden(&ctx, 500_400));
     }
 
     #[test]
@@ -3979,19 +4000,30 @@ mod tests {
         };
         app.state.video.fullscreen = true;
         let ctx = egui::Context::default();
-        let draw = |app: &mut ShellApp, now| {
+        let draw_with = |app: &mut ShellApp, now, events| {
             app.set_clock(now);
             let mut frame = eframe::Frame::_new_kittest();
-            let input = egui::RawInput::default();
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
             let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
             out.textures_delta.clear();
+        };
+        let draw = |app: &mut ShellApp, now| draw_with(app, now, vec![]);
+        let finger = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         };
         let turn = |metres| {
             let mut guidance = crate::demo::turn("turn");
             guidance.as_mut().expect("a turn").metres_to_turn = Some(metres);
             ShellInput::Event(Box::new(ShellEvent::Turns { guidance }))
         };
-        draw(&mut app, 60_000);
+        // A finger on the left edge brings the bar.
+        draw_with(&mut app, 60_000, vec![finger(true), finger(false)]);
         draw(&mut app, 60_000);
         assert!(inbox::lock(&queue).is_news(&turn(1_500)), "the bar lingers");
         draw(&mut app, 60_000 + DOCK_LINGER_MS);

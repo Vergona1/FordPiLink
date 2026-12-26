@@ -681,7 +681,9 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let v = self.script(inner, &status_js(self.motion().stands())).await?;
+        let v = self
+            .script(inner, &status_js(self.motion().stands()))
+            .await?;
         self.tell(&v);
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
@@ -889,8 +891,7 @@ impl VideoPlayer for YouTubePlayer {
 
     async fn next(&self) -> ServiceResult<()> {
         let mut inner = self.inner.lock().await;
-        self.script(&mut inner, NEXT_JS)
-            .await?;
+        self.script(&mut inner, NEXT_JS).await?;
         self.publish(&mut inner).await;
         Ok(())
     }

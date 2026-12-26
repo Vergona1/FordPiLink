@@ -296,6 +296,119 @@ impl Bench {
     }
 }
 
+#[test]
+fn the_script_decides_by_these_rules() {
+    let script = format!(
+        r#"
+        const window = globalThis;
+        window.top = window;
+        const nothing = () => {{}};
+        const element = () => ({{ style: {{ setProperty: nothing }}, append: nothing,
+          setAttribute: nothing, addEventListener: nothing, attachShadow: element }});
+        const document = {{ createElement: element, createElementNS: element,
+          addEventListener: nothing }};
+        const [addEventListener, setInterval] = [nothing, nothing];
+        class CSSStyleSheet {{ replaceSync() {{}} }}
+        class Element {{}}
+        {FULL_SCREEN_JS}
+        const {{ site, gesture, clock, spot, choose }} = window.__carlinkFull.pure;
+        const same = (what, got, want) => {{
+          if (JSON.stringify(got) !== JSON.stringify(want)) {{
+            console.error(what, JSON.stringify(got), JSON.stringify(want)); process.exitCode = 1;
+          }}
+        }};
+        same('pages', ['/watch', '/shorts/x', '/live/x', '/', '/shorts', '/watchlist',
+          '/feed/history', '/@name/shorts'].map(site),
+          ['video', 'short', 'video', null, null, null, null, null]);
+        same('fingers', [[0, 0], [20, -25], [10, -200], [-10, 200], [200, -110], [0, -60]]
+          .map(([x, y]) => gesture(x, y)), ['tap', 'tap', 'next', 'previous', null, null]);
+        same('times', [0, 65.9, 3600, 36_061, -1].map(clock),
+          ['0:00', '1:05', '1:00:00', '10:01:01', '0:00']);
+        const at = (left, top, width, height) =>
+          spot({{ left, top, width, height, right: left + width, bottom: top + height }},
+            790, 588, 70, 10);
+        same('in the corner', at(10, 60, 500, 281), {{ x: 430, y: 70 }});
+        same('of what is seen', at(10, -100, 500, 281), {{ x: 430, y: 10 }});
+        same('off the screen', at(10, -250, 500, 281), null);
+        same('a small preview', at(10, 60, 120, 90), null);
+        same('beside a Short', at(230, 0, 330, 588), {{ x: 150, y: 508 }});
+        same('no room beside it', at(40, 0, 330, 588), {{ x: 290, y: 10 }});
+        const video = (name, more) =>
+          ({{ name, width: 100, height: 50, source: true, playing: false, current: false, ...more }});
+        const first = (...list) => choose(list)?.name ?? null;
+        same('none', first(), null);
+        same('empty', first(video('a', {{ source: false }})), null);
+        same('the one that plays', first(video('a', {{ width: 900 }}),
+          video('b', {{ playing: true }})), 'b');
+        same('a paused one stays', first(video('a', {{ current: true }}),
+          video('b', {{ width: 900 }})), 'a');
+        same('the next one', first(video('a', {{ current: true }}),
+          video('b', {{ playing: true }})), 'b');
+        same('not a hidden one', first(video('a', {{ current: true }}),
+          video('b', {{ playing: true, width: 0 }})), 'a');
+        "#
+    );
+    match std::process::Command::new("node")
+        .args(["--input-type=commonjs", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(mut node) => {
+            use std::io::Write as _;
+            let mut input = node.stdin.take().unwrap();
+            input.write_all(script.as_bytes()).unwrap();
+            drop(input);
+            let out = node.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+        }
+        Err(_) => eprintln!("skipped: Node.js is not installed"),
+    }
+}
+
+#[tokio::test]
+async fn a_video_that_was_asked_for_fills_the_screen_again() {
+    let asked = |filled: bool, speed: f32| async move {
+        let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
+            let script = params["expression"].as_str().unwrap_or_default();
+            let value = if script == "!!document.fullscreenElement" {
+                Value::Bool(filled)
+            } else if script.contains("f.enter()") {
+                Value::from("full")
+            } else {
+                Value::Bool(script != GUARD_MISSING_JS)
+            };
+            json!({"result": {"value": value}})
+        }))
+        .await;
+        let car = VehicleBus::default();
+        car.apply(&VehicleReading {
+            source: DataSource::Iap2Location,
+            at: Stamp::now(),
+            sample: VehicleSample::SpeedMps(speed),
+        });
+        let cfg = YouTubeConfig {
+            chromium_command: "carlink-test-no-such-browser".into(),
+            devtools_port: browser.port(),
+            ..YouTubeConfig::default()
+        };
+        let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(8))
+            .with_vehicle(car, Arc::new(Config::default()));
+        player.open().await.unwrap();
+        let id = "dQw4w9WgXcQ".to_owned();
+        player.play(VideoTarget::Id { id }).await.unwrap();
+        let calls = browser.calls();
+        let at = |what: &str| calls.iter().position(|(_, p)| p.to_string().contains(what));
+        let entered = at("f.enter()");
+        assert!(entered.is_none() || entered > at("watch?v=dQw4w9WgXcQ"));
+        entered.is_some()
+    };
+    assert!(asked(true, 0.0).await);
+    assert!(!asked(false, 0.0).await, "it was a page before");
+    assert!(!asked(true, 9.0).await, "the car drives");
+}
+
 #[tokio::test]
 async fn a_video_fills_the_screen_and_nothing_else_shows() {
     let Some(program) = browser() else { return };
@@ -340,8 +453,10 @@ async fn a_video_fills_the_screen_and_nothing_else_shows() {
     b.until("__carlinkFull.look().skip").await;
     b.picture("advert").await;
     let at = b
-        .js("(() => { const r = document.querySelector('.made-up-SKIP-button')\
-             .getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+        .js(
+            "(() => { const r = document.querySelector('.made-up-SKIP-button')\
+             .getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
+        )
         .await;
     let px = |i: usize| at[i].as_f64().unwrap() * SCALE;
     b.tap(px(0), px(1)).await;
@@ -382,9 +497,11 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     b.until("!document.querySelector('video').paused").await;
     // The middle of the line is about the middle of the video.
     b.tap(w / 2.0, h - 92.0).await;
-    b.until("(() => { const v = document.querySelector('video'); \
-             return v.currentTime > v.duration * .4 && v.currentTime < v.duration * .75; })()")
-        .await;
+    b.until(
+        "(() => { const v = document.querySelector('video'); \
+             return v.currentTime > v.duration * .4 && v.currentTime < v.duration * .75; })()",
+    )
+    .await;
     assert_eq!(b.js("window.taps").await, taps);
     // Close, on the right.
     b.tap(w - 168.0 - 60.0, h - 92.0).await;
@@ -392,6 +509,26 @@ async fn the_controls_come_with_a_tap_and_go_again() {
         .await;
     // The page is as it was; the site lets the width of its picture grow slowly.
     b.until("document.querySelector('video').getBoundingClientRect().width === 500")
+        .await;
+
+    // What the page does not let go of is shown in the layer above it.
+    b.js(
+        "(() => { document.querySelector('.c').style.setProperty('transform', 'scale(.5)', \
+          'important'); return true; })()",
+    )
+    .await;
+    VideoPlayer::set_fullscreen(b.player.as_ref(), true)
+        .await
+        .unwrap();
+    b.picture_alone().await;
+    assert_eq!(b.look().await["lifted"], true);
+    b.picture("lifted").await;
+    VideoPlayer::set_fullscreen(b.player.as_ref(), false)
+        .await
+        .unwrap();
+    b.until("!document.querySelector('video').hasAttribute('popover')")
+        .await;
+    b.js("document.querySelector('.c').removeAttribute('style'); true")
         .await;
 
     // Back, the site's own button, and a page that is enlarged.

@@ -550,6 +550,33 @@ async fn the_video_status_leaves_out_what_was_typed_and_private_pages() {
 }
 
 #[tokio::test]
+async fn full_screen_opens_youtube_only_for_a_standing_car() {
+    let r = rig(Config::default(), false);
+    let ask = async |on| {
+        // The player of this test has no video; what counts is what was opened.
+        r.tools
+            .invoke("youtube_fullscreen", &json!({"on": on}))
+            .await;
+        std::mem::take(&mut *r.launcher.launched.lock().unwrap())
+    };
+    assert_eq!(ask(true).await, [], "nothing is known of the car");
+    drive(&r.vehicle);
+    assert_eq!(ask(true).await, []);
+    r.vehicle.apply(&VehicleReading {
+        source: DataSource::Gpsd,
+        at: Stamp::now(),
+        sample: VehicleSample::Parked(true),
+    });
+    assert_eq!(ask(false).await, []);
+    assert_eq!(ask(true).await, [AppId::YouTube]);
+    assert_eq!(
+        r.video.plays.load(Ordering::SeqCst),
+        4,
+        "the player decides"
+    );
+}
+
+#[tokio::test]
 async fn video_is_allowed_while_moving_by_default() {
     let r = rig(Config::default(), false);
     drive(&r.vehicle);

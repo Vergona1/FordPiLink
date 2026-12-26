@@ -484,7 +484,8 @@ Conventions that hold everywhere:
   `true` (owner requirement: a passenger types and watches). With a flag set to `false` the feature
   is allowed only in `MotionState::Parked | Stopped` and refused when the state is `Unknown`.
   Callers evaluate the gate (`Config::motion` + `SafetyConfig::*_allowed`); service
-  implementations do not.
+  implementations do not. One thing has no flag: a video fills the whole screen only while
+  `MotionState::stands`, and the player itself sees to that.
 * **Files** that persist are written with `fsutil::write_atomic*`; the car cuts power without
   warning.
 * **Secrets**: only `Secret`, only loaded from files, only `expose()`d at the point of use; log

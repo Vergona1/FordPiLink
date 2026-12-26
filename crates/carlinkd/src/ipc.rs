@@ -1271,6 +1271,34 @@ pub(crate) mod tests {
         assert_eq!(choose("shell.theme", "dark").await, Some(true));
     }
 
+    #[tokio::test]
+    async fn full_screen_brings_the_video_to_the_front_but_not_on_the_road() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let mut to = Arc::into_inner(to).unwrap();
+        let (launched, mut launches) = mpsc::unbounded_channel();
+        to.launcher = Arc::new(SlowAndroid(launched));
+        let (reply, _replies) = mpsc::channel(8);
+        let mut ask = async |motion, front, fullscreen| {
+            let state = Box::default();
+            to.hub.show(ShellEvent::Vehicle { state, motion });
+            to.hub.show(ShellEvent::Foreground { app: front });
+            // No browser runs here, so the player itself refuses each time.
+            let command = VideoCommand::SetFullscreen { fullscreen };
+            assert!(video(&to, command, &reply).await.is_err());
+            launches.try_recv().ok()
+        };
+        use carlink_core::MotionState::{Moving, Parked, Stopped, Unknown};
+        for stands in [Parked, Stopped] {
+            assert_eq!(ask(stands, AppId::Home, true).await, Some(AppId::YouTube));
+        }
+        for other in [Moving, Unknown] {
+            assert_eq!(ask(other, AppId::Home, true).await, None);
+        }
+        assert_eq!(ask(Parked, AppId::YouTube, true).await, None);
+        assert_eq!(ask(Parked, AppId::Home, false).await, None);
+    }
+
     #[test]
     fn a_restart_of_spotify_holds_up_no_other_music() {
         let restart = |app| lane(&ShellCommand::RestartApp { app });

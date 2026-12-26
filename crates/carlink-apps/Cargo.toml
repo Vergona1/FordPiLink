@@ -29,6 +29,9 @@ subtle.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
 axum.workspace = true
+# The Starlink dish speaks gRPC, which is HTTP/2.
+h2.workspace = true
+base64.workspace = true
 if-addrs = "0.13"
 # The time of arrival in words.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

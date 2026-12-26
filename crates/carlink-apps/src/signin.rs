@@ -287,7 +287,7 @@ impl Window {
 }
 
 /// A loopback port nobody listens on.
-fn free_port() -> ServiceResult<u16> {
+pub(crate) fn free_port() -> ServiceResult<u16> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())

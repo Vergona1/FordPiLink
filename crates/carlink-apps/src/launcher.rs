@@ -3,7 +3,7 @@
 //! Shell screens (launcher, search, phone, now playing, ...) are drawn by
 //! `carlink-shell`, so launching one only changes the foreground. Waze and
 //! Google Maps are Android apps in Waydroid. YouTube is the kiosk browser, and
-//! a sign-in page gets a browser window of its own.
+//! a sign-in page and the Starlink account get browser windows of their own.
 //!
 //! [`follow_foreground`] is the one place that raises windows: it listens to
 //! [`CoreEvent::Foreground`], which the navigation and music services publish
@@ -27,6 +27,7 @@ use tokio::sync::watch;
 
 use crate::navigation::NavigationService;
 use crate::signin::SignInWindow;
+use crate::starlink::AccountWindow;
 use crate::waydroid::{AndroidHost, STORE_PACKAGE, valid_package};
 use crate::windows::{RAISE_PAUSE, RAISE_TRIES, Window, WindowRaiser};
 use crate::youtube::YouTubePlayer;
@@ -44,6 +45,7 @@ pub struct Launcher {
     waydroid: Arc<dyn AndroidHost>,
     youtube: Arc<YouTubePlayer>,
     sign_in: Arc<SignInWindow>,
+    account: Arc<AccountWindow>,
     nav: Arc<NavigationService>,
     events: EventBus,
     state: Mutex<State>,
@@ -69,11 +71,13 @@ fn overtaken() -> ServiceError {
 
 impl Launcher {
     /// Creates the launcher with the home screen in front.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Arc<Config>,
         waydroid: Arc<dyn AndroidHost>,
         youtube: Arc<YouTubePlayer>,
         sign_in: Arc<SignInWindow>,
+        account: Arc<AccountWindow>,
         nav: Arc<NavigationService>,
         events: EventBus,
     ) -> Self {
@@ -82,6 +86,7 @@ impl Launcher {
             waydroid,
             youtube,
             sign_in,
+            account,
             nav,
             events,
             state: Mutex::new(State {
@@ -206,6 +211,13 @@ impl AppLauncher for Launcher {
             AppId::Browser if !self.sign_in.is_open() => {
                 return Err(ServiceError::invalid("no sign-in page is open"));
             }
+            AppId::StarlinkAccount => {
+                let wish = self.wishes();
+                self.account.show().await?;
+                if self.wishes() != wish {
+                    return Err(overtaken());
+                }
+            }
             AppId::Android(pkg) => {
                 if !valid_package(pkg) {
                     return Err(ServiceError::invalid("bad Android package name"));
@@ -243,6 +255,7 @@ impl AppLauncher for Launcher {
                 }
             }
             AppId::Browser => self.sign_in.close().await,
+            AppId::StarlinkAccount => self.account.close().await,
             _ => {}
         }
         let was_foreground = {
@@ -263,6 +276,13 @@ impl AppLauncher for Launcher {
                     self.wish(&app);
                     self.youtube.restart().await?;
                     self.set_foreground(app);
+                    Ok(())
+                }
+                // The page of ours stays; what it opens starts anew.
+                AppId::Starlink | AppId::StarlinkAccount => {
+                    self.wish(&AppId::Starlink);
+                    self.set_foreground(AppId::Starlink);
+                    self.account.close().await;
                     Ok(())
                 }
                 _ => Err(ServiceError::not_supported(
@@ -290,6 +310,10 @@ impl AppLauncher for Launcher {
         if self.cfg.apps.waydroid.enabled {
             self.waydroid.restart()?;
         }
+        if self.foreground().await? == AppId::StarlinkAccount {
+            self.set_foreground(AppId::Starlink);
+        }
+        self.account.close().await;
         if self.foreground().await? == AppId::YouTube {
             return self.youtube.restart().await;
         }
@@ -303,16 +327,29 @@ impl AppLauncher for Launcher {
         Ok(())
     }
 
+    async fn account_back(&self) -> ServiceResult<bool> {
+        self.account.back().await
+    }
+
     async fn sign_in_field(&self) -> ServiceResult<Option<TextField>> {
-        self.sign_in.field().await
+        match self.foreground().await? {
+            AppId::StarlinkAccount => self.account.field().await,
+            _ => self.sign_in.field().await,
+        }
     }
 
     async fn type_into_sign_in(&self, text: &str) -> ServiceResult<()> {
-        self.sign_in.type_text(text).await
+        match self.foreground().await? {
+            AppId::StarlinkAccount => self.account.type_text(text).await,
+            _ => self.sign_in.type_text(text).await,
+        }
     }
 
     async fn leave_sign_in_field(&self) -> ServiceResult<()> {
-        self.sign_in.leave_field().await
+        match self.foreground().await? {
+            AppId::StarlinkAccount => self.account.leave_field().await,
+            _ => self.sign_in.leave_field().await,
+        }
     }
 
     async fn set_zoom(&self, percent: u16) -> ServiceResult<()> {
@@ -320,6 +357,7 @@ impl AppLauncher for Launcher {
         match self.foreground().await? {
             AppId::YouTube => self.youtube.set_zoom(percent).await,
             AppId::Browser => self.sign_in.set_zoom(percent).await,
+            AppId::StarlinkAccount => self.account.set_zoom(percent).await,
             _ => self.waydroid.set_zoom(percent).await,
         }
     }
@@ -363,6 +401,7 @@ impl AppLauncher for Launcher {
             entry(AppId::NowPlaying, "Now Playing", true, &running),
             entry(AppId::Assistant, "Assistant", true, &running),
             entry(AppId::Settings, "Settings", true, &running),
+            entry(AppId::Starlink, "Starlink", apps.starlink.enabled, &running),
         ];
         let configured = &apps.waydroid.extra_apps;
         let mut installed = self.waydroid.tiles();
@@ -502,15 +541,22 @@ pub(crate) mod tests {
         ));
         let sign_in = Arc::new(SignInWindow::new(
             cfg.apps.youtube.clone(),
-            env,
+            env.clone(),
             vec![crate::signin::SPOTIFY_ACCOUNTS_HOST.into()],
             Vec::new(),
+        ));
+        let account = Arc::new(AccountWindow::new(
+            cfg.apps.starlink.clone(),
+            cfg.apps.youtube.clone(),
+            env,
+            events.clone(),
         ));
         Arc::new(Launcher::new(
             cfg,
             host,
             youtube,
             sign_in,
+            account,
             nav,
             events.clone(),
         ))

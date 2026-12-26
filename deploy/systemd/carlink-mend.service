@@ -1,0 +1,15 @@
+[Unit]
+Description=FordPiLink check of keys, pairings and settings after a power cut
+# Before the programs that read these files. Only an order: when this fails or takes too
+# long, they start all the same. Nothing may ever require it.
+Before=bluetooth.service NetworkManager.service carlinkd.service
+ConditionFileIsExecutable=/usr/libexec/carlink-intent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/carlink-intent heal-files start
+TimeoutStartSec=4
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

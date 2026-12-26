@@ -112,6 +112,11 @@ for f in systemd/keep-running/*.conf; do
 done
 check "carlinkd has a watchdog" $'WatchdogSec=30\nNotifyAccess=main' "$(grep -xE 'WatchdogSec=.*|NotifyAccess=.*' systemd/carlinkd.service)"
 
+# --- the checks after a power cut can hold up nothing for long, and stop nothing ---
+check "the first check ends in time" "TimeoutStartSec=4" "$(grep '^TimeoutStartSec' systemd/carlink-mend.service)"
+check "nothing requires the checks" "" "$(grep -rlE '^(Requires|BindsTo|Requisite|Wants)=.*carlink-mend' systemd || true)"
+check "the second check holds up nobody" "" "$(grep '^Before=' systemd/carlink-mend-later.service || true)"
+
 # --- the compositor starts with and without the GPU ---
 renderer() { # <drm directory>
     printf '#!/bin/sh\necho "$WLR_RENDERER ${WLR_RENDER_DRM_DEVICE:-none}"\n' >"$work/fake/labwc"
@@ -285,6 +290,10 @@ check "dock width" 1 "$(grep -c 'margin left="120"' "$root/etc/carlink/labwc/rc.
 android_x() { grep -o 'MoveTo" x="[-0-9]*" y="0"' "$root/etc/carlink/labwc/rc.xml" | cut -d'"' -f3 | tr '\n' ' '; }
 check "places of Android's window: two keys, the shell, a new window" "60 -233 0 60 " "$(android_x)"
 check "no placeholder left" "" "$(grep -rlE '@[A-Z_]+@' "$root/etc" || true)"
+for u in carlink-mend carlink-mend-later; do
+    check_ok "$u is installed" test -f "$root/etc/systemd/system/$u.service"
+done
+check "the checks run at each start" 1 "$(grep -c '^would run: systemctl enable carlink-mend carlink-mend-later$' "$work/log1")"
 for s in system user; do
     check "$s.slice goes before Android" $'[Slice]\nCPUWeight=400\nIOWeight=400' "$(grep -v '^#' "$root/etc/systemd/system/$s.slice.d/50-carlink.conf")"
 done

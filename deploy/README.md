@@ -239,7 +239,7 @@ u-blox receivers with their own USB port are fine.
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
 | Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
-| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds two good copies (the last one and an older one) of Waze's sign-in and settings files, made at the start and in gear P, for the day a power cut damages them; it never leaves the Pi |
+| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds good copies of the small files with sign-ins, keys and settings: Waze, every app that you install in Android, Android's accounts, the browser profiles, Bluetooth, Wi-Fi networks and FordPiLink's own. They are made in gear P and now and then on the road, never leave the Pi, and a file that a power cut has ruined comes back at the next start (`carlink-mend`, `carlink-mend-later`). See section 3.10 of `docs/ARCHITECTURE.md`, also for what this cannot do |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 
 **No automatic updates:** install them yourself at home now and then

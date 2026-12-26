@@ -33,7 +33,7 @@ if [ "$PURGE" = 1 ] && [ "$YES" = 0 ] && ! pretend; then
 fi
 
 step "services"
-for u in carlink-shell carlinkd carlink-probe carlink-compositor; do
+for u in carlink-shell carlinkd carlink-probe carlink-compositor carlink-mend carlink-mend-later; do
     run systemctl disable --now "$u.service" || true
 done
 
@@ -103,13 +103,13 @@ if [ "$PURGE" = 1 ]; then
     run userdel "$CARLINK_USER" || true
     # Waydroid may still have Android data mounted below here: never cross mounts.
     run rm -rf --one-file-system -- /etc/carlink /var/lib/carlink /var/cache/carlink-shell
-    # The good copies of Waze's own files hold its sign-in.
+    # The good copies hold sign-ins and keys.
     run rm -rf --one-file-system -- /var/lib/carlink-keep /var/lib/fordpilink-install
 else
     if ! pretend; then
         mv -f "$STATE" "$STATE.removed-$(date +%Y%m%d-%H%M%S)"
     fi
     say "kept: /etc/carlink (settings and keys), /var/lib/carlink and the carlink user"
-    say "kept: /var/lib/carlink-keep (copies of files of Waze, also of its sign-in)"
+    say "kept: /var/lib/carlink-keep (copies of small files with sign-ins, keys, pairings and Wi-Fi networks)"
 fi
 say "Done. Reboot to finish: sudo reboot"

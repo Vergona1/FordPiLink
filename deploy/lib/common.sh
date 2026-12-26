@@ -108,6 +108,7 @@ put_ready() {
                 cat >"$1.fpl-new"
                 chmod "$2" "$1.fpl-new"
                 cmp -s "$1.fpl-new" "$1" || echo "installed: $3"
+                sync "$1.fpl-new" 2>/dev/null || :
                 mv -f "$1.fpl-new" "$1"' sh "$path" "$mode" "$target" <"$src" ;;
         *)
             if [ -e "$path" ] && ! in_manifest "$target"; then backup_once "$target"; fi
@@ -116,6 +117,8 @@ put_ready() {
             cp "$src" "$path.fpl-new"
             [ -n "$DEST" ] || chown "$owner" "$path.fpl-new"
             chmod "$mode" "$path.fpl-new"
+            # Its content first: without this a cut may leave the new name with nothing in it.
+            [ -n "$DEST" ] || sync "$path.fpl-new"
             mv -f "$path.fpl-new" "$path" ;;
     esac
     mkdir -p "$STATE"

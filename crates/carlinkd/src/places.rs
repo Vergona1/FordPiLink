@@ -64,8 +64,10 @@ const RECENTS: usize = 200;
 #[async_trait]
 pub trait Maps: Send + Sync {
     async fn navigate(&self, request: NavRequest) -> ServiceResult<NavOutcome>;
-    /// See [`NavigationService::may_have_route`].
-    async fn may_have_route(&self) -> bool;
+    /// See [`NavigationService::may_have_route_in`].
+    async fn may_have_route_in(&self, front: NavApp) -> bool;
+    /// See [`NavigationService::note_question`].
+    fn note_question(&self, there: bool);
     fn is_under_way(&self) -> bool;
     async fn recents(&self) -> Vec<Destination>;
     async fn street_at(&self, at: GeoPoint) -> ServiceResult<String>;
@@ -76,8 +78,11 @@ impl Maps for NavigationService {
     async fn navigate(&self, request: NavRequest) -> ServiceResult<NavOutcome> {
         Navigator::navigate(self, request).await
     }
-    async fn may_have_route(&self) -> bool {
-        Self::may_have_route(self).await
+    async fn may_have_route_in(&self, front: NavApp) -> bool {
+        Self::may_have_route_in(self, front).await
+    }
+    fn note_question(&self, there: bool) {
+        Self::note_question(self, there);
     }
     fn is_under_way(&self) -> bool {
         Self::is_under_way(self)
@@ -416,7 +421,7 @@ impl Places {
         let Some((app, time)) = ask else { return };
 
         // A route that the driver started by hand in the app.
-        let route = timeout(ROUTE_LOOK, self.deps.maps.may_have_route()).await;
+        let route = timeout(ROUTE_LOOK, self.deps.maps.may_have_route_in(app)).await;
         if route.unwrap_or(true) {
             if let Some(opened) = &mut self.lock().opened {
                 opened.done = true;
@@ -452,13 +457,18 @@ impl Places {
             card
         };
         tracing::info!(others = card.others.len(), "asks about a usual place");
-        hub.show(ShellEvent::PlaceCard { card: Some(card) });
+        self.show(Some(card));
     }
 
     fn withdraw(&self) {
         if self.lock().shown.take().is_some() {
-            self.deps.hub.show(ShellEvent::PlaceCard { card: None });
+            self.show(None);
         }
+    }
+
+    fn show(&self, card: Option<PlaceCard>) {
+        self.deps.maps.note_question(card.is_some());
+        self.deps.hub.show(ShellEvent::PlaceCard { card });
     }
 
     /// The places for the settings.
@@ -522,7 +532,7 @@ impl Places {
             }
             (shown.app, at, name)
         };
-        self.deps.hub.show(ShellEvent::PlaceCard { card: None });
+        self.show(None);
         let request = NavRequest {
             destination: learned(at, name),
             app: Some(app),

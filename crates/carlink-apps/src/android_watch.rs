@@ -115,7 +115,9 @@ async fn fit_scale(
     let mut scale = android.scale_news();
     // The driver chose, and was not told anything yet.
     let mut chosen = false;
+    let mut pause = ROUTE_AGAIN;
     loop {
+        let wait = std::mem::replace(&mut pause, ROUTE_AGAIN);
         tokio::select! {
             changed = place.changed() => if changed.is_err() { return },
             changed = quality.changed() => {
@@ -125,7 +127,7 @@ async fn fit_scale(
                 chosen = true;
             }
             changed = scale.changed() => if changed.is_err() { return },
-            () = tokio::time::sleep(ROUTE_AGAIN), if android.has_other_scale() => {}
+            () = tokio::time::sleep(wait), if android.has_other_scale() => {}
         }
         if !android.has_other_scale() {
             chosen = false;
@@ -160,6 +162,13 @@ async fn fit_scale(
             known => known,
         };
         let waits_for = match now {
+            Turn::Now if nav.has_question() => {
+                // The new scale would take away what the driver reads. His answer may
+                // start a route, so all is looked at again.
+                nav.question_gone().await;
+                pause = Duration::ZERO;
+                continue;
+            }
             Turn::Now => {
                 chosen = false;
                 if android.has_other_scale() {
@@ -179,6 +188,7 @@ async fn fit_scale(
 
 /// `true` only when a restart of Waze surely costs no route.
 pub(crate) async fn surely_no_route(android: &Waydroid, nav: &NavigationService) -> bool {
+    nav.question_gone().await;
     let maps = android.maps_in_front();
     let maps = maps.into_iter().filter(|app| *app == NavApp::Waze);
     let route = nav.is_navigating() || nav.is_under_way();
@@ -572,7 +582,10 @@ mod tests {
             };
             let mut seen = events.subscribe();
             let nav = Arc::new(nav);
-            let task = tokio::spawn(fit_scale(f.android.clone(), nav, None, events));
+            // A card that asks something over the map keeps the new one away.
+            nav.note_question(true);
+            let scale = fit_scale(f.android.clone(), nav.clone(), None, events);
+            let task = tokio::spawn(scale);
             tokio::task::yield_now().await;
             f.android.set_map_quality(MapQuality::Smooth).await;
             if let Some(told) = told {
@@ -582,6 +595,9 @@ mod tests {
                 assert!(text.contains(told), "{text}");
                 assert!(f.android.has_other_scale());
             } else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(f.android.has_other_scale(), "not under the card");
+                nav.note_question(false);
                 let taken = async {
                     while f.android.has_other_scale() {
                         tokio::time::sleep(Duration::from_millis(20)).await;

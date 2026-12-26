@@ -31,6 +31,7 @@ struct FakeMaps {
     under_way: AtomicBool,
     streets: AtomicUsize,
     looks: AtomicUsize,
+    question: AtomicBool,
 }
 
 #[async_trait]
@@ -45,9 +46,12 @@ impl Maps for FakeMaps {
             reason: None,
         })
     }
-    async fn may_have_route(&self) -> bool {
+    async fn may_have_route_in(&self, _: NavApp) -> bool {
         self.looks.fetch_add(1, Ordering::SeqCst);
         self.route.load(Ordering::SeqCst)
+    }
+    fn note_question(&self, there: bool) {
+        self.question.store(there, Ordering::SeqCst);
     }
     fn is_under_way(&self) -> bool {
         self.under_way.load(Ordering::SeqCst)
@@ -210,6 +214,8 @@ async fn one_tap_on_the_card_starts_the_route_in_the_open_app() {
     let card = b.card().flatten().expect("a card");
     assert_eq!(card.first.name, "Work");
     assert_eq!(card.first.guess, Some(PlaceKind::Work));
+    let told = |b: &Bench| b.maps.question.load(Ordering::SeqCst);
+    assert!(told(&b), "the map stays as it is under the card");
 
     let place = card.first.place;
     let go = RoutineCommand::Go {
@@ -218,6 +224,7 @@ async fn one_tap_on_the_card_starts_the_route_in_the_open_app() {
     };
     b.places.perform(go.clone()).await.unwrap();
     assert_eq!(b.card(), Some(None), "the card goes at once");
+    assert!(!told(&b));
     let asked = b.maps.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].app, Some(NavApp::GoogleMaps));
@@ -281,6 +288,7 @@ async fn it_goes_by_itself_and_comes_once_more_at_most() {
     b.asks().await;
     b.seconds(u64::from(CARD_S) + 1, HOME, Gear::Park).await;
     assert_eq!(b.card(), Some(None));
+    assert!(!b.maps.question.load(Ordering::SeqCst));
     b.seconds(30, HOME, Gear::Park).await;
     assert_eq!(b.card(), None, "not again over the same map");
     b.open(AppId::Home);

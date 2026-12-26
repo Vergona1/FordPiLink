@@ -1438,6 +1438,41 @@ async fn only_a_plain_map_in_front_says_that_no_route_runs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn over_the_map_in_front_the_other_app_counts_only_with_a_sign() {
+    let b = bench(None);
+    b.car.state().ran = [true, true];
+    b.car.state().driving = false;
+    b.car.state().maps = vec!["Search here"];
+    for front in [NavApp::Waze, NavApp::GoogleMaps] {
+        assert!(!b.nav.may_have_route_in(front).await, "{front:?}");
+    }
+    // Waze behind Google Maps shows nothing, and that is no route.
+    b.car.state().page = Page::Away;
+    assert!(!b.nav.may_have_route_in(NavApp::GoogleMaps).await);
+    assert!(b.nav.may_have_route_in(NavApp::Waze).await);
+    b.car.state().maps = vec!["Search here", "5:42 PM", "18 min"];
+    assert!(b.nav.may_have_route_in(NavApp::GoogleMaps).await);
+    // Its notification tells of one.
+    b.car.state().maps = vec!["Search here"];
+    b.car.state().lines = vec!["0.4 mi".into(), "Turn right".into()];
+    assert!(b.nav.may_have_route_in(NavApp::GoogleMaps).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_waits_for_another_one_but_not_for_an_app_that_is_operated() {
+    let b = bench(None);
+    b.car.state().driving = false;
+    let turn = b.nav.turn.clone().lock_owned().await;
+    let nav = b.nav.clone();
+    let asked = tokio::spawn(async move { nav.may_have_route_in(NavApp::Waze).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(turn);
+    assert!(!asked.await.unwrap());
+    let _turn = b.nav.turn.lock().await;
+    assert!(b.nav.may_have_route_in(NavApp::Waze).await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_route_in_google_maps_counts_until_its_search_box_is_seen() {
     let b = bench(None);
     b.car.state().driving = false;

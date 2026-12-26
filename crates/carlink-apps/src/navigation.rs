@@ -127,6 +127,8 @@ const GOES_ON: Duration = Duration::from_secs(15);
 /// It does not when it shows its map without a route in this many looks in a
 /// row, a second apart.
 const NO_ROUTE_LOOKS: u32 = 4;
+/// So long a look waits for another one to end.
+const OTHER_LOOK: Duration = Duration::from_secs(1);
 
 /// The driver is told when opening Waze takes longer than this.
 const OPENS_SOON: Duration = Duration::from_secs(4);
@@ -299,6 +301,8 @@ pub struct NavigationService {
     under_way: AtomicUsize,
     /// Who knows the usual places.
     learned: OnceLock<Arc<dyn LearnedPlaces>>,
+    /// See [`NavigationService::note_question`].
+    question: watch::Sender<bool>,
 }
 
 /// A link that was handed to Android.
@@ -391,6 +395,7 @@ impl NavigationService {
             overtaken: watch::Sender::new(0),
             under_way: AtomicUsize::new(0),
             learned: OnceLock::new(),
+            question: watch::Sender::new(false),
         }
     }
 
@@ -1202,6 +1207,58 @@ impl NavigationService {
         self.is_under_way() || known() != before
     }
 
+    /// The same for a card over the map of `front`. The app behind it shows nothing, and
+    /// both run after most starts: it has a route only when one is known, or when its
+    /// notification tells of one.
+    pub async fn may_have_route_in(&self, front: NavApp) -> bool {
+        let known = || {
+            let s = lock(&self.status);
+            (s.navigating, s.app, s.destination.as_ref().map(|d| d.id))
+        };
+        let before = known();
+        let (navigating, guide, _) = before;
+        let Some(control) = &self.control else {
+            return navigating || self.is_under_way();
+        };
+        let other = match front {
+            NavApp::Waze => NavApp::GoogleMaps,
+            NavApp::GoogleMaps => NavApp::Waze,
+        };
+        let signs = self.signs.as_ref().map(|signs| *signs.borrow());
+        if (navigating && guide == Some(other))
+            || signs.is_some_and(|signs| signs.of(other) != Sign::None)
+        {
+            return true;
+        }
+        if self.host.may_have_run(other) {
+            let lines = control.screen().guidance(other).await;
+            if !lines.is_ok_and(|lines| read_notification(&lines).is_none()) {
+                return true;
+            }
+        }
+        if !self.shows_plain_map(control, front).await {
+            return true;
+        }
+        // The looks took some seconds.
+        self.is_under_way() || known() != before
+    }
+
+    /// A card with a question lies over the map, or has gone. What would hide the map for
+    /// a moment waits until it has.
+    pub fn note_question(&self, there: bool) {
+        self.question
+            .send_if_modified(|was| std::mem::replace(was, there) != there);
+    }
+
+    pub(crate) fn has_question(&self) -> bool {
+        *self.question.borrow()
+    }
+
+    pub(crate) async fn question_gone(&self) {
+        // It cannot fail: the sender is ours.
+        let _ = self.question.subscribe().wait_for(|there| !there).await;
+    }
+
     /// The app is in front and shows its map without a route, for some seconds: a
     /// trip bar can be hidden for a moment.
     async fn shows_plain_map(&self, control: &NavControl, app: NavApp) -> bool {
@@ -1209,8 +1266,8 @@ impl NavigationService {
             if look > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            // Not while the app is operated.
-            let Ok(_turn) = self.turn.try_lock() else {
+            // Not while the app is operated. Another look is over in a moment.
+            let Ok(_turn) = timeout(OTHER_LOOK, self.turn.lock()).await else {
                 return false;
             };
             let plain = match app {

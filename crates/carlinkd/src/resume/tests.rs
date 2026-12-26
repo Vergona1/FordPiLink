@@ -933,6 +933,35 @@ async fn a_song_that_ran_dry_starts_again_with_the_next_connection() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn songs_that_are_loaded_play_on_without_a_connection() {
+    let b = Bench::new();
+    b.save(&Saved {
+        music: song(Player::Spotify),
+        ..last(AppId::Home)
+    });
+    let (_stop, _task) = b.start();
+    b.streams(true);
+    pass(10).await;
+    assert_eq!(b.songs().len(), 1);
+    let sounds = |on| {
+        let now = playing("spotify:track:one", 70_000, on);
+        b.events.publish(CoreEvent::NowPlaying(Some(now.into())));
+    };
+    sounds(true);
+    b.music.lost.store(true, Ordering::SeqCst);
+    pass(400).await;
+    // It plays on: nothing to start, and no suspect after the next power cut.
+    assert!(b.saved().trying.is_empty());
+    // Only when it falls silent does it wait for the next connection.
+    sounds(false);
+    pass(20).await;
+    let before = b.music.asked.load(Ordering::SeqCst);
+    b.music.lost.store(false, Ordering::SeqCst);
+    pass(15).await;
+    assert_eq!(b.music.asked.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_truck_may_go_while_the_song_is_still_waited_for() {
     let b = Bench::new();
     b.save(&Saved {

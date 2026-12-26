@@ -1062,11 +1062,12 @@ impl Resume {
     }
 
     /// Watches the song that has just begun. `false` when the player loses its
-    /// connection soon after: it was dead already, and only what was loaded played.
+    /// connection soon after and falls silent: it was dead already, and only what was
+    /// loaded played. As long as that goes on, it is waited for.
     async fn song_holds(&self, wishes: u64) -> bool {
         let start = Instant::now();
         let mut healthy = false;
-        while start.elapsed() < PROVEN {
+        while start.elapsed() < PROVEN || !self.d.music.is_connected() {
             sleep(LOOK).await;
             // What is too much shows soon after the first sound.
             if !healthy && start.elapsed() >= HEALTHY {
@@ -1076,7 +1077,7 @@ impl Resume {
             if !self.d.car.streams() || self.d.wishes.count() != wishes {
                 return true;
             }
-            if !self.d.music.is_connected() {
+            if !self.d.music.is_connected() && !self.local_plays() {
                 return false;
             }
         }

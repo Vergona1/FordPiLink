@@ -29,6 +29,7 @@ mod autoplay;
 mod full_screen;
 #[cfg(test)]
 mod page_tests;
+mod window;
 
 pub use full_screen::FULL_SCREEN_JS;
 
@@ -76,6 +77,7 @@ pub(crate) const NO_MENU_JS: &str =
 /// Leaves fullscreen, or goes one entry back in the site's own history (which
 /// restores the list's scroll position). Answers `false` on the first page.
 const BACK_JS: &str = r#"(() => {
+  if (window.__carlinkFull?.full?.()) { __carlinkFull.leave(); return true; }
   if (document.fullscreenElement) { document.exitFullscreen(); return true; }
   const can = typeof navigation !== 'undefined' ? navigation.canGoBack : history.length > 1;
   if (can) { history.back(); }
@@ -153,6 +155,8 @@ pub fn chromium_args(cfg: &YouTubeConfig) -> Vec<String> {
         "--ozone-platform=wayland".to_string(),
         format!("--user-data-dir={}", cfg.profile_dir.display()),
         "--no-first-run".into(),
+        // Its window may fill the screen without a word about the Esc key (`youtube/window.rs`).
+        "--kiosk".into(),
         "--noerrdialogs".into(),
         // No desktop keyring: its password prompt, which nobody sees, would hold
         // up every page for ever. Sign-ins are kept in the profile (mode 0700).
@@ -225,7 +229,7 @@ fn status_js() -> String {
     volume_pct: v ? Math.round(v.volume * 100) : null,
     position_s: v ? v.currentTime : null,
     duration_s: v && isFinite(v.duration) ? v.duration : null,
-    fullscreen: !!document.fullscreenElement,
+    fullscreen: window.__carlinkFull?.full?.() ?? !!document.fullscreenElement,
     text_field: report()
   };
 "#,
@@ -248,6 +252,8 @@ fn results_js(limit: usize) -> String {
 struct Inner {
     child: Option<Child>,
     socket: Option<CdpSocket>,
+    /// Moves the window for the page. Replaced with each new session.
+    keeper: Option<window::WindowKeeper>,
     open: bool,
     /// Browsers started since the last healthy session.
     spawns: u32,
@@ -508,11 +514,12 @@ impl YouTubePlayer {
             }
         }
         let ws = page.ok_or_else(not_open)?;
-        let socket = match self.attach(&ws, budget).await {
-            Ok(socket) => socket,
+        let (socket, keeper) = match self.attach(&ws, budget).await {
+            Ok(session) => session,
             Err(e) => return Err(link_lost(inner, e)),
         };
         inner.socket = Some(socket);
+        inner.keeper = Some(keeper);
         inner.open = true;
         inner.spawns = 0;
         inner.next_spawn = None;
@@ -522,8 +529,13 @@ impl YouTubePlayer {
     }
 
     /// Opens a session with the page and prepares it.
-    async fn attach(&self, ws: &str, budget: Duration) -> Result<CdpSocket, CdpError> {
+    async fn attach(
+        &self,
+        ws: &str,
+        budget: Duration,
+    ) -> Result<(CdpSocket, window::WindowKeeper), CdpError> {
         let mut socket = CdpSocket::connect(ws).await?;
+        let keeper = window::WindowKeeper::start(ws).await?;
         // Chromium runs the scripts below only while the Page domain is on. Its
         // few events are skipped by the next command.
         socket
@@ -559,7 +571,7 @@ impl YouTubePlayer {
                 done?;
             }
         }
-        Ok(socket)
+        Ok((socket, keeper))
     }
 
     /// The guard registered above only runs in documents created after it.
@@ -1328,12 +1340,13 @@ mod tests {
         // The first command after the loss reports it; opening recovers alone.
         player.open().await.unwrap();
         assert!(player.status().await.unwrap().playing);
-        assert_eq!(browser.connections(), 2);
+        // Two for each session: the second one moves the window.
+        assert_eq!(browser.connections(), 4);
         browser.drop_connections();
         let err = player.pause().await.unwrap_err();
         assert!(matches!(err, ServiceError::Unavailable(_)), "{err:?}");
         player.pause().await.unwrap();
-        assert_eq!(browser.connections(), 3);
+        assert_eq!(browser.connections(), 6);
     }
 
     #[tokio::test]

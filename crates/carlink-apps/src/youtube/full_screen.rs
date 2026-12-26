@@ -13,7 +13,9 @@ impl YouTubePlayer {
         if inner.socket.is_none() {
             return false;
         }
-        let full = self.script(inner, "!!document.fullscreenElement").await;
+        let full = self
+            .script(inner, "window.__carlinkFull?.full?.() ?? false")
+            .await;
         full.is_ok_and(|v| v == true)
     }
 

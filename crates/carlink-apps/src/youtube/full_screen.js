@@ -1,7 +1,8 @@
 // The picture alone on the whole screen, for videos and for Shorts.
 //
-// The document goes full screen, not a player: it is never taken out of the page,
-// so the next video, the next Short and a page change inside the site keep it. Then
+// The window goes over the whole screen, not a player: nothing is taken out of the page,
+// so the next video, the next Short and a page change inside the site keep it. The
+// Fullscreen API would show "press Esc" over the picture; it is only the second way. Then
 // everything is made invisible except the one <video> that shows, and that fills
 // the window. This needs no name of the site. Nothing is copied or moved, so the
 // picture plays on as it was. The site's own full screen button leads here too.
@@ -82,7 +83,28 @@
 
   const later = ms => new Promise(done => setTimeout(done, ms));
   const kind = () => pure.site(location.pathname);
-  const full = () => !!document.fullscreenElement;
+
+  // Our way to the window (`window.rs`) comes a moment after the page.
+  let way = null;
+  const askWindow = to => {
+    if (window.__carlinkWindow) {
+      way = window.__carlinkWindow;
+      delete window.__carlinkWindow;
+    }
+    way?.(to);
+  };
+  const wide = matchMedia('(display-mode: fullscreen)');
+  let [wanted, entering] = [false, null];
+  const full = () => wanted && (wide.matches || !!document.fullscreenElement);
+  // It may be busy with something else: asked until it is so.
+  const move = async (to, ms) => {
+    const since = performance.now();
+    while (wide.matches !== to && performance.now() - since < ms) {
+      askWindow(to ? 'full' : 'page');
+      for (let i = 0; i < 6 && wide.matches !== to; i += 1) { await later(50); }
+    }
+    return wide.matches === to;
+  };
 
   let [video, skip, lifted] = [null, null, null];
   let marked = [];
@@ -205,10 +227,12 @@
   };
 
   const leave = async () => {
-    for (let i = 0; i < 3 && full(); i += 1) {
-      try { await document.exitFullscreen(); } catch { break; }
+    wanted = false;
+    changed();
+    if (document.fullscreenElement) {
+      await Promise.race([document.exitFullscreen().catch(() => {}), later(1000)]);
     }
-    return !full();
+    return move(false, 2000);
   };
 
   const settle = async () => {
@@ -224,16 +248,30 @@
     return 'refused';
   };
 
-  const enter = async () => {
+  const request = Element.prototype.requestFullscreen;
+  const fill = async () => {
     if (!kind() || !pick()) { return 'none'; }
-    if (full()) { return settle(); }
-    try {
-      // A window that does not answer must not hold up the one who asked.
-      const slow = later(3000).then(() => { throw new Error('slow'); });
-      await Promise.race([document.documentElement.requestFullscreen(), slow]);
-    } catch { return 'refused'; }
+    if (!full() && !await move(true, 1500)) {
+      try {
+        // A window that does not answer must not hold up the one who asked.
+        const slow = later(2000).then(() => { throw new Error('slow'); });
+        await Promise.race([request.call(document.documentElement), slow]);
+      } catch { return 'refused'; }
+    }
+    wanted = true;
+    changed();
     return settle();
   };
+  const enter = () => {
+    entering ??= fill().finally(() => { entering = null; });
+    return entering;
+  };
+  // The site's own button.
+  const asked = () => (navigator.userActivation?.isActive ? enter() : Promise.resolve('none'))
+    .then(done => { if (done !== 'full') { throw new TypeError('Not allowed'); } });
+  for (const name of ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) {
+    Element.prototype[name] = asked;
+  }
 
   // The Short that moves with the finger, and the picture of its neighbour.
 
@@ -777,17 +815,27 @@
     if (!document.documentElement) { return; }
     attach();
     goOn();
-    if (!full()) { offer(); return; }
+    changed();
+    if (!full()) {
+      // A new page in a window that is still over everything.
+      if (wide.matches && !entering) { askWindow('page'); }
+      offer();
+      return;
+    }
     misses = kind() && dress() && (part !== 0 || filled()) ? 0 : misses + 1;
     // A page change or the next Short takes a moment.
     if (misses === 4) { lift(); }
     if (misses >= 20 || (misses > 0 && !kind())) { leave(); }
     paint();
   };
-  document.addEventListener('fullscreenchange', () => {
+  let filling = false;
+  const changed = () => {
+    if (filling === full()) { return; }
+    filling = !filling;
     attach();
     hideAt = 0;
-    if (!full()) {
+    if (!filling) {
+      wanted = false;
       [sought, down] = [null, null];
       undress();
       if (host.matches(':popover-open')) { host.hidePopover(); }
@@ -800,7 +848,10 @@
       offer();
       wake();
     }
-  }, true);
+  };
+  // Another app came to the front, or the browser itself ended it.
+  document.addEventListener('fullscreenchange', changed, true);
+  wide.addEventListener('change', changed);
   document.addEventListener('play', e => {
     if (kind() === 'short') {
       if (hushed) { e.target.pause(); } else { stopped = false; }
@@ -821,7 +872,7 @@
   setInterval(look, TICK_MS);
 
   Object.defineProperty(window, '__carlinkFull', { value: Object.freeze({
-    pure, enter, leave, turn,
+    pure, enter, leave, turn, full,
     // Whether the next Short comes by itself, and whether something else has the sound.
     // Answers what a finger chose here and is not kept yet, and whether a Short is on
     // its way.

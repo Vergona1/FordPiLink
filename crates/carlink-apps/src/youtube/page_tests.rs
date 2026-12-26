@@ -17,6 +17,8 @@ const BUDGET: Duration = Duration::from_secs(10);
 const BACK: (f64, f64) = (220.0, 76.0);
 /// The page is 1.5 times as large as its own pixels.
 const SCALE: f64 = 1.5;
+/// The full screen has ended, and the window is beside the side bar again.
+const GONE: &str = "!__carlinkFull.full() && !matchMedia('(display-mode: fullscreen)').matches";
 
 /// One browser at a time: a busy computer makes the clock of a page jump.
 static ALONE: Mutex<()> = Mutex::const_new(());
@@ -114,7 +116,8 @@ impl Bench {
             command_timeout_ms: 5_000,
             chromium_args: [
                 "--headless=new",
-                "--screen-info={1334x882}",
+                // The side bar.
+                "--screen-info={1334x882 workAreaLeft=148}",
                 // As the window beside the side bar: 1186x882.
                 "--window-size=790,588",
                 "--mute-audio",
@@ -180,6 +183,8 @@ impl Bench {
             )
             .await;
         assert_eq!(seen, "VIDEO");
+        // Chromium would lay "press Esc" over the picture.
+        assert_eq!(self.js("!!document.fullscreenElement").await, false);
         let video = self
             .js(
                 "(() => { const v = document.querySelector('video'); const s = getComputedStyle(v); \
@@ -206,6 +211,9 @@ impl Bench {
             (f64::from(w) / SCALE).round()
         ))
         .await;
+        // Where a finger lands is known two pictures later.
+        self.js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))")
+            .await;
     }
 
     async fn touch(&mut self, kind: &str, at: Option<(f64, f64)>) {
@@ -297,6 +305,8 @@ fn the_script_decides_by_these_rules() {
         const document = {{ createElement: element, createElementNS: element,
           addEventListener: nothing }};
         const [addEventListener, setInterval] = [nothing, nothing];
+        const matchMedia = () => ({{ matches: false, addEventListener: nothing }});
+        class Element {{}}
         class CSSStyleSheet {{ replaceSync() {{}} }}
         {FULL_SCREEN_JS}
         const {{ site, swipe, patience, spring, clock, spot, choose }} = window.__carlinkFull.pure;
@@ -416,7 +426,7 @@ async fn a_video_that_was_asked_for_fills_the_screen_again() {
     let asked = |filled: bool| async move {
         let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
             let script = params["expression"].as_str().unwrap_or_default();
-            let value = if script == "!!document.fullscreenElement" {
+            let value = if script == "window.__carlinkFull?.full?.() ?? false" {
                 Value::Bool(filled)
             } else if script.contains("f.enter()") {
                 Value::from("full")
@@ -499,7 +509,7 @@ async fn a_video_fills_the_screen_and_nothing_else_shows() {
 
     // Another page of the site has no picture to show.
     b.js("history.pushState({}, '', '/'); true").await;
-    b.until("!document.fullscreenElement").await;
+    b.until(GONE).await;
     b.end().await;
 }
 
@@ -540,7 +550,7 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     b.until("!__carlinkFull.look().awake").await;
     b.picture("alone").await;
     b.tap(BACK.0, BACK.1).await;
-    b.until("!document.fullscreenElement && !document.querySelector('[data-carlink-full]')")
+    b.until("!__carlinkFull.full() && !document.querySelector('[data-carlink-full]')")
         .await;
     // The page is as it was; the site lets the width of its picture grow slowly.
     b.until("document.querySelector('video').getBoundingClientRect().width === 500")
@@ -566,6 +576,23 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     b.js("document.querySelector('.c').removeAttribute('style'); true")
         .await;
 
+    // Another app comes to the front: the compositor takes the whole screen away.
+    b.fill().await;
+    let window = b
+        .page
+        .call("Browser.getWindowForTarget", json!({}), BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(window["bounds"]["windowState"], "fullscreen");
+    let usual = json!({"windowId": window["windowId"], "bounds": {"windowState": "normal"}});
+    b.page
+        .call("Browser.setWindowBounds", usual, BUDGET)
+        .await
+        .unwrap();
+    b.until(GONE).await;
+    b.until("!document.querySelector('[data-carlink-full]')")
+        .await;
+
     // Back, the site's own button, and a page that is enlarged.
     b.player.set_zoom(125).await.unwrap();
     b.js("document.getElementById('site-full').click(); true")
@@ -573,14 +600,14 @@ async fn the_controls_come_with_a_tap_and_go_again() {
     b.picture_alone().await;
     b.picture("enlarged").await;
     assert!(VideoPlayer::back(b.player.as_ref()).await.unwrap());
-    b.until("!document.fullscreenElement").await;
+    b.until(GONE).await;
     assert!(b.js("location.search").await == "?v=one");
     // A page that is loaded anew is a normal one, and can be filled again.
     VideoPlayer::set_fullscreen(b.player.as_ref(), true)
         .await
         .unwrap();
     b.page.call("Page.reload", json!({}), BUDGET).await.unwrap();
-    b.until("window.ready !== undefined && !document.fullscreenElement")
+    b.until("window.ready !== undefined && !__carlinkFull.full()")
         .await;
     b.js("window.ready").await;
     VideoPlayer::set_fullscreen(b.player.as_ref(), true)
@@ -591,6 +618,14 @@ async fn the_controls_come_with_a_tap_and_go_again() {
         .await
         .unwrap();
     assert!(!b.player.status().await.unwrap().fullscreen);
+    // It is beside the side bar again, not just smaller, a moment later.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let window = b
+        .page
+        .call("Browser.getWindowForTarget", json!({}), BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(window["bounds"]["windowState"], "maximized");
     b.end().await;
 }
 
@@ -691,7 +726,7 @@ async fn a_short_fills_the_screen_and_a_swipe_brings_the_next() {
             "one at a time"
         );
         assert!(VideoPlayer::back(b.player.as_ref()).await.unwrap());
-        b.until("!document.fullscreenElement").await;
+        b.until(GONE).await;
         assert_eq!(b.js("location.pathname").await, "/shorts/a");
     }
     b.end().await;
@@ -769,7 +804,7 @@ async fn a_choice_on_the_page_is_kept_and_holds_on_the_next_page() {
             b.picture(&format!("autoplay-{name}-{on}")).await;
         }
         b.tap(BACK.0, BACK.1).await;
-        b.until("!document.fullscreenElement").await;
+        b.until(GONE).await;
         b.fill().await;
     }
     assert_eq!(b.js("window.went.join()").await, "a");

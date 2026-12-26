@@ -162,6 +162,11 @@ struct Group {
 /// `poorer` when a table is gone or has lost all its rows, or when less than half of the
 /// rows or of the pages is left. So does a new file look that an app made after it lost
 /// the old one.
+///
+/// With `copy` it says `foreign` for a file that is whole for its app and not for us: one
+/// that the app encrypts, or that a newer SQLite made. An app can change to that with an
+/// update, and the old copy must not take the place of the new file then. A cut leaves
+/// zeros or a part of the old file, and never a beginning that looks like chance.
 const CHECK: &str = r#"
 import sqlite3, sys, time
 end = time.monotonic() + float(sys.argv[1])
@@ -205,6 +210,16 @@ def compare(c):
         return "poorer" if poorer(shape(c), shape(old)) else "ok"
     finally:
         old.close()
+def foreign(e):
+    code, text = getattr(e, "sqlite_errorcode", 0) & 255, str(e)
+    if code == 11 and "malformed database schema" in text:
+        return any(w in text for w in (" - near ", " - no such ", " - unknown ", " - unsupported "))
+    if code != 26:
+        return False
+    with open("x.db", "rb") as f:
+        head = f.read(512)
+    same = sum(a == b for a, b in zip(head, b"SQLite format 3\0"))
+    return len(head) == 512 and any(head[:16]) and same < 8
 def work():
     c = connect("x.db")
     try:
@@ -224,7 +239,10 @@ def work():
 try:
     print(work())
 except sqlite3.DatabaseError as e:
-    print("damaged" if getattr(e, "sqlite_errorcode", 0) & 255 in (11, 26) else "unknown")
+    if sys.argv[2] == "copy" and foreign(e):
+        print("foreign")
+    else:
+        print("damaged" if getattr(e, "sqlite_errorcode", 0) & 255 in (11, 26) else "unknown")
 except Exception:
     print("unknown")
 "#;
@@ -235,6 +253,8 @@ enum Found {
     Good,
     Damaged,
     Unknown,
+    /// Not made for our SQLite, see [`CHECK`]. It is neither copied nor mended.
+    Foreign,
     /// The app wrote while the copy was made, so it says nothing.
     Changing,
 }
@@ -243,6 +263,7 @@ fn found(stdout: &str) -> Found {
     match stdout.trim() {
         "ok" => Found::Good,
         "damaged" | "empty" => Found::Damaged,
+        "foreign" => Found::Foreign,
         _ => Found::Unknown,
     }
 }
@@ -720,7 +741,7 @@ impl Places<'_> {
             return Ok("busy\n".to_owned());
         }
         // A `keep` that is at work ends soon. Without the turn it is still right to mend.
-        let _turn = self.turn(self.until);
+        let _turn = self.turn("lock", self.until);
         Ok(answers(&app.files, |file| self.heal_one(&app, file)))
     }
 
@@ -741,18 +762,19 @@ impl Places<'_> {
                 None => "missing",
                 Some(Found::Good) => "ok",
                 Some(Found::Damaged) => "damaged",
-                Some(Found::Unknown) => "unknown",
+                Some(Found::Unknown | Found::Foreign) => "unknown",
                 Some(Found::Changing) => "changing",
             })
         }))
     }
 
     /// Only one call at a time writes good copies. `None` when another one still does then.
-    fn turn(&self, until: Instant) -> Option<File> {
+    /// Waze and everything else each have a lock: who opens Waze does not wait for the others.
+    fn turn(&self, lock: &str, until: Instant) -> Option<File> {
         own_folder(self.kept).ok()?;
         let mut open = File::options();
-        let lock = open.write(true).create(true).truncate(false);
-        let lock = lock.open(self.kept.join("lock")).ok()?;
+        let options = open.write(true).create(true).truncate(false);
+        let lock = options.open(self.kept.join(lock)).ok()?;
         while lock.try_lock().is_err() {
             if Instant::now() >= until {
                 return None;
@@ -766,7 +788,7 @@ impl Places<'_> {
         let Some(app) = self.app(package)? else {
             return Ok("absent\n".to_owned());
         };
-        let Some(_turn) = self.turn(Instant::now()) else {
+        let Some(_turn) = self.turn("lock", Instant::now()) else {
             return Ok("busy\n".to_owned());
         };
         let mut rest = 0;
@@ -827,6 +849,7 @@ impl Places<'_> {
             Found::Changing => return Ok(("changing", 0)),
             Found::Unknown => return Ok(("unknown", 0)),
             Found::Damaged => "damaged",
+            Found::Foreign => "foreign",
             // The older copy is from an earlier stay in P, not from some seconds ago.
             Found::Good => {
                 let word = self.save(group, &folder, file, &looked, Some(!aged))?;
@@ -862,6 +885,7 @@ impl Places<'_> {
         };
         match (looked.found, file.kind) {
             (Found::Unknown | Found::Changing, _) => return Ok("unknown"),
+            (Found::Foreign, _) => return Ok("foreign"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
                 return self.save(group, &folder, file, &looked, None);
@@ -1200,7 +1224,9 @@ impl Places<'_> {
         match self.is_whole(file.form, last, owner)? {
             Found::Good => Ok(true),
             Found::Damaged => Ok(false),
-            Found::Unknown | Found::Changing => bail!("the last copy could not be checked"),
+            Found::Unknown | Found::Changing | Found::Foreign => {
+                bail!("the last copy could not be checked")
+            }
         }
     }
 
@@ -1223,7 +1249,7 @@ impl Places<'_> {
                 }
                 Found::Damaged => {}
                 // The older one is not taken because there was no time.
-                Found::Unknown | Found::Changing => return Ok("unknown"),
+                Found::Unknown | Found::Changing | Found::Foreign => return Ok("unknown"),
             }
         }
         let Some((good, owner)) = whole_one else {

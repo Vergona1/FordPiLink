@@ -451,7 +451,7 @@ fn no_copy_begins_while_the_app_writes() {
 fn only_one_call_at_a_time_makes_copies_and_a_large_one_asks_for_a_rest() {
     let Some(phone) = Phone::new() else { return };
     phone.make(USER);
-    let turn = phone.with(|p| p.turn(Instant::now()));
+    let turn = phone.with(|p| p.turn("lock", Instant::now()));
     assert!(turn.is_some());
     assert_eq!(phone.keep(), "busy");
     drop(turn);
@@ -461,6 +461,34 @@ fn only_one_call_at_a_time_makes_copies_and_a_large_one_asks_for_a_rest() {
     assert_eq!(word(&answer, "rest"), (size / KEEP_PACE).to_string());
     assert_eq!(word(&answer, "config"), "missing");
     assert!(!answer.contains("tiles"), "a cache is not kept");
+}
+
+#[test]
+fn a_file_that_an_update_has_encrypted_keeps_its_place() {
+    let Some(phone) = Phone::new() else { return };
+    phone.make(USER);
+    assert_eq!(phone.heal("user"), "saved");
+    // Its first page is as good as chance, and so is all the rest.
+    let encrypted: Vec<u8> = (0..40_960u32)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(phone.at(USER), &encrypted).unwrap();
+    assert_eq!(phone.keep(), "foreign");
+    assert_eq!(phone.keep(), "same", "it is asked once for each change");
+    assert_eq!(phone.heal("user"), "foreign");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), encrypted);
+    // A table that only a newer SQLite understands.
+    std::fs::remove_file(phone.at(USER)).unwrap();
+    phone.sql(
+        USER,
+        "c.execute('create table t(a, b)')\n\
+         c.execute('pragma writable_schema=on')\n\
+         c.execute(\"update sqlite_master set sql='create table t(a, b) newer'\")\n\
+         c.close()",
+    );
+    let newer = std::fs::read(phone.at(USER)).unwrap();
+    assert_eq!(phone.heal("user"), "foreign");
+    assert_eq!(std::fs::read(phone.at(USER)).unwrap(), newer);
 }
 
 /// Records what the check can and cannot see: one page of 4 KB that never got to the card.

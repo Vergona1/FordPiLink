@@ -549,7 +549,11 @@ installed tomorrow), Google's services, every folder `chromium*` in `/var/lib/ca
 
 * Files that are not worth it are left out: names with `cache`, databases over 4 MB, settings over 256 kB, more than 150 files or 16 MB of one app (small ones first).
 * One call begins nothing new after 2 s and the next one goes on, so the first copies of all apps take some stays in P. The same file is copied once in 60 s at most, and
-  on average 32 kB are written in a second at most.
+  on average 32 kB are written in a second at most: a call that has written 5 MB begins no other file. A file without an answer (no time, an unknown error) is asked again after 5 min,
+  so that some of them do not take the time of the others. Our own files come first.
+* Waze has a lock of its own, so that opening it never waits for the copies or checks of the others.
+* A database that an app encrypts, or that a newer SQLite made, cannot be checked: `foreign`. It gets no copy and is never replaced, also not by a copy from before the update that
+  changed it.
 * A file up to 512 kB also gets the older copy.
 * What the owner removes goes with its copies: a forgotten phone or network, a sign-out from Spotify, an app that was uninstalled. In an app
   a sign-out makes a file poorer, and then the copy with the sign-in stays until the next start or two. It only comes back when the file is ruined.

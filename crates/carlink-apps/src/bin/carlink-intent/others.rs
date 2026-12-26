@@ -38,9 +38,14 @@ const KEEP_BUDGET: Duration = Duration::from_secs(8);
 const CALM: Duration = Duration::from_secs(60);
 /// On average so much is written to the card in a second at most ...
 const PACE: u64 = 32 << 10;
+/// ... so one call begins no new file after this much: the daemon waits 300 s at most.
+const MAX_CALL: u64 = 5 << 20;
 /// ... and the next look comes after so many seconds, or sooner when files wait.
 const LOOK_AGAIN: u64 = 15;
 const GO_ON: u64 = 5;
+/// A file without an answer is asked again after this. Many of them would else take the
+/// time of all others, call after call.
+const ASK_AGAIN: Duration = Duration::from_secs(300);
 /// The checks at a start.
 const START_BUDGET: Duration = Duration::from_secs(2);
 const LATER_BUDGET: Duration = Duration::from_secs(20);
@@ -60,6 +65,9 @@ const OURS: [(&[&str], &str, Form); 12] = [
     (&[], "iap2_device_uuid", Form::Text),
     (&["spotify"], "credentials.json", Form::Json),
 ];
+
+/// See [`Places::turn`].
+const LOCK: &str = "lock-others";
 
 /// What is checked at which moment of a start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,13 +134,14 @@ impl Count {
 }
 
 /// The name of a copy, for a file of an app. `None` for one that would be mistaken for
-/// something else, or that would not come back from its name.
+/// something else, or that would not come back from its name. With the package and an ending
+/// it still has to be the name of a file.
 fn name_of(folder: &[String], file: &str) -> Option<String> {
     let parts = folder.iter().map(String::as_str).chain([file]);
     let name = parts.collect::<Vec<_>>().join("!");
     let clear = name.matches('!').count() == folder.len();
     let clear = clear && !file.ends_with(".old") && !name.contains(['/', '\n']);
-    (clear && name.len() <= 200).then_some(name)
+    (clear && name.len() <= 150).then_some(name)
 }
 
 /// The file of an app that has this copy.
@@ -190,7 +199,7 @@ fn package_in(name: &str) -> Option<&str> {
 
 impl Places<'_> {
     fn heal_others(&self, root: &Path, part: Part) -> Result<String> {
-        let _turn = self.turn(self.until);
+        let _turn = self.turn(LOCK, self.until);
         let mut count = Count::default();
         for group in self.groups(root, part, true) {
             if group.files.is_empty() {
@@ -224,17 +233,23 @@ impl Places<'_> {
 
     /// Makes copies of what has changed until `portion`. The caller asks again.
     fn keep_others(&self, root: &Path, portion: Instant) -> Result<String> {
-        let Some(_turn) = self.turn(Instant::now()) else {
+        let Some(_turn) = self.turn(LOCK, Instant::now()) else {
             return Ok("busy\n".to_owned());
         };
         let (mut count, mut written, mut late) = (Count::default(), 0, false);
         let mut rest = LOOK_AGAIN;
-        for part in [Part::Later, Part::Start] {
+        // Ours are few and quick, and never wait behind the apps.
+        for part in [Part::Start, Part::Later] {
             for group in self.groups(root, part, false) {
                 for file in &group.files {
-                    late |= Instant::now() >= portion;
+                    late |= Instant::now() >= portion || written >= MAX_CALL;
                     if late {
                         count.add(group.label, "waits");
+                        continue;
+                    }
+                    let asked = self.work.join(format!("{}.{}.asked", group.key, file.name));
+                    if is_young(&asked) {
+                        count.add(group.label, "unknown");
                         continue;
                     }
                     let mut size = 0;
@@ -245,15 +260,23 @@ impl Places<'_> {
                     });
                     match word {
                         "saved" => written += size,
-                        "unknown" => rest = KEEP_BREATH,
+                        "unknown" => {
+                            rest = KEEP_BREATH;
+                            let _ = own_folder(self.work).map(|()| std::fs::write(&asked, ""));
+                        }
                         _ => {}
                     }
                     count.add(group.label, word);
                 }
-                self.drop_removed(&group)?;
+                // One damaged folder keeps no other one from its copies.
+                if let Err(e) = self.drop_removed(&group) {
+                    eprintln!("carlink-intent: old copies of {}: {e:#}", group.label);
+                }
             }
         }
-        self.drop_uninstalled()?;
+        if let Err(e) = self.drop_uninstalled() {
+            eprintln!("carlink-intent: old copies of apps: {e:#}");
+        }
         let rest = if late { GO_ON } else { rest };
         let rest = rest.max(written / PACE);
         Ok(format!("{}rest={rest}\n", count.answer()))
@@ -310,10 +333,12 @@ impl Places<'_> {
             ("system", &["system"], &["locksettings.db"]),
             ("keystore", &["misc", "keystore"], &["persistent.sqlite"]),
         ] {
-            let Some(home) = self.android_data()?.map(|d| d.below(folder)).transpose()? else {
+            let Some(data) = self.android_data()? else {
+                break;
+            };
+            let Some(home) = or_left_out(data.below(folder)) else {
                 continue;
             };
-            let Some(home) = home else { continue };
             let uid = Owner::of(&home.meta()?).uid;
             let ours = self.nobody.is_none() || ANDROID_USERS.contains(&uid);
             if !ours {
@@ -358,8 +383,8 @@ impl Places<'_> {
                 found.insert(package.to_owned());
             } else if name.starts_with("~~")
                 && let Ok(Some(below)) = apps.folder(&name)
+                && let Ok(names) = below.names()
             {
-                let names = below.names()?;
                 found.extend(
                     names
                         .iter()
@@ -451,6 +476,21 @@ impl Places<'_> {
         }
         Ok(())
     }
+}
+
+/// One folder that cannot be read (a file in its place, a damaged file system) keeps none of
+/// the others from their turn.
+fn or_left_out<T>(folder: std::io::Result<Option<T>>) -> Option<T> {
+    folder.unwrap_or_else(|e| {
+        eprintln!("carlink-intent: a folder is left out: {e}");
+        None
+    })
+}
+
+/// Whether this note was made a short time ago. The clock may jump: then it was not.
+fn is_young(note: &Path) -> bool {
+    let at = std::fs::metadata(note).and_then(|m| m.modified()).ok();
+    at.is_some_and(|at| at.elapsed().is_ok_and(|age| age < ASK_AGAIN))
 }
 
 const APP: &str = "app.";
@@ -573,7 +613,10 @@ fn bluetooth(root: &Path) -> Result<Vec<Group>> {
     };
     let mut files = Vec::new();
     for adapter in home.names()?.into_iter().filter(is_address) {
-        let Some(at) = home.folder(&adapter)? else {
+        let Some(at) = or_left_out(home.folder(&adapter)) else {
+            continue;
+        };
+        let Some(phones) = or_left_out(at.names().map(Some)) else {
             continue;
         };
         let mut add = |folder: Vec<String>, file: &str| {
@@ -582,7 +625,7 @@ fn bluetooth(root: &Path) -> Result<Vec<Group>> {
             }
         };
         add(vec![adapter.clone()], "settings");
-        for phone in at.names()?.into_iter().filter(is_address) {
+        for phone in phones.into_iter().filter(is_address) {
             add(vec![adapter.clone(), phone], "info");
         }
     }
@@ -610,7 +653,7 @@ fn browsers(root: &Path) -> Result<Vec<Group>> {
         if name != "chromium" && !name.starts_with("chromium-") {
             continue;
         }
-        let Some(home) = all.folder(&name)? else {
+        let Some(home) = or_left_out(all.folder(&name)) else {
             continue;
         };
         let files = [&["Default"][..], &["Default", "Network"]].map(|folder| {

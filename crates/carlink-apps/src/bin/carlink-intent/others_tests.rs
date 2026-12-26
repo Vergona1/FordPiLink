@@ -296,6 +296,53 @@ fn a_file_that_changes_all_the_time_is_copied_once_in_a_minute() {
 }
 
 #[test]
+fn files_without_an_answer_and_strange_folders_take_nothing_from_the_others() {
+    // Without Python no database gets an answer.
+    let pi = Pi::new("no-such-python");
+    pi.write(&format!("{HOME}/chromium/Default/Cookies"), b"some bytes");
+    // Files where folders are expected.
+    pi.write(&format!("{HOME}/chromium-old"), b"");
+    pi.write("kept/web.chromium-old", b"");
+    pi.write("kept/bluetooth", b"");
+    pi.write("var/lib/bluetooth/note", b"");
+    for _ in 0..2 {
+        let answer = pi.keep();
+        assert!(said(&answer, "web.unknown=1"), "{answer}");
+        assert!(answer.contains("wifi.") && answer.contains("rest="));
+    }
+    // It is not asked at each call. After a start of the Pi it is.
+    let note = pi.at("work/web.chromium.Default!Cookies.asked");
+    assert!(is_young(&note));
+    let long_ago = std::time::SystemTime::now() - ASK_AGAIN;
+    let file = File::options().write(true).open(&note).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    assert!(!is_young(&note));
+    // Who opens Waze does not wait for these copies.
+    pi.with(|p| {
+        let others = p.turn(LOCK, Instant::now());
+        assert!(others.is_some() && p.turn(LOCK, Instant::now()).is_none());
+        assert!(p.turn("lock", Instant::now()).is_some());
+    });
+}
+
+#[test]
+fn one_call_does_not_write_more_than_the_pause_after_it_allows() {
+    let pi = Pi::new("no-such-python");
+    let large = vec![b'x'; 3 << 20];
+    for n in 0..5 {
+        pi.write(&format!("etc/carlink/secrets/large_{n}"), &large);
+    }
+    let answer = pi.keep();
+    assert!(answer.contains(".waits="), "{answer}");
+    let rest = answer.lines().find_map(|l| l.strip_prefix("rest="));
+    let rest: u64 = rest.unwrap().parse().unwrap();
+    assert!((160..=300).contains(&rest), "{rest}");
+    let written = rest * PACE;
+    assert!(written < MAX_CALL + (4 << 20), "{written}");
+}
+
+#[test]
 fn a_cut_at_any_step_of_the_copies_and_the_mending_loses_nothing() {
     let mut steps = 0;
     loop {

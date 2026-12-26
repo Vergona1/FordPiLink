@@ -502,6 +502,9 @@ for s in $DEFAULT_STEPS $OPTIONAL_STEPS; do
     "step_${s//-/_}"
 done
 
+# The power may go at any time after this.
+pretend || sync
+
 echo
 if [ "$REBOOT_NEEDED" = 1 ]; then
     say "Boot files changed (originals: /boot/firmware/*.fordpilink-orig). Reboot when it suits you: sudo reboot"
@@ -509,6 +512,7 @@ fi
 if wants build && old_version_runs; then
     say "The services still run the version they were started with. To use the installed one:"
     say "  sudo systemctl restart carlink-compositor carlink-shell carlinkd"
+    say "Not in the truck: it cuts the power of the Pi when carlinkd restarts. There the next start does it."
 elif wants enable; then
     say "Next: sudo fordpilink key openai, then the truck power test in deploy/README.md."
 fi

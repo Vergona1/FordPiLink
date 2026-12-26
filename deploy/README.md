@@ -40,6 +40,8 @@ it the Pi cannot do CarPlay; see [Problems](#problems).
 
 You can run `install.sh` again at any time, for example after copying a new version. It replaces
 only what changed. The old version keeps running until you reboot; `--start` restarts it at once.
+In the truck use neither `--start` nor `systemctl restart carlinkd`: each time so far the truck cut the
+power of the Pi then. Install, and let the next start of the truck do the rest.
 `/etc/carlink/carlink.toml` and your keys are never overwritten.
 
 ## 2. Add the OpenAI key
@@ -237,6 +239,7 @@ u-blox receivers with their own USB port are fine.
 | Start-up | No desktop, no waiting for the network, no automatic `apt` runs, no cloud-init. The status report `fordpilink-diag` of the SD card setup is off, because it writes to the boot partition at every start |
 | Network | NetworkManager keeps off the car link; Wi-Fi power saving off; mDNS on `wlan0` and `eth0` only |
 | Bluetooth, sound | Hands-free unit and loudspeaker for the phone; `carlinkd` passes both on to the car. The sound server of every other user (`/etc/wireplumber`) keeps off Bluetooth |
+| Power cuts | Changed data is written to the card after 10 s instead of 30 s, and less of it waits in memory (`/etc/sysctl.d/90-carlink.conf`). `/var/lib/carlink-keep` (only root) holds a good copy of Waze's sign-in and settings files, for the day a power cut damages them; it never leaves the Pi |
 | Logs | Kept on the SD card (200 MB at most), so a drive that ends in a power cut can be read later |
 
 **No automatic updates:** install them yourself at home now and then
@@ -300,6 +303,7 @@ sudo fordpilink logs        # live log
 | `carlinkd` hangs | it stops its signs of life, systemd kills it (`WatchdogSec=30`) and starts it again |
 | a panic in a task that can stand alone (assistant, vehicle data, sound capture, phone page) | only that task starts again |
 | `carlink.toml` or a file below `/var/lib/carlink` is damaged | the broken parts get default values; the log names them and the screen says so for the settings. `carlinkd --check-config` stays strict |
+| a power cut damages the map of Waze | the next start of Android finds it and removes it, and Waze loads its map again; its sign-in and settings files come back from a good copy when there is one (where Waze keeps those two is not confirmed). `journalctl -u carlinkd \| grep "files of Waze"` |
 | the disk is full or read-only | everything runs, new settings last until the next start |
 | Bluetooth, Avahi, PipeWire or WirePlumber crash | restarted without a limit (`50-carlink.conf` drop-ins) |
 | no GPU for the screen session | drawn in software, slowly |

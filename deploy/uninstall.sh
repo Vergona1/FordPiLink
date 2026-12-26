@@ -103,7 +103,8 @@ if [ "$PURGE" = 1 ]; then
     run userdel "$CARLINK_USER" || true
     # Waydroid may still have Android data mounted below here: never cross mounts.
     run rm -rf --one-file-system -- /etc/carlink /var/lib/carlink /var/cache/carlink-shell
-    run rm -rf --one-file-system -- /var/lib/fordpilink-install
+    # The good copies of Waze's own files hold its sign-in.
+    run rm -rf --one-file-system -- /var/lib/carlink-keep /var/lib/fordpilink-install
 else
     if ! pretend; then
         mv -f "$STATE" "$STATE.removed-$(date +%Y%m%d-%H%M%S)"

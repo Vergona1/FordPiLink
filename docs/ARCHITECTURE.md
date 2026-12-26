@@ -438,6 +438,91 @@ The music has a switch of its own, `general.play_at_start` ("Play music at start
 - When only the daemon starts again (same boot id), there is no card and nothing is started behind
   the screen.
 
+### 3.10 Power cuts
+
+The truck feeds the Pi through the USB-C cable and cuts it without a word, at the end of every drive. Nothing
+can be saved after that, so files have to survive it, and what does not is mended at the next start.
+
+**What was seen (proven).** On 25 December Waze drew its buttons and the car, and no roads and no route. Its
+tile file `tiles_nt.db`, an SQLite database, was "malformed", and was written last in the second of a power
+cut. With the file deleted Waze made a new one within seconds and kept its sign-in and its route. Android's
+apps choose themselves how carefully they write; that Waze writes its tiles without waiting for the card is
+a guess that fits.
+
+**Mending at the start.** `carlink-intent heal-files waze` runs once for each start of Android, beside that
+start (which takes about 30 s) and before the first app is opened, and again when Waze was stopped, so also
+with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/files.rs`):
+
+| File | Kind | When it is damaged |
+|---|---|---|
+| `waze/maps/tiles_nt.db` | cache | removed; Waze loads it again |
+| `user.db`, `waze_config.db` | sign-in, places, settings | the last good copy is put back; without one it stays |
+
+* The files of an app are never opened with SQLite. They are copied with `-wal` and `-journal` into memory
+  (`/run/carlink-db`), and `PRAGMA quick_check` looks at the copy: there SQLite finishes what the cut left
+  open, as the app would. So a file that only needs that is not taken for a damaged one, and it is not changed.
+* SQLite comes from the Python that Waydroid needs anyway. The check runs as the user of the app, not as root.
+* Only SQLITE_CORRUPT, SQLITE_NOTADB, a page that `quick_check` complains about, or a file without a single
+  table count as damage, and only when a second reading says the same. No Python, no time (12 s for all files), a file
+  over 256 MB (32 MB for one with a sign-in) or any other error: `unknown`, and nothing changes.
+* Nothing happens while a program of the app's user runs (`busy`).
+* The `-wal`, `-shm` and `-journal` of a file that goes are removed first and written to the card, because a new
+  file would take them for its own.
+* The good copies are in `/var/lib/carlink-keep` (root, 0700) with the owner and the rights of the original. SQLite's
+  backup makes them from the checked copy, at a start and only when something changed. They hold the owner's
+  sign-in, never leave the Pi, and go when the app is cleared or removed. The damaged file is kept beside, once.
+* Two limits. `quick_check` does not find a flipped bit inside a picture or a text. And the good copy is from
+  the last start: what was changed in Waze during the last drive is lost when it is needed.
+* Google Maps has no file in the list: none was seen damaged, and which of its files is only a cache is not known.
+* UNCONFIRMED: where `user.db` and `waze_config.db` are (two places are tried, one that is not there says
+  `missing`), that the user of an app has the same number outside the container, and the time all this takes on the Pi. The log
+  line "the files of Waze" tells all three.
+
+**Mending while it runs.** `map_care` lets the helper look at the tile file (`look-files`) 90 s after the start and every
+10 min, with low priority. Only the file counts: neither a line in a log nor the look of the map. A copy
+made while Waze wrote says `changing` and counts for nothing. After two damaged looks 30 s apart Waze starts anew
+when surely no route runs, and the file is mended on the way. With a route, or when nobody can tell, the car
+screen says once "Waze's map is damaged. Restart Waze in Settings", and the rest waits for the end of the route.
+After two such cures it stops: then the card is the likely fault. Whether the internet is there is not
+asked: a damaged file stays damaged without it.
+
+**Fewer damages.** `carlinkd::flush` writes the whole file system out (`syncfs`, on a thread of its own) when
+the truck comes to a stand (every 30 s at most), when its gear goes to P, when the CarPlay session ends (both
+again 4 s later, for what the apps write then), and before `carlinkd` gives the USB port back. There is no ignition
+signal in the project; these are the nearest ones. An engine that is switched off right after P may be faster.
+`deploy/sysctl/90-carlink.conf` has the kernel write changed data after 10 s in place of 30 s.
+
+*Not changed: ext4 `commit` (5 s).* It says how often the file system's own journal is closed. In the mode of the
+Pi (`data=ordered`) only data of new blocks waits for that. A database is changed in place, and that data
+follows `vm.dirty_expire_centisecs`. A shorter `commit` would cost writes and help nothing here; a longer one
+would lose more new files.
+
+**Our own files.** All of them go through `fsutil::write_atomic*`: a new file, `fsync`, rename, `fsync` of the
+folder. Each reader takes an empty, cut or zeroed file for none (settings, last drive, heading, sign-in of Spotify, phones,
+pairing with the car, phone book, tiles, cost of the assistant, turn shapes, USB serial). The size of the last screen was the one that
+was written in place; it is not any more. Logs are appended with `fsync`, and a line that was cut off is ended first.
+
+**Why a restart of `carlinkd` ends in a power cut.** Seen each time in the truck; the step that does it is not
+proven. From the code, a stop does this: `HostEnd::Shutdown`, then `role::revert_to_device`, which writes `device` to
+the role knob and forces the controller out of host mode. For the truck the phone that was host is gone from the
+bus. Then the gadget is taken down, the role is written once more, and the new process presents a new gadget
+after some seconds. A `SIGKILL` only moves this: the start-up of the next process begins with the same revert. The
+likely reading is that the truck ends the port when its host disappears, and takes the 5 V with it. (Spec 01,
+section 9, has another car that cuts the power for a moment at the role flip.) A failed session that starts the next attempt goes
+the same way.
+
+What follows:
+
+* Never restart `carlinkd` in the truck as a cure, and do not install with `--start` there. New programs wait for the
+  next start of the truck. The compositor, the shell and Android can be restarted: they do not touch the port.
+* Before a stop everything is written to the card, 2 s at most.
+* *Proposal, not built.* A restart that keeps the port: a stop with a hand-over leaves the controller in host mode, without
+  a write to the role knob, and the next `carlinkd` that finds itself host with the known car on the bus claims
+  the interfaces again (`host::wait_for_car`, `host::open`), as `reclaim.rs` does after a short loss, and begins
+  iAP2 with a new SYN. Open questions: whether SYNC 4 takes a new iAP2 link and CarPlay session without a new role
+  switch, and whether closing the interfaces alone already makes it cut the power. First test, parked: stop the process with the role left as it is, and
+  watch `EXT5V_V`. It touches the path every drive depends on, so it is not changed without that test.
+
 ---
 
 ## 4. `carlink-core`: the shared contract
@@ -464,7 +549,7 @@ module; the summary below is what other crates may rely on.
 | `event` | `CoreEvent`, `EventBus` (broadcast), `LinkPhase`, `LinkStatus`, `ToastLevel` |
 | `transport` | `BytePipe { rx, tx }` (+ `pair`), `NetLink { ifname, ifindex, mac }`, `HostReattach { generation, iap2, net }`, `CarPlayStartHint` |
 | `shutdown` | `ShutdownHandle::new() -> (ShutdownHandle, Shutdown)`, `Shutdown::wait()`, `is_triggered()`, `never()` |
-| `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced` |
+| `fsutil` | `write_atomic`, `write_atomic_private` (0600), `read_optional`, `append_line_synced`, `write_out` (the whole file system, `syncfs`) |
 
 Conventions that hold everywhere:
 
@@ -894,13 +979,11 @@ scale may end a route, so it waits, like the scale of the other part of the scre
 at the map app say that no route runs (`android_watch::fit_scale`). With no map app in front, and no route
 known, it comes at once. After a choice in the settings a message says what it waits for.
 
-**A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.
-The cause is not proven. With `redraw_after_resize = true` (off by default), after each change of size while
-Waze or Google Maps was opened last, `carlink-intent redraw` shows Android's home screen for a moment and the app again: Android gives it a new
-surface, its process and its route stay. Nothing covers Android's home screen meanwhile. It does nothing when
-another app is in front, and opens an app that did not come back again. That it helps is not proven either, so it
-stays off until `maps-check.sh --redraw` has shown it in the car. No picture is looked at: a map at night, or without internet,
-is dark and flat too.
+**A map that stays empty.** The cause was a file and not the picture: a power cut had damaged the tiles of
+Waze (section 3.10). `redraw_after_resize` was built on a wrong guess for this fault, that the map loses its
+surface when the size changes, and does nothing for it. It is off by default and stays only as a switch for
+tests: with it Android's home screen is shown for a moment after each change of size. A black or gray map at
+night, or without internet, is no sign of a damage, so no picture is looked at.
 
 **Day and night in Android.** Android gets the colours of the car screen: the owner's choice in
 `shell.theme` (dark by default), which `carlinkd` passes on with `AndroidHost::set_theme` when it changes, or on `auto` the
@@ -1386,9 +1469,9 @@ knob is chosen. Bring a laptop, an inline USB power meter, and a 12 V to 5 V sup
   a task fail, not press something else.
 * **The names of Waze's settings for the map** ("Map display", "Keep map north up") come from help pages too.
   A wrong one makes `turn_map_with_car` fail and changes nothing; `nav.control.waze_labels` corrects it.
-* **The empty map of Waze** has not been reproduced, and no remedy is proven. A restart of the app is expected
-  to help, but without internet the map stays empty after it too. In the car, while it is empty: run
-  `maps-check.sh` as it is, then with `--redraw`, and only then restart Waze.
+* **The empty map of Waze** is explained: a damaged tile file after a power cut (section 3.10). Deleting the
+  file brought the roads back in the car. That the new check finds and mends it by itself was tested with made
+  up databases on a computer, not on the Pi.
 * **Wi-Fi setup** (joining the Starlink network) is done once with `nmcli` by the setup script;
   there is no on-screen Wi-Fi picker in this version. `SettingsSnapshot` only reports the state.
 * **Encoder**: no pure-Rust H.264 encoder exists; `openh264` is compiled on the Pi. On the

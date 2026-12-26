@@ -329,8 +329,8 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
     start by itself: the music must stop each time within a second, and stay
     silent after the video. The muted previews of the start page must not stop it.
     Do the same with music from the phone over Bluetooth.
-11. Sign in to Spotify from Settings, both accounts; also close the page half-way.
-12. With the location helper installed, check the log for `route=Companion`, and
+12. Sign in to Spotify from Settings, both accounts; also close the page half-way.
+13. With the location helper installed, check the log for `route=Companion`, and
     that Google Maps shows the position with a heading.
 
 ## First test of the voice control

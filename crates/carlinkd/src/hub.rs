@@ -437,6 +437,7 @@ mod tests {
             phase: carlink_core::AndroidPhase::Starting,
             opening: Some(AppId::Waze),
             drawing: None,
+            fitting: None,
         };
         for _ in 0..2 {
             hub.on_core(CoreEvent::Android(status.clone()));

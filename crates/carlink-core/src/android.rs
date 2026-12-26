@@ -39,6 +39,9 @@ pub struct AndroidStatus {
     pub opening: Option<AppId>,
     /// The app that was started from nothing and has not drawn anything yet.
     pub drawing: Option<AppId>,
+    /// The app that builds its picture anew because Android draws finer or less fine
+    /// from now on.
+    pub fitting: Option<AppId>,
 }
 
 impl AppId {

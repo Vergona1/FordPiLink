@@ -25,8 +25,8 @@ pub(super) type Mark = Option<(u64, String)>;
 /// Takes the mark away at the end, also when nobody waits for the app any more.
 #[derive(Debug)]
 pub(super) struct Announced {
-    marks: watch::Sender<Mark>,
-    number: u64,
+    pub(super) marks: watch::Sender<Mark>,
+    pub(super) number: u64,
 }
 
 impl Drop for Announced {
@@ -46,7 +46,7 @@ fn take_away(marks: &watch::Sender<Mark>, number: u64) {
 }
 
 impl Waydroid {
-    fn number(&self) -> u64 {
+    pub(super) fn number(&self) -> u64 {
         let mut st = self.lock();
         st.marks += 1;
         st.marks
@@ -84,7 +84,10 @@ impl Waydroid {
 
     /// The app is open, with this answer of the helper.
     pub(super) fn note_open(&self, package: &str, answer: &str) {
-        self.lock().last = Some(package.to_owned());
+        let before = self.lock().last.replace(package.to_owned());
+        if before.as_deref() != Some(package) {
+            self.note_front_changed();
+        }
         let cold = answer.lines().any(|l| l.trim() == "cold=1");
         let mark = cold.then(|| (self.number(), package.to_owned()));
         self.drawing.send_if_modified(|now| {

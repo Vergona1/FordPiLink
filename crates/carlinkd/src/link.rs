@@ -626,6 +626,7 @@ mod tests {
             carlink_apps::AppsDeps {
                 vehicle: vehicle_bus.clone(),
                 events: events.clone(),
+                pictures: Arc::default(),
             },
             shutdown.clone(),
         )

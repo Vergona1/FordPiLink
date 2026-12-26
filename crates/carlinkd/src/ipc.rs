@@ -1142,6 +1142,7 @@ pub(crate) mod tests {
             carlink_apps::AppsDeps {
                 vehicle: vehicle.clone(),
                 events: events.clone(),
+                pictures: Arc::default(),
             },
             shutdown.clone(),
         )

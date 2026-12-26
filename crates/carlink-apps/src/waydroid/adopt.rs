@@ -6,6 +6,7 @@ use super::heal::is_too_old;
 use super::{Waydroid, helper_detail, scale_for};
 use crate::android_health::{Look, Phase};
 use crate::android_size::Drawing;
+use crate::sharpness::{FLOOR, STEP};
 use carlink_core::config::MapQuality;
 
 impl Waydroid {
@@ -102,8 +103,10 @@ impl Waydroid {
         let (usual, wide) = self.scales();
         let any = MapQuality::ALL.map(|q| self.scales_of(q));
         let any = any.into_iter().flat_map(|(usual, wide)| [usual, wide]);
+        // "Automatic" may have had another one then.
+        let steps = (FLOOR..=100).step_by(usize::from(STEP));
         let has = |s: &u16| Some(Drawing::of(area, zoom, *s).density) == now;
-        Ok([usual, wide].into_iter().chain(any).find(has))
+        Ok([usual, wide].into_iter().chain(any).chain(steps).find(has))
     }
 
     /// Android draws with another scale than the one of this part of the screen and of
@@ -201,6 +204,8 @@ mod tests {
         for (density, width, scale) in [
             ("density=216\n", 1920, 80),
             ("density=189\n", 1334, 70),
+            // A step that only "Automatic" has.
+            ("density=176\n", 1920, 65),
             // None of ours: this Android has never had a size.
             ("density=240\n", 1920, 70),
         ] {

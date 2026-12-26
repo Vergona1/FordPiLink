@@ -101,9 +101,10 @@ impl Opening {
         }
     }
 
-    /// The app has not drawn yet, and there is still time for it.
+    /// The app has not drawn yet, or draws everything anew, and there is still time for it.
     fn is_blank(&self, state: &ShellState, now_ms: u64) -> bool {
-        state.android.drawing.as_ref() == Some(&self.app)
+        let android = &state.android;
+        [&android.drawing, &android.fitting].contains(&&Some(self.app.clone()))
             && self.there.is_some_and(|t| now_ms < t + DRAW_MS)
     }
 

@@ -251,8 +251,11 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapQuality {
-    /// The finest picture. It moves less smoothly than the others.
+    /// As fine as it can be with 30 pictures a second. It begins like
+    /// [`Self::Balanced`], and `carlink_apps::sharpness` finds the rest.
     #[default]
+    Automatic,
+    /// The finest picture. It moves less smoothly than the others.
     Sharp,
     /// Between the two.
     Balanced,
@@ -261,8 +264,8 @@ pub enum MapQuality {
 }
 
 impl MapQuality {
-    /// All of them, the finest first.
-    pub const ALL: [Self; 3] = [Self::Sharp, Self::Balanced, Self::Smooth];
+    /// All of them, in the order of the settings.
+    pub const ALL: [Self; 4] = [Self::Automatic, Self::Sharp, Self::Balanced, Self::Smooth];
 
     /// The scales Android draws with in the usual and in the wide part of the screen, per
     /// cent, from those that are configured for [`Self::Balanced`]. The wide part has
@@ -271,7 +274,7 @@ impl MapQuality {
     pub fn scales(self, usual: u16, wide: u16) -> (u16, u16) {
         let (usual, wide) = match self {
             Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
-            Self::Balanced => (usual, wide),
+            Self::Automatic | Self::Balanced => (usual, wide),
             Self::Smooth => (usual.saturating_sub(10), wide.saturating_sub(10)),
         };
         let fits = |scale: u16| scale.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end());
@@ -329,8 +332,9 @@ pub struct WaydroidConfig {
     pub car_position_delay_ms: u32,
     /// How large the picture is that Android draws, per cent of its place on the
     /// screen, 60 to 100. Android enlarges it, and everything keeps its size. Less
-    /// makes maps smoother and a little softer. This is for the map quality "Balanced";
-    /// "Sharp" takes more and "Smooth" less, see [`MapQuality`].
+    /// makes maps smoother and a little softer. This is for the map quality "Balanced",
+    /// and where "Automatic" begins; "Sharp" takes more and "Smooth" less, see
+    /// [`MapQuality`].
     #[serde(deserialize_with = "render_scale_pct")]
     pub render_scale_pct: u16,
     /// The same while the car shows the wide part of its screen.

@@ -36,6 +36,18 @@ impl Drop for TakenRoute {
     }
 }
 
+impl TakenRoute {
+    /// The route runs on: nothing is offered.
+    pub(crate) fn runs_on(mut self) {
+        self.to = None;
+    }
+
+    /// It can be started again.
+    pub(crate) fn is_known(&self) -> bool {
+        self.to.is_some()
+    }
+}
+
 impl NavigationService {
     /// Android is gone. The route that ran is over, and is returned.
     pub(crate) fn note_android_lost(&self) -> Option<LostRoute> {
@@ -51,6 +63,30 @@ impl NavigationService {
         self.note_app_closed(app);
         let mine = *self.overtaken.borrow();
         Some(LostRoute { app, to, mine })
+    }
+
+    /// The app that a route is believed to run in.
+    pub(crate) fn route_in(&self) -> Option<NavApp> {
+        self.guiding_app()
+    }
+
+    /// Metres to the next turn, when that is read.
+    pub(crate) fn metres_to_turn(&self) -> Option<u32> {
+        self.turns.as_ref()?.borrow().as_ref()?.metres_to_turn
+    }
+
+    /// The route that runs in this app, which goes on. For one who does something that
+    /// may end it: dropped without [`TakenRoute::runs_on`], it is offered again.
+    pub(crate) fn copy_route(self: &Arc<Self>, app: NavApp) -> Option<TakenRoute> {
+        if self.guiding_app() != Some(app) {
+            return None;
+        }
+        Some(TakenRoute {
+            app,
+            to: lock(&self.status).destination.clone(),
+            stops: lock(&self.trip).stops.clone(),
+            nav: self.clone(),
+        })
     }
 
     /// The driver starts this app anew. Its route is over with it, and is returned for
@@ -141,6 +177,11 @@ impl NavigationService {
         if self.is_navigating() || self.is_under_way() {
             return Some(true);
         }
+        self.shows_route(app).await
+    }
+
+    /// What its screen says about that, whatever is believed.
+    pub(crate) async fn shows_route(&self, app: NavApp) -> Option<bool> {
         let control = self.control().ok()?;
         let _turn = self.turn.try_lock().ok()?;
         match look_at(control, app).await {

@@ -411,6 +411,7 @@ impl FakeDaemon {
                 pick_up: true,
                 play_at_start: true,
                 look: Default::default(),
+                map_scale_pct: Some(70),
             },
             pairing: PairingState::default(),
             pairings: 0,

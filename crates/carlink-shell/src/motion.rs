@@ -153,6 +153,13 @@ impl Trail {
         self.0.push((now, at));
     }
 
+    /// What it moved ends there: the last place is this one.
+    pub(crate) fn ends_at(&mut self, end: f32) {
+        if let Some((_, at)) = self.0.last_mut() {
+            *at = end;
+        }
+    }
+
     /// Px a second; none when the finger rested before it was lifted.
     pub(crate) fn speed(&self, now: u64) -> f32 {
         let (Some(first), Some(last)) = (self.0.first(), self.0.last()) else {

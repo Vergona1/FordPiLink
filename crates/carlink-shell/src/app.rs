@@ -3237,7 +3237,7 @@ mod tests {
         assert!(!app.dock_hidden(&ctx, 500_200));
         app.state.assistant.phase = AssistantPhase::Idle;
         assert!(app.dock_hidden(&ctx, 500_300));
-        // A warning, such as the one when the car drives off.
+        // A warning is seen over the video.
         app.state.push_toast(ToastLevel::Warning, "x".into(), 0);
         assert!(app.window_needs_full() && !app.dock_hidden(&ctx, 500_400));
     }

@@ -952,9 +952,8 @@ async fn video(
         VideoCommand::LeaveField => video.leave_field().await,
         VideoCommand::SetFullscreen { fullscreen } => {
             // A window that nobody sees cannot fill the screen.
-            let stands = |s: &Snapshot| s.vehicle.as_ref().is_some_and(|(_, m)| m.stands());
             let elsewhere = to.hub.read(Snapshot::front) != AppId::YouTube;
-            if fullscreen && elsewhere && to.hub.read(stands) {
+            if fullscreen && elsewhere {
                 gate(&to.hub, |g| g.1, "Video")?;
                 to.launcher.launch(AppId::YouTube).await?;
             }
@@ -1272,7 +1271,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn full_screen_brings_the_video_to_the_front_but_not_on_the_road() {
+    async fn full_screen_brings_the_video_to_the_front_standing_or_moving() {
         let dir = tempfile::tempdir().unwrap();
         let (to, _stop) = services(dir.path()).await;
         let mut to = Arc::into_inner(to).unwrap();
@@ -1289,11 +1288,8 @@ pub(crate) mod tests {
             launches.try_recv().ok()
         };
         use carlink_core::MotionState::{Moving, Parked, Stopped, Unknown};
-        for stands in [Parked, Stopped] {
-            assert_eq!(ask(stands, AppId::Home, true).await, Some(AppId::YouTube));
-        }
-        for other in [Moving, Unknown] {
-            assert_eq!(ask(other, AppId::Home, true).await, None);
+        for any in [Parked, Stopped, Moving, Unknown] {
+            assert_eq!(ask(any, AppId::Home, true).await, Some(AppId::YouTube));
         }
         assert_eq!(ask(Parked, AppId::YouTube, true).await, None);
         assert_eq!(ask(Parked, AppId::Home, false).await, None);

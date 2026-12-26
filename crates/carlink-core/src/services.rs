@@ -182,7 +182,7 @@ pub trait MusicPlayer: Send + Sync {
 /// Video: YouTube in the Chromium kiosk.
 ///
 /// Whether video may be shown while moving is decided by the caller from
-/// `safety.allow_video_in_motion`; implementations gate only full screen on motion.
+/// `safety.allow_video_in_motion`; implementations do not gate on motion.
 #[async_trait]
 pub trait VideoPlayer: Send + Sync {
     /// Searches YouTube.
@@ -211,8 +211,7 @@ pub trait VideoPlayer: Send + Sync {
     async fn type_text(&self, text: &str) -> ServiceResult<()>;
     /// Takes the focus off the page's text field.
     async fn leave_field(&self) -> ServiceResult<()>;
-    /// Shows the picture alone on the whole screen, or the page again. This one does
-    /// look at the motion: `Denied` unless the car is known to stand. `NotFound`
+    /// Shows the picture alone on the whole screen, or the page again. `NotFound`
     /// without a video.
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()>;
     /// Stops playback and closes the player.

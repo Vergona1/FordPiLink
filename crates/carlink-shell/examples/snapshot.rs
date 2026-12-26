@@ -9,7 +9,7 @@
 //! `turn-app-`, `turn-appgap-` or `turn-appcall-` with one (the same beside the Android app of
 //! Spotify; `app-spotify` is that app without a turn),
 //! `video-full` (a video on the whole screen, which draws the rest itself) and the same with
-//! `-touched`, `-call`, `-assistant` or `-ended`,
+//! `-touched`, `-call` or `-assistant`,
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
@@ -596,17 +596,6 @@ fn full_video(app: &mut carlink_shell::app::ShellApp, what: &str, i: u64) -> any
             Some(event) => event,
             None => return Ok(()),
         },
-        (8, "-ended") => {
-            app.show_event(ShellEvent::Video(carlink_core::VideoStatus {
-                open: true,
-                playing: true,
-                ..carlink_core::VideoStatus::default()
-            }));
-            ShellEvent::Toast {
-                level: ToastLevel::Warning,
-                text: "Full screen ended: the car is moving".into(),
-            }
-        }
         _ => return Ok(()),
     };
     app.show_event(event);

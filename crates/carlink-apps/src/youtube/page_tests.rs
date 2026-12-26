@@ -6,15 +6,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use carlink_core::config::Config;
-use carlink_core::event::ToastLevel;
-use carlink_core::shutdown::ShutdownHandle;
-use carlink_core::time::Stamp;
-use carlink_core::vehicle::{DataSource, VehicleBus, VehicleReading, VehicleSample};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
 
 use super::*;
 
@@ -85,10 +79,7 @@ async fn site() -> u16 {
 struct Bench {
     player: Arc<YouTubePlayer>,
     page: CdpSocket,
-    car: VehicleBus,
-    told: broadcast::Receiver<CoreEvent>,
     site: u16,
-    _stop: ShutdownHandle,
     _dir: tempfile::TempDir,
     _alone: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -136,25 +127,16 @@ impl Bench {
             .to_vec(),
             ..YouTubeConfig::default()
         };
-        let events = EventBus::new(64);
-        let told = events.subscribe();
-        let car = VehicleBus::default();
-        let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), events)
-            .with_vehicle(car.clone(), Arc::new(Config::default()));
+        let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(64));
         let player = Arc::new(player);
         player.open().await.unwrap();
-        let (stop, shutdown) = ShutdownHandle::new();
-        tokio::spawn(player.clone().follow_car(shutdown));
         let list = cdp::http_get(port, "/json/list", BUDGET).await.unwrap();
         let ws = cdp::pick_page(&cdp::parse_targets(&list), |_| true).unwrap();
         let page = CdpSocket::connect(&ws).await.unwrap();
         let mut bench = Self {
             player,
             page,
-            car,
-            told,
             site,
-            _stop: stop,
             _dir: dir,
             _alone: alone,
         };
@@ -184,31 +166,6 @@ impl Bench {
         }
         let look = self.page.evaluate("__carlinkFull.look()", BUDGET).await;
         panic!("never came: {script}; {look:?}");
-    }
-
-    fn drives(&self, speed: f32) {
-        self.car.apply(&VehicleReading {
-            source: DataSource::Iap2Location,
-            at: Stamp::now(),
-            sample: VehicleSample::SpeedMps(speed),
-        });
-    }
-
-    async fn page_knows(&mut self, stands: bool) {
-        self.until(&format!("__carlinkFull.look().standing === {stands}"))
-            .await;
-    }
-
-    /// The last warning on the car's screen.
-    fn warning(&mut self) -> Option<String> {
-        let mut last = None;
-        while let Ok(event) = self.told.try_recv() {
-            if let CoreEvent::Toast { level, text } = event {
-                assert_eq!(level, ToastLevel::Warning, "less is not shown over an app");
-                last = Some(text);
-            }
-        }
-        last
     }
 
     /// Nothing but the picture shows, and all of it.
@@ -309,7 +266,6 @@ fn the_script_decides_by_these_rules() {
           addEventListener: nothing }};
         const [addEventListener, setInterval] = [nothing, nothing];
         class CSSStyleSheet {{ replaceSync() {{}} }}
-        class Element {{}}
         {FULL_SCREEN_JS}
         const {{ site, gesture, clock, spot, choose }} = window.__carlinkFull.pure;
         const same = (what, got, want) => {{
@@ -369,7 +325,7 @@ fn the_script_decides_by_these_rules() {
 
 #[tokio::test]
 async fn a_video_that_was_asked_for_fills_the_screen_again() {
-    let asked = |filled: bool, speed: f32| async move {
+    let asked = |filled: bool| async move {
         let browser = crate::testkit::FakeBrowser::start(Box::new(move |_, params| {
             let script = params["expression"].as_str().unwrap_or_default();
             let value = if script == "!!document.fullscreenElement" {
@@ -382,19 +338,12 @@ async fn a_video_that_was_asked_for_fills_the_screen_again() {
             json!({"result": {"value": value}})
         }))
         .await;
-        let car = VehicleBus::default();
-        car.apply(&VehicleReading {
-            source: DataSource::Iap2Location,
-            at: Stamp::now(),
-            sample: VehicleSample::SpeedMps(speed),
-        });
         let cfg = YouTubeConfig {
             chromium_command: "carlink-test-no-such-browser".into(),
             devtools_port: browser.port(),
             ..YouTubeConfig::default()
         };
-        let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(8))
-            .with_vehicle(car, Arc::new(Config::default()));
+        let player = YouTubePlayer::new(cfg, ChildEnv::inherit(), EventBus::new(8));
         player.open().await.unwrap();
         let id = "dQw4w9WgXcQ".to_owned();
         player.play(VideoTarget::Id { id }).await.unwrap();
@@ -404,17 +353,14 @@ async fn a_video_that_was_asked_for_fills_the_screen_again() {
         assert!(entered.is_none() || entered > at("watch?v=dQw4w9WgXcQ"));
         entered.is_some()
     };
-    assert!(asked(true, 0.0).await);
-    assert!(!asked(false, 0.0).await, "it was a page before");
-    assert!(!asked(true, 9.0).await, "the car drives");
+    assert!(asked(true).await);
+    assert!(!asked(false).await, "it was a page before");
 }
 
 #[tokio::test]
 async fn a_video_fills_the_screen_and_nothing_else_shows() {
     let Some(program) = browser() else { return };
     let mut b = Bench::start(program, "/watch?v=one").await;
-    b.drives(0.0);
-    b.page_knows(true).await;
     b.until("typeof __carlinkFull.look().offered === 'string'")
         .await;
     b.picture("page").await;
@@ -473,7 +419,6 @@ async fn a_video_fills_the_screen_and_nothing_else_shows() {
 async fn the_controls_come_with_a_tap_and_go_again() {
     let Some(program) = browser() else { return };
     let mut b = Bench::start(program, "/watch?v=one").await;
-    b.drives(0.0);
     VideoPlayer::set_fullscreen(b.player.as_ref(), true)
         .await
         .unwrap();
@@ -560,52 +505,52 @@ async fn the_controls_come_with_a_tap_and_go_again() {
 }
 
 #[tokio::test]
-async fn a_car_that_drives_off_has_its_page_back_and_the_sound_goes_on() {
+async fn a_slow_connection_does_not_end_the_full_screen() {
     let Some(program) = browser() else { return };
     let mut b = Bench::start(program, "/watch?v=one").await;
-    let enter = |b: &Bench| {
-        let player = b.player.clone();
-        async move { VideoPlayer::set_fullscreen(player.as_ref(), true).await }
-    };
-    // Nothing is known of the car: neither by voice nor by touch.
-    let refused = enter(&b).await.unwrap_err();
-    assert!(matches!(refused, ServiceError::Denied(_)), "{refused:?}");
-    assert!(refused.message().contains("speed"), "{refused:?}");
-    assert_eq!(b.look().await["offered"], Value::Null);
-    b.js("document.getElementById('site-full').click(); true")
-        .await;
-    b.player.status().await.unwrap();
-    assert!(b.warning().unwrap().contains("speed"));
-    assert_eq!(b.look().await["full"], false);
-
-    b.drives(0.3);
-    enter(&b).await.unwrap();
+    VideoPlayer::set_fullscreen(b.player.as_ref(), true)
+        .await
+        .unwrap();
     b.picture_alone().await;
-    assert_eq!(b.warning(), None);
-    b.drives(6.0);
-    b.until("!document.fullscreenElement").await;
-    b.page_knows(false).await;
-    assert_eq!(b.js("document.querySelector('video').paused").await, false);
-    assert_eq!(
-        b.warning().as_deref(),
-        Some("Full screen ended: the car is moving")
-    );
-    b.player.status().await.unwrap();
-    assert_eq!(b.warning(), None, "said once");
-    let refused = enter(&b).await.unwrap_err();
-    assert!(refused.message().contains("stands"), "{refused:?}");
-
-    // It does not come back by itself.
-    b.drives(0.0);
-    b.page_knows(true).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(b.look().await["full"], false);
-    // And a page that hears nothing any more ends it.
-    enter(&b).await.unwrap();
-    b.js("(() => { const now = performance.now.bind(performance); \
-         performance.now = () => now() + 11000; return true; })()")
+    // The next video has nothing to show yet, for longer than a page change may take.
+    b.js("(() => { v.removeAttribute('src'); v.load(); return true; })()")
         .await;
-    b.until("!document.fullscreenElement").await;
+    b.until("v.readyState === 0").await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    b.picture_alone().await;
+    b.js("show('square.mp4', '/watch?v=two')").await;
+    b.picture_alone().await;
+    assert!(b.player.status().await.unwrap().fullscreen);
+    b.end().await;
+}
+
+#[tokio::test]
+async fn a_short_that_does_not_turn_starts_no_other_video() {
+    let Some(program) = browser() else { return };
+    let mut b = Bench::start(program, "/shorts/a?by=key").await;
+    // The site keeps the player of the last page, with its button. The list is stuck.
+    b.js(
+        "(() => { const b = document.createElement('button'); b.className = 'ytp-next-button'; \
+         b.onclick = () => { window.wrong = true; }; document.body.append(b); \
+         addEventListener('keydown', e => e.stopImmediatePropagation(), true); return true; })()",
+    )
+    .await;
+    VideoPlayer::set_fullscreen(b.player.as_ref(), true)
+        .await
+        .unwrap();
+    b.picture_alone().await;
+    VideoPlayer::next(b.player.as_ref()).await.unwrap();
+    assert_eq!(b.js("window.wrong ?? false").await, false);
+    assert_eq!(b.js("location.pathname").await, "/shorts/a");
+    // Nobody waits longer for swipes that are still on their way.
+    let waited = b
+        .js(
+            "(async () => { __carlinkFull.turn(1); const from = performance.now(); \
+             await __carlinkFull.turn(1, 300); return performance.now() - from; })()",
+        )
+        .await;
+    assert!(waited.as_f64().unwrap() < 1_000.0, "{waited}");
+    b.picture_alone().await;
     b.end().await;
 }
 
@@ -613,8 +558,6 @@ async fn a_car_that_drives_off_has_its_page_back_and_the_sound_goes_on() {
 async fn a_short_fills_the_screen_and_a_swipe_brings_the_next() {
     let Some(program) = browser() else { return };
     let mut b = Bench::start(program, "/shorts/a?by=scroll").await;
-    b.drives(0.0);
-    b.page_knows(true).await;
     b.until("typeof __carlinkFull.look().offered === 'string'")
         .await;
     b.picture("short-page").await;

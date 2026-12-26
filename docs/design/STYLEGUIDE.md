@@ -345,8 +345,6 @@ Tapping YouTube opens the real website in its own window, not a control screen o
   leads there: in the upper right corner of the picture, beside a Short. The side bar goes at once; a tap on
   the left edge brings it back for five seconds. A tap on the picture shows one row at the bottom for four
   seconds: play or pause, the position, close. It lies between the two places of the side bar.
-- Full screen is for a standing car. When it drives off the page is back, the sound goes on, and a message
-  says "Full screen ended: the car is moving". While it moves the button is not there.
 - **Back** goes one page back and the list keeps its scroll position. In fullscreen it first leaves
   fullscreen. On the first page it goes to our home screen. Playback continues when leaving with Home.
 - Tapping a text box on the page opens the keyboard by itself.

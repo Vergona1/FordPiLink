@@ -369,18 +369,11 @@ pub async fn start(
         client.clone(),
     );
     let pairing = PairingManager::load(cfg.http.clone());
-    let youtube = YouTubePlayer::new(
+    let youtube = Arc::new(YouTubePlayer::new(
         cfg.apps.youtube.clone(),
         session_env.clone(),
         deps.events.clone(),
-    );
-    let youtube = Arc::new(youtube.with_vehicle(deps.vehicle.clone(), cfg.clone()));
-    {
-        let (youtube, stop) = (youtube.clone(), shutdown.clone());
-        tokio::spawn(keep_running("full screen", shutdown.clone(), move || {
-            youtube.clone().follow_car(stop.clone())
-        }));
-    }
+    ));
     #[cfg(feature = "librespot")]
     let device_client = spotify_client.clone();
     let spotify = Arc::new(SpotifyPlayer::new(

@@ -5,14 +5,10 @@
 // everything is made invisible except the one <video> that shows, and that fills
 // the window. This needs no name of the site. Nothing is copied or moved, so the
 // picture plays on as it was. The site's own full screen button leads here too.
-//
-// `stand(true)` has to be called again and again while the car stands. Without it
-// there is no full screen, and one that is there ends.
 (() => {
   if (window.top !== window || window.__carlinkFull) { return; }
 
   const MARK = 'data-carlink-full';
-  const LEASE_MS = 10000;
   const SHOW_MS = 4000;
   const TICK_MS = 250;
   // Pixels of the screen, as in the style guide.
@@ -65,14 +61,10 @@
   const kind = () => pure.site(location.pathname);
   const full = () => !!document.fullscreenElement;
 
-  let until = 0;
-  let [left, refused] = [false, false];
   let [video, skip, lifted] = [null, null, null];
   let marked = [];
   let misses = 0;
-  let ending = false;
   let place = null;
-  const standing = () => performance.now() < until;
 
   // The page.
 
@@ -209,7 +201,6 @@
   };
 
   const enter = async () => {
-    if (!standing()) { return 'moving'; }
     if (!kind() || !pick()) { return 'none'; }
     if (full()) { return settle(); }
     try {
@@ -219,17 +210,6 @@
     } catch { return 'refused'; }
     return settle();
   };
-
-  // The site's own button does nothing while the car moves.
-  for (const name of ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen']) {
-    const real = Element.prototype[name];
-    if (!real) { continue; }
-    Element.prototype[name] = function (...args) {
-      if (standing()) { return real.apply(this, args); }
-      refused = true;
-      return Promise.reject(new TypeError('Full screen is off while driving'));
-    };
-  }
 
   // The next Short: as a finger would do it, else the site's button, else its key.
   // Each gives back how to undo it, or `null` when it could not be tried.
@@ -272,13 +252,14 @@
     }
     return false;
   };
-  // A second swipe waits for the first one; more than that is dropped.
+  // A second swipe waits for the first one; more than that is dropped. Who asks from
+  // outside waits `most` ms at the longest: a page that is silent counts as dead.
   let [turns, turned] = [0, Promise.resolve()];
-  const turn = way => {
+  const turn = (way, most = 60000) => {
     if (turns > 1) { return Promise.resolve(false); }
     turns += 1;
     turned = turned.then(() => turnOnce(way)).finally(() => { turns -= 1; });
-    return turned;
+    return Promise.race([turned, later(most).then(() => false)]);
   };
 
   const toggle = () => {
@@ -425,7 +406,7 @@
   // The button over the page.
   const offer = () => {
     let spot = null;
-    const v = !full() && standing() && kind() ? pick() : null;
+    const v = !full() && kind() ? pick() : null;
     if (v) {
       const [w, one] = [host.getBoundingClientRect(), 1 / ratio()];
       spot = pure.spot(v.getBoundingClientRect(), w.width, w.height, 104 * one, 16 * one);
@@ -464,17 +445,10 @@
     addEventListener(type, finger, { capture: true, passive: false });
   }
 
-  // Leaving takes a moment; it is told once and asked for until it is done.
-  const driveOff = () => {
-    left ||= !ending;
-    ending = true;
-    leave();
-  };
   const look = () => {
     if (!document.documentElement) { return; }
     attach();
     if (!full()) { offer(); return; }
-    if (!standing()) { driveOff(); return; }
     misses = kind() && dress() && filled() ? 0 : misses + 1;
     // A page change or the next Short takes a moment.
     if (misses === 4) { lift(); }
@@ -485,19 +459,17 @@
     attach();
     hideAt = 0;
     if (!full()) {
-      ending = false;
+      sought = null;
       undress();
       if (host.matches(':popover-open')) { host.hidePopover(); }
       host.removeAttribute('popover');
       paint();
       offer();
-    } else if (standing()) {
+    } else {
       raise();
       dress();
       offer();
       wake();
-    } else {
-      driveOff();
     }
   }, true);
   document.addEventListener('play', () => { if (full()) { look(); } }, true);
@@ -508,17 +480,9 @@
 
   Object.defineProperty(window, '__carlinkFull', { value: Object.freeze({
     pure, enter, leave, turn,
-    // Renews the leave to fill the screen, or ends it. Says what happened since.
-    stand: on => {
-      until = on ? performance.now() + LEASE_MS : 0;
-      look();
-      const said = { left, refused };
-      [left, refused] = [false, false];
-      return said;
-    },
     // For the tests and for the check on the Pi.
     look: () => ({ full: full(), filled: full() && filled(), lifted: !!lifted, kind: kind(),
-      standing: standing(), offered: place, awake: awake(), skip: !!skip,
+      offered: place, awake: awake(), skip: !!skip,
       window: [innerWidth, innerHeight], screen: [screen.width, screen.height],
       picture: video ? [video.videoWidth, video.videoHeight] : null }),
   }) });

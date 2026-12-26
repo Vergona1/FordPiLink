@@ -16,7 +16,7 @@ phone-facing destination API with its web page.
 | `waydroid.rs` | Container session, app launch, intent firing and typing through the root helper |
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
-| `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts, while the car stands |
+| `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
@@ -286,11 +286,7 @@ same element with the same H.264 stream.
 - **Out**: close, Back, `SetFullscreen`, Home, another app, a page without a video. A page that
   is loaded anew is a normal one; only a video that was asked for by voice or search while
   one filled the screen fills it again.
-- **Only while the car stands** (`MotionState::Parked` or `Stopped`, so not when nothing is
-  known). The page has a leave of 10 s that each look at it renews. Without it the button is
-  gone, the site's button does nothing, and a full screen ends: the page is back, the sound goes
-  on, and one line says why. It does not come back by itself. No setting changes this.
-  The normal page follows `safety.allow_video_in_motion` as before.
+- Whether the car stands or moves makes no difference to it.
 
 Found by names of the site, and so the first to break: the "Skip" button (a class with "skip") and
 the second way to the next Short (`#navigation-button-down`). Subtitles are not shown.
@@ -344,9 +340,9 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
    the route, not only near the car.
 6. Play a YouTube video by search. Pause, resume, seek, volume, mute,
    fullscreen, next, previous, close. Confirm the page stays on H.264.
-   In the standing truck fill the screen with a video and with a Short, in both sizes of
-   the car's picture; swipe, tap, let somebody call. Drive off: the page is back, the
-   sound goes on. YouTube itself was never seen with this script: look for `lifted`.
+   Fill the screen with a video and with a Short, in both sizes of the car's picture;
+   swipe, tap, let somebody call. YouTube itself was never seen with this script: look
+   for `lifted`.
 7. Start a phone call or the assistant while music plays. Confirm playback
    pauses and resumes afterward. Do the same with the Spotify app in Android, and
    with the radio of the car.

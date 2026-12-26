@@ -82,7 +82,10 @@ const BACK_JS: &str = r#"(() => {
 
 /// The next video, or the next Short while one fills the screen.
 const NEXT_JS: &str = r#"(async () => {
-  if (await window.__carlinkFull?.turn(1)) { return true; }
+  if (window.__carlinkFull?.look().full && __carlinkFull.look().kind === 'short') {
+    await __carlinkFull.turn(1, 4000);
+    return true;
+  }
   const b = document.querySelector('.ytp-next-button');
   if (b) { b.click(); }
   return true;
@@ -91,7 +94,7 @@ const NEXT_JS: &str = r#"(async () => {
 /// The one before it.
 const PREVIOUS_JS: &str = r#"(async () => {
   if (window.__carlinkFull?.look().full && __carlinkFull.look().kind === 'short') {
-    await __carlinkFull.turn(-1);
+    await __carlinkFull.turn(-1, 4000);
     return true;
   }
   const b = document.querySelector('.ytp-prev-button');
@@ -297,8 +300,6 @@ pub struct YouTubePlayer {
     /// Session environment (compositor socket) for the browser process.
     env: ChildEnv,
     events: EventBus,
-    /// Whether the car stands; see [`full_screen`].
-    road: Option<full_screen::Road>,
     inner: Mutex<Inner>,
 }
 
@@ -310,7 +311,6 @@ impl YouTubePlayer {
             cfg,
             env,
             events,
-            road: None,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -679,9 +679,7 @@ impl YouTubePlayer {
         if inner.socket.is_none() && self.ensure(inner, Start::Never).await.is_err() {
             return Ok(VideoStatus::default());
         }
-        let js = full_screen::with_leave(self.motion().stands(), &status_js());
-        let v = self.script(inner, &js).await?;
-        self.tell(&v);
+        let v = self.script(inner, &status_js()).await?;
         let status: VideoStatus = serde_json::from_value(v).unwrap_or_default();
         Ok(VideoStatus {
             open: true,

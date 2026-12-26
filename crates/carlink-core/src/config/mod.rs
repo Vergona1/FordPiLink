@@ -212,7 +212,7 @@ impl Default for SafetyConfig {
 
 impl SafetyConfig {
     fn gate(allow_in_motion: bool, motion: MotionState) -> bool {
-        allow_in_motion || motion.stands()
+        allow_in_motion || matches!(motion, MotionState::Parked | MotionState::Stopped)
     }
 
     /// `true` when video may be shown in this motion state.

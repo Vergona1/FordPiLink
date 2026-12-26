@@ -286,6 +286,7 @@ impl DbusBackend {
                     }
                     continue;
                 };
+                let calls = calls || line.is_unlisted();
                 busy_tx.send_replace(calls);
                 let phone = phone.as_ref();
                 // Before the events: a lost link is connected again at once.

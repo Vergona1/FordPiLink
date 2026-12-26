@@ -10,6 +10,9 @@
 //! there. Only after a sign of a fault it is asked for again: Bluetooth was lost, the
 //! link reported an error, or the car closed its stream first.
 //!
+//! Nothing is asked for while the phone has not opened call audio once on this link, nor
+//! while another car kit has the call ([`OtherKit`]).
+//!
 //! While CarPlay is away the car plays nothing, and with the link up the phone does
 //! not either. So the sound is sent to the phone for that time.
 
@@ -44,6 +47,8 @@ pub struct Seen {
     pub car_ready: bool,
     /// The car should take call audio, but there is none to be had from it now.
     pub car_away: bool,
+    /// The phone may be asked for the audio. While it may not, nothing counts as asked.
+    pub may_ask: bool,
 }
 
 /// What to do next.
@@ -108,6 +113,12 @@ impl Route {
         self.broken = true;
     }
 
+    /// A request got no answer: the telephony service may have died of it. The phone keeps
+    /// the audio of this call, unless it brings it or the driver asks.
+    pub fn stop_asking(&mut self) {
+        self.asks = ASK_LIMIT + 1;
+    }
+
     /// The driver wants the audio in the car. The caller sends the first request.
     pub fn choose_car(&mut self, now: Instant) {
         *self = Self {
@@ -162,6 +173,9 @@ impl Route {
             }
             // The request lets the phone bring its sound again, too.
             self.parked = false;
+            if !seen.may_ask {
+                return Some(Step::Welcome);
+            }
             self.asks = 1;
             self.next_ask = Some(now + ASK_RETRY);
             return Some(Step::Ask);
@@ -195,6 +209,9 @@ impl Route {
         if std::mem::take(&mut self.taken) {
             self.on_phone = true;
             return Some(Step::Taken);
+        }
+        if !seen.may_ask {
+            return None;
         }
         if !seen.car_ready || self.next_ask.is_some_and(|at| now < at) || self.asks > ASK_LIMIT {
             return None;
@@ -249,6 +266,49 @@ impl Route {
     }
 }
 
+/// Whether another car kit has the call: the truck's own Bluetooth, when the phone is
+/// connected to both.
+///
+/// Seen by the car taking the main sound *during* a call while no call stream of ours is
+/// open. A car that already played the radio takes nothing, so it does not count; nor is
+/// it noticed when that radio gives way to the call.
+#[derive(Debug, Default)]
+pub struct OtherKit {
+    /// Who had the sound at the last look. `None` without a CarPlay session.
+    car_had_sound: Option<bool>,
+    has_call: bool,
+}
+
+impl OtherKit {
+    /// Takes in who has the main sound now; called regularly, also without a call.
+    /// `ours`: a call stream of ours is open. `true` when the answer changed.
+    pub fn see(&mut self, in_call: bool, car_has_sound: Option<bool>, ours: bool) -> bool {
+        let before = std::mem::replace(&mut self.car_had_sound, car_has_sound);
+        let had_call = self.has_call;
+        if !in_call || ours || car_has_sound != Some(true) {
+            self.has_call = false;
+        } else if before == Some(false) {
+            self.has_call = true;
+        }
+        had_call != self.has_call
+    }
+
+    /// A stream of ours was open until now, so the car took its sound from that.
+    pub fn ours_ended(&mut self, car_has_sound: Option<bool>) {
+        self.car_had_sound = car_has_sound;
+    }
+
+    /// The driver wants the call here all the same.
+    pub fn overrule(&mut self) {
+        self.has_call = false;
+    }
+
+    /// Another kit has the call.
+    pub fn has_call(&self) -> bool {
+        self.has_call
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +329,11 @@ mod tests {
         link: false,
         car_ready: true,
         car_away: false,
+        may_ask: true,
+    };
+    const NOT_YET: Seen = Seen {
+        may_ask: false,
+        ..DOWN
     };
     const NO_CAR: Seen = Seen {
         car_ready: false,
@@ -308,6 +373,76 @@ mod tests {
         };
         assert_eq!(run(&mut r, &mut now, 10_000, no_car), []);
         assert_eq!(run(&mut r, &mut now, 250, DOWN), [Step::Ask]);
+    }
+
+    #[test]
+    fn a_phone_that_may_not_be_asked_yet_is_asked_later_as_if_it_were_new() {
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        assert_eq!(run(&mut r, &mut now, 30_000, NOT_YET), []);
+        assert!(!r.is_moving() && !r.phone_has_it());
+        let rest = run(&mut r, &mut now, 60_000, DOWN);
+        let all = [Step::Ask, Step::Ask, Step::Ask, Step::Ask, Step::GiveUp];
+        assert_eq!(rest, all);
+
+        // Parked, and the link to the phone is a new one: the phone may bring its sound.
+        let mut r = Route::default();
+        let up = Seen {
+            link: true,
+            ..NO_CAR
+        };
+        assert_eq!(run(&mut r, &mut now, 4_000, up), [Step::Park]);
+        run(&mut r, &mut now, 1_000, NO_CAR);
+        assert_eq!(run(&mut r, &mut now, 30_000, NOT_YET), [Step::Welcome]);
+    }
+
+    #[test]
+    fn a_request_without_an_answer_is_not_repeated_in_this_call() {
+        let (mut r, mut now) = (Route::default(), Instant::now());
+        assert_eq!(run(&mut r, &mut now, 1500, DOWN), [Step::Ask]);
+        r.stop_asking();
+        assert_eq!(run(&mut r, &mut now, 60_000, DOWN), []);
+        assert!(r.phone_has_it() && !r.is_moving());
+        run(&mut r, &mut now, 250, ENDED);
+        assert_eq!(run(&mut r, &mut now, 1500, DOWN), [Step::Ask]);
+    }
+
+    #[test]
+    fn another_kit_has_the_call_when_the_car_takes_the_sound_during_it() {
+        let mut kit = OtherKit::default();
+        let (cars, not_cars) = (Some(true), Some(false));
+        // Radio before the call.
+        kit.see(false, cars, false);
+        assert!(!kit.see(true, cars, false) && !kit.has_call());
+        // It is switched off and on: only the second is a take.
+        assert!(!kit.see(true, not_cars, false));
+        assert!(kit.see(true, cars, false) && kit.has_call());
+        assert!(!kit.see(true, cars, false) && kit.has_call(), "told once");
+        assert!(kit.see(true, not_cars, false) && !kit.has_call(), "back");
+        // The driver asks for the call here, and that holds.
+        kit.see(true, cars, false);
+        kit.overrule();
+        assert!(!kit.see(true, cars, false) && !kit.has_call());
+        // The end of the call ends it.
+        kit.see(true, not_cars, false);
+        kit.see(true, cars, false);
+        assert!(kit.see(false, cars, false) && !kit.has_call());
+    }
+
+    #[test]
+    fn our_own_stream_or_a_new_session_is_no_other_kit() {
+        let mut kit = OtherKit::default();
+        let (cars, not_cars) = (Some(true), Some(false));
+        kit.see(true, not_cars, true);
+        kit.see(true, cars, true);
+        assert!(!kit.see(true, cars, false) && !kit.has_call());
+        // The car takes the sound from our stream, which ends before the next look.
+        kit.see(true, not_cars, true);
+        kit.ours_ended(cars);
+        assert!(!kit.see(true, cars, false) && !kit.has_call());
+        // CarPlay comes back while the radio plays.
+        kit.see(true, not_cars, false);
+        kit.see(true, None, false);
+        assert!(!kit.see(true, cars, false) && !kit.has_call());
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub(crate) const LOOK_AGAIN: Duration = Duration::from_millis(300);
 const SERVICE_AWAY: Duration = Duration::from_secs(15);
 /// A call whose phone went away counts as a call for this long.
 const PHONE_AWAY: Duration = Duration::from_secs(60);
+/// A phone that is back tells of its call within this time, or it is over. How long
+/// PipeWire takes for that is not measured; the log says it each time.
+pub(crate) const BACK_LIMIT: Duration = Duration::from_secs(8);
+/// The same for one that has its audio link up and lists no call. Longer calls are rare
+/// after such a fault, and a link that hangs must not keep Bluetooth busy for ever.
+const UNLISTED_LIMIT: Duration = Duration::from_secs(600);
 
 /// The last look, and what is in doubt since.
 #[derive(Debug, Default)]
@@ -28,6 +34,8 @@ pub(crate) struct Line {
     service_gone: Option<Instant>,
     /// Since when the phone of a call is away, and its address.
     lost: Option<(Instant, Option<String>)>,
+    /// Since when that phone is back with its audio link up, but without the call.
+    unlisted: Option<Instant>,
 }
 
 fn has_call(snap: &HfpSnapshot) -> bool {
@@ -38,9 +46,21 @@ fn has_call(snap: &HfpSnapshot) -> bool {
 impl Line {
     /// Takes in a look. `None`: look again after [`LOOK_AGAIN`].
     pub fn read(&mut self, snap: HfpSnapshot, now: Instant) -> Option<Vec<HfpEvent>> {
-        self.service_gone = None;
+        let restarted = self.service_gone.take().is_some();
         let had = has_call(&self.last);
         let same = may_be_same(self.last.address(), snap.address());
+        if had && same && restarted && snap.phone.is_some() && !has_call(&snap) {
+            // It may not know of a call that was there before it. So the call is lost
+            // with its phone, not over: the phone is back without it.
+            self.doubt = false;
+            self.lose(now);
+            self.look_for_lost(&snap, now);
+            let nobody = HfpSnapshot::default();
+            let mut events = diff(&self.last, &nobody);
+            events.extend(diff(&nobody, &snap));
+            self.last = snap;
+            return Some(events);
+        }
         if had && same && snap.phone.is_some() && !has_call(&snap) && !self.doubt {
             self.doubt = true;
             return None;
@@ -49,11 +69,7 @@ impl Line {
         if had && (snap.phone.is_none() || !same) {
             self.lose(now);
         }
-        // Another phone knows nothing of that call.
-        let back = |of: &Option<String>| may_be_same(of.as_deref(), snap.address());
-        if snap.phone.is_some() && self.lost.as_ref().is_some_and(|(_, of)| back(of)) {
-            self.lost = None;
-        }
+        self.look_for_lost(&snap, now);
         let events = diff(&self.last, &snap);
         self.last = snap;
         Some(events)
@@ -80,6 +96,29 @@ impl Line {
         has_call(&self.last) || self.lost(now).is_some()
     }
 
+    /// The phone lists no call, but its audio link is up after a call was lost.
+    pub fn is_unlisted(&self) -> bool {
+        self.unlisted.is_some()
+    }
+
+    /// What a look says of the call that was lost. Another phone knows nothing of it.
+    fn look_for_lost(&mut self, snap: &HfpSnapshot, now: Instant) {
+        let back = |of: &Option<String>| may_be_same(of.as_deref(), snap.address());
+        let Some((since, _)) = self.lost.as_mut().filter(|(_, of)| back(of)) else {
+            return;
+        };
+        if snap.phone.is_none() {
+            self.unlisted = None;
+            return;
+        }
+        let first = *self.unlisted.get_or_insert(now);
+        if snap.audio == Some(true) && !has_call(snap) && now < first + UNLISTED_LIMIT {
+            *since = now;
+        } else {
+            (self.lost, self.unlisted) = (None, None);
+        }
+    }
+
     /// The address of the phone whose call is out of reach. While there is one, no other
     /// phone is asked for.
     pub fn lost_phone(&self, now: Instant) -> Option<&str> {
@@ -93,6 +132,7 @@ impl Line {
 
     fn lose(&mut self, now: Instant) {
         self.lost = Some((now, self.last.address().map(str::to_owned)));
+        self.unlisted = None;
     }
 }
 
@@ -183,6 +223,46 @@ mod tests {
         let events = line.service_is_gone(t + s(35)).unwrap();
         assert_eq!(events, [HfpEvent::PhoneDisconnected]);
         assert!(line.in_call(t + s(90)) && !line.in_call(t + s(96)));
+    }
+
+    #[test]
+    fn a_service_that_comes_back_without_the_call_has_not_ended_it() {
+        let (mut line, t) = (Line::default(), Instant::now());
+        line.read(phone(&[("a", RemoteState::Active)]), t);
+        assert_eq!(line.service_is_gone(t), None);
+        let mut back = phone(&[]);
+        back.audio = Some(true);
+        let events = line.read(back.clone(), t + s(3)).unwrap();
+        assert_eq!(events[0], HfpEvent::PhoneDisconnected);
+        assert!(matches!(events[1], HfpEvent::PhoneConnected { .. }));
+        assert_eq!(events[2], HfpEvent::AudioLink(true));
+        assert_eq!(events.len(), 3, "{events:?}");
+        // While its sound is here it goes on.
+        assert!(line.is_unlisted());
+        line.read(back.clone(), t + s(90));
+        assert!(line.in_call(t + s(91)));
+        // The service finds the call again, or its link ends.
+        let mut line_b = Line::default();
+        line_b.read(phone(&[("a", RemoteState::Active)]), t);
+        line_b.service_is_gone(t);
+        line_b.read(back.clone(), t + s(3));
+        let found = line_b.read(phone(&[("a", RemoteState::Active)]), t + s(5));
+        assert!(matches!(
+            found.unwrap().last(),
+            Some(HfpEvent::CallAdded { .. })
+        ));
+        assert!(!line_b.is_unlisted() && line_b.in_call(t + s(5)));
+        line.read(phone(&[]), t + s(100));
+        assert!(!line.is_unlisted() && !line.in_call(t + s(100)));
+
+        // A link that hangs does not count for ever.
+        let mut line = Line::default();
+        line.read(phone(&[("a", RemoteState::Active)]), t);
+        line.service_is_gone(t);
+        for at in (0..=610).step_by(10) {
+            line.read(back.clone(), t + s(at));
+        }
+        assert!(!line.is_unlisted() && !line.in_call(t + s(610)));
     }
 
     #[test]

@@ -159,6 +159,7 @@ impl CallTracker {
             | HfpEvent::Favourites(_)
             | HfpEvent::Calls(_)
             | HfpEvent::AudioFailed
+            | HfpEvent::AudioUnopened(_)
             | HfpEvent::AudioLink(_) => {}
         }
     }

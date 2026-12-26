@@ -46,6 +46,9 @@ const PLACES: usize = 80;
 const WAYS: usize = 40;
 const CELLS: usize = 300;
 
+/// So near Home or Work a street says where those are.
+const TELLS_M: f64 = 500.0;
+
 const DAY_S: i64 = 86_400;
 
 /// A square of about a kilometre.
@@ -321,7 +324,9 @@ impl Learned {
 
     /// Lets go of what is old or too much.
     fn prune(&mut self) {
-        let newest = self.trips.iter().filter_map(|t| t.left).max();
+        // The earliest of the last ones: one wrong date in the future forgets nothing.
+        let last = self.trips.iter().rev().filter_map(|t| t.left).take(3);
+        let newest = last.min();
         if let Some(newest) = newest {
             self.trips
                 .retain(|t| t.left.is_none_or(|left| newest - left <= TRIP_AGE_S));
@@ -543,16 +548,26 @@ impl Routine {
     }
 
     /// A place whose street may be asked for, and where it is. Nothing that is Home or
-    /// Work, or could be: those are never told to anybody.
+    /// Work, could be, or is beside them: those are never told to anybody. One night there
+    /// is enough for "could be".
     pub fn wants_street(&self) -> Option<(u32, GeoPoint)> {
         let guessed = self.all.guessed();
         let home = guessed.place(PlaceKind::Home);
         let known = home.is_some() || self.all.kind_of(PlaceKind::Home).is_some();
         let stays = known.then(|| self.all.stays())?;
+        let is_home_or_work = |p: &&Place| p.kind.is_some() || guessed.of(p.id).is_some();
+        let secret: Vec<GeoPoint> = self
+            .all
+            .places
+            .iter()
+            .filter(is_home_or_work)
+            .map(|p| p.at)
+            .collect();
         let place = self.all.places.iter().find(|p| {
-            let short = guess::median_stay(&stays, p.id).is_some_and(|s| s < guess::WORK_STAY_S.0);
+            let short = guess::is_known(&stays, p.id) && !guess::stood_long(&stays, p.id);
+            let apart = secret.iter().all(|s| s.distance_m(&p.at) > TELLS_M);
             let nameless = p.name().is_empty() && !p.looked_up && !p.is_his();
-            p.visits >= 3 && nameless && short && guessed.of(p.id).is_none()
+            p.visits >= 3 && nameless && short && apart
         })?;
         Some((place.id, place.at))
     }
@@ -564,6 +579,11 @@ impl Routine {
             let street = street.map(clean).filter(|s| !s.is_empty());
             place.found = place.found.take().or(street);
         }
+    }
+
+    /// The car is found, and what became of its last drive is decided.
+    pub fn is_ready(&self) -> bool {
+        self.here().is_some() && (self.all.open.is_none() || self.drive.runs)
     }
 
     /// Whether the card may still come in this drive.

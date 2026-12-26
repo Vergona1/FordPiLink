@@ -48,7 +48,7 @@ const ALSO_SHARE: f64 = 0.12;
 const THERE_M: f64 = 400.0;
 
 /// A stay at work, s.
-pub(super) const WORK_STAY_S: (i64, i64) = (4 * 3_600, 14 * 3_600);
+const WORK_STAY_S: (i64, i64) = (4 * 3_600, 14 * 3_600);
 
 /// Where this drive may go.
 #[derive(Clone, PartialEq)]
@@ -95,7 +95,18 @@ pub(super) struct Stay {
     long: i64,
 }
 
-pub(super) fn median_stay(stays: &[Stay], place: u32) -> Option<i64> {
+/// Whether one stay there was seen from its first to its last minute.
+pub(super) fn is_known(stays: &[Stay], place: u32) -> bool {
+    stays.iter().any(|s| s.place == place)
+}
+
+/// Whether the car ever stood there as long as at home or at work.
+pub(super) fn stood_long(stays: &[Stay], place: u32) -> bool {
+    let mut there = stays.iter().filter(|s| s.place == place);
+    there.any(|s| s.long >= WORK_STAY_S.0)
+}
+
+fn median_stay(stays: &[Stay], place: u32) -> Option<i64> {
     let mut long: Vec<i64> = stays
         .iter()
         .filter(|s| s.place == place)
@@ -278,7 +289,7 @@ impl Routine {
                 alike.push(trip.to);
             }
             if same_weekday && hour >= 0.5 && from >= 1.0 {
-                this_weekday.push(trip.to);
+                this_weekday.push((day(left), trip.to));
             }
             let age = (when - left).max(0) as f64 / DAY_S as f64;
             if !gone.contains(&trip.to) {
@@ -325,11 +336,19 @@ impl Routine {
     /// A habit of this weekday, such as the sports on Thursdays, wins over what is usual
     /// on the other days. It is one only when that place belongs to this weekday: else the
     /// old work would come back once on each day of a new one.
-    fn weekday_habit(&self, this_weekday: &[u32], when: i64) -> Option<u32> {
-        let id = match this_weekday {
-            [a, b, c, ..] if a == b && b == c => *a,
-            _ => return None,
-        };
+    ///
+    /// `this_weekday` holds the day and the end of such drives. Several on one day, such
+    /// as those of a move, are one witness.
+    fn weekday_habit(&self, this_weekday: &[(i64, u32)], when: i64) -> Option<u32> {
+        let id = this_weekday.first()?.1;
+        let same = this_weekday.iter().take_while(|(_, to)| *to == id);
+        let mut agree: HashSet<i64> = same.map(|(day, _)| *day).collect();
+        if let Some((other, _)) = this_weekday.iter().find(|(_, to)| *to != id) {
+            agree.remove(other);
+        }
+        if agree.len() < 3 {
+            return None;
+        }
         let there = self.all.trips.iter().filter(|t| t.to == id);
         let days: Vec<i64> = there.filter_map(|t| t.left).collect();
         let own = days.iter().filter(|d| weekday(**d) == weekday(when));

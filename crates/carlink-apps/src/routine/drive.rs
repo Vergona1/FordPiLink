@@ -83,7 +83,7 @@ pub(super) struct Drive {
     /// Holds when the first point came.
     resumed: Option<u64>,
     /// The drive began in this run.
-    runs: bool,
+    pub(super) runs: bool,
     /// When it began, for a clock that gets right later.
     left_at: Option<u64>,
     saved_at: u64,

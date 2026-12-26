@@ -692,3 +692,82 @@ fn no_place_gets_into_a_log() {
     let text = format!("{:?} {guess:?} {:?}", car.routine, Look::default());
     assert!(!text.contains("0.5") && !text.contains("Work"), "{text}");
 }
+
+#[test]
+fn one_busy_saturday_is_no_habit_of_saturdays() {
+    let mut car = Car::new();
+    // A move: there and back again all the morning.
+    for minute in [0, 40, 80] {
+        car.drive(at(5, 10, minute), SHOP);
+        car.drive(at(5, 10, minute + 20), HOME);
+    }
+    assert!(car.ask(at(12, 10, 40)).is_none());
+}
+
+#[test]
+fn errands_without_a_pattern_are_seldom_guessed() {
+    let ends = [WORK, GYM, SHOP, NEW_WORK];
+    let mut car = Car::new();
+    let (mut dice, mut asked, mut wrong) = (7_u64, 0, 0);
+    for day in 0..150 {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let to = ends[(dice >> 40) as usize % ends.len()];
+        let when = at(day, 9, (dice >> 50) as i64 % 180);
+        if let Some(guess) = car.ask(when) {
+            asked += 1;
+            let right = car.routine.all.at(spot(to.0, to.1));
+            wrong += usize::from(Some(guess.first.place) != right);
+        }
+        car.drive(when, to);
+        car.drive(when + 2 * 3_600, HOME);
+    }
+    assert!(asked <= 15, "{asked} cards, {wrong} of them wrong");
+}
+
+#[test]
+fn a_date_in_the_future_forgets_nothing() {
+    let mut car = Car::weeks(3);
+    let trips = car.routine.all.trips.len();
+    let right = car.now;
+    car.drive(right + 20 * 365 * DAY_S, WORK);
+    car.now = right;
+    car.drive(at(21, 17, 0), HOME);
+    assert!(car.goes_to(at(22, 7, 40), WORK));
+    assert!(car.routine.all.trips.len() > trips);
+}
+
+#[test]
+fn no_street_is_asked_where_he_has_slept_or_beside_home() {
+    let friend = (5_000.0, -5_000.0);
+    let corner = (430.0, 0.0);
+    let mut car = Car::weeks(4);
+    for name in [GYM, SHOP] {
+        let id = car.id(name);
+        car.routine.street_found(id, None);
+    }
+    car.file = car.routine.to_bytes();
+    for day in 28..33 {
+        car.drive(at(day, 8, 0), friend);
+        // One night of the five.
+        let back = if day == 30 {
+            at(day + 1, 5, 0)
+        } else {
+            at(day, 10, 0)
+        };
+        car.drive(back, corner);
+        car.drive(back + 3_600, SHOP);
+        car.drive(back + 7_200, HOME);
+    }
+    car.start(at(33, 9, 0));
+    assert!(
+        car.routine
+            .places()
+            .iter()
+            .filter(|p| p.visits >= 5)
+            .count()
+            >= 5
+    );
+    assert!(car.routine.wants_street().is_none());
+}

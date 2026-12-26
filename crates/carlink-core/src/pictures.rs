@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 /// stands still was measured at a picture every 250 ms, for the dot of its position; a
 /// moving one, at its slowest, at one every 90 ms, and hardly ever over 200.
 const STILL: Duration = Duration::from_millis(220);
+/// Up to here a gap may also be a moving map that hangs. Whoever knows that the map
+/// moves can tell.
+const HANGS: Duration = Duration::from_secs(1);
 
 /// The pictures of a moving screen since the last look.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -18,6 +21,11 @@ pub struct Pictures {
     pub drawn: u32,
     /// Those of them that a newer one replaced before the car got them.
     pub replaced: u32,
+    /// The gaps that are too long for a smooth movement, and the pictures after them. A
+    /// map that stands still has them as well.
+    pub hanging: Duration,
+    /// See `hanging`.
+    pub late: u32,
 }
 
 impl Pictures {
@@ -29,11 +37,24 @@ impl Pictures {
         f64::from(self.drawn.saturating_sub(self.replaced)) / self.moving.as_secs_f64()
     }
 
+    /// The same for a map that is known to move: what hung counts as slow.
+    #[must_use]
+    pub fn with_hanging(self) -> Self {
+        Self {
+            moving: self.moving + self.hanging,
+            drawn: self.drawn + self.late,
+            replaced: self.replaced,
+            ..Self::default()
+        }
+    }
+
     /// Adds another look.
     pub fn add(&mut self, other: Self) {
         self.moving += other.moving;
         self.drawn += other.drawn;
         self.replaced += other.replaced;
+        self.hanging += other.hanging;
+        self.late += other.late;
     }
 }
 
@@ -63,6 +84,9 @@ impl PictureMeter {
         if since <= STILL {
             state.seen.moving += since;
             state.seen.drawn += 1;
+        } else if since <= HANGS {
+            state.seen.hanging += since;
+            state.seen.late += 1;
         }
     }
 
@@ -114,11 +138,24 @@ mod tests {
     #[test]
     fn a_map_that_stands_still_does_not_move() {
         for gap in [250, 1_000, 60_000] {
-            assert_eq!(seen(&[gap; 20]), Pictures::default());
+            let still = seen(&[gap; 20]);
+            assert_eq!((still.moving, still.drawn), (Duration::ZERO, 0));
         }
+        assert_eq!(seen(&[60_000; 20]), Pictures::default());
         assert_eq!(Pictures::default().fps(), 0.0);
         // The slowest movement that was measured still counts.
         assert_eq!(seen(&[90, 137, 206]).drawn, 3);
+    }
+
+    #[test]
+    fn a_map_that_hangs_is_slow_for_who_knows_that_it_moves() {
+        let mut gaps = [33; 10].to_vec();
+        gaps.push(300);
+        let seen = seen(&gaps.repeat(10));
+        assert!(seen.fps() > 30.0);
+        assert!((seen.with_hanging().fps() - 17.5).abs() < 0.1);
+        let whole = Duration::from_millis(6_300);
+        assert_eq!(seen.with_hanging().moving, whole);
     }
 
     #[test]

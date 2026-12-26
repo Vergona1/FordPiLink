@@ -1,7 +1,7 @@
 //! The scale of the map quality "Automatic", and how a new scale comes to the screen.
 
 use std::path::PathBuf;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use carlink_core::config::MapQuality;
@@ -18,6 +18,28 @@ const COVER_FIRST: Duration = Duration::from_millis(300);
 /// ... and for so long after Android has its new scale. How long an app needs to build
 /// its screen anew was never measured: this is a guess.
 const COVER_AFTER: Duration = Duration::from_millis(1500);
+
+/// What has to be written, and the turn to write. The card can take seconds, so nobody
+/// waits for it, and the newest is what stays.
+#[derive(Debug, Default)]
+pub(super) struct Unsaved {
+    memory: Mutex<Option<Memory>>,
+    turn: Mutex<()>,
+}
+
+impl Unsaved {
+    fn write(&self, file: &std::path::Path) {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = self.memory.lock();
+        // That lock is gone before the card is asked.
+        let memory = waiting.unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(memory) = memory
+            && let Err(error) = memory.store(file)
+        {
+            tracing::warn!(%error, "the found map sharpness was not stored");
+        }
+    }
+}
 
 impl Waydroid {
     fn sharp(&self) -> MutexGuard<'_, Sharpness> {
@@ -38,11 +60,23 @@ impl Waydroid {
 
     fn store_scales(&self, memory: Option<Memory>) {
         let file = self.lock().scales_file.clone();
-        if let (Some(memory), Some(file)) = (memory, file)
-            && let Err(error) = memory.store(&file)
-        {
-            tracing::warn!(%error, "the found map sharpness was not stored");
-        }
+        let (Some(memory), Some(file)) = (memory, file) else {
+            return;
+        };
+        let unsaved: Arc<Unsaved> = self.unsaved_scales.clone();
+        *unsaved
+            .memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(memory);
+        tokio::task::spawn_blocking(move || unsaved.write(&file));
+    }
+
+    /// Waits until the file has the newest.
+    #[cfg(test)]
+    async fn scales_stored(&self) {
+        let (unsaved, file) = (self.unsaved_scales.clone(), self.lock().scales_file.clone());
+        let write = move || unsaved.write(&file.unwrap());
+        tokio::task::spawn_blocking(write).await.unwrap();
     }
 
     /// The usual and the wide scale of the map that was opened last.
@@ -286,7 +320,7 @@ mod tests {
             pictures: Pictures {
                 moving: Duration::from_secs(1),
                 drawn: 14,
-                replaced: 0,
+                ..Pictures::default()
             },
             ..Look::default()
         };
@@ -301,6 +335,7 @@ mod tests {
         };
         assert_eq!((decision.from, decision.to), (70, 60));
         assert!(news.has_changed().unwrap() && f.android.has_other_scale());
+        f.android.scales_stored().await;
         let kept = Memory::load(&f.dir.path().join("sharp.json"));
         let key = decision.key;
         assert_eq!(Sharpness::new(kept, 80, 70).wanted(key), 60);
@@ -318,6 +353,7 @@ mod tests {
         f.android.set_map_quality(MapQuality::Automatic).await;
         assert_eq!(f.android.found_scales(), (90, 75));
         assert!(f.android.loses_route(NavApp::Waze));
+        f.android.scales_stored().await;
         let kept = Memory::load(&f.dir.path().join("sharp.json"));
         assert_eq!(
             Sharpness::new(kept, 80, 70).wanted(Key {

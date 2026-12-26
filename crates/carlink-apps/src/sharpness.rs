@@ -38,6 +38,9 @@ const IN_DOUBT: usize = 8;
 const OLD: Duration = Duration::from_secs(600);
 /// The map has to move for so much of a second.
 const MOVING: Duration = Duration::from_millis(700);
+/// With so much quick movement in a second its longer gaps are a map that hangs. A map
+/// that stands still while the car drives has hardly any. A guess between the two.
+const SURELY: Duration = Duration::from_millis(300);
 /// Pause after anything that disturbs the picture.
 const SETTLE: Duration = Duration::from_secs(10);
 /// The Pi slows itself down from 80 degrees on.
@@ -47,6 +50,10 @@ const HOT_FOR: Duration = Duration::from_secs(60);
 const COOLER: u16 = 10;
 /// After so much smooth driving the next start tries one step more.
 const SMOOTH_S: u32 = 600;
+/// A scale that was too slow may only have met a bad moment. After so many starts, each
+/// with that much smooth driving before it, it is tried again; after each failure of such
+/// a try twice as many, up to eight times.
+const AGAIN: u8 = 5;
 
 /// What has a scale of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +96,13 @@ struct Found {
     stuck: bool,
     /// A higher one is tried since the start; this one was good.
     trial_from: Option<u16>,
-    /// This one was not smooth: no start goes up to it again.
+    /// This one was not smooth: the next starts do not go up to it, see [`AGAIN`].
     too_high: Option<u16>,
-    /// Smooth driving with this scale.
+    /// Starts that could have.
+    waited: u8,
+    /// Tries that failed.
+    failed: u8,
+    /// Smooth driving with this scale, up to [`SMOOTH_S`].
     smooth_s: u32,
 }
 
@@ -264,11 +275,19 @@ impl Sharpness {
     fn try_finer(&mut self, key: Key) {
         let mut found = self.found(key);
         let next = found.scale + STEP;
-        let fits = next <= self.top(key) && found.too_high.is_none_or(|high| next < high);
         let busy = found.test.is_some() || found.trial_from.is_some();
-        if busy || !fits || found.smooth_s < SMOOTH_S {
+        if busy || next > self.top(key) || found.smooth_s < SMOOTH_S {
             return;
         }
+        if found.too_high.is_some_and(|high| next >= high) {
+            (found.waited, found.smooth_s) = (found.waited + 1, 0);
+            if found.waited < AGAIN << found.failed.min(3) {
+                self.keep(key, found);
+                return;
+            }
+            found.too_high = None;
+        }
+        found.waited = 0;
         found.trial_from = Some(found.scale);
         (found.scale, found.smooth_s) = (next, 0);
         self.keep(key, found);
@@ -338,11 +357,15 @@ impl Sharpness {
             return (long && wanted > FLOOR).then(|| self.cool_down(key, wanted));
         }
         let settled = self.settled_at.is_none_or(|at| now >= at);
-        if !settled || !look.driving || look.pictures.moving < MOVING {
+        let mut pictures = look.pictures;
+        if pictures.moving >= SURELY {
+            pictures = pictures.with_hanging();
+        }
+        if !settled || !look.driving || pictures.moving < MOVING {
             return None;
         }
         self.now.0 += 1;
-        self.now.1.add(look.pictures);
+        self.now.1.add(pictures);
         if self.now.0 < WINDOW {
             return None;
         }
@@ -365,6 +388,7 @@ impl Sharpness {
         if self.memory.cpu_khz.is_some() {
             for found in self.memory.found.values_mut() {
                 (found.stuck, found.too_high, found.test) = (false, None, None);
+                (found.waited, found.failed) = (0, 0);
             }
             self.windows.clear();
         }
@@ -396,17 +420,22 @@ impl Sharpness {
         let (from, before) = (found.scale, found.test);
         let smooth = fps >= GOOD;
         let helped = before.is_none_or(|t| fps - t.fps >= GAIN);
-        let gives_up = !smooth && (found.trial_from.is_some() || !helped);
+        let gives_up = !helped || (!smooth && found.trial_from.is_some());
         if gives_up && count < IN_DOUBT {
             return None;
         }
-        let why = if smooth {
+        let why = if smooth && helped {
+            if found.trial_from.is_some() {
+                found.failed = 0;
+            }
             (found.test, found.trial_from) = (None, None);
             let seconds = u32::try_from(count).unwrap_or(0) * WINDOW;
-            found.smooth_s = found.smooth_s.saturating_add(seconds);
+            // No more: each change is written to the card.
+            found.smooth_s = found.smooth_s.saturating_add(seconds).min(SMOOTH_S);
             Why::Smooth
         } else if let Some(good) = found.trial_from.take() {
             found.too_high = Some(found.scale);
+            found.failed = found.failed.saturating_add(1);
             found.scale = good;
             Why::TrialFailed
         } else if let Some(test) = found.test.take_if(|_| !helped) {
@@ -514,7 +543,7 @@ mod tests {
                 self.look.pictures = Pictures {
                     moving: Duration::from_secs(1),
                     drawn: fps(scale),
-                    replaced: 0,
+                    ..Pictures::default()
                 };
                 if let Some(d) = self.sharp.tick(self.now, &self.look) {
                     said.push((d.to, d.why));
@@ -654,7 +683,7 @@ mod tests {
             drive.run(1_000, smooth_below_80);
             drive = drive.next();
             drive.look.key = Some(usual);
-            assert_eq!(drive.sharp.wanted(usual), 75, "never again");
+            assert_eq!(drive.sharp.wanted(usual), 75, "not soon again");
         }
     }
 
@@ -671,6 +700,99 @@ mod tests {
             let said = drive.run(2_000, map);
             assert!(said.iter().all(|s| *s == (70, Why::Smooth)));
         }
+    }
+
+    #[test]
+    fn a_bad_moment_does_not_make_a_map_less_sharp_for_good() {
+        let mut drive = Drive::at(75);
+        // Something else kept the Pi busy for two minutes.
+        drive.run(130, |_| 18);
+        assert_eq!(drive.wanted(), 70);
+        let mut starts = 0;
+        while drive.wanted() == 70 {
+            drive.run(1_000, |_| 30);
+            drive = drive.next();
+            starts += 1;
+            assert!(starts <= 10, "it is never tried again");
+        }
+        assert_eq!((drive.wanted(), starts), (75, u32::from(AGAIN)));
+        // It is too slow after all: the next try comes later.
+        let map = |scale| if scale < 75 { 30 } else { 18 };
+        drive.run(1_000, map);
+        assert_eq!(drive.wanted(), 70);
+        for _ in 1..2 * AGAIN {
+            drive.run(1_000, map);
+            drive = drive.next();
+            assert_eq!(drive.wanted(), 70);
+        }
+        drive.run(1_000, map);
+        assert_eq!(drive.next().wanted(), 75);
+    }
+
+    #[test]
+    fn a_step_that_brings_next_to_nothing_is_taken_back_also_above_20() {
+        let mut drive = Drive::at(75);
+        let said = drive.run(600, |scale| if scale == 75 { 19 } else { 20 });
+        assert!(said.iter().any(|s| *s == (70, Why::Smooth)), "{said:?}");
+        // The same drive with parts of pictures: 19.9 and 20.1.
+        let mut drive = Drive::at(75);
+        let mut said = Vec::new();
+        for n in 0..600 {
+            let fps = |scale| match scale {
+                75 if n % 10 == 0 => 19,
+                70 if n % 10 == 0 => 21,
+                _ => 20,
+            };
+            said.extend(drive.run(1, fps));
+        }
+        assert_eq!(said[..2], [(70, Why::TooSlow), (75, Why::NoGain)]);
+    }
+
+    #[test]
+    fn a_smooth_drive_does_not_keep_the_card_busy() {
+        let mut drive = Drive::at(75);
+        let mut stored = 0;
+        for _ in 0..3_600 {
+            drive.run(1, |_| 30);
+            stored += u32::from(drive.sharp.take_changes().is_some());
+        }
+        assert!(stored <= 6, "{stored}");
+    }
+
+    /// Pictures with these gaps in turn, looked at once a second.
+    fn with_gaps(gaps_ms: &[u64]) -> Vec<(u16, Why)> {
+        let mut drive = Drive::at(75);
+        let meter = carlink_core::pictures::PictureMeter::default();
+        let (start, mut at) = (drive.now, drive.now);
+        let mut gaps = gaps_ms.iter().cycle();
+        let mut said = Vec::new();
+        for second in 1..=600 {
+            let until = start + Duration::from_secs(second);
+            while at < until {
+                meter.drawn(at);
+                at += Duration::from_millis(*gaps.next().unwrap());
+            }
+            drive.look.scale = Some(drive.wanted());
+            drive.look.pictures = meter.take();
+            let done = drive.sharp.tick(until, &drive.look);
+            said.extend(done.map(|d| (d.to, d.why)));
+        }
+        said
+    }
+
+    #[test]
+    fn a_map_that_hangs_is_too_slow_and_one_that_stands_still_is_not() {
+        let mut hangs = [33; 10].to_vec();
+        hangs.push(300);
+        for gaps in [&hangs[..], &[200, 230], &[60, 60, 60, 60, 500]] {
+            let said = with_gaps(gaps);
+            assert_eq!(said.first().map(|s| s.1), Some(Why::TooSlow), "{gaps:?}");
+        }
+        // Its position moves every 250 ms, and now and then something else does.
+        for gaps in [&[250][..], &[300], &[250, 250, 250, 210], &[33, 33, 934]] {
+            assert!(with_gaps(gaps).is_empty(), "{gaps:?}");
+        }
+        assert!(with_gaps(&[40]).iter().all(|s| s.1 == Why::Smooth));
     }
 
     #[test]
@@ -715,7 +837,7 @@ mod tests {
         drive.look.pictures = Pictures {
             moving: Duration::from_secs(1),
             drawn: 5,
-            replaced: 0,
+            ..Pictures::default()
         };
         for _ in 0..1_000 {
             drive.now += Duration::from_secs(1);
@@ -746,6 +868,7 @@ mod tests {
             moving: Duration::from_secs(1),
             drawn: 30,
             replaced: 15,
+            ..Pictures::default()
         };
         let mut said = None;
         while said.is_none() {

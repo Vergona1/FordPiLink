@@ -538,6 +538,7 @@ pub struct Waydroid {
     scale_news: watch::Sender<u64>,
     /// Finds the scales of "Automatic". Never locked together with `state`.
     sharpness: StdMutex<Sharpness>,
+    unsaved_scales: Arc<sharp::Unsaved>,
     /// The app in front that gets a new scale, see `sharp.rs`.
     refitting: watch::Sender<opening::Mark>,
 }
@@ -568,6 +569,7 @@ impl Waydroid {
             cures: watch::Sender::new(0),
             scale_news: watch::Sender::new(0),
             sharpness: StdMutex::new(Sharpness::new(Memory::default(), usual, wide)),
+            unsaved_scales: Arc::default(),
             refitting: watch::Sender::new(None),
         })
     }

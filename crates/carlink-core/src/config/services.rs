@@ -251,8 +251,8 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapQuality {
-    /// As fine as it can be with 30 pictures a second. It begins like
-    /// [`Self::Balanced`], and `carlink_apps::sharpness` finds the rest.
+    /// Begins like [`Self::Sharp`]; `carlink_apps::sharpness` makes a map less fine
+    /// that stays below 20 pictures a second.
     #[default]
     Automatic,
     /// The finest picture. It moves less smoothly than the others.
@@ -273,8 +273,8 @@ impl MapQuality {
     /// until it is measured.
     pub fn scales(self, usual: u16, wide: u16) -> (u16, u16) {
         let (usual, wide) = match self {
-            Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
-            Self::Automatic | Self::Balanced => (usual, wide),
+            Self::Automatic | Self::Sharp => (usual.saturating_add(10), wide.saturating_add(5)),
+            Self::Balanced => (usual, wide),
             Self::Smooth => (usual.saturating_sub(10), wide.saturating_sub(10)),
         };
         let fits = |scale: u16| scale.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end());

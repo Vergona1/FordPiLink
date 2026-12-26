@@ -285,7 +285,7 @@ mod tests {
             cpu_khz: Some(2_400_000),
             pictures: Pictures {
                 moving: Duration::from_secs(1),
-                drawn: 20,
+                drawn: 14,
                 replaced: 0,
             },
             ..Look::default()
@@ -313,10 +313,10 @@ mod tests {
         found(&f, text);
         // The choice of the start is not one of the driver.
         f.android.set_map_quality(MapQuality::Automatic).await;
-        assert_eq!(f.android.found_scales(), (60, 70));
+        assert_eq!(f.android.found_scales(), (60, 75));
         f.android.set_map_quality(MapQuality::Sharp).await;
         f.android.set_map_quality(MapQuality::Automatic).await;
-        assert_eq!(f.android.found_scales(), (80, 70));
+        assert_eq!(f.android.found_scales(), (90, 75));
         assert!(f.android.loses_route(NavApp::Waze));
         let kept = Memory::load(&f.dir.path().join("sharp.json"));
         assert_eq!(
@@ -324,7 +324,7 @@ mod tests {
                 app: NavApp::Waze,
                 wide: false
             }),
-            80
+            90
         );
     }
 }

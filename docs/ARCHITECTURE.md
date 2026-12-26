@@ -886,7 +886,7 @@ when a route would be lost for good, and always for all apps.
 
 **How fine the maps are.** `shell.map_quality` moves both render scales: `sharp` draws 10 points
 above `render_scale_pct` and 5 above `render_scale_wide_pct`, `balanced` exactly those, `smooth` 10 below, and
-`automatic` (the default) looks for the finest one with 30 pictures a second, see below.
+`automatic` (the default) draws like `sharp` until a map stays below 20 pictures a second, see below.
 A finer map moves less smoothly: on the Pi 26.6 pictures a second were measured at 80 per cent and 22.7 at 90,
 in the usual part of the screen; the wide part at 75 was not measured. The stream has its own share in how a
 moving map looks: `media.encoder_max_qp` (42) limits how coarse a picture may get, and the bitrate that
@@ -896,7 +896,7 @@ at the map app say that no route runs (`android_watch::fit_scale`). With no map 
 known, it comes at once. After a choice in the settings a message says what it waits for.
 
 **Map quality "Automatic".** `sharpness.rs` decides, `sharpness_watch.rs` tells it what is on the screen and does
-it. It begins like `balanced`, never goes above `sharp` nor below 60 per cent, and has a scale for each map app
+it. It begins like `sharp`, its finest, never goes below 60 per cent, and has a scale for each map app
 and each part of the screen, kept in `map_sharpness.json` in the data directory (no places, no times).
 
 - *What is measured.* The capture counts pictures that change at least half of the screen (`PictureMeter`), and
@@ -904,7 +904,8 @@ and each part of the screen, kept in `map_sharpness.json` in the data directory 
   they are not slow pictures. Those that the encoder was too late for count as missing. Only seconds with
   a map in front, a car faster than 3 m/s, no call, no assistant and nothing that opens or changes its size count.
 - *A judgement* needs 4 windows of 30 such seconds; their middle counts, because single minutes at the same scale
-  differed by 3 pictures. 29 is as good as 30. Below that it takes one step of 5 points, below 27 two at once.
+  differed by 3 pictures. 20 and more are good: the
+  owner drove with about 25 and prefers the sharp map. Below 20 it takes one step of 5 points, below 17 two at once.
   If a step brings less than one picture a second, also after 8 windows, it goes back to the scale before it and
   does not go lower again: Waze is often limited by its one thread, not by the size of the picture.
 - *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step, and
@@ -926,7 +927,7 @@ and each part of the screen, kept in `map_sharpness.json` in the data directory 
   pictures a second now and before, the seconds, the replaced pictures, temperature and clock limit; one line
   `the scale of a map changed while a route ran` tells what became of the route.
 
-30 pictures a second cannot be promised: at 70 per cent of the wide part Waze was measured between 19 and
+20 pictures a second cannot be promised: at 70 per cent of the wide part Waze was measured between 19 and
 27.6, with its main thread busy, and a lower scale does not help there.
 
 **A map that stays empty.** Waze was seen with an empty map behind its buttons after the size had changed often.

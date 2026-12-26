@@ -161,9 +161,8 @@ black, run `configure --software-gl`: it works but is slow. `status` shows which
 Back to the normal kernel: `kernel-undo`.
 
 Android draws a smaller picture and enlarges it: that makes the maps smoother, and everything keeps
-its size. The driver chooses in Settings > Display > Map quality. "Automatic", the usual one, looks for the
-sharpest map that still moves with 30 pictures a second; the page says where it is, and it finds the rest during
-some drives. "Balanced" draws exactly
+its size. The driver chooses in Settings > Display > Map quality. "Automatic", the usual one, begins like
+"Sharp" and draws a map less fine only when that map stays below 20 pictures a second; the page says where it is. "Balanced" draws exactly
 `render_scale_pct` and `render_scale_wide_pct`; "Sharp" 10 and 5 more, "Smooth" 10 less. A choice that was made
 by hand stays after an update. What "Automatic" does is in
 `journalctl -u carlinkd | grep "map sharpness"`; what it has found is in `map_sharpness.json` in the data

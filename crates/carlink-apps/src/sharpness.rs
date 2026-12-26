@@ -1,5 +1,5 @@
-//! How fine the maps are drawn with the map quality "Automatic": as fine as the car
-//! still gets 30 pictures a second.
+//! How fine the maps are drawn with the map quality "Automatic": as fine as they
+//! can be, and less fine only when a map stays below 20 pictures a second.
 //!
 //! It only thinks: [`crate::sharpness_watch`] tells it once a second what is on the
 //! screen, and does what it decides. One step costs the driver a short pause of the
@@ -21,10 +21,10 @@ use serde::{Deserialize, Serialize};
 pub const FLOOR: u16 = 60;
 /// Scales are multiples of this, per cent.
 pub const STEP: u16 = 5;
-/// The car shows 30 pictures a second at most, so this is as good.
-const GOOD: f64 = 29.0;
+/// The owner takes a sharp map as long as it does not stay below this.
+const GOOD: f64 = 20.0;
 /// Below this two steps are taken at once: that is one pause of the map instead of two.
-const FAR: f64 = 27.0;
+const FAR: f64 = 17.0;
 /// A lower scale has to bring so many pictures a second, or it is not worth it.
 const GAIN: f64 = 1.0;
 /// So many seconds of a moving map make one window ...
@@ -142,7 +142,7 @@ pub struct Look {
 /// Why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// 30 pictures a second.
+    /// 20 pictures a second or more.
     Smooth,
     /// Not smooth: less fine.
     TooSlow,
@@ -537,18 +537,20 @@ mod tests {
     }
 
     #[test]
-    fn it_begins_in_the_middle_and_stays_where_the_map_is_smooth() {
-        for fps in [29, 30] {
+    fn it_begins_with_the_finest_and_stays_there_from_20_pictures_on() {
+        for fps in [20, 24, 30] {
             let mut drive = Drive::new(Memory::default());
-            assert_eq!(drive.wanted(), 70);
+            assert_eq!(drive.wanted(), 75);
             let usual = Key {
                 wide: false,
                 ..WAZE
             };
-            assert_eq!(drive.sharp.wanted(usual), 80);
+            assert_eq!(drive.sharp.wanted(usual), 90);
             let said = drive.run(140, |_| fps);
-            assert_eq!(said, [(70, Why::Smooth)]);
+            assert_eq!(said, [(75, Why::Smooth)]);
         }
+        let mut drive = Drive::new(Memory::default());
+        assert_eq!(drive.run(140, |_| 19), [(70, Why::TooSlow)]);
     }
 
     #[test]
@@ -556,8 +558,8 @@ mod tests {
         let mut drive = Drive::at(75);
         // A little too slow: one step. Far too slow: two.
         let said = drive.run(600, |scale| match scale {
-            75 => 25,
-            65 => 28,
+            75 => 15,
+            65 => 18,
             _ => 30,
         });
         assert_eq!(said[0], (65, Why::TooSlow));
@@ -570,7 +572,7 @@ mod tests {
 
     #[test]
     fn it_never_goes_below_the_lowest_scale() {
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         // Each step helps a little, and it is never enough.
         let said = drive.run(3_000, |scale| 10 + (100 - u32::from(scale)) / 5);
         assert_eq!(drive.wanted(), FLOOR);
@@ -579,48 +581,48 @@ mod tests {
 
     #[test]
     fn a_map_that_gains_nothing_gets_its_sharpness_back_for_good() {
-        let mut drive = Drive::new(Memory::default());
-        let said = drive.run(1_200, |_| 24);
+        let mut drive = Drive::at(70);
+        let said = drive.run(1_200, |_| 14);
         assert_eq!(said[..2], [(60, Why::TooSlow), (70, Why::NoGain)]);
         assert!(said[2..].iter().all(|s| *s == (70, Why::LowerDoesNotHelp)));
         // Not in the next drives either.
         for _ in 0..5 {
             drive = drive.next();
-            let said = drive.run(600, |_| 24);
+            let said = drive.run(600, |_| 14);
             assert!(said.iter().all(|s| *s == (70, Why::LowerDoesNotHelp)));
         }
         // The last step that helped is the one it goes back to.
         let mut drive = Drive::at(75);
-        drive.run(1_500, |scale| if scale == 75 { 20 } else { 25 });
+        drive.run(1_500, |scale| if scale == 75 { 10 } else { 15 });
         assert_eq!(drive.wanted(), 65);
     }
 
     #[test]
     fn it_watches_longer_before_it_gives_up() {
-        let mut drive = Drive::new(Memory::default());
-        drive.run(130, |_| 24);
+        let mut drive = Drive::at(70);
+        drive.run(130, |_| 14);
         assert_eq!(drive.wanted(), 60);
         // The first two minutes were bad ones.
-        assert!(drive.run(135, |_| 24).is_empty());
+        assert!(drive.run(135, |_| 14).is_empty());
         let said = drive.run(150, |_| 30);
-        // The middle of both is 27: a gain, so it stays, and there is nothing lower.
+        // The middle of both is a gain, so it stays, and there is nothing lower.
         assert_eq!(said, [(60, Why::Lowest)]);
     }
 
     #[test]
     fn a_test_goes_on_in_the_next_drive() {
-        let mut drive = Drive::new(Memory::default());
-        drive.run(135, |_| 24);
+        let mut drive = Drive::at(70);
+        drive.run(135, |_| 14);
         assert_eq!(drive.wanted(), 60);
         let mut drive = drive.next();
         assert_eq!(drive.wanted(), 60);
-        assert_eq!(drive.run(260, |_| 24), [(70, Why::NoGain)]);
+        assert_eq!(drive.run(260, |_| 14), [(70, Why::NoGain)]);
     }
 
     #[test]
     fn it_tries_a_finer_map_only_at_a_start_and_once() {
-        let smooth_below_80 = |scale| if scale < 80 { 30 } else { 26 };
-        let mut drive = Drive::new(Memory::default());
+        let smooth_below_80 = |scale| if scale < 80 { 30 } else { 16 };
+        let mut drive = Drive::at(70);
         // However long it is smooth, nothing changes during a drive.
         drive.run(3_000, smooth_below_80);
         assert_eq!(drive.wanted(), 70);
@@ -658,7 +660,7 @@ mod tests {
 
     #[test]
     fn a_scale_that_was_too_slow_is_not_tried_again_at_a_start() {
-        let map = |scale| if scale < 75 { 30 } else { 25 };
+        let map = |scale| if scale < 75 { 30 } else { 15 };
         let mut drive = Drive::at(75);
         drive.run(2_000, map);
         assert_eq!(drive.wanted(), 65);
@@ -673,7 +675,7 @@ mod tests {
 
     #[test]
     fn short_smooth_drives_add_up() {
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         for _ in 0..4 {
             drive.run(140, |_| 30);
             drive = drive.next();
@@ -686,7 +688,7 @@ mod tests {
     #[test]
     fn only_a_moving_map_in_a_moving_car_is_judged() {
         let slow = |_| 5;
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         drive.look.driving = false;
         assert!(drive.run(1_000, slow).is_empty());
         drive.look.driving = true;
@@ -723,7 +725,7 @@ mod tests {
 
     #[test]
     fn old_and_disturbed_windows_do_not_count() {
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         assert!(drive.run(100, |_| 10).is_empty());
         // A quarter of an hour at a car park.
         drive.look.driving = false;
@@ -731,19 +733,19 @@ mod tests {
         drive.look.driving = true;
         assert_eq!(drive.run(125, |_| 30), [(70, Why::Smooth)]);
         // One bad window among good ones.
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         drive.run(40, |_| 12);
         assert_eq!(drive.run(90, |_| 30), [(70, Why::Smooth)]);
     }
 
     #[test]
     fn pictures_that_the_car_did_not_get_count_as_missing() {
-        let mut drive = Drive::new(Memory::default());
+        let mut drive = Drive::at(70);
         drive.look.scale = Some(70);
         drive.look.pictures = Pictures {
             moving: Duration::from_secs(1),
             drawn: 30,
-            replaced: 10,
+            replaced: 15,
         };
         let mut said = None;
         while said.is_none() {
@@ -752,8 +754,8 @@ mod tests {
         }
         let said = said.unwrap();
         assert_eq!((said.from, said.to, said.why), (70, 60, Why::TooSlow));
-        assert_eq!((said.seconds, said.replaced), (120, 1_200));
-        assert!((said.fps.unwrap() - 20.0).abs() < 0.01);
+        assert_eq!((said.seconds, said.replaced), (120, 1_800));
+        assert!((said.fps.unwrap() - 15.0).abs() < 0.01);
     }
 
     #[test]
@@ -779,21 +781,21 @@ mod tests {
 
     #[test]
     fn a_faster_pi_or_the_owner_may_begin_anew() {
-        let mut drive = Drive::new(Memory::default());
-        drive.run(1_000, |_| 24);
+        let mut drive = Drive::at(70);
+        drive.run(1_000, |_| 14);
         assert!(drive.sharp.found(WAZE).stuck);
         let mut slower = drive.next();
         slower.look.cpu_khz = None;
-        slower.run(1, |_| 24);
+        slower.run(1, |_| 14);
         assert!(slower.sharp.found(WAZE).stuck, "nobody knows the clock");
         slower.look.cpu_khz = Some(1_500_000);
-        slower.run(1, |_| 24);
+        slower.run(1, |_| 14);
         assert!(!slower.sharp.found(WAZE).stuck);
 
         let mut drive = Drive::at(60);
         drive.sharp.note_lost_route(NavApp::GoogleMaps);
         drive.sharp.forget();
-        assert_eq!(drive.wanted(), 70);
+        assert_eq!(drive.wanted(), 75);
         assert!(
             drive.sharp.loses_route(NavApp::GoogleMaps),
             "that is a fact"
@@ -805,18 +807,18 @@ mod tests {
 
     #[test]
     fn each_app_and_each_part_has_its_own_scale() {
-        let mut drive = Drive::new(Memory::default());
-        drive.run(135, |_| 24);
+        let mut drive = Drive::at(70);
+        drive.run(135, |_| 14);
         assert_eq!(drive.wanted(), 60);
         let maps = Key {
             app: NavApp::GoogleMaps,
             wide: true,
         };
-        assert_eq!(drive.sharp.wanted(maps), 70);
+        assert_eq!(drive.sharp.wanted(maps), 75);
         // What was seen of the one is not taken for the other.
         drive.run(100, |_| 10);
         drive.look.key = Some(maps);
-        assert_eq!(drive.run(135, |_| 30), [(70, Why::Smooth)]);
+        assert_eq!(drive.run(135, |_| 30), [(75, Why::Smooth)]);
         assert_eq!(drive.wanted(), 60);
     }
 
@@ -827,7 +829,7 @@ mod tests {
         assert_eq!(Memory::load(&file), Memory::default());
         std::fs::write(&file, "{\"found\":").unwrap();
         assert_eq!(Memory::load(&file), Memory::default());
-        for (scale, wanted) in [(0, 70), (7, 60), (1_000, 75)] {
+        for (scale, wanted) in [(0, 75), (7, 60), (1_000, 75)] {
             let text = format!("{{\"found\":{{\"waze wide\":{{\"scale\":{scale}}}}}}}");
             std::fs::write(&file, text).unwrap();
             let sharp = Sharpness::new(Memory::load(&file), 80, 70);

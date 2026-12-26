@@ -221,6 +221,9 @@ impl Navigator for FakeNav {
     async fn recents(&self, _: usize) -> ServiceResult<Vec<Destination>> {
         unavailable()
     }
+    async fn usual_now(&self) -> ServiceResult<Vec<String>> {
+        Ok(vec!["Work".into()])
+    }
 }
 
 /// Counts what reached the video player.
@@ -870,7 +873,7 @@ async fn the_in_process_server_lists_every_enabled_tool() {
     let r = rig(cfg, false);
     let (client, _task) = serve_in_process(Arc::clone(&r.tools)).await.expect("serve");
     let listed = client.list_all_tools().await.expect("list");
-    assert_eq!(listed.len(), 44);
+    assert_eq!(listed.len(), 45);
     assert!(!listed.iter().any(|t| t.name == "go_home"));
 }
 
@@ -1428,6 +1431,33 @@ async fn the_navigation_app_tools_pass_on_what_was_asked() {
 }
 
 #[tokio::test]
+async fn only_the_driver_hears_where_he_usually_goes() {
+    let r = rig(Config::default(), false);
+    let v = r.tools.invoke("usual_destinations", &json!({})).await;
+    assert_eq!(v["places"], json!(["Work"]), "{v}");
+
+    let place = Destination::from_coords(
+        "Work",
+        GeoPoint::new(0.5, -20.0),
+        carlink_core::DestinationSource::Learned,
+    );
+    *r.nav.status.lock().unwrap() = NavStatus {
+        navigating: true,
+        destination: Some(place),
+        ..NavStatus::default()
+    };
+    let v = r.tools.invoke("navigation_status", &json!({})).await;
+    assert_eq!(v["destination"], json!("Work"));
+    assert!(!v.to_string().contains("20.0"), "names only: {v}");
+
+    // Another program that uses the tools is told neither.
+    let v = r.immediate.invoke("usual_destinations", &json!({})).await;
+    assert!(v.get("places").is_none(), "{v}");
+    let v = r.immediate.invoke("navigation_status", &json!({})).await;
+    assert!(!v.to_string().contains("Work"), "{v}");
+}
+
+#[tokio::test]
 async fn failures_of_the_navigation_app_lead_to_an_honest_answer() {
     let acting = [
         ("add_stop", json!({"place": "the lake"})),
@@ -1468,7 +1498,7 @@ async fn the_navigation_tools_reach_the_model_with_closed_schemas() {
         .await
         .expect("bridge");
     let wire = bridge.responses_tools(false, "web_search");
-    assert_eq!(wire.len(), 45);
+    assert_eq!(wire.len(), 46);
     for (name, arguments, required) in [
         ("add_stop", vec!["lat", "lon", "place"], json!(["place"])),
         ("remove_stops", vec![], json!([])),

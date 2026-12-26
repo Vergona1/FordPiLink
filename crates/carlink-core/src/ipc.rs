@@ -33,6 +33,7 @@ use crate::media::DisplayInfo;
 use crate::nav::{
     Destination, Guidance, NavAction, NavApp, NavOutcome, NavStatus, Place, PlaceSuggestion,
 };
+use crate::routine::{PlaceCard, RoutineCommand, UsualPlace};
 use crate::vehicle::{MotionState, VehicleState};
 use crate::wifi::{WifiCommand, WifiState};
 
@@ -405,6 +406,8 @@ pub enum ShellCommand {
     Pairing(PairingCommand),
     /// Wi-Fi.
     Wifi(WifiCommand),
+    /// Usual places.
+    Routine(RoutineCommand),
     /// The on-screen microphone button, or the overlay's close button.
     Assistant {
         /// `true` to open or barge in, `false` to close.
@@ -513,6 +516,8 @@ pub struct SettingsSnapshot {
     pub pick_up: bool,
     /// `general.play_at_start`.
     pub play_at_start: bool,
+    /// `nav.suggest_places`.
+    pub suggest_places: bool,
     /// Theme, movement and the arranged launcher.
     pub look: ShellLook,
     /// How fine Android draws at the moment, per cent; `None` before it has a size.
@@ -614,6 +619,18 @@ pub enum ShellEvent {
         destination: Destination,
         /// Seconds the card stays.
         timeout_s: u32,
+    },
+    /// Where this drive may go, as a card over the map; `None` takes it away. After
+    /// `Hello` there is none.
+    PlaceCard {
+        /// The card.
+        card: Option<PlaceCard>,
+    },
+    /// Answer to [`ShellCommand::Routine`]: the places for the settings, those with the
+    /// most drives first.
+    UsualPlaces {
+        /// Rows.
+        items: Vec<UsualPlace>,
     },
     /// Android starts anew: the shell opens this app again, as if it was tapped.
     OpenAgain {

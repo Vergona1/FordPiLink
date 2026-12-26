@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -28,6 +28,7 @@ use carlink_core::nav::{
     NavDelivery, NavOutcome, NavRequest, NavStatus, Place, PlaceQuery, PlaceSuggestion, ReportKind,
     RouteOption, RoutePreferences, RouteProgress,
 };
+use carlink_core::routine::{LearnedPlaces, Named};
 use carlink_core::services::Navigator;
 use carlink_core::shutdown::Shutdown;
 use carlink_core::time::Stamp;
@@ -299,6 +300,8 @@ pub struct NavigationService {
     overtaken: watch::Sender<u64>,
     /// See [`NavigationService::is_under_way`].
     under_way: AtomicUsize,
+    /// Who knows the usual places.
+    learned: OnceLock<Arc<dyn LearnedPlaces>>,
 }
 
 /// A link that was handed to Android.
@@ -390,6 +393,7 @@ impl NavigationService {
             turn: Arc::default(),
             overtaken: watch::Sender::new(0),
             under_way: AtomicUsize::new(0),
+            learned: OnceLock::new(),
         }
     }
 
@@ -416,6 +420,44 @@ impl NavigationService {
     pub fn with_signs(mut self, signs: watch::Receiver<Signs>) -> Self {
         self.signs = Some(signs);
         self
+    }
+
+    /// Names that the driver says or types may be those of usual places.
+    pub fn learns_from(&self, places: Arc<dyn LearnedPlaces>) {
+        // There is one such service.
+        let _ = self.learned.set(places);
+    }
+
+    /// The usual place that a said or typed name means, if there is one.
+    fn usual_place(&self, dest: &Destination) -> ServiceResult<Option<Destination>> {
+        let spoken = dest.source == DestinationSource::Assistant;
+        if !spoken && dest.source != DestinationSource::Screen {
+            // A phone gets the destination as an answer.
+            return Ok(None);
+        }
+        let (None, None, Some(name)) = (dest.coords, &dest.passthrough, &dest.query) else {
+            return Ok(None);
+        };
+        let Some(places) = self.learned.get() else {
+            return Ok(None);
+        };
+        match places.named(name, spoken) {
+            Named::Nothing => Ok(None),
+            Named::Place(place) => Ok(Some(*place)),
+            Named::OnlyGuessed(_) if !spoken => Ok(None),
+            Named::OnlyGuessed(kind) => Err(ServiceError::not_found(format!(
+                "{} is only a guess so far: the driver has to confirm it once, in Settings under Places",
+                kind.name()
+            ))),
+        }
+    }
+
+    /// The street at a point, for a usual place without a name.
+    pub async fn street_at(&self, at: GeoPoint) -> ServiceResult<String> {
+        match &self.last_resort {
+            Some(lookup) => lookup.street(at).await,
+            None => Err(ServiceError::unavailable("no lookup")),
+        }
     }
 
     /// The configuration this service was built with.
@@ -694,6 +736,10 @@ impl NavigationService {
 
     /// Stores a destination in recents without starting anything.
     pub fn remember(&self, destination: &Destination) -> ServiceResult<()> {
+        if destination.source == DestinationSource::Learned {
+            // The recents go to the phone and to the assistant.
+            return Ok(());
+        }
         lock(&self.recents)
             .push(destination.clone())
             .map_err(|e| ServiceError::backend(e.to_string()))
@@ -1665,6 +1711,9 @@ impl Navigator for NavigationService {
         // Arrival policy: while guidance runs, a new route from anywhere but
         // the screen waits for a tap, unless the caller already confirmed.
         let from_screen = dest.source == DestinationSource::Screen;
+        if let Some(place) = self.usual_place(&dest)? {
+            dest = place;
+        }
         let may_wait = !request.replace_active && !from_screen;
         if may_wait && request.action == NavAction::Navigate {
             self.check_seen_route().await;
@@ -1895,6 +1944,7 @@ impl Navigator for NavigationService {
     async fn add_stop(&self, stop: Destination) -> ServiceResult<NavOutcome> {
         stop.validate()
             .map_err(|e| ServiceError::invalid(e.to_string()))?;
+        let stop = self.usual_place(&stop)?.unwrap_or(stop);
         match self.app_in_use() {
             NavApp::GoogleMaps => {
                 let stop = self.operate(self.add_gmaps_stop(stop)).await?;
@@ -2108,6 +2158,16 @@ impl Navigator for NavigationService {
         Ok(s)
     }
 
+    async fn usual_now(&self) -> ServiceResult<Vec<String>> {
+        let places = self
+            .learned
+            .get()
+            .ok_or_else(|| ServiceError::not_supported("no places are learned here"))?;
+        places
+            .usual_now()
+            .ok_or_else(|| ServiceError::denied("Suggest places is turned off in the settings"))
+    }
+
     async fn recents(&self, limit: usize) -> ServiceResult<Vec<Destination>> {
         Ok(lock(&self.recents).list(limit.clamp(1, 200)))
     }
@@ -2180,6 +2240,59 @@ mod tests {
             Arc::new(GeocoderChain::new(Vec::new(), 3)),
             None,
         )
+    }
+
+    struct OnePlace;
+
+    impl LearnedPlaces for OnePlace {
+        fn named(&self, name: &str, _: bool) -> Named {
+            match name.to_lowercase().as_str() {
+                "the lab" => {
+                    let at = GeoPoint::new(0.5, -20.0);
+                    let source = DestinationSource::Learned;
+                    Named::Place(Box::new(Destination::from_coords("The Lab", at, source)))
+                }
+                "work" => Named::OnlyGuessed(carlink_core::routine::PlaceKind::Work),
+                _ => Named::Nothing,
+            }
+        }
+        fn usual_now(&self) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_name_of_a_usual_place_goes_there_and_leaves_no_trace_in_the_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RecordingHost {
+            ready: true,
+            ..RecordingHost::default()
+        });
+        let nav = service(dir.path(), host.clone());
+        nav.learns_from(Arc::new(OnePlace));
+        let request = |name: &str, source| NavRequest {
+            destination: Destination::from_query(name, source),
+            app: Some(NavApp::Waze),
+            action: NavAction::Navigate,
+            replace_active: false,
+        };
+        let asked = nav
+            .navigate(request("the lab", DestinationSource::Assistant))
+            .await
+            .unwrap();
+        assert_eq!(asked.destination.label, "The Lab");
+        assert_eq!(asked.destination.source, DestinationSource::Learned);
+        let fired = host.fired.lock().unwrap().clone();
+        assert!(fired[0].1.contains("0.500000"), "{fired:?}");
+        assert!(nav.recents(10).await.unwrap().is_empty());
+
+        // A guess is not driven to, and a phone does not learn that there is one.
+        let guess = request("work", DestinationSource::Assistant);
+        assert_eq!(nav.navigate(guess).await.unwrap_err().kind(), "not_found");
+        let phone = request("the lab", DestinationSource::Shortcut);
+        let passed = nav.usual_place(&phone.destination).unwrap();
+        assert!(passed.is_none());
+        assert_eq!(nav.usual_now().await.unwrap_err().kind(), "denied");
     }
 
     /// A place provider that answers every fuel search with stations placed

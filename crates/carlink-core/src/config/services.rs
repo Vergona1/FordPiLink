@@ -554,6 +554,11 @@ pub struct NavConfig {
     pub fuel_search_radius_km: f32,
     /// Share of the remaining range used as fuel search radius.
     pub fuel_range_fraction: f32,
+    /// Learn on the Pi where drives usually go, and suggest that when a map opens.
+    pub suggest_places: bool,
+    /// Ask `nav.geocoder.nominatim_base` once for the street of a usual place that has
+    /// no name. Never about Home and Work, nor about what looks like one of them.
+    pub look_up_streets: bool,
     /// Operating the apps by voice.
     pub control: NavControlConfig,
 }
@@ -572,6 +577,8 @@ impl Default for NavConfig {
             link_expansion: LinkExpansionConfig::default(),
             fuel_search_radius_km: 25.0,
             fuel_range_fraction: 0.5,
+            suggest_places: true,
+            look_up_streets: true,
             control: NavControlConfig::default(),
         }
     }

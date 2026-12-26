@@ -742,7 +742,11 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         "waydroid": waydroid,
         "nav_app": nav.app,
         "navigating": nav.navigating,
-        "destination": nav.destination.map(|d| d.label),
+        // Where he usually goes is nothing for this page.
+        "destination": nav
+            .destination
+            .filter(|d| d.source != DestinationSource::Learned)
+            .map(|d| d.label),
         "position": position,
     }))
     .into_response()

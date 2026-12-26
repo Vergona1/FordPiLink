@@ -460,6 +460,7 @@ pub(crate) mod fake {
                 duration_ms: Some(200_000),
                 position_ms: None,
                 playing: false,
+                device: None,
                 volume_pct: None,
                 liked: None,
                 updated_unix_ms: 0,

@@ -83,6 +83,7 @@ Section `[phone]` of the carlink configuration:
 | `bluetooth_with_car` | `false` | Bluetooth is on only while CarPlay runs, for a minute after, during a call, and while a phone is being paired. |
 | `auto_connect` | `true` | Connects the paired phones, the last one connected first. Can be changed in Settings. |
 | `play_audio` | `true` | The phone may play its music and videos here (A2DP). Off drops only that profile. Can be changed in Settings. |
+| `to_spotify` | `true` | Spotify that plays on the phone moves to the player of the car while there is internet, and back to the phone before the loaded songs run out without it (`carlinkd/src/handover.rs`). Can be changed in Settings. |
 | `reconnect_interval_s` | `10` | Interval between reconnect attempts after the first two minutes. |
 | `pbap_enabled` | `true` | Downloads the phone book, the favourites and the newest 50 calls when the phone connects. |
 | `contacts_cache_path` | `/var/lib/carlink/contacts.json` | Where the phone book cache is stored (mode 0600). |

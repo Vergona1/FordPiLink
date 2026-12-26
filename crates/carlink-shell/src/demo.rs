@@ -593,6 +593,7 @@ impl FakeDaemon {
             duration_ms: Some(215_000),
             position_ms: Some(self.position_ms),
             playing: self.playing,
+            device: None,
             volume_pct: Some(self.volume),
             liked: Some(self.liked),
             updated_unix_ms: self.unix_ms,

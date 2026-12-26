@@ -1218,8 +1218,7 @@ const LINK_HINT: &str = "Another car kit may be reading your contacts. Disconnec
 const MOVE_HINT: &str = "With internet. Without it, your phone plays again";
 
 /// The way to play without signing in on the car's screen.
-const SPOTIFY_HINT: &str =
-    "Or open Spotify on your phone, tap the devices icon and choose this car";
+const SPOTIFY_HINT: &str = "Or without signing in here: open Spotify on your phone, tap the devices icon and choose this car";
 
 /// Name, state and whether a tap does something, for one Spotify sign-in. A tap
 /// while the page is open starts again, and one when signed in signs in anew (for
@@ -1339,6 +1338,20 @@ mod tests {
                 let actions = tap_row(&mut app, size, row);
                 assert_eq!(actions, [UiAction::Send(sign_in)]);
             }
+        }
+    }
+
+    #[test]
+    fn the_music_of_the_phone_is_kept_there_with_one_switch() {
+        for size in SIZES {
+            let mut app = demo();
+            app.open(Screen::Settings);
+            app.stack.open_page(SettingsPage::Spotify);
+            let off = set_to("phone.to_spotify", json!(false));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), off);
+            app.state.settings.as_mut().unwrap().phone_to_spotify = false;
+            let on = set_to("phone.to_spotify", json!(true));
+            assert_eq!(tap_row(&mut app, size, "Move phone music"), on);
         }
     }
 

@@ -392,6 +392,7 @@ pub fn parse_now_playing(v: &Value, now_unix_ms: u64) -> Option<NowPlaying> {
             .get("is_playing")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        device: v.get("device").and_then(|d| text_at(d, &["name"])),
         volume_pct: v
             .get("device")
             .and_then(|d| d.get("volume_percent"))
@@ -1383,8 +1384,16 @@ impl SpotifyPlayer {
     /// Fetches now-playing and publishes it; a failed fetch publishes nothing.
     async fn refresh_now(&self) {
         if let Ok(v) = self.now_playing_json().await {
-            self.publish_now(v.and_then(|v| parse_now_playing(&v, Self::now_ms())));
+            self.publish_now(v.and_then(|v| self.seen_playing(&v)));
         }
+    }
+
+    /// What the Web API says plays. Only another device than the car's is named.
+    fn seen_playing(&self, v: &Value) -> Option<NowPlaying> {
+        let mut now = parse_now_playing(v, Self::now_ms())?;
+        let own = |name: &String| name.eq_ignore_ascii_case(&self.cfg.device_name);
+        now.device = now.device.filter(|name| !own(name));
+        Some(now)
     }
 
     fn publish_now(&self, np: Option<NowPlaying>) {
@@ -1822,7 +1831,7 @@ impl MusicPlayer for SpotifyPlayer {
             player.now()
         } else {
             let v = self.now_playing_json().await?;
-            v.and_then(|v| parse_now_playing(&v, Self::now_ms()))
+            v.and_then(|v| self.seen_playing(&v))
         };
         if let Some(now) = &now {
             self.pages.heard(now);
@@ -2766,13 +2775,14 @@ mod tests {
         assert_eq!(devices[0], ("Bronco".into(), "abc".into(), true));
         assert!(!devices[1].2);
 
-        let np = json!({"is_playing": true, "progress_ms": 1200, "device": {"volume_percent": 40},
+        let np = json!({"is_playing": true, "progress_ms": 1200, "device": {"name": "Kitchen", "volume_percent": 40},
             "item": {"name": "Wildflowers", "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "duration_ms": 200000,
                      "artists": [{"name": "Tom Petty"}, {"name": "Guest"}], "album": {"name": "Wildflowers"}}});
         let now = parse_now_playing(&np, 42).unwrap();
         assert_eq!(now.artist.as_deref(), Some("Tom Petty, Guest"));
         assert_eq!(now.position_ms, Some(1200));
         assert_eq!(now.volume_pct, Some(40));
+        assert_eq!(now.device.as_deref(), Some("Kitchen"));
         assert!(now.playing);
         assert!(parse_now_playing(&json!({"item": null}), 0).is_none());
     }

@@ -1494,6 +1494,7 @@ fn describe(item: &AudioItem) -> NowPlaying {
         duration_ms: Some(u64::from(item.duration_ms)),
         position_ms: None,
         playing: false,
+        device: None,
         volume_pct: None,
         liked: None,
         updated_unix_ms: carlink_core::time::unix_ms(),

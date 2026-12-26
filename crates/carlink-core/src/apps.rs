@@ -443,6 +443,9 @@ pub struct NowPlaying {
     pub position_ms: Option<u64>,
     /// Playing (true) or paused.
     pub playing: bool,
+    /// The name of the device it plays on when that is not this one.
+    #[serde(default)]
+    pub device: Option<String>,
     /// Player volume 0..=100.
     #[serde(default)]
     pub volume_pct: Option<u8>,

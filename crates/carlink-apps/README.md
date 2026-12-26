@@ -17,6 +17,7 @@ phone-facing destination API with its web page.
 | `youtube.rs` | The normal YouTube site in Chromium over DevTools: dark (`dark`), touch, enlarged (`page_scale_pct`), Back in the site's history; `VideoPlayer`; codec guard; quality cap |
 | `video_sound.rs`, `video_sound.js` | Pauses the music as soon as a video on the page is heard, however it was started; the page tells it through a DevTools binding |
 | `cdp.rs` | Minimal DevTools client (loopback only) |
+| `youtube/full_screen.*` | The picture alone on the whole screen, for videos and Shorts |
 | `spotify.rs` | `MusicPlayer` over the Spotify Web API; PKCE helpers; token refresh; the loopback sign-in listener |
 | `spotify_device.rs` | Plain logic of the Connect device (state paths, bitrate, reconnect schedule, `pw-cat` arguments, PCM bytes); in every build |
 | `accounts.rs` | `SpotifyAccounts`: both sign-ins for Settings; publishes `CoreEvent::Spotify` |
@@ -271,6 +272,30 @@ be the one who owns the Pi. A tagged Pi has no owner, so it needs the list.
 8. labwc: keep `carlink-shell` above other windows if its dock is to stay visible
    over a fullscreen app.
 
+## Full screen on YouTube
+
+`youtube/full_screen.js` runs in every page of the site. It asks for full screen for the
+document, not for a player, and makes everything invisible but the `<video>` that shows, which
+fills the window with `object-fit: contain`. So it needs no names of the site, and the next
+video, the next Short and a page change inside the site keep it. Nothing is copied: it is the
+same element with the same H.264 stream.
+
+- **In**: the round button over the picture (beside a Short), the site's own button, the
+  assistant, `SetFullscreen`. Then it is checked that the picture is as large as the window. If
+  not, the video is shown in the browser's layer above the page (`popover`), and if that does
+  not help either, the page is back and the caller hears of it.
+- **There**: a tap shows play, the position and close for 4 s, on a Short it also pauses. A swipe
+  up or down brings the next or the previous Short: the list is scrolled, else the site's
+  button is pressed, else its key, until the address changes. No finger reaches the site. The
+  "Skip" button of an advertisement is the one thing of the site that stays.
+- **Out**: close, Back, `SetFullscreen`, Home, another app, a page without a video. A page that
+  is loaded anew is a normal one; only a video that was asked for by voice or search while
+  one filled the screen fills it again.
+- Whether the car stands or moves makes no difference to it.
+
+Found by names of the site, and so the first to break: the "Skip" button (a class with "skip") and
+the second way to the next Short (`#navigation-button-down`). Subtitles are not shown.
+
 ## Testing
 
 ```
@@ -283,6 +308,10 @@ node --test crates/carlink-apps/tests/web/video_sound.test.mjs
 
 `seal.test.mjs` checks the page's own cryptography against the RFC vectors and
 `tests/web/vector.json`, which the Rust tests use as well.
+
+`youtube/page_tests.rs` drives the pages in `tests/web/video` in a real browser without a
+window, and is skipped where there is none. `CARLINK_TEST_BROWSER` names another one, and
+`CARLINK_TEST_PICTURES` a folder for pictures (base64 of PNG). Nothing leaves the computer.
 
 With the Connect device (needs a C compiler for the target, so on the Pi or
 with a cross toolchain):
@@ -317,6 +346,9 @@ Linux-only. They compile for aarch64 but have **not been run yet**: run
    the route, not only near the car.
 6. Play a YouTube video by search. Pause, resume, seek, volume, mute,
    fullscreen, next, previous, close. Confirm the page stays on H.264.
+   Fill the screen with a video and with a Short, in both sizes of the car's picture;
+   swipe, tap, let somebody call. YouTube itself was never seen with this script: look
+   for `lifted`.
 7. Start a phone call or the assistant while music plays. Confirm playback
    pauses and resumes afterward. Do the same with the Spotify app in Android, and
    with the radio of the car.

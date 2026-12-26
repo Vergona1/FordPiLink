@@ -355,8 +355,11 @@ of the home screen that a card touches is left out with its name.
 Tapping YouTube opens the real website in its own window, not a control screen of ours.
 
 - Always dark, day and night. The full site, touch enabled, scaled so controls are finger-sized.
-- The window fills everything beside the side bar. Over a fullscreen video the bar goes away after five
-  seconds; a tap on the left edge brings it back for five more.
+- The window fills everything beside the side bar.
+- **Full screen** is the picture alone, whole, black around it, for Shorts too. One round button of 104 px
+  leads there: in the upper right corner of the picture, beside a Short. The side bar goes at once; a tap on
+  the left edge brings it back for five seconds. A tap on the picture shows one row at the bottom for four
+  seconds: play or pause, the position, close. It lies between the two places of the side bar.
 - **Back** goes one page back and the list keeps its scroll position. In fullscreen it first leaves
   fullscreen. On the first page it goes to our home screen. Playback continues when leaving with Home.
 - Tapping a text box on the page opens the keyboard by itself.

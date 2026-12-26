@@ -974,7 +974,15 @@ async fn video(
             Ok(())
         }
         VideoCommand::LeaveField => video.leave_field().await,
-        VideoCommand::SetFullscreen { fullscreen } => video.set_fullscreen(fullscreen).await,
+        VideoCommand::SetFullscreen { fullscreen } => {
+            // A window that nobody sees cannot fill the screen.
+            let elsewhere = to.hub.read(Snapshot::front) != AppId::YouTube;
+            if fullscreen && elsewhere {
+                gate(&to.hub, |g| g.1, "Video")?;
+                to.launcher.launch(AppId::YouTube).await?;
+            }
+            video.set_fullscreen(fullscreen).await
+        }
         // Through the launcher, so that home shows when it was in front.
         VideoCommand::Close => to.launcher.close(AppId::YouTube).await,
     }
@@ -1310,6 +1318,31 @@ pub(crate) mod tests {
         assert_eq!(choose("shell.theme", "purple").await, Some(false));
         assert_eq!(choose("nav.default_app", "google_maps").await, Some(false));
         assert_eq!(choose("shell.theme", "dark").await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn full_screen_brings_the_video_to_the_front_standing_or_moving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop) = services(dir.path()).await;
+        let mut to = Arc::into_inner(to).unwrap();
+        let (launched, mut launches) = mpsc::unbounded_channel();
+        to.launcher = Arc::new(SlowAndroid(launched));
+        let (reply, _replies) = mpsc::channel(8);
+        let mut ask = async |motion, front, fullscreen| {
+            let state = Box::default();
+            to.hub.show(ShellEvent::Vehicle { state, motion });
+            to.hub.show(ShellEvent::Foreground { app: front });
+            // No browser runs here, so the player itself refuses each time.
+            let command = VideoCommand::SetFullscreen { fullscreen };
+            assert!(video(&to, command, &reply).await.is_err());
+            launches.try_recv().ok()
+        };
+        use carlink_core::MotionState::{Moving, Parked, Stopped, Unknown};
+        for any in [Parked, Stopped, Moving, Unknown] {
+            assert_eq!(ask(any, AppId::Home, true).await, Some(AppId::YouTube));
+        }
+        assert_eq!(ask(Parked, AppId::YouTube, true).await, None);
+        assert_eq!(ask(Parked, AppId::Home, false).await, None);
     }
 
     #[test]

@@ -211,7 +211,8 @@ pub trait VideoPlayer: Send + Sync {
     async fn type_text(&self, text: &str) -> ServiceResult<()>;
     /// Takes the focus off the page's text field.
     async fn leave_field(&self) -> ServiceResult<()>;
-    /// Enters or leaves fullscreen.
+    /// Shows the picture alone on the whole screen, or the page again. `NotFound`
+    /// without a video.
     async fn set_fullscreen(&self, fullscreen: bool) -> ServiceResult<()>;
     /// Stops playback and closes the player.
     async fn close(&self) -> ServiceResult<()>;

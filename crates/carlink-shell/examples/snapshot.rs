@@ -8,6 +8,8 @@
 //! `turn-home-`, `turn-spotify-` or `turn-call-` with a word of `demo::turn` (the next turn),
 //! `turn-app-`, `turn-appgap-` or `turn-appcall-` with one (the same beside the Android app of
 //! Spotify; `app-spotify` is that app without a turn),
+//! `video-full` (a video on the whole screen, which draws the rest itself) and the same with
+//! `-touched`, `-call` or `-assistant`,
 //! `call-` with a word of [`call`] or a name `--screen` knows; the colours are `day` or `night`. Tilted edges look rougher than on the car's
 //! screen, and colours are blended a little differently. Where the package
 //! `fonts-inter` is missing, `SNAPSHOT_INTER` can name a variable Inter font file, or a
@@ -83,6 +85,7 @@ fn main() -> anyhow::Result<()> {
             | "badge"
             | "no-signal"
     ) && !PAGES.contains(&screen.as_str())
+        && !screen.starts_with("video-full")
         && call(screen).is_none()
         && turn(screen).is_none()
     {
@@ -205,6 +208,18 @@ fn main() -> anyhow::Result<()> {
         if (screen == "app-spotify" || screen.starts_with("turn-app")) && i == 2 {
             let app_id = AppId::Android("com.spotify.music".into());
             app.show_event(ShellEvent::Foreground { app: app_id });
+        }
+        if let Some(what) = screen.strip_prefix("video-full") {
+            full_video(&mut app, what, i)?;
+            let press = |pressed| Event::PointerButton {
+                pos: pos2(40.0, 620.0),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            if what == "-touched" && i == 10 {
+                events.extend([press(true), press(false)]);
+            }
         }
         if i == 2 {
             app.show_page(screen);
@@ -568,6 +583,36 @@ fn over_home(screen: &str) -> anyhow::Result<Option<ShellEvent>> {
         }),
         _ => None,
     })
+}
+
+/// A video that fills the screen, and in picture 8 what comes over it.
+fn full_video(app: &mut carlink_shell::app::ShellApp, what: &str, i: u64) -> anyhow::Result<()> {
+    let event = match (i, what) {
+        (2, _) => {
+            app.show_event(ShellEvent::Foreground {
+                app: AppId::YouTube,
+            });
+            ShellEvent::Video(carlink_core::VideoStatus {
+                open: true,
+                playing: true,
+                fullscreen: true,
+                ..carlink_core::VideoStatus::default()
+            })
+        }
+        (8, "-call") => ShellEvent::Call(CallState {
+            phone_connected: true,
+            status: CallStatus::Incoming,
+            name: Some("Alex Demo".into()),
+            ..CallState::default()
+        }),
+        (8, "-assistant") => match over_home("assistant")? {
+            Some(event) => event,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    app.show_event(event);
+    Ok(())
 }
 
 /// Where the turn of a `turn-` screen is seen, and what the daemon says of it.

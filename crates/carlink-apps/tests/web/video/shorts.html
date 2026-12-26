@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<!-- Stands in for a page of upright videos. One player wanders from one to the next.
+     `?by=` says how the page goes on: `scroll`, `button` or `key`. -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Made-up Short</title>
+<style>
+  body { margin: 0; background: #242; color: #fff; font: 20px sans-serif; overflow: hidden; }
+  #list { height: 100vh; overflow-y: scroll; scroll-snap-type: y mandatory; }
+  #list.still { overflow: hidden; }
+  section { position: relative; height: 100vh; scroll-snap-align: start; display: flex;
+            justify-content: center; transform: translateZ(0); }
+  .frame { position: relative; width: calc(100vh * 9 / 16); height: 100%; overflow: hidden;
+           border-radius: 12px; contain: paint; background: #000; }
+  .frame video { width: 100%; height: 100%; object-fit: cover; }
+  .words { position: absolute; z-index: 9; bottom: 0; background: #a00; }
+  .side { background: #00a; width: 60px; }
+  .down { position: fixed; right: 0; top: 50%; z-index: 99; }
+</style>
+<div id="list"></div>
+<div class="down"><div id="navigation-button-up"><button>up</button></div>
+  <div id="navigation-button-down"><button>down</button></div></div>
+<script>
+  window.taps = 0;
+  const by = new URLSearchParams(location.search).get('by') ?? 'scroll';
+  const names = ['a', 'b', 'c'];
+  const list = document.getElementById('list');
+  const v = document.createElement('video');
+  v.loop = true;
+  v.addEventListener('click', () => { window.taps += 1; });
+  for (const name of names) {
+    const s = document.createElement('section');
+    const frame = Object.assign(document.createElement('div'), { className: 'frame' });
+    const words = Object.assign(document.createElement('div'), { className: 'words' });
+    words.textContent = `Short ${name} of somebody`;
+    frame.append(words);
+    s.append(frame, Object.assign(document.createElement('div'),
+      { className: 'side', textContent: 'Like' }));
+    list.append(s);
+  }
+  let at = -1;
+  const go = async to => {
+    if (to === at || !names[to]) { return; }
+    at = to;
+    list.children[to].firstChild.prepend(v);
+    history.replaceState({}, '', `/shorts/${names[to]}${location.search}`);
+    v.src = URL.createObjectURL(await (await fetch(to === 1 ? '/square.mp4' : '/tall.mp4')).blob());
+    await v.play();
+  };
+  if (by === 'scroll') {
+    list.addEventListener('scroll', () => go(Math.round(list.scrollTop / list.clientHeight)));
+  } else {
+    list.className = 'still';
+    if (by === 'button') {
+      document.querySelector('#navigation-button-down button').onclick = () => go(at + 1);
+      document.querySelector('#navigation-button-up button').onclick = () => go(at - 1);
+    } else {
+      document.querySelector('.down').remove();
+      document.addEventListener('keydown', e => {
+        if (e.key === 'ArrowDown') { go(at + 1); }
+        if (e.key === 'ArrowUp') { go(at - 1); }
+      });
+    }
+  }
+  window.ready = go(0).then(() => true);
+</script>
+</html>

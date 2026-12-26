@@ -1624,6 +1624,10 @@ impl MusicPlayer for SpotifyPlayer {
         self.local.get().is_none_or(|p| p.online())
     }
 
+    fn is_starting(&self) -> bool {
+        self.local.get().is_some_and(|p| p.is_starting())
+    }
+
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
         let Some(player) = self.local.get() else {
             // Another device plays for the car. It remembers its own position.

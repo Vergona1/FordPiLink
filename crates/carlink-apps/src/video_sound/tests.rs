@@ -7,13 +7,14 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::process::ChildEnv;
-use crate::testkit::FakeBrowser;
+use crate::testkit::{FakeBrowser, RecordingHost};
 use crate::tests::Tape;
 
 /// A page with a video, and music that plays.
 struct Car {
     browser: FakeBrowser,
     tape: Arc<Tape>,
+    android: Arc<RecordingHost>,
     events: EventBus,
     video: Arc<YouTubePlayer>,
     wishes: Wishes,
@@ -53,6 +54,7 @@ impl Car {
         let car = Self {
             browser,
             tape,
+            android: Arc::new(RecordingHost::ready()),
             events,
             video: Arc::new(video),
             wishes: Wishes::default(),
@@ -63,6 +65,7 @@ impl Car {
             cfg,
             video: car.video.clone(),
             music: car.tape.clone(),
+            android: car.android.clone(),
             wishes: car.wishes.clone(),
             events: car.events.clone(),
         };
@@ -121,9 +124,10 @@ async fn a_while() {
 async fn a_tap_on_a_video_pauses_the_music_at_once_and_tells_the_car() {
     let car = Car::new().await;
     let mut events = car.events.subscribe();
+    car.android.music_plays.store(true, SeqCst);
     car.says(false);
     a_while().await;
-    assert!(car.music_plays());
+    assert!(car.music_plays() && car.android.music_plays.load(SeqCst));
     assert_eq!(car.wishes.count(), 0);
     car.says(true);
     assert!(car.until_paused().await < Duration::from_secs(1));
@@ -133,6 +137,8 @@ async fn a_tap_on_a_video_pauses_the_music_at_once_and_tells_the_car() {
     let told = tokio::time::timeout(Duration::from_secs(5), events.recv());
     let told = told.await.unwrap().unwrap();
     assert!(matches!(told, CoreEvent::Video(v) if v.open && v.is_heard()));
+    a_while().await;
+    assert!(!car.android.music_plays.load(SeqCst), "nor the app there");
 }
 
 #[tokio::test]
@@ -156,6 +162,7 @@ async fn a_sound_that_is_over_when_the_wait_ends_pauses_nothing() {
         cfg,
         video: Arc::new(video),
         music: Arc::new(Tape::default()),
+        android: Arc::new(RecordingHost::ready()),
         wishes: Wishes::default(),
         events: events.clone(),
     };

@@ -452,6 +452,7 @@ pub async fn start(
             cfg: cfg.apps.youtube.clone(),
             video: youtube.clone(),
             music: spotify.clone(),
+            android: host.clone(),
             wishes: wishes.clone(),
             events: deps.events.clone(),
         };
@@ -1395,11 +1396,10 @@ async fn media_guard(
         // In a task of its own, so that a timeout here does not cut off a token
         // renewal: the new refresh token would be lost, and the sign-in with it.
         let music = music.clone();
-        let asked = tokio::spawn(async move { music.now_playing().await });
-        let now = asked
+        let asked = tokio::spawn(async move { focus::music_plays(music.as_ref()).await });
+        asked
             .await
-            .map_err(|e| ServiceError::backend(e.to_string()))??;
-        Ok(now.is_some_and(|n| n.playing))
+            .map_err(|e| ServiceError::backend(e.to_string()))?
     };
     let mut rx = events.subscribe();
     let mut paused_video = false;
@@ -1780,6 +1780,8 @@ mod tests {
     pub(crate) struct Tape {
         pub(crate) plays: std::sync::atomic::AtomicBool,
         pub(crate) starts: std::sync::atomic::AtomicU32,
+        /// It begins in a moment, unless it is paused.
+        pub(crate) starting: std::sync::atomic::AtomicBool,
         /// How many calls of `pause` fail.
         pub(crate) fail_pauses: std::sync::atomic::AtomicU32,
     }
@@ -1807,7 +1809,11 @@ mod tests {
                 return Err(ServiceError::timeout("no answer"));
             }
             self.plays.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.starting.store(false, SeqCst);
             Ok(())
+        }
+        fn is_starting(&self) -> bool {
+            self.starting.load(std::sync::atomic::Ordering::SeqCst)
         }
         async fn resume(&self) -> ServiceResult<()> {
             self.plays.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1943,6 +1949,24 @@ mod tests {
         assert!(!g.step(link(LinkPhase::Backoff), 5).await);
         g.wishes.note();
         assert!(!g.step(link(LinkPhase::Streaming), 60).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn music_that_is_about_to_start_waits_for_the_end_of_the_call() {
+        use carlink_core::{CallState, CallStatus};
+        use std::sync::atomic::Ordering::SeqCst;
+        let g = Guarded::new().await;
+        g.tape.plays.store(false, SeqCst);
+        g.tape.starting.store(true, SeqCst);
+        let call = |status| {
+            CoreEvent::Call(CallState {
+                status,
+                ..CallState::default()
+            })
+        };
+        assert!(!g.step(call(CallStatus::Active), 5).await);
+        assert!(!g.tape.starting.load(SeqCst), "it was called off");
+        assert!(g.step(call(CallStatus::Idle), 5).await);
     }
 
     #[tokio::test(start_paused = true)]

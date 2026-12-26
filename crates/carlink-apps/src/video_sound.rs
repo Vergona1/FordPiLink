@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::cdp::{self, CdpError, CdpSocket};
-use crate::focus::Wishes;
+use crate::focus::{Wishes, music_plays};
+use crate::waydroid::AndroidHost;
 use crate::youtube::{YouTubePlayer, is_our_page};
 
 /// Runs in every document of the page.
@@ -52,6 +53,8 @@ pub struct VideoSound {
     pub video: Arc<YouTubePlayer>,
     /// The music that has to stop.
     pub music: Arc<dyn MusicPlayer>,
+    /// Its Spotify app plays without telling anybody.
+    pub android: Arc<dyn AndroidHost>,
     /// A video that starts is a wish: no music goes on by itself over it.
     pub wishes: Wishes,
     /// Says what the page plays while the page itself does not.
@@ -167,12 +170,21 @@ impl VideoSound {
         self.wishes.note();
         let (music, wishes) = (self.music.clone(), self.wishes.clone());
         let wish = wishes.count();
+        let (android, chosen) = (self.android.clone(), self.wishes.clone());
+        tokio::spawn(async move {
+            if android.is_ready().await
+                && chosen.count() == wish
+                && let Err(e) = android.pause_music().await
+            {
+                tracing::debug!(kind = e.kind(), "Android's music was not stopped");
+            }
+        });
         tokio::spawn(async move {
             let mut retries = RETRIES.into_iter();
             // Whoever is chosen meanwhile plays.
             while wishes.count() == wish {
-                let done = match music.now_playing().await {
-                    Ok(Some(now)) if now.playing && wishes.count() == wish => music.pause().await,
+                let done = match music_plays(music.as_ref()).await {
+                    Ok(true) if wishes.count() == wish => music.pause().await,
                     Ok(_) => return,
                     Err(e) => Err(e),
                 };

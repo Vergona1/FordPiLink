@@ -68,6 +68,12 @@ impl Wishes {
     }
 }
 
+/// Whether the music plays, or does so in a moment unless it is paused.
+pub(crate) async fn music_plays(music: &dyn MusicPlayer) -> ServiceResult<bool> {
+    let now = music.now_playing().await?;
+    Ok(now.is_some_and(|now| now.playing) || music.is_starting())
+}
+
 /// Spotify as the app sees it. Starting or resuming music pauses the video.
 #[derive(Debug)]
 pub struct FocusedMusic {
@@ -127,6 +133,10 @@ impl MusicPlayer for FocusedMusic {
 
     fn is_connected(&self) -> bool {
         self.music.is_connected()
+    }
+
+    fn is_starting(&self) -> bool {
+        self.music.is_starting()
     }
 
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
@@ -245,9 +255,7 @@ impl FocusedVideo {
 
     /// Pauses Spotify when it is playing.
     async fn yield_music(&self) {
-        if let Ok(Some(now)) = self.music.now_playing().await
-            && now.playing
-        {
+        if let Ok(true) = music_plays(self.music.as_ref()).await {
             let _ = MusicPlayer::pause(self.music.as_ref()).await;
         }
     }

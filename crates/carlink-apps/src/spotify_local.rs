@@ -71,6 +71,11 @@ pub trait LocalPlayer: Send + Sync {
     fn now(&self) -> Option<NowPlaying>;
     /// Hands a command to the player and returns at once.
     fn send(&self, command: LocalCommand) -> ServiceResult<()>;
+    /// It is silent and was told to play: a new connection takes the queue first. A pause
+    /// now is heard, and nothing starts.
+    fn is_starting(&self) -> bool {
+        false
+    }
     /// Whether it plays, for those who have to make room for it.
     fn playing(&self) -> watch::Receiver<bool>;
     /// Ends its connection and makes a new one. It is offline at once.

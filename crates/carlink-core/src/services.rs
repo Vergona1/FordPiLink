@@ -128,6 +128,10 @@ pub trait MusicPlayer: Send + Sync {
     fn is_connected(&self) -> bool {
         true
     }
+    /// It is silent and will play in a moment by itself, unless it is paused.
+    fn is_starting(&self) -> bool {
+        false
+    }
     /// Goes on with music of an earlier drive. Unlike [`MusicPlayer::play`] it
     /// leaves the screen alone. `Ok` once it plays. `Denied` only when the service
     /// answered and still played nothing: everything else may be the internet.

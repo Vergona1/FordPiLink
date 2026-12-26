@@ -52,6 +52,9 @@ const SHIFTING: Duration = Duration::from_secs(30);
 const ON_THE_ROAD: Duration = Duration::from_secs(300);
 /// ... and the smallest pause before those of another stay in P.
 const COPY_GAP: Duration = Duration::from_secs(10);
+/// Android still starts, and opens its first app, for so long after the first session of
+/// a truck that has not moved yet. It writes a lot then.
+const STARTS: Duration = Duration::from_secs(60);
 /// One that takes longer is worth a line in the log.
 const SLOW: Duration = Duration::from_millis(500);
 /// The stop of the daemon waits no longer than this: the USB side needs its time too.
@@ -102,6 +105,8 @@ struct Moments {
     session: bool,
     /// There was a session, and it is over.
     lost: bool,
+    /// From here on a stay in P is the end of a drive, and not its beginning.
+    awake: Option<Instant>,
     due: Option<Instant>,
     last: Option<Instant>,
 }
@@ -114,6 +119,9 @@ impl Moments {
     }
 
     fn see_motion(&mut self, motion: MotionState, now: Instant) {
+        if motion == MotionState::Moving {
+            self.awake = Some(self.awake.map_or(now, |at| at.min(now)));
+        }
         let was = self.motion.replace(motion);
         if was == Some(motion) {
             return;
@@ -137,6 +145,9 @@ impl Moments {
         let up = link.is_session_up();
         let ended = std::mem::replace(&mut self.session, up) && !up;
         self.lost = !up && (self.lost || ended);
+        if up {
+            self.awake.get_or_insert(now + STARTS);
+        }
         if ended {
             self.want(now, URGENT);
         }
@@ -152,23 +163,28 @@ impl Moments {
     }
 
     /// The cut may come at any moment: P, the end of the link, or a truck that has told
-    /// where it stands and tells nothing any more. Not before the first session: then
-    /// Android starts, and the truck was only just switched on.
-    fn braces(&self) -> bool {
-        let silent = self.told && self.motion == Some(MotionState::Unknown);
-        self.parked || self.lost || silent
+    /// where it stands and tells nothing any more. Not while Android starts, before a drive
+    /// or a session: the truck was only just switched on, and it stands in P then. The one
+    /// write for the gear P is made all the same.
+    fn braces(&self, now: Instant) -> bool {
+        self.lost || (self.stands() && self.awake.is_some_and(|at| now >= at))
+    }
+
+    /// In P, or switched off as far as we can tell.
+    fn stands(&self) -> bool {
+        self.parked || (self.told && self.motion == Some(MotionState::Unknown))
     }
 
     /// We brace, and there is enough that a cut would take.
     fn waits(&self, now: Instant, dirty_kb: impl FnOnce() -> Option<u64>) -> bool {
-        self.braces()
+        self.braces(now)
             && self.last.is_none_or(|last| now >= last + WAITING)
             && dirty_kb().is_some_and(|kb| kb >= WORTH_KB)
     }
 
     /// The truck is parked or the car is gone.
     fn ends(&self) -> bool {
-        self.braces() || !self.session
+        self.stands() || self.lost || !self.session
     }
 }
 
@@ -263,7 +279,7 @@ pub async fn run(
         let now = Instant::now();
         moments.parked = parked;
         moments.see_motion(motion, now);
-        let on = moments.braces();
+        let on = moments.braces(now);
         braces.send_if_modified(|was| std::mem::replace(was, on) != on);
         if !moments.ends() {
             // The drive goes on.
@@ -416,6 +432,29 @@ mod tests {
     }
 
     #[test]
+    fn in_p_it_waits_until_android_has_started() {
+        let start = Instant::now();
+        let mut m = Moments::default();
+        m.see_motion(MotionState::Parked, start);
+        m.parked = true;
+        assert_eq!(writes(&mut m, start, Some(4000)), 1, "the gear only");
+        // The car shows us now. A minute later it goes on as in every other stay.
+        m.see_link(LinkPhase::Streaming, start);
+        let first = (0..600).find(|s| m.waits(after(start, *s), || Some(4000)));
+        assert_eq!(first, Some(STARTS.as_secs()));
+        // The good copies wait with it, unless the link ends before.
+        let braced = (0..600).find(|s| m.braces(after(start, *s)));
+        assert_eq!(braced, Some(STARTS.as_secs()));
+        m.see_link(LinkPhase::Backoff, after(start, 5));
+        assert!(m.braces(after(start, 5)));
+        // After a drive it does not wait.
+        let mut m = Moments::default();
+        m.see_motion(MotionState::Moving, start);
+        m.parked = true;
+        assert!(m.waits(start, || Some(4000)));
+    }
+
+    #[test]
     fn good_copies_are_made_at_once_in_p_and_now_and_then_on_the_road() {
         let (mut c, start) = (Copies::default(), Instant::now());
         assert_eq!(c.see(false, start), None);
@@ -466,7 +505,7 @@ mod tests {
                     m.last = Some(now);
                     writes += 1;
                 }
-                if c.see(m.braces(), now).is_some() {
+                if c.see(m.braces(now), now).is_some() {
                     c.made(Duration::from_secs(5), now);
                     copies += 1;
                 }
@@ -481,15 +520,15 @@ mod tests {
         let (mut m, start) = (Moments::default(), Instant::now());
         m.see_link(LinkPhase::Streaming, start);
         m.see_motion(MotionState::Unknown, start);
-        assert!(!m.braces(), "one that never told anything");
+        assert!(!m.braces(start), "one that never told anything");
         m.see_motion(MotionState::Moving, start);
-        assert!(!m.braces());
+        assert!(!m.braces(start));
         m.see_motion(MotionState::Unknown, start);
-        assert!(m.braces());
+        assert!(m.braces(start));
         m.see_motion(MotionState::Moving, start);
-        assert!(!m.braces());
+        assert!(!m.braces(start));
         m.see_link(LinkPhase::Backoff, start);
-        assert!(m.braces());
+        assert!(m.braces(start));
     }
 
     #[tokio::test(start_paused = true)]

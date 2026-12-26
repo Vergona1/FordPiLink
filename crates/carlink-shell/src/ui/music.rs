@@ -1909,7 +1909,7 @@ fn comes_from(track: &NowPlaying, offline: bool) -> Option<String> {
     let words = match (track.source, &track.device) {
         (MediaSource::Phone, _) => "From your phone",
         (MediaSource::Spotify, Some(device)) => return Some(format!("Spotify on {device}")),
-        (MediaSource::Spotify, None) if offline => "Spotify in the car, from the loaded songs",
+        (MediaSource::Spotify, None) if offline => "Spotify in the car, loaded songs",
         (MediaSource::Spotify, None) => "Spotify in the car",
         _ => return None,
     };

@@ -1302,7 +1302,7 @@ impl Actor {
         {
             self.toast_shown = true;
             let text = if self.link == Some(true) && self.backend.moves_audio() {
-                "The car plays no call sound. Tap Sound to phone"
+                "No call sound here. Tap Sound to phone"
             } else {
                 "The sound of the call is not coming through here"
             };

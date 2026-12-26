@@ -256,7 +256,9 @@ impl Group {
         chosen: Option<usize>,
     ) -> Option<usize> {
         let r = self.place();
-        let step = (r.width() * 0.6 / choices.len().max(1) as f32).min(260.0);
+        // Four of them need more room for their words.
+        let share = if choices.len() > 3 { 0.66 } else { 0.6 };
+        let step = (r.width() * share / choices.len().max(1) as f32).min(260.0);
         let first = r.right() - 10.0 - step * choices.len() as f32;
         let cy = r.center().y;
         let mut tapped = None;

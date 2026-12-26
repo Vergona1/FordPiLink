@@ -497,8 +497,9 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
   open, as the app would. So a file that only needs that is not taken for a damaged one, and it is not changed.
 * SQLite comes from the Python that Waydroid needs anyway. The check runs as the user of the app, not as root.
 * Only SQLITE_CORRUPT, SQLITE_NOTADB, a page that `quick_check` complains about, or a file without a single
-  table count as damage, and only when a second reading says the same. No Python, no time (12 s for all files), a file
-  over 256 MB (32 MB for one with a sign-in) or any other error: `unknown`, and nothing changes.
+  table count as damage, and only when a second reading says the same. No Python, no time (12 s for all files)
+  or any other error: `unknown`, and nothing changes. A file over 256 MB (32 MB for one with a sign-in) is `large`: it is
+  not copied, never checked, and not asked about again.
 * Nothing happens while a program of the app's user runs (`busy`).
 * An answer that says nothing about the tiles (`busy`, `unknown`, an error) does not count as a check. It is made
   again, three times in all: while Android still starts, and right before Waze opens. Other apps do not wait for that.
@@ -527,7 +528,8 @@ with "Restart" in the settings. It knows a fixed list of files (`carlink-intent/
   line "the files of Waze" tells all three.
 
 **Mending while it runs.** `map_care` lets the helper look at the tile file (`look-files`) 90 s after the start and every
-10 min, with low priority. Only the file counts: neither a line in a log nor the look of the map. A copy
+10 min, with low priority. A file that has not changed since it was found whole is not copied again, so a card that
+spoils a file nobody writes is found at the next start of Android only. Only the file counts: neither a line in a log nor the look of the map. A copy
 made while Waze wrote says `changing` and counts for nothing. After two damaged looks 30 s apart Waze starts anew
 when surely no route runs, and the file is mended on the way. With another screen in front Waze is only stopped, and the file is mended
 at once, without opening it. With a route, or when nobody can tell, the car
@@ -541,7 +543,8 @@ the truck comes to a stand (every 30 s at most), when its gear goes to P, when t
 again 4 s later, for what the apps write then), and before `carlinkd` gives the USB port back. There is no ignition
 signal in the project; these are the nearest ones. An engine that is switched off right after P may be faster.
 In P, and after a session has ended, nothing announces the cut. There it writes again every 6 s, but only while `Dirty` in `/proc/meminfo` is
-256 kB or more, so that a truck that stands with nothing to do does not wear the card. Less than that waits for the kernel, some 13 s at most.
+256 kB or more, so that a truck that stands with nothing to do does not wear the card. Not while Android starts: the truck stands in P then
+too, so this, and the good copies below, begin with the first drive, or 60 s after the first session. Less than that waits for the kernel, some 13 s at most.
 
 **Bracing.** The owner chose gear P as the moment to be ready for the cut. P is only a hint: he may drive on at once. So we *brace*
 in P, after the end of the CarPlay session, and when a truck that has told its motion tells nothing any more. Bracing
@@ -1125,16 +1128,18 @@ it. It begins like `sharp`, its finest, never goes below 60 per cent, and has a 
 and each part of the screen, kept in `map_sharpness.json` in the data directory (no places, no times).
 
 - *What is measured.* The capture counts pictures that change at least half of the screen (`PictureMeter`), and
-  the time between them. Gaps above 220 ms are a map that stands still (it was seen to change every 250 ms), so
-  they are not slow pictures. Those that the encoder was too late for count as missing. Only seconds with
+  the time between them. Gaps above 220 ms can be a map that stands still (it was seen to change every 250 ms).
+  They count as slow, up to 1 s each, only in a second with at least 300 ms of quicker movement: that map hangs. One
+  with nothing but steady gaps above 220 ms cannot be told from a still one and is not judged. Those that the encoder was too late for count as missing. Only seconds with
   a map in front, a car faster than 3 m/s, no call, no assistant and nothing that opens or changes its size count.
 - *A judgement* needs 4 windows of 30 such seconds; their middle counts, because single minutes at the same scale
   differed by 3 pictures. 20 and more are good: the
   owner drove with about 25 and prefers the sharp map. Below 20 it takes one step of 5 points, below 17 two at once.
-  If a step brings less than one picture a second, also after 8 windows, it goes back to the scale before it and
+  If a step brings less than one picture a second, also when that is enough for 20 and also after 8 windows, it goes back to the scale before it and
   does not go lower again: Waze is often limited by its one thread, not by the size of the picture.
-- *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step, and
-  a scale that was too slow once is never tried again. Both kinds of memory are dropped when the limit of the
+- *Finer again* only when the daemon starts, after 10 minutes of smooth driving with a scale, one step.
+  A scale that was too slow may have met a bad moment: it is tried again after 5 starts that each had such a
+  smooth 10 minutes before them, and after a failure of that after 10, 20 and 40. Both kinds of memory are dropped when the limit of the
   processor clock changes (`performance`), and everything when the driver chooses another quality and then
   "Automatic" again.
 - *Heat.* 60 s at 79 degrees or more take 10 points once, until the next start, and nothing is learned then.

@@ -169,9 +169,13 @@ impl<K: Copy + PartialEq> Rolling<K> {
     /// Keeps a list between its ends. There it stands still.
     pub(crate) fn hold(&mut self, key: K, place: &mut f32, most: f32) {
         let end = place.clamp(0.0, most.max(0.0));
-        let itself = matches!(&self.moving, Some((k, By::Itself(_))) if *k == key);
-        if *place != end && itself {
-            self.moving = None;
+        if *place != end {
+            match &mut self.moving {
+                Some((k, By::Itself(_))) if *k == key => self.moving = None,
+                // Else a finger that slows down beyond the end would throw it back.
+                Some((k, By::Finger(_, trail))) if *k == key => trail.ends_at(end),
+                _ => {}
+            }
         }
         *place = end;
     }
@@ -520,5 +524,28 @@ mod tests {
         let mut y = 70.0;
         rolling.hold((), &mut y, -150.0);
         assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn a_finger_that_slows_down_beyond_the_end_does_not_throw_the_list_back() {
+        let most = 60.0;
+        let mut rolling = Rolling::<()> {
+            moving: Some(((), By::Finger(Pos2::ZERO, Trail::default()))),
+            ..Rolling::default()
+        };
+        let mut y = 0.0;
+        for (n, step) in [40.0, 30.0, 20.0, 10.0, 5.0, 2.0].into_iter().enumerate() {
+            y += step;
+            let Some(((), By::Finger(_, trail))) = &mut rolling.moving else {
+                panic!("the finger is down");
+            };
+            trail.add(n as u64 * 16, y);
+            rolling.hold((), &mut y, most);
+        }
+        assert_eq!(y, most);
+        let Some(((), By::Finger(_, trail))) = &rolling.moving else {
+            panic!("the finger is down");
+        };
+        assert!(trail.speed(80) >= 0.0, "{}", trail.speed(80));
     }
 }

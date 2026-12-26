@@ -130,7 +130,7 @@ impl NavigationService {
             let name = app.display_name();
             events.toast(
                 ToastLevel::Warning,
-                format!("No route in {name}. Choose the destination again"),
+                format!("No route in {name}. Choose a destination"),
             );
         });
     }

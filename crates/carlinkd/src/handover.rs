@@ -73,7 +73,7 @@ const GOES_ON: Duration = Duration::from_secs(600);
 const CAR_AWAY: Duration = Duration::from_secs(120);
 
 /// The one line when the phone does not start.
-pub const TAP: &str = "No internet: tap play on your phone to keep the music going";
+pub const TAP: &str = "No internet for music. Tap play on your phone";
 
 /// What there is to see at one moment.
 #[derive(Debug, Clone, Default)]
@@ -244,6 +244,16 @@ pub struct Handover {
     dry_done: bool,
     /// Something came in between while Spotify was moving the music.
     cut: Option<Cut>,
+    /// The phone was asked to play and is not wanted any more.
+    late: Option<Late>,
+}
+
+/// A phone that is stopped as soon as it sounds, and not heard before that.
+#[derive(Debug, Clone, Copy)]
+struct Late {
+    until: Instant,
+    /// It sounded and was stopped; the end of its sound may still come.
+    stopped: bool,
 }
 
 /// A move that Spotify may still carry out during a call.
@@ -259,7 +269,7 @@ struct Cut {
 impl Handover {
     /// The phone plays and must not be heard yet.
     pub fn hides_phone(&self) -> bool {
-        hides(&self.stage)
+        hides(&self.stage) || self.late.is_some()
     }
 
     /// From the first sound here on the phone is not heard any more.
@@ -276,14 +286,22 @@ impl Handover {
     /// Looks at everything and says what to do now.
     pub fn step(&mut self, now: Instant, look: &Look, answer: Option<Answer>) -> Vec<Act> {
         self.follow(now, look);
+        let mut acts = Vec::from_iter(self.stop_late(now, look));
+        acts.extend(self.decide(now, look, answer));
+        acts
+    }
+
+    fn decide(&mut self, now: Instant, look: &Look, answer: Option<Answer>) -> Vec<Act> {
         if !look.on || look.busy {
             let mut acts = Vec::new();
-            if self.hides_phone() {
+            let released = matches!(self.stage, Stage::Released { .. }) && !look.phone_plays;
+            if hides(&self.stage) || released {
                 // The phone did not get its turn. It is started again after this, and must
                 // not take the car before.
                 self.cued = false;
-                if look.heard && look.phone.playing && (look.busy || look.plays_here()) {
-                    acts.push(Act::Press(PhoneKey::Pause));
+                if look.busy || look.plays_here() {
+                    let stage = std::mem::take(&mut self.stage);
+                    acts.extend(self.call_off(now, look, &stage));
                 }
             }
             if self.moves() {
@@ -339,6 +357,36 @@ impl Handover {
             }
             stage => self.toward_phone(now, look, stage),
         }
+    }
+
+    /// The phone that was started is not wanted any more. Only one that sounds is stopped:
+    /// a silent one is the remote control. One that is still to sound is stopped then.
+    fn call_off(&mut self, now: Instant, look: &Look, stage: &Stage) -> Option<Act> {
+        let stopped = look.heard && look.phone.playing;
+        if stopped || !matches!(stage, Stage::Ready | Stage::Asks) {
+            self.late = Some(Late {
+                until: now + if stopped { YIELDS } else { PHONE_START },
+                stopped,
+            });
+        }
+        stopped.then_some(Act::Press(PhoneKey::Pause))
+    }
+
+    /// Stops a phone that was called off and sounds only now, once.
+    fn stop_late(&mut self, now: Instant, look: &Look) -> Option<Act> {
+        let late = self.late.take().filter(|late| now < late.until)?;
+        if look.phone_plays || (late.stopped && !look.heard) {
+            return None;
+        }
+        if late.stopped || !(look.heard && look.phone.playing) {
+            self.late = Some(late);
+            return None;
+        }
+        self.late = Some(Late {
+            until: now + YIELDS,
+            stopped: true,
+        });
+        Some(Act::Press(PhoneKey::Pause))
     }
 
     /// Keeps what later decisions need.
@@ -431,6 +479,7 @@ impl Handover {
             let soon = self.moved.is_some_and(|at| now < at + SOON);
             self.flips = if soon { self.flips + 1 } else { 0 };
             tracing::info!("no internet and the last loaded song: the phone takes over");
+            self.late = None;
             self.stage = Stage::Starting { since: now };
             return vec![Act::Press(PhoneKey::Play)];
         }
@@ -485,6 +534,7 @@ impl Handover {
         let ends = look.left_ms().is_none_or(|left| left <= CUE_MS);
         let plays = look.plays_here() && last && (torn || ends);
         !self.cued
+            && !self.late.is_some_and(|late| late.stopped)
             && look.phone.connected
             && !look.phone_plays
             && self.bad_for(now) >= LOST
@@ -607,13 +657,12 @@ impl Handover {
             return Vec::new();
         }
         // The driver wants silence or something else; the start of the phone was ours.
-        let unwanted = hides(&stage) && look.wishes != self.cue_wishes;
+        let started = hides(&stage) || matches!(stage, Stage::Released { .. });
+        let unwanted = started && look.wishes != self.cue_wishes;
         if self.good_for(now) >= SETTLED || unwanted {
-            // The music here goes on. Only a phone that sounds is stopped, see above.
+            // The music here goes on.
             self.lost = false;
-            let sounds = look.heard && look.phone.playing;
-            let pause = sounds.then_some(Act::Press(PhoneKey::Pause));
-            return pause.into_iter().collect();
+            return self.call_off(now, look, &stage).into_iter().collect();
         }
         let sounds = look.heard && look.phone.playing;
         match stage {

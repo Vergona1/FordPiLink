@@ -301,6 +301,8 @@ impl PhoneSound {
 
     /// What there is to see for [`Handover`].
     fn look(&self, player: &dyn LocalPlayer) -> Look {
+        // Before who plays: a phone that takes the car counts as a wish.
+        let wishes = self.wishes.count();
         let (internet, video, car) = self.hub.read(|s| {
             let car = s.link.phase == LinkPhase::Streaming;
             // A muted preview holds nothing up.
@@ -324,7 +326,7 @@ impl PhoneSound {
             here: player.now(),
             elsewhere: player.elsewhere(),
             stock: player.stock(),
-            wishes: self.wishes.count(),
+            wishes,
             car,
         }
     }
@@ -381,7 +383,8 @@ impl PhoneSound {
             }
             Act::Prepare(uri) => return player.prepare(&uri),
             Act::Press(key) => return self.press(key),
-            Act::Say(text) => return self.events.toast(ToastLevel::Info, text),
+            // Over an app only a warning is shown.
+            Act::Say(text) => return self.events.toast(ToastLevel::Warning, text),
             Act::TakeOver => LocalCommand::TakeOver,
             Act::GoOn => LocalCommand::Resume,
             Act::Hush => LocalCommand::Pause,
@@ -558,8 +561,8 @@ impl PhoneSound {
         let mut car: Option<mpsc::Sender<PcmChunk>> = None;
         let mut again = (Instant::now(), RETRY.0);
         let (mut interrupted, mut in_call, mut car_sounds) = (false, false, false);
-        // Stopped by us for the time of an interruption.
-        let mut stopped = false;
+        // Stopped by us for the time of an interruption, and the wishes then.
+        let mut stopped: Option<u64> = None;
         let mut resume_at: Option<Instant> = None;
         loop {
             let mut block = None;
@@ -641,16 +644,17 @@ impl PhoneSound {
             // The phone stops for a call by itself.
             if held {
                 resume_at = None;
-                if plays && phone.playing && !in_call && !stopped {
-                    stopped = true;
+                if plays && phone.playing && !in_call && stopped.is_none() {
+                    stopped = Some(self.wishes.count());
                     self.press(PhoneKey::Pause);
                 }
-            } else if stopped {
+            } else if let Some(wishes) = stopped {
                 let at = *resume_at.get_or_insert(now + RESUME_DELAY);
-                if !plays {
-                    stopped = false;
+                if !plays || self.wishes.count() != wishes {
+                    // Another one plays, or the driver chose something else meanwhile.
+                    stopped = None;
                 } else if now >= at {
-                    stopped = false;
+                    stopped = None;
                     if !phone.playing {
                         self.press(PhoneKey::Play);
                     }
@@ -748,6 +752,10 @@ impl MusicPlayer for EitherMusic {
 
     fn is_connected(&self) -> bool {
         self.0.music.is_connected()
+    }
+
+    fn is_starting(&self) -> bool {
+        self.0.music.is_starting()
     }
 
     async fn pick_up(&self, music: PickUp) -> ServiceResult<()> {
@@ -1369,6 +1377,23 @@ mod tests {
             let (key, _) = next(&mut keys).await;
             assert_eq!(key, PhoneKey::Play);
         }
+
+        // "Pause the music" to the assistant holds.
+        state.send_replace(phone("Song"));
+        events.publish(CoreEvent::MediaInterrupted(true));
+        assert_eq!(next(&mut keys).await.0, PhoneKey::Pause);
+        let mut paused = phone("Song");
+        paused.playing = false;
+        state.send_replace(paused);
+        let music = EitherMusic(sound.clone());
+        let pressed = tokio::spawn(async move { music.pause().await });
+        let (key, reply) = next(&mut keys).await;
+        assert_eq!(key, PhoneKey::Pause);
+        reply.send(Ok(())).unwrap();
+        pressed.await.unwrap().unwrap();
+        events.publish(CoreEvent::MediaInterrupted(false));
+        let more = tokio::time::timeout(RESUME_DELAY * 2, keys.recv()).await;
+        assert!(more.is_err(), "the phone stays paused");
 
         // An app takes the car: what it plays is shown again.
         sound.give_way();

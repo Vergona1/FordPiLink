@@ -1385,6 +1385,10 @@ impl LocalPlayer for ConnectDevice {
         lock(&self.playback).now()
     }
 
+    fn is_starting(&self) -> bool {
+        lock(&self.adopting).is_some()
+    }
+
     fn send(&self, command: LocalCommand) -> ServiceResult<()> {
         let guard = lock(&self.spirc);
         if let Some(done) = self.send_coasting(guard.as_ref(), &command) {

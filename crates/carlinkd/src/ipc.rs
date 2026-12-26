@@ -708,9 +708,7 @@ async fn perform(
         }
         ShellCommand::TurnMapWithCar => {
             let text = match to.navigator.turn_map_with_car().await? {
-                MapTurn::BackToCar => {
-                    "The map follows the car again. Still north up? Tap Fix again"
-                }
+                MapTurn::BackToCar => "The map follows the car. Still north up? Tap Fix",
                 MapTurn::NorthUpOff => "Waze turns the map with the car",
             };
             // The map is in front, and over an app only a warning is shown.

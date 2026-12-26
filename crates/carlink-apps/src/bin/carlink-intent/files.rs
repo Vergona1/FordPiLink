@@ -257,6 +257,8 @@ enum Found {
     Foreign,
     /// The app wrote while the copy was made, so it says nothing.
     Changing,
+    /// No copy is made of it. Asking again changes nothing.
+    Large,
 }
 
 fn found(stdout: &str) -> Found {
@@ -757,11 +759,21 @@ impl Places<'_> {
             let Some(before) = folder.settled(&file.file) else {
                 return Ok("changing");
             };
+            // In memory: it is forgotten with each start of the Pi.
+            let note = self.work.join(format!("{package}.{}.looked", file.name));
+            let stamp = format!("{before:?}");
+            if std::fs::read_to_string(&note).is_ok_and(|good| good == stamp) {
+                return Ok("ok");
+            }
             let looked = self.examine(&folder, file, app.uid, Some(&before))?;
             Ok(match looked.map(|l| l.found) {
                 None => "missing",
-                Some(Found::Good) => "ok",
+                Some(Found::Good) => {
+                    std::fs::write(&note, stamp)?;
+                    "ok"
+                }
                 Some(Found::Damaged) => "damaged",
+                Some(Found::Large) => "large",
                 Some(Found::Unknown | Found::Foreign) => "unknown",
                 Some(Found::Changing) => "changing",
             })
@@ -848,6 +860,7 @@ impl Places<'_> {
         let word = match looked.found {
             Found::Changing => return Ok(("changing", 0)),
             Found::Unknown => return Ok(("unknown", 0)),
+            Found::Large => return Ok(("large", 0)),
             Found::Damaged => "damaged",
             Found::Foreign => "foreign",
             // The older copy is from an earlier stay in P, not from some seconds ago.
@@ -886,6 +899,7 @@ impl Places<'_> {
         match (looked.found, file.kind) {
             (Found::Unknown | Found::Changing, _) => return Ok("unknown"),
             (Found::Foreign, _) => return Ok("foreign"),
+            (Found::Large, _) => return Ok("large"),
             (Found::Good, Kind::Cache) => return Ok("ok"),
             (Found::Good, Kind::Kept) => {
                 return self.save(group, &folder, file, &looked, None);
@@ -954,7 +968,16 @@ impl Places<'_> {
             Ok(Some(Looked { found, good, sum }))
         };
         let changed = || still.is_some_and(|still| folder.stamp(&file.file) != *still);
+        let max = match file.kind {
+            Kind::Cache => MAX_CACHE,
+            Kind::Kept => MAX_KEPT,
+        };
         let mut sum = Sha256::new();
+        // Before anything of it is read: a check that breaks off costs as much as a whole one.
+        let sizes = folder.stamp(&file.file).into_iter().flatten();
+        if sizes.map(|(size, _)| size).any(|size| size > max) {
+            return looked(Found::Large, Vec::new(), sum);
+        }
         if file.form != Form::Database {
             let mut good = Vec::new();
             self.read_part(live, "", MAX_KEPT, &mut sum, |part| {
@@ -972,10 +995,6 @@ impl Places<'_> {
             }
             return looked(look_at(file.form, &good), good, sum);
         }
-        let max = match file.kind {
-            Kind::Cache => MAX_CACHE,
-            Kind::Kept => MAX_KEPT,
-        };
         let owner = self.checker(owner);
         let bench = self.bench(uid)?;
         self.copy(live, &bench, "", owner, max, &mut sum)?;
@@ -1224,7 +1243,7 @@ impl Places<'_> {
         match self.is_whole(file.form, last, owner)? {
             Found::Good => Ok(true),
             Found::Damaged => Ok(false),
-            Found::Unknown | Found::Changing | Found::Foreign => {
+            Found::Unknown | Found::Changing | Found::Foreign | Found::Large => {
                 bail!("the last copy could not be checked")
             }
         }
@@ -1249,7 +1268,9 @@ impl Places<'_> {
                 }
                 Found::Damaged => {}
                 // The older one is not taken because there was no time.
-                Found::Unknown | Found::Changing | Found::Foreign => return Ok("unknown"),
+                Found::Unknown | Found::Changing | Found::Foreign | Found::Large => {
+                    return Ok("unknown");
+                }
             }
         }
         let Some((good, owner)) = whole_one else {

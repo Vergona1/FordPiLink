@@ -22,6 +22,9 @@ struct Phone {
     plays: bool,
     /// Its play button works without the internet of the car.
     starts: bool,
+    /// So long after the button it sounds, ms.
+    delay_ms: u64,
+    starts_at: Option<u64>,
     /// An app that is not Spotify on our account.
     foreign: bool,
 }
@@ -76,6 +79,8 @@ impl World {
                 at_ms: 60_000,
                 plays: true,
                 starts: true,
+                delay_ms: 0,
+                starts_at: None,
                 foreign: false,
             },
             here: Here {
@@ -196,6 +201,9 @@ impl World {
                 self.here.dry = false;
                 self.begin(self.here.song.unwrap() + 1, 0);
             }
+            Act::Press(PhoneKey::Play) if self.phone.delay_ms > 0 => {
+                self.phone.starts_at = Some(self.ms + self.phone.delay_ms);
+            }
             Act::Press(PhoneKey::Play) => self.phone.plays = self.phone.starts,
             Act::Press(PhoneKey::Pause) => self.phone.plays = false,
             Act::Press(PhoneKey::Next) => {
@@ -223,6 +231,9 @@ impl World {
     fn run(&mut self, seconds: u64) {
         for _ in 0..seconds * 1_000 / STEP {
             self.ms += STEP;
+            if self.phone.starts_at.take_if(|at| *at <= self.ms).is_some() {
+                self.phone.plays = true;
+            }
             if self.phone.plays {
                 self.phone.at_ms += STEP;
                 if self.phone.at_ms >= LENGTH {
@@ -413,6 +424,59 @@ fn an_unheard_phone_is_stopped_when_something_comes_in_between() {
         world.run(1);
         assert_eq!(world.acts(), [Act::Press(PhoneKey::Pause)]);
         assert!(!world.phone_plays && world.here.plays);
+    }
+}
+
+/// The phone was started, and sounds only after somebody wants something else.
+#[test]
+fn a_phone_that_sounds_too_late_is_stopped_and_not_heard() {
+    for case in ["pause", "internet", "call", "video", "pause after the end"] {
+        let mut world = World::moved();
+        world.here.at_ms = LENGTH - 45_000;
+        world.phone.delay_ms = 4_000;
+        world.lose_internet(0);
+        if case == "pause after the end" {
+            // It is started twice: before the end, and when it is to be heard.
+            while world.count(&Act::Press(PhoneKey::Play)) < 2 {
+                world.run(1);
+            }
+        } else {
+            while world.count(&Act::Press(PhoneKey::Play)) == 0 {
+                world.run(1);
+            }
+        }
+        assert!(!world.phone.plays, "{case}");
+        world.done.clear();
+        match case {
+            "internet" => {
+                world.find_internet();
+                world.here.ahead = 3;
+            }
+            "call" => world.look.busy = true,
+            "video" => {
+                (world.look.busy, world.look.video) = (true, true);
+                world.look.wishes += 1;
+                world.here.plays = false;
+            }
+            _ => {
+                world.look.wishes += 1;
+                world.here.plays = false;
+            }
+        }
+        world.run(20);
+        assert_eq!(world.acts(), [Act::Press(PhoneKey::Pause)], "{case}");
+        assert!(!world.phone.plays && !world.phone_plays, "{case}");
+        assert!(!world.handover.hides_phone(), "{case}");
+        if case == "internet" {
+            // The music of the phone would move here.
+            continue;
+        }
+        // Who starts it now is heard.
+        world.phone.plays = true;
+        world.here.plays = false;
+        world.look.busy = false;
+        world.run(2);
+        assert!(world.phone_plays && world.phone.plays, "{case}");
     }
 }
 

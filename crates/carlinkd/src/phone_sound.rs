@@ -381,6 +381,7 @@ impl PhoneSound {
             Act::Say(text) => return self.events.toast(ToastLevel::Info, text),
             Act::TakeOver => LocalCommand::TakeOver,
             Act::GoOn => LocalCommand::Resume,
+            Act::Hush => LocalCommand::Pause,
             Act::Play {
                 context,
                 uri,
@@ -1339,5 +1340,100 @@ mod tests {
         assert!(hub.read(|s| s.now.is_none()));
         stop.trigger();
         task.await.unwrap();
+    }
+
+    /// The Spotify player without internet, at its last loaded song.
+    struct LastSong(tokio::sync::watch::Sender<bool>);
+
+    impl LocalPlayer for LastSong {
+        fn online(&self) -> bool {
+            false
+        }
+        fn now(&self) -> Option<NowPlaying> {
+            let mut now = shown(&phone("Last"), false);
+            now.playing = *self.0.borrow();
+            (now.duration_ms, now.position_ms) = (Some(200_000), Some(170_000));
+            Some(now)
+        }
+        fn send(&self, _: LocalCommand) -> ServiceResult<()> {
+            Ok(())
+        }
+        fn playing(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.0.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn without_internet_the_phone_is_heard_only_after_the_last_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, _stop_apps) = crate::ipc::tests::services(dir.path()).await;
+        let (phone_music, state, mut keys) = PhoneMusic::channel();
+        let here = Arc::new(LastSong(tokio::sync::watch::channel(true).0));
+        let sound = PhoneSound::new(Deps {
+            hub: Hub::new(20),
+            phone: phone_music,
+            music: to.music.clone(),
+            video: to.video.clone(),
+            android: Arc::new(FakeAndroid::default()),
+            wishes: Wishes::default(),
+            events: EventBus::default(),
+            player: Some(here.clone()),
+            settings: Arc::<carlink_core::Config>::default().into(),
+        });
+        let (phone_tx, phone_rx) = mpsc::channel(4);
+        let (car, mut heard) = mpsc::channel(64);
+        let graph = Arc::new(Graph {
+            phone: Mutex::new(Some(phone_rx)),
+            car,
+        });
+        let events = EventBus::default();
+        let (stop, shutdown) = ShutdownHandle::new();
+        let run = sound.clone().run(
+            graph,
+            "carlink_media".into(),
+            events.subscribe(),
+            shutdown.clone(),
+        );
+        let mut quiet = phone("Other");
+        (quiet.playing, quiet.streaming) = (false, false);
+        state.send_replace(quiet);
+        // From here on no real time passes.
+        tokio::time::pause();
+        let tasks = [
+            tokio::spawn(run),
+            tokio::spawn(sound.clone().move_music(shutdown)),
+        ];
+        let mut pressed = async || {
+            let key = tokio::time::timeout(Duration::from_secs(30), keys.recv());
+            let (key, reply) = key.await.expect("the phone is asked").unwrap();
+            reply.send(Ok(())).unwrap();
+            key
+        };
+
+        assert_eq!(pressed().await, PhoneKey::Play);
+        state.send_replace(phone("Other"));
+        let chunk = || PcmChunk::new(AudioFormat::MEDIA, vec![900; 960]);
+        for _ in 0..200 {
+            phone_tx.send(chunk()).await.unwrap();
+        }
+        assert_eq!(pressed().await, PhoneKey::Pause);
+        assert!(heard.try_recv().is_err() && !sound.plays(), "unheard");
+        let mut paused = phone("Other");
+        paused.playing = false;
+        state.send_replace(paused);
+
+        here.0.send_replace(false);
+        assert_eq!(pressed().await, PhoneKey::Play);
+        state.send_replace(phone("Other"));
+        for _ in 0..200 {
+            phone_tx.send(chunk()).await.unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(5), heard.recv());
+        assert_eq!(first.await.unwrap().unwrap().samples[0], 900);
+        assert!(sound.plays());
+        stop.trigger();
+        for task in tasks {
+            task.await.unwrap();
+        }
     }
 }

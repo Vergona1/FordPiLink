@@ -53,6 +53,8 @@ const BEGUN_MS: u64 = 25_000;
 const CUE_MS: u64 = 40_000;
 /// It is heard this long before the end, ms: its sound takes a moment.
 const RELEASE_MS: u64 = 700;
+/// A phone this far behind the end of its song says that the clock was wrong, ms.
+const CLOCK_MS: u64 = 10_000;
 /// How long the phone may take to sound, and to go to the next song.
 const PHONE_START: Duration = Duration::from_secs(6);
 const PHONE_SKIP: Duration = Duration::from_secs(4);
@@ -115,7 +117,12 @@ impl Look {
     /// Where the phone is in its song, ms.
     fn phone_ms(&self) -> Option<u64> {
         let track = self.phone.track.as_ref()?;
-        Some(track.position_ms? + self.unix_ms.saturating_sub(track.updated_unix_ms))
+        let at = track.position_ms? + self.unix_ms.saturating_sub(track.updated_unix_ms);
+        // The clock of the Pi jumps when the first internet of a drive sets it.
+        let known = track
+            .duration_ms
+            .is_none_or(|length| at <= length + CLOCK_MS);
+        known.then_some(at)
     }
 
     fn phone_title(&self) -> Option<&str> {
@@ -161,6 +168,8 @@ pub enum Act {
     },
     /// The music here goes on.
     GoOn,
+    /// The music here pauses.
+    Hush,
     Press(PhoneKey),
     /// Show this line.
     Say(&'static str),
@@ -231,6 +240,16 @@ pub struct Handover {
     dry: Option<(Instant, u64)>,
     /// That silence was dealt with.
     dry_done: bool,
+    /// Something came in between while Spotify was moving the music.
+    cut: Option<Cut>,
+}
+
+/// A move that Spotify may still carry out during a call.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    since: Instant,
+    /// It did, and was paused.
+    hushed: bool,
 }
 
 impl Handover {
@@ -248,13 +267,45 @@ impl Handover {
     pub fn step(&mut self, now: Instant, look: &Look, answer: Option<Answer>) -> Vec<Act> {
         self.follow(now, look);
         if !look.on || look.busy {
+            let mut acts = Vec::new();
             if self.hides_phone() {
-                // The phone did not get its turn. It is started again after this.
+                // The phone did not get its turn. It is started again after this, and must
+                // not take the car before.
                 self.cued = false;
+                if look.heard && look.phone.playing && (look.busy || look.plays_here()) {
+                    acts.push(Act::Press(PhoneKey::Pause));
+                }
+            }
+            if self.moves() {
+                self.cut = Some(Cut {
+                    since: now,
+                    hushed: false,
+                });
             }
             self.stage = Stage::Rest;
             self.yields = false;
-            return Vec::new();
+            if let Some(cut) = &mut self.cut
+                && look.busy
+                && !cut.hushed
+                && look.plays_here()
+                && look.wishes == self.cue_wishes
+                && now < cut.since + START
+            {
+                // Who silences the players for a call saw nothing to pause.
+                cut.hushed = true;
+                acts.push(Act::Hush);
+            }
+            return acts;
+        }
+        if let Some(cut) = self.cut.take()
+            && cut.hushed
+            && look.here.is_some()
+            && !look.plays_here()
+            && !look.phone_plays
+            && look.wishes == self.cue_wishes
+            && now < cut.since + GOES_ON
+        {
+            return vec![Act::GoOn];
         }
         if self.yields
             && let Some(moved) = self.moved

@@ -190,6 +190,8 @@ impl World {
                 self.begin(song, *position_ms);
             }
             Act::TakeOver | Act::Say(_) => {}
+            Act::Hush => self.here.plays = false,
+            Act::GoOn if !self.here.dry => self.here.plays = true,
             Act::GoOn => {
                 self.here.dry = false;
                 self.begin(self.here.song.unwrap() + 1, 0);
@@ -339,6 +341,64 @@ fn a_call_during_the_move_ends_it() {
     world.look.busy = true;
     world.run(1);
     assert!(!world.handover.moves());
+}
+
+#[test]
+fn music_that_arrives_during_a_call_waits_for_its_end() {
+    for wish in [0, 1] {
+        let mut world = World::new();
+        world.moves = false;
+        while world.count(&Act::TakeOver) == 0 {
+            world.run(1);
+        }
+        world.look.busy = true;
+        world.run(1);
+        // Spotify answers late.
+        world.begin(0, 62_000);
+        world.run(30);
+        assert!(!world.here.plays);
+        assert_eq!(world.count(&Act::Hush), 1);
+        world.look.wishes += wish;
+        world.look.busy = false;
+        world.run(5);
+        assert_eq!(world.count(&Act::GoOn), usize::from(wish == 0));
+        assert_eq!(world.here.plays, wish == 0);
+    }
+}
+
+#[test]
+fn an_unheard_phone_is_stopped_when_something_comes_in_between() {
+    for off in [false, true] {
+        let mut world = World::moved();
+        world.here.at_ms = LENGTH - 45_000;
+        world.lose_internet(0);
+        while world.count(&Act::Press(PhoneKey::Play)) == 0 {
+            world.run(1);
+        }
+        // It sounds already, and was not brought to its song yet.
+        world.phone.plays = true;
+        world.handover.stage = Stage::Starting {
+            since: world.start + Duration::from_millis(world.ms),
+        };
+        (world.look.busy, world.look.on) = (!off, !off);
+        world.done.clear();
+        world.run(1);
+        assert_eq!(world.acts(), [Act::Press(PhoneKey::Pause)]);
+        assert!(!world.phone_plays && world.here.plays);
+    }
+}
+
+#[test]
+fn a_clock_that_is_set_during_the_song_does_not_hold_the_music_up() {
+    let mut look = World::new().look();
+    assert_eq!(look.phone_ms(), Some(60_000));
+    // The first internet of the drive sets the clock of the Pi.
+    look.unix_ms += 86_400_000;
+    assert_eq!(look.phone_ms(), None);
+    let (mut handover, start) = (Handover::default(), Instant::now());
+    assert!(handover.step(start, &look, None).is_empty());
+    let acts = handover.step(start + SETTLED, &look, None);
+    assert_eq!(acts, [Act::Ask(uri(0))]);
 }
 
 #[test]

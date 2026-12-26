@@ -20,7 +20,8 @@ pub fn owner(state: &Snapshot) -> Owner {
         _ if state.phone.is_some() => Owner::Music,
         AppId::YouTube if state.video.open => Owner::Video,
         AppId::Spotify => Owner::Music,
-        _ if state.video.open && (state.video.playing || state.now.is_none()) => Owner::Video,
+        // A muted preview does not take the buttons from the music.
+        _ if state.video.open && (state.video.is_heard() || state.now.is_none()) => Owner::Video,
         _ => Owner::Music,
     }
 }
@@ -131,6 +132,11 @@ mod tests {
         assert_eq!(owner(&state(AppId::Spotify, true, true)), Owner::Music);
         assert_eq!(owner(&state(AppId::Waze, true, true)), Owner::Video);
         assert_eq!(owner(&state(AppId::Waze, false, false)), Owner::Music);
+        // Beside a muted preview the buttons stay with the music.
+        let mut preview = state(AppId::Waze, true, true);
+        preview.video.muted = true;
+        preview.now = Some(track());
+        assert_eq!(owner(&preview), Owner::Music);
         let hub = Hub::new(20);
         hub.show(carlink_core::ShellEvent::Foreground {
             app: AppId::YouTube,
